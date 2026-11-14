@@ -2,7 +2,7 @@
 
 An enterprise-grade **multi-constraint combinatorial scheduling and dispatch platform** built with **Google OR-Tools (CP-SAT)**, **SQLAlchemy 2.0 (Async PostgreSQL ORM)**, **Pydantic v2**, **Gemini 3.5 Flash-Lite**, and **Streamlit**.
 
-Designed to solve the 14-day bi-weekly vehicle & driver scheduling problem for a 7-vehicle, 18-driver fleet across Morning and Afternoon shift windows—complete with 1-person and 2-person crew configurations, mid-cycle schedule freezes, automated compliance guardrails, and a transactional shift-swap & PTO portal.
+Designed to solve the 14-day bi-weekly vehicle & driver scheduling problem for any number of vehicles and driver, across Morning and Afternoon shift windows—complete with 1-person and 2-person crew configurations, mid-cycle schedule freezes, automated compliance guardrails, and a transactional shift-swap & PTO portal.
 
 ---
 
