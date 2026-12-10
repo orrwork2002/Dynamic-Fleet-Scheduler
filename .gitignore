@@ -16,7 +16,10 @@ __pycache__/
 .pytest_cache/
 *.egg-info/
 dist/
-build/
+/build/
+
+# Frontend dependencies
+node_modules/
 
 # Virtual environments
 .venv/
