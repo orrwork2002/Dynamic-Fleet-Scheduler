@@ -35,3 +35,23 @@ Status values: **Accepted**, **Draft**, **Rejected**.
 ## `D-008` Wave 5 Remediation Policies (Swap Revert, Case-Insensitive Driver PINs & Lock Order)
 - **Status:** Accepted *(confirmed by owner 2026-12-08)*
 - **Decision:** (1) Keep the Manager `"⏳ Reset Pending"` action in Swap Portal strictly for `Approved` requests (calling `_execute_swap_status_update(..., allow_revert=True)` with occupant and same-day double-booking guards on revert) and hide/disable it for `Pending`/`Declined` requests. (2) Enforce case-insensitive `driver_pins` uniqueness in PostgreSQL via forward Alembic migration `0002` (`uq_driver_pins_lower_name` on `lower(driver_name)`). (3) Standardize row locking across all transactions to `SystemConstraintParamsORM(1)` first, then `ActiveScheduleMetadataORM` strictly ascending (`1 → 2 → 3 → 4 → 5`), and forbid mutating `AssignmentRecordORM` or `ActiveScheduleMetadataORM(id=1)` on non-solution CP-SAT statuses (`INFEASIBLE`, `TIMEOUT`, `MODEL_INVALID`).
+
+## `D-009` Driver Tap-to-Pick-Up Approval Policy
+- **Status:** Draft *(awaiting owner confirmation before Wave 1B)*
+- **Decision (Default):** Tapping `★ OPEN SHIFT` or `★ OPEN SEAT` on the Live Master Board opens a Driver PIN–gated confirmation modal showing live eligibility/guardrail checks and submits a `Pending` open-shift pickup request via `_execute_swap_submit` (notifying Dispatch Managers and preserving the Swap Portal approval log).
+- **Alternative:** Auto-claim immediately when the driver passes all guardrails (available, 2-crew qualified, ≤6 consecutive days, slot still open under row lock), falling back to a `Pending` request only when a guardrail warning applies.
+
+## `D-010` Live Board Drag-and-Drop Commit & Call-Out Policy
+- **Status:** Draft *(awaiting owner confirmation before Wave 1B)*
+- **Decision (Default):** Manager drag-and-drop on the Live Master Board requires toggling `"✏️ Edit Live Schedule"`, stages moves/swaps locally with Undo until **"Review & Apply Live Changes"** is confirmed (with optional email notifications to affected drivers), and protects `CALLED OUT` cells from drag overwrite so 60-day attendance ledgers remain authoritative through the Call-Out flow (replacement drivers may still be dropped onto `OPEN` slots).
+- **Alternative:** Auto-save every drag immediately on drop and/or allow dragging directly onto `CALLED OUT` cells to backfill them in one step.
+
+## `D-011` Custom Interactive Board Component Asset Strategy
+- **Status:** Draft *(awaiting owner confirmation before Wave 2A)*
+- **Decision (Default):** Build the bidirectional Streamlit component in React 18 + TypeScript 5 + `@dnd-kit/core` + `streamlit-component-lib` + Biome under `src/ui/interactive_board/frontend/` and commit the Vite production bundle under `src/ui/interactive_board/frontend/build/` (anchoring `/build/` in `.gitignore` so root Python builds remain ignored while `frontend/build/` stays tracked and skipped by `_receipt.py` / `run_ts_checks.py`), enabling zero-Node runtime on Streamlit Cloud with automatic static HTML fallback if assets are absent.
+- **Alternative:** Build frontend assets only in CI/Docker deploy pipelines (requires Node during deployment and breaks bare `streamlit run app.py` without a build step).
+
+## `D-012` Mobile Manager Tap-to-Edit Fallback
+- **Status:** Draft *(awaiting owner confirmation before Wave 2B)*
+- **Decision (Default):** In addition to desktop/tablet pointer drag-and-drop, provide a tap-source → tap-target selection mode inside the component so Dispatch Managers can move or swap shifts cleanly on touch phones without fighting vertical scroll gestures.
+- **Alternative:** Restrict Manager editing to desktop drag-and-drop only and rely on the existing 4-dropdown single-slot editor on mobile.
