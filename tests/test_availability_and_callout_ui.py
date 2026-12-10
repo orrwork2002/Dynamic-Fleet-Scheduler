@@ -1,0 +1,1413 @@
+"""Unit & UI regression tests for Availability Rules & Call-Out Stats tabs (Task 19)."""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import date
+from typing import Any, Self
+
+import pandas as pd
+import pytest
+
+from src.auth import AuthContext
+from src.models import (
+    CycleDateConfig,
+    DriverProfile,
+    HistoricalCycleRecord,
+    ScheduleResult,
+    SolverConfig,
+    SystemConstraintParams,
+    VehicleSpec,
+)
+from src.ui import availability_rules_tab as rules_mod
+from src.ui import callout_stats_tab as stats_mod
+from src.ui import components as components_mod
+from src.ui import draft_sandbox_tab as draft_mod
+from src.ui import individual_schedule as indiv_mod
+from src.ui import master_board as master_mod
+from src.ui import past_schedules_tab as past_mod
+
+
+class _DummyCtx:
+    """No-op context manager standing in for Streamlit columns/containers/expanders."""
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> bool:
+        return False
+
+
+class _FakeSessionState(dict[str, Any]):
+    """Dict with attribute access mirroring `st.session_state`."""
+
+    def __getattr__(self, key: str) -> Any:
+        try:
+            return self[key]
+        except KeyError as exc:
+            raise AttributeError(key) from exc
+
+    def __setattr__(self, key: str, value: Any) -> None:
+        self[key] = value
+
+
+class _FakeColumnConfig:
+    @staticmethod
+    def SelectboxColumn(label: str, **kwargs: Any) -> dict[str, Any]:
+        return {"type": "selectbox", "label": label, **kwargs}
+
+    @staticmethod
+    def NumberColumn(label: str, **kwargs: Any) -> dict[str, Any]:
+        return {"type": "number", "label": label, **kwargs}
+
+    @staticmethod
+    def CheckboxColumn(label: str, **kwargs: Any) -> dict[str, Any]:
+        return {"type": "checkbox", "label": label, **kwargs}
+
+
+class _FakeStreamlit:
+    """Minimal Streamlit stub scoped strictly to a single test via monkeypatch."""
+
+    column_config = _FakeColumnConfig
+
+    def __init__(
+        self,
+        session_state: _FakeSessionState,
+        *,
+        selectbox_values: dict[str, Any] | None = None,
+        radio_values: dict[str, Any] | None = None,
+        multiselect_values: dict[str, list[str]] | None = None,
+        text_input_values: dict[str, str] | None = None,
+        button_clicks: dict[str, bool] | None = None,
+    ) -> None:
+        self.session_state = session_state
+        self.selectbox_values = selectbox_values or {}
+        self.radio_values = radio_values or {}
+        self.multiselect_values = multiselect_values or {}
+        self.text_input_values = text_input_values or {}
+        self.button_clicks = button_clicks or {}
+        self.errors: list[str] = []
+        self.warnings: list[str] = []
+        self.successes: list[str] = []
+        self.infos: list[str] = []
+        self.captions: list[str] = []
+        self.rerun_count = 0
+        self.data_editor_calls: dict[str, dict[str, Any]] = {}
+        self.selectbox_calls: list[dict[str, Any]] = []
+        self.multiselect_calls: list[dict[str, Any]] = []
+        self.checkbox_calls: list[dict[str, Any]] = []
+        self.date_input_calls: list[dict[str, Any]] = []
+        self.button_calls: list[dict[str, Any]] = []
+        self.checkbox_values: dict[str, bool] = {}
+
+    def subheader(self, _msg: str, **_kwargs: Any) -> None:
+        pass
+
+    def markdown(self, _msg: str, **_kwargs: Any) -> None:
+        pass
+
+    def caption(self, msg: str, **_kwargs: Any) -> None:
+        self.captions.append(msg)
+
+    def divider(self) -> None:
+        pass
+
+    def file_uploader(self, _label: str, **_kwargs: Any) -> Any:
+        return None
+
+    def download_button(self, *_args: Any, **_kwargs: Any) -> bool:
+        return False
+
+    def write(self, _msg: Any, **_kwargs: Any) -> None:
+        pass
+
+    def info(self, msg: str, **_kwargs: Any) -> None:
+        self.infos.append(msg)
+
+    def warning(self, msg: str, **_kwargs: Any) -> None:
+        self.warnings.append(msg)
+
+    def error(self, msg: str, **_kwargs: Any) -> None:
+        self.errors.append(msg)
+
+    def success(self, msg: str, **_kwargs: Any) -> None:
+        self.successes.append(msg)
+
+    def columns(self, spec: Any) -> list[_DummyCtx]:
+        count = spec if isinstance(spec, int) else len(spec)
+        return [_DummyCtx() for _ in range(count)]
+
+    def container(self, **_kwargs: Any) -> _DummyCtx:
+        return _DummyCtx()
+
+    def expander(self, _label: str, **_kwargs: Any) -> _DummyCtx:
+        return _DummyCtx()
+
+    def tabs(self, labels: list[str]) -> list[_DummyCtx]:
+        return [_DummyCtx() for _ in labels]
+
+    def selectbox(self, label: str, options: list[Any], **kwargs: Any) -> Any:
+        key = str(kwargs.get("key", ""))
+        self.selectbox_calls.append(
+            {
+                "label": label,
+                "options": list(options),
+                "format_func": kwargs.get("format_func"),
+                "index": int(kwargs.get("index", 0)),
+                "key": key,
+            }
+        )
+        if key in self.selectbox_values:
+            return self.selectbox_values[key]
+        idx = int(kwargs.get("index", 0))
+        return options[idx]
+
+    def radio(self, _label: str, options: list[Any], **kwargs: Any) -> Any:
+        key = str(kwargs.get("key", ""))
+        if key in self.radio_values:
+            return self.radio_values[key]
+        return options[0]
+
+    def multiselect(self, label: str, options: list[str], **kwargs: Any) -> list[str]:
+        key = str(kwargs.get("key", ""))
+        default = list(kwargs.get("default", []))
+        self.multiselect_calls.append(
+            {"label": label, "options": list(options), "default": default, "key": key}
+        )
+        if key in self.multiselect_values:
+            return list(self.multiselect_values[key])
+        return default
+
+    def date_input(self, label: str, value: date, **kwargs: Any) -> date:
+        self.date_input_calls.append({"label": label, "value": value, "key": kwargs.get("key")})
+        return value
+
+    def text_input(self, _label: str, **kwargs: Any) -> str:
+        key = str(kwargs.get("key", ""))
+        return self.text_input_values.get(key, "")
+
+    def number_input(self, _label: str, **kwargs: Any) -> Any:
+        return kwargs.get("value", 0)
+
+    def checkbox(self, label: str, value: bool = False, **kwargs: Any) -> bool:
+        key = str(kwargs.get("key", ""))
+        eff_val = self.checkbox_values.get(key, bool(value))
+        self.checkbox_calls.append(
+            {
+                "label": label,
+                "value": eff_val,
+                "disabled": kwargs.get("disabled", False),
+                "key": kwargs.get("key"),
+            }
+        )
+        return bool(eff_val)
+
+    def data_editor(self, df: pd.DataFrame, **kwargs: Any) -> pd.DataFrame:
+        key = str(kwargs.get("key", ""))
+        self.data_editor_calls[key] = {
+            "df": df.copy(),
+            "column_config": kwargs.get("column_config", {}),
+        }
+        return df.copy()
+
+    def dataframe(self, _df: Any, **_kwargs: Any) -> None:
+        pass
+
+    def bar_chart(self, _df: Any, **_kwargs: Any) -> None:
+        pass
+
+    def button(self, label: str, **kwargs: Any) -> bool:
+        key = str(kwargs.get("key", ""))
+        disabled = bool(kwargs.get("disabled", False))
+        self.button_calls.append({"label": label, "key": key, "disabled": disabled})
+        if disabled:
+            return False
+        if key and key in self.button_clicks:
+            return self.button_clicks[key]
+        for pattern, clicked in self.button_clicks.items():
+            if pattern in label:
+                return clicked
+        return False
+
+    def rerun(self) -> None:
+        self.rerun_count += 1
+
+
+def _build_fixture_state(
+    week1_start: date = date(2026, 10, 25),
+) -> tuple[_FakeSessionState, ScheduleResult]:
+    cd = CycleDateConfig(week1_start=week1_start, cycle_length_days=14)
+    fleet = [
+        VehicleSpec(vehicle_id="101", status="Active", shifts_per_day=2, crew_size=1),
+    ]
+    drivers = [
+        DriverProfile(
+            name="Alice",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=5,
+            min_wkly=3,
+            max_wkly=5,
+            target_2wk=8,
+            target_w1=4,
+            target_w2=4,
+            available_weekdays=[0, 1, 2, 3, 4],
+            unavailable_days=[],
+        ),
+        DriverProfile(
+            name="Bob",
+            shift_type="Afternoon",
+            status="Active",
+            avail_days_per_wk=5,
+            min_wkly=3,
+            max_wkly=5,
+            target_2wk=8,
+            target_w1=4,
+            target_w2=4,
+            available_weekdays=[0, 1, 2, 3, 4],
+            unavailable_days=[],
+        ),
+    ]
+    res = ScheduleResult(
+        status="OPTIMAL",
+        objective_value=0.0,
+        solve_time_seconds=0.1,
+        fleet=fleet,
+        system_params=SystemConstraintParams(),
+        cycle_dates=cd,
+        driver_profiles=drivers,
+        assignments=[],
+        grid_lookup={},
+        driver_lookup={},
+        config=SolverConfig(),
+    )
+    state = _FakeSessionState(
+        schedule_result=res,
+        cycle_dates=cd,
+        fleet=fleet,
+        drivers=drivers,
+        system_params=SystemConstraintParams(),
+        config=SolverConfig(),
+    )
+    return state, res
+
+
+# ==============================================================================
+# 1. AVAILABILITY RULES TAB — RBAC, SHIFT DROPDOWN & MULTI-DRIVER STAGED PTO
+# ==============================================================================
+
+
+@pytest.mark.parametrize(
+    ("role_name", "auth_ctx"),
+    [
+        ("unauthenticated", AuthContext.unauthenticated()),
+        (
+            "driver_no_pin",
+            AuthContext.driver(passcode_version=1, driver_name="Alice", driver_pin_verified=False),
+        ),
+        (
+            "driver_with_pin",
+            AuthContext.driver(
+                passcode_version=1,
+                driver_name="Alice",
+                driver_pin_verified=True,
+                driver_pin_version=1,
+            ),
+        ),
+    ],
+)
+def test_availability_rules_denied_for_non_managers(
+    monkeypatch: pytest.MonkeyPatch,
+    role_name: str,
+    auth_ctx: AuthContext,
+) -> None:
+    """Unauthenticated and Driver roles must be blocked from Availability & Custom Rules."""
+    state, _ = _build_fixture_state()
+    fake_st = _FakeStreamlit(state)
+    monkeypatch.setattr(rules_mod, "st", fake_st)
+    monkeypatch.setattr(rules_mod, "get_current_auth_context", lambda: auth_ctx)
+
+    rules_mod._render_availability_rules_tab()
+
+    assert len(fake_st.errors) == 1, f"Expected error for {role_name}"
+    assert "Manager access required" in fake_st.errors[0]
+    assert fake_st.data_editor_calls == {}
+
+
+def test_availability_rules_shift_dropdown_and_multi_driver_pto_staging(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Switching drivers in Availability Rules must use driver-scoped multiselect keys,
+    preserve staged PTO edits for every edited driver, restore them on switch-back,
+    and persist all edited drivers on Save.
+    """
+    state, res = _build_fixture_state()
+    cd = res.cycle_dates
+    cycle_scope = cd.week1_start.isoformat()
+    mgr_ctx = AuthContext.manager("fleet.manager@example.com", passcode_version=1)
+
+    day1_lbl = f"{cd.day_labels[1][2]} ({cd.day_labels[1][3]}) [Day 1]"
+    day3_lbl = f"{cd.day_labels[3][2]} ({cd.day_labels[3][3]}) [Day 3]"
+    day5_lbl = f"{cd.day_labels[5][2]} ({cd.day_labels[5][3]}) [Day 5]"
+
+    alice_key = rules_mod._pto_multiselect_key(cycle_scope, "Alice")
+    bob_key = rules_mod._pto_multiselect_key(cycle_scope, "Bob")
+    assert alice_key != bob_key
+
+    monkeypatch.setattr(rules_mod, "get_current_auth_context", lambda: mgr_ctx)
+    monkeypatch.setattr(rules_mod, "_render_driver_roster_add_remove_email_manager", lambda **_k: None)
+
+    # Rerun 1: Edit Alice's PTO to [Day 1, Day 3]
+    st_r1 = _FakeStreamlit(
+        state,
+        selectbox_values={"pto_driver_select": "Alice"},
+        multiselect_values={alice_key: [day1_lbl, day3_lbl]},
+    )
+    monkeypatch.setattr(rules_mod, "st", st_r1)
+    rules_mod._render_availability_rules_tab()
+
+    assert st_r1.errors == []
+    shift_col = st_r1.data_editor_calls["rules_matrix_editor"]["column_config"]["Shift"]
+    assert shift_col["type"] == "selectbox"
+    assert shift_col["options"] == ["Morning", "Afternoon"]
+    assert shift_col["required"] is True
+    assert st_r1.multiselect_calls[-1]["key"] == alice_key
+    assert state[rules_mod._PTO_STAGED_MAP_KEY]["Alice"] == [1, 3]
+
+    # Rerun 2: Switch to Bob and edit Bob's PTO to [Day 5]
+    st_r2 = _FakeStreamlit(
+        state,
+        selectbox_values={"pto_driver_select": "Bob"},
+        multiselect_values={bob_key: [day5_lbl]},
+    )
+    monkeypatch.setattr(rules_mod, "st", st_r2)
+    rules_mod._render_availability_rules_tab()
+
+    assert st_r2.multiselect_calls[-1]["key"] == bob_key
+    assert state[rules_mod._PTO_STAGED_MAP_KEY]["Alice"] == [1, 3]
+    assert state[rules_mod._PTO_STAGED_MAP_KEY]["Bob"] == [5]
+
+    # Rerun 3: Switch back to Alice — default must restore Alice's staged [1, 3]
+    st_r3 = _FakeStreamlit(
+        state,
+        selectbox_values={"pto_driver_select": "Alice"},
+    )
+    monkeypatch.setattr(rules_mod, "st", st_r3)
+    rules_mod._render_availability_rules_tab()
+
+    assert st_r3.multiselect_calls[-1]["default"] == [day1_lbl, day3_lbl]
+
+    # Rerun 4: Click Save while viewing Bob — BOTH Alice [1, 3] and Bob [5] must persist
+    persist_calls: list[dict[str, Any]] = []
+
+    def _fake_persist(**kwargs: Any) -> None:
+        persist_calls.append(kwargs)
+
+    monkeypatch.setattr(rules_mod, "_persist_and_sync_state", _fake_persist)
+
+    st_r4 = _FakeStreamlit(
+        state,
+        selectbox_values={"pto_driver_select": "Bob"},
+        multiselect_values={bob_key: [day5_lbl]},
+        button_clicks={"Save Availability & Rules (Persist to Database)": True},
+    )
+    monkeypatch.setattr(rules_mod, "st", st_r4)
+    rules_mod._render_availability_rules_tab()
+
+    assert st_r4.errors == []
+    assert len(persist_calls) == 1
+    assert persist_calls[0]["auth_context"] == mgr_ctx
+    saved_by_name = {d.name: d for d in persist_calls[0]["driver_updates"]}
+    assert saved_by_name["Alice"].unavailable_days == [1, 3]
+    assert saved_by_name["Bob"].unavailable_days == [5]
+    assert rules_mod._PTO_STAGED_MAP_KEY not in state
+
+
+def test_availability_rules_sanitizes_unexpected_save_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Raw DB/runtime exceptions during save must be sanitized in UI error output."""
+    state, _ = _build_fixture_state()
+    mgr_ctx = AuthContext.manager("fleet.manager@example.com", passcode_version=1)
+
+    st_err = _FakeStreamlit(
+        state,
+        button_clicks={"Save Availability & Rules (Persist to Database)": True},
+    )
+    monkeypatch.setattr(rules_mod, "st", st_err)
+    monkeypatch.setattr(rules_mod, "get_current_auth_context", lambda: mgr_ctx)
+    monkeypatch.setattr(rules_mod, "_render_driver_roster_add_remove_email_manager", lambda **_k: None)
+
+    def _boom(**_kwargs: Any) -> None:
+        raise RuntimeError("postgresql://secret_user:secret_pw@db.neon.tech/prod")
+
+    monkeypatch.setattr(rules_mod, "_persist_and_sync_state", _boom)
+
+    rules_mod._render_availability_rules_tab()
+
+    assert len(st_err.errors) == 1
+    assert "secret_pw" not in st_err.errors[0]
+    assert "postgresql://" not in st_err.errors[0]
+
+
+# ==============================================================================
+# 2. CALL-OUT STATS TAB — RBAC, INCIDENT-SCOPED KEYS, PACIFIC DATE & NARROW CATCH
+# ==============================================================================
+
+
+@pytest.mark.parametrize(
+    ("role_name", "auth_ctx"),
+    [
+        ("unauthenticated", AuthContext.unauthenticated()),
+        (
+            "driver_no_pin",
+            AuthContext.driver(passcode_version=1, driver_name="Alice", driver_pin_verified=False),
+        ),
+        (
+            "driver_with_pin",
+            AuthContext.driver(
+                passcode_version=1,
+                driver_name="Alice",
+                driver_pin_verified=True,
+                driver_pin_version=1,
+            ),
+        ),
+    ],
+)
+def test_callout_stats_denied_for_non_managers(
+    monkeypatch: pytest.MonkeyPatch,
+    role_name: str,
+    auth_ctx: AuthContext,
+) -> None:
+    """Unauthenticated and Driver sessions must be blocked from Call-Out & Reliability Stats."""
+    state, _ = _build_fixture_state()
+    fake_st = _FakeStreamlit(state)
+    monkeypatch.setattr(stats_mod, "st", fake_st)
+    monkeypatch.setattr(stats_mod, "get_current_auth_context", lambda: auth_ctx)
+
+    analytics_called = 0
+
+    def _forbid_analytics(**_kwargs: Any) -> list[Any]:
+        nonlocal analytics_called
+        analytics_called += 1
+        return []
+
+    monkeypatch.setattr(stats_mod, "_collect_all_schedule_blocks_for_analytics", _forbid_analytics)
+
+    stats_mod._render_callout_stats_tab()
+
+    assert len(fake_st.errors) == 1, f"Expected error for {role_name}"
+    assert "Manager access required" in fake_st.errors[0]
+    assert analytics_called == 0
+
+
+def test_callout_stats_manager_incident_scoped_keys_and_pacific_date(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Manager view passes `auth_context`, uses `get_hub_today()` for calendar picker default,
+    and namespaces the restore checkbox key per incident so switching incidents never collides.
+    """
+    state, res = _build_fixture_state()
+    mgr_ctx = AuthContext.manager("fleet.manager@example.com", passcode_version=1)
+    pacific_dt = date(2026, 11, 2)
+
+    ev_tardy = {
+        "incident_type": "Tardy",
+        "calendar_date": "2026-10-26",
+        "day_idx": 1,
+        "day_label": "Mon 26th",
+        "week_of": "2026-10-25",
+        "driver": "Alice",
+        "vehicle": "101",
+        "shift_key": "Morning",
+        "SlotAction": "Internal Stat Only",
+        "notes": "Arrived late",
+    }
+    ev_callout = {
+        "incident_type": "Call-Out",
+        "calendar_date": "2026-10-27",
+        "day_idx": 2,
+        "day_label": "Tue 27th",
+        "week_of": "2026-10-25",
+        "driver": "Bob",
+        "vehicle": "101",
+        "shift_key": "Afternoon",
+        "SlotAction": "Marked CALLED OUT",
+        "notes": "Sick",
+    }
+
+    fake_metrics = {
+        "window_days": 60,
+        "start_cutoff": "2026-09-03",
+        "end_cutoff": "2026-11-07",
+        "fleet_co_pct": 5.0,
+        "fleet_callouts": 1,
+        "fleet_scheduled": 20,
+        "fleet_td_pct": 5.3,
+        "fleet_tardies": 1,
+        "fleet_worked": 19,
+        "fleet_ontime_pct": 94.7,
+        "fleet_rel_pct": 95.0,
+        "morning_callouts": 0,
+        "morning_tardies": 1,
+        "afternoon_callouts": 1,
+        "afternoon_tardies": 0,
+        "driver_rows": [
+            {
+                "Driver": "Alice",
+                "Call-Outs": 0,
+                "Call-Out %": 0.0,
+                "Tardies": 1,
+                "Tardy %": 10.0,
+                "Attendance Reliability %": 100.0,
+                "On-Time %": 90.0,
+            }
+        ],
+        "combined_events": [ev_tardy, ev_callout],
+    }
+
+    auth_seen: list[AuthContext | None] = []
+
+    def _fake_collect(*, auth_context: AuthContext | None = None) -> list[Any]:
+        auth_seen.append(auth_context)
+        return [("Cycle", res, True)]
+
+    def _fake_metrics(
+        *,
+        window_days: int = 60,
+        include_future_cycle_days: bool = True,
+        auth_context: AuthContext | None = None,
+    ) -> dict[str, Any]:
+        auth_seen.append(auth_context)
+        return fake_metrics
+
+    monkeypatch.setattr(stats_mod, "get_current_auth_context", lambda: mgr_ctx)
+    monkeypatch.setattr(stats_mod, "get_hub_today", lambda: pacific_dt)
+    monkeypatch.setattr(stats_mod, "_collect_all_schedule_blocks_for_analytics", _fake_collect)
+    monkeypatch.setattr(stats_mod, "_get_driver_scheduled_dates_list", lambda *_a, **_k: [])
+    monkeypatch.setattr(stats_mod, "_find_driver_shift_on_date", lambda *_a, **_k: None)
+    monkeypatch.setattr(stats_mod, "_compute_rolling_callout_metrics", _fake_metrics)
+
+    # Render selecting incident 0 (Tardy)
+    st_0 = _FakeStreamlit(
+        state,
+        radio_values={"stats_log_date_mode": "calendar_picker"},
+        selectbox_values={"callout_stats_revert_select": 0},
+    )
+    monkeypatch.setattr(stats_mod, "st", st_0)
+    stats_mod._render_callout_stats_tab()
+
+    assert st_0.errors == []
+    assert st_0.date_input_calls[0]["value"] == pacific_dt
+    restore_cb_0 = next(c for c in st_0.checkbox_calls if "Restore Driver" in c["label"])
+
+    # Render selecting incident 1 (Call-Out) and clicking Remove Incident
+    cleared_calls: list[dict[str, Any]] = []
+
+    async def _fake_clear(**kwargs: Any) -> None:
+        cleared_calls.append(kwargs)
+
+    monkeypatch.setattr(stats_mod, "_execute_clear_call_out_record", _fake_clear)
+    monkeypatch.setattr(stats_mod, "run_async", lambda coro: asyncio.run(coro))
+    monkeypatch.setattr(stats_mod, "_refresh_session_cache_from_db", lambda **_k: None)
+
+    st_1 = _FakeStreamlit(
+        state,
+        radio_values={"stats_log_date_mode": "calendar_picker"},
+        selectbox_values={"callout_stats_revert_select": 1},
+        button_clicks={"btn_revert_callout_record": True},
+    )
+    monkeypatch.setattr(stats_mod, "st", st_1)
+    stats_mod._render_callout_stats_tab()
+
+    restore_cb_1 = next(c for c in st_1.checkbox_calls if "Restore Driver" in c["label"])
+
+    assert restore_cb_0["key"] == stats_mod._incident_restore_checkbox_key(ev_tardy)
+    assert restore_cb_1["key"] == stats_mod._incident_restore_checkbox_key(ev_callout)
+    assert restore_cb_0["key"] != restore_cb_1["key"]
+    assert restore_cb_0["disabled"] is True
+    assert restore_cb_1["disabled"] is False
+    assert all(ctx == mgr_ctx for ctx in auth_seen)
+    assert len(cleared_calls) == 1
+    assert cleared_calls[0]["auth_context"] == mgr_ctx
+
+
+def test_style_driver_callout_dataframe_narrow_exception_handling() -> None:
+    """
+    `_style_driver_callout_dataframe` tolerates non-numeric strings (`ValueError`/`TypeError`)
+    but does not swallow unrelated runtime errors.
+    """
+    df = pd.DataFrame(
+        [
+            {
+                "Driver": "Alice",
+                "Call-Outs": 0,
+                "Call-Out %": 0.0,
+                "Tardies": "N/A",
+                "Tardy %": 5.0,
+                "Attendance Reliability %": 96.0,
+                "On-Time %": 90.0,
+            }
+        ]
+    )
+    styler = stats_mod._style_driver_callout_dataframe(df)
+    html_out = styler.to_html()
+    assert "Alice" in html_out
+
+    class _BoomFloat:
+        def __float__(self) -> float:
+            raise RuntimeError("unexpected conversion failure")
+
+    bad_df = pd.DataFrame(
+        [
+            {
+                "Driver": "Bob",
+                "Call-Outs": _BoomFloat(),
+                "Call-Out %": 0.0,
+                "Tardies": 0,
+                "Tardy %": 0.0,
+                "Attendance Reliability %": 100.0,
+                "On-Time %": 100.0,
+            }
+        ]
+    )
+    with pytest.raises(RuntimeError, match="unexpected conversion failure"):
+        stats_mod._style_driver_callout_dataframe(bad_df).to_html()
+
+
+def test_availability_rules_clears_stale_pto_multiselect_keys_on_save_and_cycle_change(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Task 42: Stale rules_pto_multiselect_* widget keys are cleared on Save and cycle reload."""
+    state, res = _build_fixture_state()
+    cycle_scope = res.cycle_dates.week1_start.isoformat()
+    mgr_ctx = AuthContext.manager("fleet.manager@example.com", passcode_version=1)
+    alice_key = rules_mod._pto_multiselect_key(cycle_scope, "Alice")
+    state[alice_key] = ["Mon (2026-10-26) [Day 1]"]
+    state["keep_other_key"] = True
+
+    monkeypatch.setattr(rules_mod, "get_current_auth_context", lambda: mgr_ctx)
+    monkeypatch.setattr(rules_mod, "_render_driver_roster_add_remove_email_manager", lambda **_k: None)
+    monkeypatch.setattr(rules_mod, "_persist_and_sync_state", lambda **_k: None)
+
+    st_save = _FakeStreamlit(
+        state,
+        button_clicks={"Save Availability & Rules (Persist to Database)": True},
+    )
+    monkeypatch.setattr(rules_mod, "st", st_save)
+    rules_mod._render_availability_rules_tab()
+
+    assert alice_key not in state
+    assert state["keep_other_key"] is True
+
+    # Cycle change also clears stale multiselect keys from prior cycle
+    state[rules_mod._pto_multiselect_key("2026-10-25", "Bob")] = ["Tue (2026-10-27) [Day 2]"]
+    rules_mod._get_staged_pto_map("2026-11-08")
+    assert rules_mod._pto_multiselect_key("2026-10-25", "Bob") not in state
+
+
+def test_availability_rules_disables_write_buttons_when_db_degraded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Task 43: Availability Rules disables save/solve buttons when db_read_error=True."""
+    state, _ = _build_fixture_state()
+    state["db_read_error"] = True
+    mgr_ctx = AuthContext.manager("fleet.manager@example.com", passcode_version=1)
+
+    st_deg = _FakeStreamlit(state)
+    monkeypatch.setattr(rules_mod, "st", st_deg)
+    monkeypatch.setattr(rules_mod, "get_current_auth_context", lambda: mgr_ctx)
+    monkeypatch.setattr(rules_mod, "_render_driver_roster_add_remove_email_manager", lambda **_k: None)
+
+    rules_mod._render_availability_rules_tab()
+
+    assert any("degraded" in w.lower() for w in st_deg.warnings)
+    assert len(st_deg.button_calls) == 2
+    assert all(b["disabled"] is True for b in st_deg.button_calls)
+
+
+def test_callout_stats_blocks_unmatched_calendar_callout_but_allows_tardy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Task 44: Unmatched calendar dates block Call-Out (no Day-0 corruption) while allowing Tardy."""
+    state, _ = _build_fixture_state()
+    mgr_ctx = AuthContext.manager("fleet.manager@example.com", passcode_version=1)
+    monkeypatch.setattr(stats_mod, "get_current_auth_context", lambda: mgr_ctx)
+    monkeypatch.setattr(stats_mod, "_collect_all_schedule_blocks_for_analytics", lambda **_k: [])
+    monkeypatch.setattr(stats_mod, "_get_driver_scheduled_dates_list", lambda *_a, **_k: [])
+    monkeypatch.setattr(stats_mod, "_find_driver_shift_on_date", lambda *_a, **_k: None)
+    monkeypatch.setattr(stats_mod, "get_hub_today", lambda: date(2026, 10, 29))
+    empty_metrics = {
+        "window_days": 60,
+        "start_cutoff": "2026-09-01",
+        "end_cutoff": "2026-10-29",
+        "fleet_co_pct": 0.0,
+        "fleet_callouts": 0,
+        "fleet_scheduled": 0,
+        "fleet_td_pct": 0.0,
+        "fleet_tardies": 0,
+        "fleet_worked": 0,
+        "fleet_ontime_pct": 100.0,
+        "fleet_rel_pct": 100.0,
+        "morning_callouts": 0,
+        "morning_tardies": 0,
+        "afternoon_callouts": 0,
+        "afternoon_tardies": 0,
+        "driver_rows": [],
+        "combined_events": [],
+    }
+    monkeypatch.setattr(stats_mod, "_compute_rolling_callout_metrics", lambda **_k: empty_metrics)
+
+    # Case 1: Unmatched calendar Call-Out is blocked & button disabled
+    callout_called = False
+
+    async def _forbid_callout(**_kw: Any) -> Any:
+        nonlocal callout_called
+        callout_called = True
+        raise AssertionError("Must not call _execute_mark_slot_called_out on unscheduled date")
+
+    monkeypatch.setattr(stats_mod, "_execute_mark_slot_called_out", _forbid_callout)
+    st_co = _FakeStreamlit(
+        state,
+        radio_values={
+            "stats_log_date_mode": "calendar_picker",
+            "stats_log_incident_mode": "callout_keep",
+        },
+        button_clicks={"btn_stats_submit_incident": True},
+    )
+    monkeypatch.setattr(stats_mod, "st", st_co)
+    stats_mod._render_callout_stats_tab()
+
+    assert callout_called is False
+    submit_btns = [b for b in st_co.button_calls if b["key"] == "btn_stats_submit_incident"]
+    assert submit_btns and submit_btns[0]["disabled"] is True
+    assert any("no live scheduled shift" in w.lower() for w in st_co.warnings)
+
+    # Case 2: Unmatched calendar Tardy is still allowed
+    tardy_calls: list[dict[str, Any]] = []
+
+    async def _fake_tardy(**kw: Any) -> dict[str, Any]:
+        tardy_calls.append(kw)
+        return {"calendarDate": kw["calendar_date_iso"], "notes": kw["notes"]}
+
+    monkeypatch.setattr(stats_mod, "_db_record_tardiness", _fake_tardy)
+    monkeypatch.setattr(stats_mod, "run_async", lambda coro: asyncio.run(coro))
+    st_td = _FakeStreamlit(
+        state,
+        radio_values={
+            "stats_log_date_mode": "calendar_picker",
+            "stats_log_incident_mode": "tardy",
+        },
+        button_clicks={"btn_stats_submit_incident": True},
+    )
+    monkeypatch.setattr(stats_mod, "st", st_td)
+    stats_mod._render_callout_stats_tab()
+
+    assert len(tardy_calls) == 1
+    assert tardy_calls[0]["calendar_date_iso"] == "2026-10-29"
+    td_btns = [b for b in st_td.button_calls if b["key"] == "btn_stats_submit_incident"]
+    assert td_btns and td_btns[0]["disabled"] is False
+
+
+def test_callout_stats_degraded_db_renders_cleanly_with_writes_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Task 44: When db_read_error=True, Call-Out Stats skips DB reads and disables writes."""
+    state, _ = _build_fixture_state()
+    state["db_read_error"] = True
+    mgr_ctx = AuthContext.manager("fleet.manager@example.com", passcode_version=1)
+    monkeypatch.setattr(stats_mod, "get_current_auth_context", lambda: mgr_ctx)
+    monkeypatch.setattr(
+        stats_mod,
+        "_collect_all_schedule_blocks_for_analytics",
+        lambda **_k: (_ for _ in ()).throw(AssertionError("Must not query DB while degraded")),
+    )
+    monkeypatch.setattr(
+        stats_mod,
+        "_compute_rolling_callout_metrics",
+        lambda **_k: (_ for _ in ()).throw(AssertionError("Must not compute DB metrics while degraded")),
+    )
+    monkeypatch.setattr(stats_mod, "_get_driver_scheduled_dates_list", lambda *_a, **_k: [])
+    monkeypatch.setattr(stats_mod, "_find_driver_shift_on_date", lambda *_a, **_k: None)
+    monkeypatch.setattr(stats_mod, "get_hub_today", lambda: date(2026, 10, 29))
+
+    st_deg = _FakeStreamlit(state)
+    monkeypatch.setattr(stats_mod, "st", st_deg)
+    stats_mod._render_callout_stats_tab()
+
+    assert any("degraded" in w.lower() for w in st_deg.warnings)
+    submit_btns = [b for b in st_deg.button_calls if b["key"] == "btn_stats_submit_incident"]
+    assert submit_btns and submit_btns[0]["disabled"] is True
+
+
+def test_add_driver_uses_env_default_email_domain(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Task 2: Adding a driver without an email uses `DEFAULT_DRIVER_EMAIL_DOMAIN` (default `example.com`)."""
+    mgr_ctx = AuthContext.manager("fleet.manager@example.com", passcode_version=1)
+    monkeypatch.setattr(components_mod, "get_current_auth_context", lambda: mgr_ctx)
+    monkeypatch.setattr(components_mod, "_get_driver_email_map", dict)
+    monkeypatch.setattr(components_mod, "_refresh_session_cache_from_db", lambda **_k: None)
+    monkeypatch.setattr(components_mod, "run_async", lambda coro: asyncio.run(coro))
+
+    captured: list[tuple[DriverProfile, str]] = []
+
+    async def _fake_add(prof: DriverProfile, email: str, **_kw: Any) -> None:
+        captured.append((prof, email))
+
+    monkeypatch.setattr(components_mod, "_add_new_driver_to_roster_db", _fake_add)
+
+    # Case 1: Unset env var falls back to example.com
+    monkeypatch.delenv("DEFAULT_DRIVER_EMAIL_DOMAIN", raising=False)
+    state_default, _ = _build_fixture_state()
+    st_default = _FakeStreamlit(
+        state_default,
+        text_input_values={"add_drv_name_t2": "Alex M", "add_drv_email_t2": ""},
+        button_clicks={"btn_submit_add_drv_t2": True},
+    )
+    monkeypatch.setattr(components_mod, "st", st_default)
+    components_mod._render_driver_roster_add_remove_email_manager("t2")
+    assert len(captured) == 1
+    assert captured[0][1] == "alexm@example.com"
+
+    # Case 2: Env override takes effect when email input is blank
+    monkeypatch.setenv("DEFAULT_DRIVER_EMAIL_DOMAIN", "custom-hub.org")
+    state_env, _ = _build_fixture_state()
+    st_env = _FakeStreamlit(
+        state_env,
+        text_input_values={"add_drv_name_t2b": "Jordan R", "add_drv_email_t2b": "  "},
+        button_clicks={"btn_submit_add_drv_t2b": True},
+    )
+    monkeypatch.setattr(components_mod, "st", st_env)
+    components_mod._render_driver_roster_add_remove_email_manager("t2b")
+    assert len(captured) == 2
+    assert captured[1][1] == "jordanr@custom-hub.org"
+
+    # Case 3: Explicit email overrides fallback domain
+    state_explicit, _ = _build_fixture_state()
+    st_explicit = _FakeStreamlit(
+        state_explicit,
+        text_input_values={
+            "add_drv_name_t2c": "Casey",
+            "add_drv_email_t2c": "casey.personal@external.net",
+        },
+        button_clicks={"btn_submit_add_drv_t2c": True},
+    )
+    monkeypatch.setattr(components_mod, "st", st_explicit)
+    components_mod._render_driver_roster_add_remove_email_manager("t2c")
+    assert len(captured) == 3
+    assert captured[2][1] == "casey.personal@external.net"
+
+
+def test_custom_fleet_preferred_vehicles_preserved_across_rules_add_driver_and_callout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Task 3: Non-default fleet IDs ('801'/'802') are preserved in Availability Rules, Add Driver, and Call-Out Stats."""
+    mgr_ctx = AuthContext.manager("fleet.manager@example.com", passcode_version=1)
+    custom_fleet = [
+        VehicleSpec(vehicle_id="801", status="Grounded", shifts_per_day=2, crew_size=1),
+        VehicleSpec(vehicle_id="802", status="Active", shifts_per_day=2, crew_size=1),
+    ]
+    state, res = _build_fixture_state()
+    res.fleet = list(custom_fleet)
+    state.fleet = list(custom_fleet)
+    state.drivers[0].preferred_vehicles = ["802", "801"]
+
+    # 1. Availability Rules save preserves live custom fleet IDs and drops invalid IDs
+    persisted: dict[str, Any] = {}
+
+    def _fake_persist(
+        *,
+        fleet_updates: list[VehicleSpec] | None = None,
+        driver_updates: list[DriverProfile] | None = None,
+        **_kw: Any,
+    ) -> None:
+        persisted["fleet"] = fleet_updates
+        persisted["drivers"] = driver_updates
+
+    class _RulesSt(_FakeStreamlit):
+        def data_editor(self, df: pd.DataFrame, **kwargs: Any) -> pd.DataFrame:
+            out = super().data_editor(df, **kwargs)
+            if kwargs.get("key") == "driver_rules_editor_tab":
+                out.loc[out["Driver Name"] == "Alice", "Preferred Vehicles"] = "802, 801, 999"
+            return out
+
+    st_rules = _RulesSt(
+        state,
+        button_clicks={"Save Availability & Rules (Persist to Database)": True},
+    )
+    monkeypatch.setattr(rules_mod, "st", st_rules)
+    monkeypatch.setattr(rules_mod, "get_current_auth_context", lambda: mgr_ctx)
+    monkeypatch.setattr(rules_mod, "_render_driver_roster_add_remove_email_manager", lambda *_a, **_k: None)
+    monkeypatch.setattr(rules_mod, "_persist_and_sync_state", _fake_persist)
+
+    rules_mod._render_availability_rules_tab()
+    assert "drivers" in persisted
+    alice_saved = next(d for d in persisted["drivers"] if d.name == "Alice")
+    assert alice_saved.preferred_vehicles == ["802", "801"]
+
+    # 2. Add Driver panel populates options from live fleet and defaults to first active van ('802')
+    added_profiles: list[DriverProfile] = []
+
+    async def _fake_add(prof: DriverProfile, _email: str, **_kw: Any) -> None:
+        added_profiles.append(prof)
+
+    st_add = _FakeStreamlit(
+        state,
+        text_input_values={"add_drv_name_t3": "Sam K", "add_drv_email_t3": "samk@example.com"},
+        button_clicks={"btn_submit_add_drv_t3": True},
+    )
+    monkeypatch.setattr(components_mod, "st", st_add)
+    monkeypatch.setattr(components_mod, "get_current_auth_context", lambda: mgr_ctx)
+    monkeypatch.setattr(components_mod, "_get_driver_email_map", dict)
+    monkeypatch.setattr(components_mod, "_refresh_session_cache_from_db", lambda **_k: None)
+    monkeypatch.setattr(components_mod, "run_async", lambda coro: asyncio.run(coro))
+    monkeypatch.setattr(components_mod, "_add_new_driver_to_roster_db", _fake_add)
+
+    components_mod._render_driver_roster_add_remove_email_manager("t3")
+    pref_call = next(c for c in st_add.multiselect_calls if c["key"] == "add_drv_prefs_t3")
+    assert pref_call["options"] == ["801", "802"]
+    assert pref_call["default"] == ["802"]
+    assert len(added_profiles) == 1
+    assert added_profiles[0].preferred_vehicles == ["802"]
+
+    # 3. Call-Out Stats manual date entry defaults to live active van ('802'), not hardcoded '102'
+    tardy_calls: list[dict[str, Any]] = []
+
+    async def _fake_tardy(**kw: Any) -> dict[str, Any]:
+        tardy_calls.append(kw)
+        return {"calendarDate": kw["calendar_date_iso"], "notes": kw["notes"]}
+
+    empty_metrics = {
+        "window_days": 60,
+        "start_cutoff": "2026-09-01",
+        "end_cutoff": "2026-10-29",
+        "fleet_co_pct": 0.0,
+        "fleet_callouts": 0,
+        "fleet_scheduled": 0,
+        "fleet_td_pct": 0.0,
+        "fleet_tardies": 0,
+        "fleet_worked": 0,
+        "fleet_ontime_pct": 100.0,
+        "fleet_rel_pct": 100.0,
+        "morning_callouts": 0,
+        "morning_tardies": 0,
+        "afternoon_callouts": 0,
+        "afternoon_tardies": 0,
+        "driver_rows": [],
+        "combined_events": [],
+    }
+    st_stats = _FakeStreamlit(
+        state,
+        radio_values={
+            "stats_log_date_mode": "calendar_picker",
+            "stats_log_incident_mode": "tardy",
+        },
+        button_clicks={"btn_stats_submit_incident": True},
+    )
+    monkeypatch.setattr(stats_mod, "st", st_stats)
+    monkeypatch.setattr(stats_mod, "get_current_auth_context", lambda: mgr_ctx)
+    monkeypatch.setattr(stats_mod, "_collect_all_schedule_blocks_for_analytics", lambda **_k: [("Primary", res, True)])
+    monkeypatch.setattr(stats_mod, "_compute_rolling_callout_metrics", lambda **_k: empty_metrics)
+    monkeypatch.setattr(stats_mod, "_get_driver_scheduled_dates_list", lambda *_a, **_k: [])
+    monkeypatch.setattr(stats_mod, "_find_driver_shift_on_date", lambda *_a, **_k: None)
+    monkeypatch.setattr(stats_mod, "get_hub_today", lambda: date(2026, 10, 29))
+    monkeypatch.setattr(stats_mod, "_db_record_tardiness", _fake_tardy)
+    monkeypatch.setattr(stats_mod, "run_async", lambda coro: asyncio.run(coro))
+
+    stats_mod._render_callout_stats_tab()
+    assert len(tardy_calls) == 1
+    assert tardy_calls[0]["vehicle_id"] == "802"
+
+
+# ==============================================================================
+# 3. TASK 8 — REMOVED-DRIVER UI PRIVACY, ARCHIVED PROFILE RESOLUTION & DB DEGRADED
+# ==============================================================================
+
+
+def test_driver_view_dropdowns_isolate_active_roster_while_manager_sees_former_drivers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Task 8: Driver View dropdowns (Individual Schedule & Master Board highlight) must
+    strictly list active roster drivers only (zero removed or called-out-only driver leaks),
+    while Manager Mode includes preserved former drivers and resolves their archived profile.
+    """
+    state, res = _build_fixture_state()
+    res.grid_lookup[(0, "101", "Morning")] = "Alice"
+    res.grid_lookup[(0, "101", "Afternoon")] = "Azren"
+    res.grid_lookup[(1, "101", "Afternoon")] = "Azren"
+    res.grid_lookup[(2, "101", "Morning")] = "CALLED OUT: Charlie"
+    res.driver_lookup[("Alice", 0)] = ("Morning", "101")
+    res.driver_lookup[("Azren", 0)] = ("Afternoon", "101")
+    res.driver_lookup[("Azren", 1)] = ("Afternoon", "101")
+    res.driver_lookup[("Charlie", 2)] = ("CALLED OUT (Morning)", "101")
+
+    # Archived profile resolution must never silently fall back to result.driver_profiles[0]
+    azren_prof = indiv_mod._resolve_driver_profile_for_view(res, "Azren")
+    assert azren_prof.name == "Azren"
+    assert azren_prof.status == "Inactive"
+    assert azren_prof.shift_type == "Afternoon"
+
+    # 1. Driver View (passcode-authenticated driver, non-manager)
+    driver_ctx = AuthContext.driver(passcode_version=1, driver_name="Alice", driver_pin_verified=True, driver_pin_version=1)
+    st_drv = _FakeStreamlit(state)
+    monkeypatch.setattr(indiv_mod, "st", st_drv)
+    monkeypatch.setattr(indiv_mod, "get_current_auth_context", lambda: driver_ctx)
+    monkeypatch.setattr(indiv_mod, "_get_driver_callouts_by_date", lambda *_a, **_k: {})
+    monkeypatch.setattr(master_mod, "st", st_drv)
+    monkeypatch.setattr(master_mod, "get_current_auth_context", lambda: driver_ctx)
+
+    indiv_mod._render_individual_driver_schedule_view(res, key_prefix="t8_drv")
+    drv_indiv_box = next(c for c in st_drv.selectbox_calls if c["key"] == "t8_drv_auto_driver_select")
+    assert drv_indiv_box["options"] == ["Alice", "Bob"]
+    assert "Azren" not in drv_indiv_box["options"]
+    assert "Charlie" not in drv_indiv_box["options"]
+
+    master_mod._render_master_schedule_section(res, res.cycle_dates, key_prefix="t8_drv_m")
+    drv_hl_box = next(c for c in st_drv.selectbox_calls if c["key"] == "t8_drv_m_master_hl_driver")
+    assert drv_hl_box["options"] == ["ALL", "Alice", "Bob"]
+    assert "Azren" not in drv_hl_box["options"]
+    assert "Charlie" not in drv_hl_box["options"]
+
+    # 2. Manager Mode includes preserved former drivers with "(Former)" formatting
+    mgr_ctx = AuthContext.manager("fleet.manager@example.com", passcode_version=1)
+    st_mgr = _FakeStreamlit(state, selectbox_values={"t8_mgr_auto_driver_select": "Azren"})
+    monkeypatch.setattr(indiv_mod, "st", st_mgr)
+    monkeypatch.setattr(indiv_mod, "get_current_auth_context", lambda: mgr_ctx)
+    monkeypatch.setattr(master_mod, "st", st_mgr)
+    monkeypatch.setattr(master_mod, "get_current_auth_context", lambda: mgr_ctx)
+
+    indiv_mod._render_individual_driver_schedule_view(res, key_prefix="t8_mgr")
+    mgr_indiv_box = next(c for c in st_mgr.selectbox_calls if c["key"] == "t8_mgr_auto_driver_select")
+    assert set(mgr_indiv_box["options"]) == {"Alice", "Azren", "Bob", "Charlie"}
+    fmt_fn = mgr_indiv_box["format_func"]
+    assert callable(fmt_fn)
+    assert fmt_fn("Alice") == "Alice"
+    assert fmt_fn("Azren") == "Azren (Former)"
+
+    master_mod._render_master_schedule_section(res, res.cycle_dates, key_prefix="t8_mgr_m")
+    mgr_hl_box = next(c for c in st_mgr.selectbox_calls if c["key"] == "t8_mgr_m_master_hl_driver")
+    assert "Azren" in mgr_hl_box["options"]
+    assert "Charlie" in mgr_hl_box["options"]
+
+
+def test_remove_driver_panel_preserves_shifts_copy_and_respects_db_degraded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Task 8: Remove Driver panel states shifts are preserved + PIN revoked and disables under db_degraded."""
+    mgr_ctx = AuthContext.manager("fleet.manager@example.com", passcode_version=1)
+    monkeypatch.setattr(components_mod, "get_current_auth_context", lambda: mgr_ctx)
+    monkeypatch.setattr(components_mod, "_get_driver_email_map", dict)
+    monkeypatch.setattr(components_mod, "_refresh_session_cache_from_db", lambda **_k: None)
+    monkeypatch.setattr(components_mod, "run_async", lambda coro: asyncio.run(coro))
+
+    removed_calls: list[str] = []
+
+    async def _fake_remove(name: str, **_kw: Any) -> int:
+        removed_calls.append(name)
+        return 6
+
+    monkeypatch.setattr(components_mod, "_remove_driver_from_roster_db", _fake_remove)
+
+    # Normal healthy DB: confirmed click calls backend and announces preserved shifts + PIN revocation
+    state_ok, _ = _build_fixture_state()
+    st_ok = _FakeStreamlit(
+        state_ok,
+        selectbox_values={"rem_drv_select_t8": "Bob"},
+        button_clicks={"btn_rem_drv_t8": True},
+    )
+    st_ok.checkbox_values["rem_drv_confirm_t8"] = True
+    monkeypatch.setattr(components_mod, "st", st_ok)
+    components_mod._render_driver_roster_add_remove_email_manager("t8")
+
+    assert removed_calls == ["Bob"]
+    assert any("remain intact" in s.lower() and "pin" in s.lower() for s in st_ok.successes)
+    assert not any("open (unfilled)" in c.lower() for c in st_ok.captions)
+    assert any("intact" in c.lower() and "pin" in c.lower() for c in st_ok.captions)
+
+    # Degraded DB: Remove Driver button stays disabled even when confirmation box is checked
+    state_deg, _ = _build_fixture_state()
+    state_deg["db_read_error"] = True
+    st_deg = _FakeStreamlit(
+        state_deg,
+        selectbox_values={"rem_drv_select_t8d": "Bob"},
+        button_clicks={"btn_rem_drv_t8d": True},
+    )
+    st_deg.checkbox_values["rem_drv_confirm_t8d"] = True
+    monkeypatch.setattr(components_mod, "st", st_deg)
+    components_mod._render_driver_roster_add_remove_email_manager("t8d")
+
+    rem_btn = next(b for b in st_deg.button_calls if b["key"] == "btn_rem_drv_t8d")
+    assert rem_btn["disabled"] is True
+    assert len(removed_calls) == 1
+
+
+def test_past_schedules_restore_preserves_active_roster_and_labels_former(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Task 8: Restoring a Past Schedule passes `preserve_active_roster_profiles=True` and labels former drivers."""
+    state, res = _build_fixture_state()
+    cd = res.cycle_dates
+    hist_rec = HistoricalCycleRecord(
+        record_id="hist-t8",
+        cycle_label="Cycle: Oct 11 – Oct 24",
+        saved_at="2026-10-24 18:00:00",
+        driver_shift_counts={"Alice": 8, "Bob": 8, "Azren": 6},
+        driver_targets={"Alice": 8, "Bob": 8, "Azren": 8},
+        grid_lookup_serialized={"0|101|Morning": "Alice", "0|101|Afternoon": "Azren"},
+        notes="Before Azren left",
+    )
+    state["history_records"] = [hist_rec]
+    state["archive_snapshots_map"] = {}
+
+    mgr_ctx = AuthContext.manager("fleet.manager@example.com", passcode_version=1)
+    activate_calls: list[dict[str, Any]] = []
+
+    def _fake_activate(result: ScheduleResult, **kwargs: Any) -> None:
+        activate_calls.append({"result": result, **kwargs})
+
+    st_past = _FakeStreamlit(state, button_clicks={"btn_activate_past_hist-t8": True})
+    monkeypatch.setattr(past_mod, "st", st_past)
+    monkeypatch.setattr(past_mod, "get_current_auth_context", lambda: mgr_ctx)
+    monkeypatch.setattr(past_mod, "_cached_export_past_schedule_excel", lambda *_a, **_k: b"xlsx")
+    monkeypatch.setattr(past_mod, "_activate_schedule_result_as_primary", _fake_activate)
+    monkeypatch.setattr(past_mod, "_render_master_schedule_section", lambda *_a, **_k: None)
+    monkeypatch.setattr(past_mod, "_render_individual_driver_schedule_view", lambda *_a, **_k: None)
+
+    past_mod._render_past_schedules_tab(res, cd)
+
+    assert len(activate_calls) == 1
+    assert activate_calls[0]["preserve_active_roster_profiles"] is True
+    past_box = next(c for c in st_past.selectbox_calls if c["key"] == "past_indiv_drv_hist-t8")
+    assert "Azren" in past_box["options"]
+    fmt_fn = past_box["format_func"]
+    assert callable(fmt_fn)
+    assert fmt_fn("Azren") == "Azren (Former)"
+    assert fmt_fn("Alice") == "Alice"
+
+
+def test_draft_sandbox_clone_reconciles_active_roster_dropping_removed_driver(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Task 8: Cloning into Draft Sandbox reconciles `driver_profiles` to active roster while keeping grid cells."""
+    state, res = _build_fixture_state()
+    removed_azren = DriverProfile(
+        name="Azren",
+        shift_type="Afternoon",
+        status="Active",
+        avail_days_per_wk=5,
+        min_wkly=3,
+        max_wkly=5,
+        target_2wk=8,
+        target_w1=4,
+        target_w2=4,
+        available_weekdays=[0, 1, 2, 3, 4],
+        unavailable_days=[],
+    )
+    new_riley = DriverProfile(
+        name="Riley",
+        shift_type="Morning",
+        status="Active",
+        avail_days_per_wk=5,
+        min_wkly=3,
+        max_wkly=5,
+        target_2wk=8,
+        target_w1=4,
+        target_w2=4,
+        available_weekdays=[0, 1, 2, 3, 4],
+        unavailable_days=[],
+    )
+    # Primary schedule still has stale driver_profiles including Azren, while session roster has Riley and not Azren
+    res.driver_profiles = [*list(state.drivers), removed_azren]
+    res.grid_lookup[(0, "101", "Afternoon")] = "Azren"
+    state.drivers = [*list(state.drivers), new_riley]
+
+    mgr_ctx = AuthContext.manager("fleet.manager@example.com", passcode_version=1)
+    monkeypatch.setattr(draft_mod, "st", _FakeStreamlit(state))
+    monkeypatch.setattr(
+        draft_mod,
+        "_get_published_schedule_blocks",
+        lambda: [(res.cycle_dates.week1_start.isoformat(), "Primary", res, True)],
+    )
+
+    cloned, _, _ = draft_mod._initialize_new_draft_result("clone_active", auth_context=mgr_ctx)
+    cloned_names = {d.name for d in cloned.driver_profiles}
+    assert "Azren" not in cloned_names
+    assert {"Alice", "Bob", "Riley"} == cloned_names
+    assert cloned.grid_lookup[(0, "101", "Afternoon")] == "Azren"
+
+
+def test_callout_stats_defaults_scheduled_shift_and_date_picker_to_hub_today(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Task 17: Call-Out Stats defaults scheduled-shift selectbox and calendar picker to `get_hub_today()`."""
+    state, res = _build_fixture_state()
+    mgr_ctx = AuthContext.manager("fleet.manager@example.com", passcode_version=1)
+    empty_metrics = {
+        "window_days": 60,
+        "start_cutoff": "2026-09-01",
+        "end_cutoff": "2026-11-07",
+        "fleet_co_pct": 0.0,
+        "fleet_callouts": 0,
+        "fleet_scheduled": 0,
+        "fleet_td_pct": 0.0,
+        "fleet_tardies": 0,
+        "fleet_worked": 0,
+        "fleet_ontime_pct": 100.0,
+        "fleet_rel_pct": 100.0,
+        "morning_callouts": 0,
+        "morning_tardies": 0,
+        "afternoon_callouts": 0,
+        "afternoon_tardies": 0,
+        "driver_rows": [],
+        "combined_events": [],
+    }
+    sched_entries = [
+        {
+            "calendar_date": "2026-11-05",
+            "day_idx": 11,
+            "day_label": "Thu 5th",
+            "week_of": "2026-10-25",
+            "vehicle": "101",
+            "shift_key": "Morning",
+            "base_shift": "Morning",
+            "source_label": "Primary",
+            "is_live": True,
+            "status_tag": "🟢 Scheduled",
+            "block_res": res,
+        },
+        {
+            "calendar_date": "2026-10-29",
+            "day_idx": 4,
+            "day_label": "Thu 29th",
+            "week_of": "2026-10-25",
+            "vehicle": "101",
+            "shift_key": "Morning",
+            "base_shift": "Morning",
+            "source_label": "Primary",
+            "is_live": True,
+            "status_tag": "🟢 Scheduled",
+            "block_res": res,
+        },
+        {
+            "calendar_date": "2026-10-26",
+            "day_idx": 1,
+            "day_label": "Mon 26th",
+            "week_of": "2026-10-25",
+            "vehicle": "101",
+            "shift_key": "Morning",
+            "base_shift": "Morning",
+            "source_label": "Primary",
+            "is_live": True,
+            "status_tag": "🟢 Scheduled",
+            "block_res": res,
+        },
+    ]
+
+    monkeypatch.setattr(stats_mod, "get_current_auth_context", lambda: mgr_ctx)
+    monkeypatch.setattr(stats_mod, "_collect_all_schedule_blocks_for_analytics", lambda **_k: [("Primary", res, True)])
+    monkeypatch.setattr(stats_mod, "_compute_rolling_callout_metrics", lambda **_k: empty_metrics)
+    monkeypatch.setattr(stats_mod, "_get_driver_scheduled_dates_list", lambda *_a, **_k: sched_entries)
+    monkeypatch.setattr(stats_mod, "_find_driver_shift_on_date", lambda *_a, **_k: None)
+
+    # Exact hub_today match picks index 1 (2026-10-29) rather than index 0
+    monkeypatch.setattr(stats_mod, "get_hub_today", lambda: date(2026, 10, 29))
+    st_exact = _FakeStreamlit(state, radio_values={"stats_log_date_mode": "scheduled_list"})
+    monkeypatch.setattr(stats_mod, "st", st_exact)
+    stats_mod._render_callout_stats_tab()
+    sched_sel = next(c for c in st_exact.selectbox_calls if c["key"] == "stats_sched_date_sel_Alice")
+    assert sched_sel["index"] == 1
+
+    # Closest fallback when hub_today is 2026-10-27 picks index 2 (2026-10-26, 1 day away)
+    monkeypatch.setattr(stats_mod, "get_hub_today", lambda: date(2026, 10, 27))
+    st_closest = _FakeStreamlit(state, radio_values={"stats_log_date_mode": "scheduled_list"})
+    monkeypatch.setattr(stats_mod, "st", st_closest)
+    stats_mod._render_callout_stats_tab()
+    sched_sel_closest = next(c for c in st_closest.selectbox_calls if c["key"] == "stats_sched_date_sel_Alice")
+    assert sched_sel_closest["index"] == 2
+
+    # Calendar picker mode defaults to get_hub_today()
+    st_cal = _FakeStreamlit(state, radio_values={"stats_log_date_mode": "calendar_picker"})
+    monkeypatch.setattr(stats_mod, "st", st_cal)
+    stats_mod._render_callout_stats_tab()
+    assert st_cal.date_input_calls[0]["value"] == date(2026, 10, 27)
+
+
+def test_callout_stats_open_shift_notify_passes_active_roster(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Task 27 (M2): Call-Out Stats passes explicit `active_roster` when notifying open-shift coverage."""
+    state, res = _build_fixture_state()
+    mgr_ctx = AuthContext.manager("fleet.manager@example.com", passcode_version=1)
+    empty_metrics = {
+        "window_days": 60,
+        "start_cutoff": "2026-09-01",
+        "end_cutoff": "2026-10-29",
+        "fleet_co_pct": 0.0,
+        "fleet_callouts": 0,
+        "fleet_scheduled": 0,
+        "fleet_td_pct": 0.0,
+        "fleet_tardies": 0,
+        "fleet_worked": 0,
+        "fleet_ontime_pct": 100.0,
+        "fleet_rel_pct": 100.0,
+        "morning_callouts": 0,
+        "morning_tardies": 0,
+        "afternoon_callouts": 0,
+        "afternoon_tardies": 0,
+        "driver_rows": [],
+        "combined_events": [],
+    }
+    sched_entries = [
+        {
+            "calendar_date": "2026-10-29",
+            "day_idx": 4,
+            "day_label": "Thu 29th",
+            "week_of": "2026-10-25",
+            "vehicle": "101",
+            "shift_key": "Morning",
+            "base_shift": "Morning",
+            "source_label": "Primary",
+            "is_live": True,
+            "status_tag": "🟢 Scheduled",
+            "block_res": res,
+        },
+    ]
+
+    async def _fake_callout(**kw: Any) -> Any:
+        return type("CalloutRec", (), {"calendarDate": "2026-10-29", "notes": kw.get("notes", "")})()
+
+    notify_calls: list[dict[str, Any]] = []
+
+    def _fake_notify(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        notify_calls.append({"args": args, "kwargs": kwargs})
+        return {"eligible_drivers": [], "recipients": []}
+
+    st_stats = _FakeStreamlit(
+        state,
+        radio_values={
+            "stats_log_date_mode": "scheduled_list",
+            "stats_log_incident_mode": "callout_vacate",
+        },
+        button_clicks={"btn_stats_submit_incident": True},
+    )
+    monkeypatch.setattr(stats_mod, "st", st_stats)
+    monkeypatch.setattr(stats_mod, "get_current_auth_context", lambda: mgr_ctx)
+    monkeypatch.setattr(stats_mod, "_collect_all_schedule_blocks_for_analytics", lambda **_k: [("Primary", res, True)])
+    monkeypatch.setattr(stats_mod, "_compute_rolling_callout_metrics", lambda **_k: empty_metrics)
+    monkeypatch.setattr(stats_mod, "_get_driver_scheduled_dates_list", lambda *_a, **_k: sched_entries)
+    monkeypatch.setattr(stats_mod, "_find_driver_shift_on_date", lambda *_a, **_k: None)
+    monkeypatch.setattr(stats_mod, "get_hub_today", lambda: date(2026, 10, 29))
+    monkeypatch.setattr(stats_mod, "_execute_mark_slot_called_out", _fake_callout)
+    monkeypatch.setattr(stats_mod, "_notify_eligible_drivers_of_open_shift", _fake_notify)
+    monkeypatch.setattr(stats_mod, "_get_published_schedule_blocks", lambda: [("2026-10-25", "Primary", res, True)])
+    monkeypatch.setattr(stats_mod, "_refresh_session_cache_from_db", lambda **_k: None)
+    monkeypatch.setattr(stats_mod, "run_async", lambda coro: asyncio.run(coro))
+
+    stats_mod._render_callout_stats_tab()
+    assert len(notify_calls) == 1
+    assert notify_calls[0]["kwargs"]["active_roster"] == list(state["drivers"])
+

@@ -1,0 +1,778 @@
+"""Tests for Task 11: Excel import/export security, leap-year/9-van round-trip & RFC 5545 .ics export."""
+
+from __future__ import annotations
+
+import io
+import zipfile
+from datetime import date
+from pathlib import Path
+
+import openpyxl  # type: ignore[import-untyped]
+import pytest
+
+from src.auth import (
+    ROLE_DRIVER,
+    ROLE_MANAGER,
+    ROLE_UNAUTHENTICATED,
+    AuthContext,
+    AuthorizationError,
+)
+from src.calendar_export import (
+    _build_google_calendar_event_Links,
+    _generate_driver_ics_calendar,
+)
+from src.excel_exporter import (
+    _export_schedule_to_excel_crew_aware,
+    export_schedule_to_excel,
+)
+from src.excel_importer import (
+    import_control_panel_csv,
+    import_schedule_from_excel,
+)
+from src.models import (
+    SEAT_2_SUFFIX,
+    SHIFT_TIME_WINDOWS,
+    AssignmentRecord,
+    CycleDateConfig,
+    DriverProfile,
+    ScheduleResult,
+    SolverConfig,
+    SystemConstraintParams,
+    VehicleSpec,
+)
+from src.serialization import _deserialize_schedule_result, _serialize_schedule_result
+
+_MANAGER_CTX = AuthContext(role=ROLE_MANAGER, manager_email="mgr@example.com")
+
+
+def _make_driver(
+    name: str,
+    *,
+    shift_type: str = "Morning",
+    available_weekdays: list[int] | None = None,
+    two_person_qualified: bool = False,
+    is_fill_in: bool = False,
+    custom_notes: str = "",
+) -> DriverProfile:
+    wkdays = available_weekdays if available_weekdays is not None else [0, 1, 2, 3, 4, 5, 6]
+    return DriverProfile(
+        name=name,
+        shift_type=shift_type,
+        status="Active",
+        avail_days_per_wk=len(wkdays),
+        min_wkly=0,
+        max_wkly=5,
+        target_2wk=8,
+        target_w1=4,
+        target_w2=4,
+        available_weekdays=wkdays,
+        two_person_qualified=two_person_qualified,
+        is_fill_in=is_fill_in,
+        custom_notes=custom_notes,
+    )
+
+
+def _make_schedule(
+    *,
+    week1_start: date = date(2026, 10, 25),
+    cycle_length_days: int = 14,
+    fleet: list[VehicleSpec] | None = None,
+    drivers: list[DriverProfile] | None = None,
+    assignments: list[AssignmentRecord] | None = None,
+    grid_lookup: dict[tuple[int, str, str], str] | None = None,
+    driver_lookup: dict[tuple[str, int], tuple[str, str]] | None = None,
+) -> ScheduleResult:
+    v_list = (
+        fleet
+        if fleet is not None
+        else [
+            VehicleSpec(vehicle_id="101", status="Active", shifts_per_day=2, crew_size=1),
+            VehicleSpec(vehicle_id="102", status="Active", shifts_per_day=2, crew_size=1),
+        ]
+    )
+    d_list = (
+        drivers
+        if drivers is not None
+        else [
+            _make_driver("Alex", shift_type="Morning"),
+            _make_driver("Jordan", shift_type="Afternoon"),
+        ]
+    )
+    return ScheduleResult(
+        status="OPTIMAL",
+        objective_value=0.0,
+        solve_time_seconds=0.1,
+        fleet=v_list,
+        system_params=SystemConstraintParams(),
+        cycle_dates=CycleDateConfig(week1_start=week1_start, cycle_length_days=cycle_length_days),
+        driver_profiles=d_list,
+        assignments=assignments or [],
+        grid_lookup=grid_lookup or {},
+        driver_lookup=driver_lookup or {},
+        config=SolverConfig(),
+    )
+
+
+# ==============================================================================
+# 1. EXCEL IMPORTER SECURITY: ZIP-BOMB, DIMENSION CAPS, PATH VS STR & VALIDATION
+# ==============================================================================
+
+
+def test_import_rejects_oversized_upload_and_zip_bomb() -> None:
+    """Oversized uploads and high-compression zip bombs are rejected before openpyxl opens them."""
+    with pytest.raises(ValueError, match="maximum allowed size"):
+        import_schedule_from_excel(b"PK\x03\x04" + b"0" * 512, max_upload_bytes=128)
+
+    # Create a tiny compressed zip whose uncompressed entry exceeds max_uncompressed_bytes
+    bomb_buf = io.BytesIO()
+    with zipfile.ZipFile(bomb_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("xl/worksheets/sheet1.xml", "A" * 50_000)
+    bomb_bytes = bomb_buf.getvalue()
+    assert len(bomb_bytes) < 1000
+
+    with pytest.raises(ValueError, match="uncompressed size"):
+        import_schedule_from_excel(bomb_bytes, max_uncompressed_bytes=4096)
+
+
+def test_import_rejects_excessive_worksheet_dimensions() -> None:
+    """Worksheets exceeding max_rows or max_cols are rejected."""
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "2-Week Master Schedule"
+    ws.cell(row=1, column=2, value="Date")
+    ws.cell(row=1, column=3, value=101)
+    ws.cell(row=60, column=2, value="25-Oct")
+    buf = io.BytesIO()
+    wb.save(buf)
+
+    with pytest.raises(ValueError, match="maximum dimensions"):
+        import_schedule_from_excel(buf.getvalue(), max_rows=50, max_cols=50)
+
+
+def test_import_rejects_unknown_driver_and_double_booking() -> None:
+    """Unknown roster drivers and same-day double-bookings raise ValueError."""
+    drivers = [_make_driver("Alex"), _make_driver("Jordan", shift_type="Afternoon")]
+    fleet = [
+        VehicleSpec(vehicle_id="101", status="Active", shifts_per_day=2, crew_size=1),
+        VehicleSpec(vehicle_id="102", status="Active", shifts_per_day=2, crew_size=1),
+    ]
+
+    # Case 1: Unknown driver
+    wb_unk = openpyxl.Workbook()
+    ws = wb_unk.active
+    ws.title = "2-Week Master Schedule"
+    ws.cell(row=1, column=2, value="Date")
+    ws.cell(row=1, column=3, value=101)
+    ws.cell(row=1, column=4, value=101)
+    ws.cell(row=2, column=2, value="25-Oct")
+    ws.cell(row=2, column=3, value="GhostDriver")
+    buf_unk = io.BytesIO()
+    wb_unk.save(buf_unk)
+
+    with pytest.raises(ValueError, match="Unknown driver"):
+        import_schedule_from_excel(buf_unk.getvalue(), base_fleet=fleet, base_drivers=drivers)
+
+    # Case 2: Same-day double-booking (Alex assigned to both Van 101 and Van 102 on Day 0)
+    wb_dup = openpyxl.Workbook()
+    ws2 = wb_dup.active
+    ws2.title = "2-Week Master Schedule"
+    ws2.cell(row=1, column=2, value="Date")
+    ws2.cell(row=1, column=3, value=101)
+    ws2.cell(row=1, column=4, value=101)
+    ws2.cell(row=1, column=5, value=102)
+    ws2.cell(row=1, column=6, value=102)
+    ws2.cell(row=2, column=2, value="25-Oct")
+    ws2.cell(row=2, column=3, value="Alex")
+    ws2.cell(row=2, column=5, value="Alex")
+    buf_dup = io.BytesIO()
+    wb_dup.save(buf_dup)
+
+    with pytest.raises(ValueError, match="Double-booking"):
+        import_schedule_from_excel(buf_dup.getvalue(), base_fleet=fleet, base_drivers=drivers)
+
+
+def test_import_control_panel_csv_separates_path_from_raw_str(tmp_path: Path) -> None:
+    """Passing a `str` never probes disk; passing a `Path` reads the CSV file."""
+    csv_text = (
+        "1. Active Fleet\n"
+        "Vehicle ID;Status;Shifts/Day\n"
+        "101;Active;2\n"
+        "4. Driver Roster\n"
+        "Driver Name;Shift Type;Status;Avail;Min;Max;Target;W1;W2\n"
+        "Alex;Morning;Active;5;3;5;8;4;4\n"
+    )
+    csv_file = tmp_path / "control_panel.csv"
+    csv_file.write_text(csv_text, encoding="utf-8")
+
+    # Path reads the file from disk
+    fleet_path, drivers_path = import_control_panel_csv(csv_file)
+    assert [v.vehicle_id for v in fleet_path] == ["101"]
+    assert [d.name for d in drivers_path] == ["Alex"]
+
+    # Passing the filesystem path as a plain `str` treats it as raw CSV text (does NOT read file)
+    fleet_str, _ = import_control_panel_csv(str(csv_file))
+    assert len(fleet_str) == 7  # fell back to default fleet because raw path string had no rows
+
+
+def test_import_rejects_oversized_path_via_stat_and_spoofed_zip_header(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Oversized Path inputs fail via stat() before reading into RAM, and spoofed ZIP headers fail streaming."""
+    oversized_xlsx = tmp_path / "huge.xlsx"
+    oversized_xlsx.write_bytes(b"PK\x03\x04" + b"0" * 512)
+    oversized_csv = tmp_path / "huge.csv"
+    oversized_csv.write_bytes(b"A" * 512)
+
+    orig_open = Path.open
+
+    def _forbid_open(self: Path, *args: object, **kwargs: object) -> object:
+        if self in (oversized_xlsx, oversized_csv):
+            raise AssertionError("Oversized file should be rejected via stat() before open()")
+        return orig_open(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Path, "open", _forbid_open)
+    with pytest.raises(ValueError, match="maximum allowed size"):
+        import_schedule_from_excel(oversized_xlsx, max_upload_bytes=128)
+    with pytest.raises(ValueError, match="maximum allowed size"):
+        import_control_panel_csv(oversized_csv, max_upload_bytes=128)
+    monkeypatch.setattr(Path, "open", orig_open)
+
+    # Build a valid compressed zip then spoof info.file_size to 1 byte in-memory.
+    bomb_buf = io.BytesIO()
+    with zipfile.ZipFile(bomb_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("xl/worksheets/sheet1.xml", "A" * 50_000)
+    bomb_bytes = bomb_buf.getvalue()
+
+    orig_infolist = zipfile.ZipFile.infolist
+
+    def _spoofed_infolist(self: zipfile.ZipFile) -> list[zipfile.ZipInfo]:
+        infos = orig_infolist(self)
+        for info in infos:
+            info.file_size = 1
+        return infos
+
+    monkeypatch.setattr(zipfile.ZipFile, "infolist", _spoofed_infolist)
+    with pytest.raises(ValueError, match="uncompressed size|Invalid \\.xlsx archive"):
+        import_schedule_from_excel(bomb_bytes, max_uncompressed_bytes=4096)
+
+    # Even if a spoofed stream bypasses CRC checks, the streaming byte counter stops at the cap.
+    monkeypatch.setattr(
+        zipfile.ZipFile,
+        "open",
+        lambda _self, _info, _mode="r": io.BytesIO(b"A" * 10_000),
+    )
+    with pytest.raises(ValueError, match="uncompressed size"):
+        import_schedule_from_excel(bomb_bytes, max_uncompressed_bytes=4096)
+
+
+def test_import_standalone_feb29_infers_leap_year_and_populates_called_out_driver_lookup() -> None:
+    """Standalone sheet without Control_Panel infers a leap year for 29-Feb and populates called-out driver_lookup."""
+    fleet = [VehicleSpec(vehicle_id="101", status="Active", shifts_per_day=2, crew_size=1)]
+    drivers = [
+        _make_driver("Alex Rivera", shift_type="Morning"),
+        _make_driver("Jordan", shift_type="Afternoon"),
+    ]
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Standalone_Sheet"
+    ws.cell(row=1, column=2, value="Date")
+    ws.cell(row=1, column=3, value=101)
+    ws.cell(row=1, column=4, value=101)
+    ws.cell(row=2, column=2, value="28-Feb")
+    ws.cell(row=2, column=3, value="CALLED OUT: Alex")
+    ws.cell(row=2, column=4, value="Jordan")
+    ws.cell(row=3, column=2, value="29-Feb")
+    ws.cell(row=3, column=3, value="Alex")
+    ws.cell(row=3, column=4, value="Jordan")
+    buf = io.BytesIO()
+    wb.save(buf)
+
+    # Non-leap base_cycle_dates (2026) without Control_Panel must infer leap year 2028.
+    imported = import_schedule_from_excel(
+        buf.getvalue(),
+        base_fleet=fleet,
+        base_drivers=drivers,
+        base_cycle_dates=CycleDateConfig(week1_start=date(2026, 2, 1), cycle_length_days=14),
+    )
+    assert imported.cycle_dates.week1_start == date(2028, 2, 28)
+    assert imported.cycle_dates.day_labels[1][3] == "2028-02-29"
+    assert imported.grid_lookup[(0, "101", "Morning")] == "CALLED OUT: Alex Rivera"
+    assert imported.driver_lookup[("Alex Rivera", 0)] == ("CALLED OUT (Morning)", "101")
+    assert imported.driver_lookup[("Alex Rivera", 1)] == ("Morning", "101")
+
+
+# ==============================================================================
+# 2. EXCEL EXPORTER SECURITY: FORMULA INJECTION & WORKSHEET TITLE SANITIZATION
+# ==============================================================================
+
+
+def test_export_neutralizes_formula_injection_and_sanitizes_sheet_titles() -> None:
+    """Leading =, +, -, @, \\t, \\r are neutralized while intentional formulas remain intact."""
+    evil_drivers = [
+        _make_driver("=CMD|'/C calc'!A0", custom_notes="+HYPERLINK(\"http://evil\")"),
+        _make_driver("@SUM(1+1)", shift_type="Afternoon"),
+        _make_driver("-2+3", shift_type="Morning"),
+        _make_driver("Bad:Name/With*[Chars]?12345678901234567890"),
+    ]
+    fleet = [
+        VehicleSpec(vehicle_id="101", status="Active", shifts_per_day=2, crew_size=1),
+    ]
+    sched = _make_schedule(
+        fleet=fleet,
+        drivers=evil_drivers,
+        grid_lookup={
+            (0, "101", "Morning"): "=CMD|'/C calc'!A0",
+            (0, "101", "Afternoon"): "@SUM(1+1)",
+        },
+        driver_lookup={
+            ("=CMD|'/C calc'!A0", 0): ("Morning", "101"),
+            ("@SUM(1+1)", 0): ("Afternoon", "101"),
+        },
+    )
+
+    xlsx_bytes = export_schedule_to_excel(sched, auth_context=_MANAGER_CTX)
+    wb = openpyxl.load_workbook(io.BytesIO(xlsx_bytes), data_only=False)
+
+    # Worksheet titles are <=31 chars and have no forbidden characters
+    for name in wb.sheetnames:
+        assert len(name) <= 31
+        assert not any(ch in name for ch in r"[]:*?/\\")
+
+    # Control_Panel neutralizes injected driver names/notes but keeps real SUM/IF formulas
+    ws_cp = wb["Control_Panel"]
+    assert ws_cp["D13"].value == "=SUM(D6:D6)" or str(ws_cp["D7"].value).startswith("=SUM(")
+    driver_cells = [
+        str(ws_cp.cell(row=r, column=1).value or "")
+        for r in range(1, ws_cp.max_row + 1)
+    ]
+    assert any(val.startswith("'=CMD") for val in driver_cells)
+    assert any(val.startswith("'@SUM") for val in driver_cells)
+    assert any(val.startswith("'-2+3") for val in driver_cells)
+
+    # Master schedule neutralizes leading formula prefixes on driver cells
+    ws_master = wb["2-Week Master Schedule"]
+    assert str(ws_master["C2"].value).startswith("'=CMD")
+    assert str(ws_master["D2"].value).startswith("'@SUM")
+
+
+# ==============================================================================
+# 3. LEAP-YEAR (FEB 29), >7 VEHICLES, CREW SIZE & SHORT CYCLE ROUND-TRIP
+# ==============================================================================
+
+
+def test_feb29_leap_year_and_nine_vehicle_crew_round_trip() -> None:
+    """Feb 29 leap year, 9 vehicles (>7), crew_size=2, and two_person_qualified round-trip cleanly."""
+    fleet = [
+        VehicleSpec(vehicle_id=str(101 + i), status="Active", shifts_per_day=2, crew_size=(2 if i == 0 else 1))
+        for i in range(9)
+    ]
+    drivers = [
+        _make_driver("Alex", shift_type="Morning", two_person_qualified=True),
+        _make_driver("Jordan", shift_type="Morning", two_person_qualified=True),
+        _make_driver("Morgan", shift_type="Afternoon", two_person_qualified=True),
+    ]
+    # 2028 is a leap year: week1_start=2028-02-27 -> day_idx 2 is 2028-02-29
+    sched = _make_schedule(
+        week1_start=date(2028, 2, 27),
+        fleet=fleet,
+        drivers=drivers,
+        grid_lookup={
+            (2, "101", "Morning"): "Alex",
+            (2, "101", f"Morning{SEAT_2_SUFFIX}"): "Jordan",
+            (2, "109", "Afternoon"): "Morgan",
+        },
+        driver_lookup={
+            ("Alex", 2): ("Morning", "101"),
+            ("Jordan", 2): (f"Morning{SEAT_2_SUFFIX}", "101"),
+            ("Morgan", 2): ("Afternoon", "109"),
+        },
+    )
+
+    xlsx_bytes = export_schedule_to_excel(sched, auth_context=_MANAGER_CTX)
+    wb = openpyxl.load_workbook(io.BytesIO(xlsx_bytes), data_only=False)
+    ws_cp = wb["Control_Panel"]
+    # Dynamic fleet total row for 9 vehicles: rows 6..14 -> total at row 15
+    assert ws_cp["A15"].value == "Total Required Shifts"
+    assert ws_cp["D15"].value == "=SUM(D6:D14)"
+    # Crew size 2 multiplied into Van 101 demand formula
+    assert "*2" in str(ws_cp["D6"].value)
+    assert "*2" in str(ws_cp["E6"].value)
+
+    # Round-trip import preserves Feb 29, all 9 vehicles, crew_size=2, and two_person_qualified
+    reimported = import_schedule_from_excel(
+        xlsx_bytes, base_fleet=fleet, base_drivers=drivers
+    )
+    assert reimported.cycle_dates.week1_start == date(2028, 2, 27)
+    assert reimported.cycle_dates.day_labels[2][3] == "2028-02-29"
+    assert len(reimported.fleet) == 9
+    van_101 = next(v for v in reimported.fleet if v.vehicle_id == "101")
+    assert van_101.crew_size == 2
+    assert reimported.grid_lookup[(2, "101", "Morning")] == "Alex"
+    assert reimported.grid_lookup[(2, "101", f"Morning{SEAT_2_SUFFIX}")] == "Jordan"
+    assert reimported.grid_lookup[(2, "109", "Afternoon")] == "Morgan"
+    alex_prof = next(d for d in reimported.driver_profiles if d.name == "Alex")
+    assert alex_prof.two_person_qualified is True
+
+
+def test_export_non_sunday_weekdays_called_out_and_short_cycle() -> None:
+    """Non-Sunday cycles compute calendar weekdays accurately, exclude called-outs, and support <14 days."""
+    # 2026-10-28 is a Wednesday (Sun=0, Mon=1, Tue=2, Wed=3)
+    drivers = [
+        _make_driver("WedOnly", available_weekdays=[3]),
+        _make_driver("SunOnly", available_weekdays=[0]),
+    ]
+    sched = _make_schedule(
+        week1_start=date(2026, 10, 28),
+        cycle_length_days=7,
+        drivers=drivers,
+        driver_lookup={
+            ("WedOnly", 0): ("OFF", "—"),
+            ("WedOnly", 1): ("CALLED OUT (Morning)", "101"),
+            ("SunOnly", 0): ("OFF", "—"),
+        },
+    )
+
+    xlsx_bytes = export_schedule_to_excel(sched, auth_context=_MANAGER_CTX)
+    wb = openpyxl.load_workbook(io.BytesIO(xlsx_bytes), data_only=False)
+    assert "Week 2 Master" not in wb.sheetnames
+
+    # WedOnly is available on Wed (Day 0 -> "Day Off") and called out on Day 1 ("Called Out")
+    assert wb["WedOnly"]["F5"].value == "Day Off"
+    assert wb["WedOnly"]["F6"].value == "Called Out"
+    # SunOnly is NOT available on Wed (Day 0 -> "Unavailable (Off)")
+    assert wb["SunOnly"]["F5"].value == "Unavailable (Off)"
+
+    # Control_Panel W1 actual count excludes called-out shift (0, not 1)
+    ws_cp = wb["Control_Panel"]
+    wed_row = next(
+        r for r in range(1, ws_cp.max_row + 1) if ws_cp.cell(row=r, column=1).value == "WedOnly"
+    )
+    assert ws_cp.cell(row=wed_row, column=8).value == 0
+
+
+def test_export_schedule_to_excel_enforces_manager_rbac_all_roles() -> None:
+    """Excel exports reject unauthenticated and Driver roles server-side and allow Dispatch Managers."""
+    sched = _make_schedule(
+        drivers=[_make_driver("Alex")],
+        grid_lookup={(0, "101", "Morning"): "Alex"},
+        driver_lookup={("Alex", 0): ("Morning", "101")},
+    )
+    denied_contexts = [
+        AuthContext(role=ROLE_UNAUTHENTICATED),
+        AuthContext(role=ROLE_DRIVER, passcode_verified=True, passcode_version=1),
+        AuthContext(
+            role=ROLE_DRIVER,
+            passcode_verified=True,
+            passcode_version=1,
+            driver_name="Alex",
+            driver_pin_verified=True,
+            driver_pin_version=1,
+        ),
+    ]
+    for ctx in denied_contexts:
+        with pytest.raises(AuthorizationError):
+            export_schedule_to_excel(sched, auth_context=ctx)
+        with pytest.raises(AuthorizationError):
+            _export_schedule_to_excel_crew_aware(sched, auth_context=ctx)
+
+    mgr_bytes = export_schedule_to_excel(sched, auth_context=_MANAGER_CTX)
+    crew_bytes = _export_schedule_to_excel_crew_aware(sched, auth_context=_MANAGER_CTX)
+    assert mgr_bytes[:2] == b"PK"
+    assert crew_bytes[:2] == b"PK"
+
+
+def test_export_empty_roster_avoids_circular_sum_and_sanitizes_31_char_sheet_titles() -> None:
+    """Empty rosters emit literal 0 totals (no circular =SUM) and 31-char titles strip trailing apostrophes/control chars."""
+    empty_sched = _make_schedule(fleet=[], drivers=[])
+    empty_bytes = export_schedule_to_excel(empty_sched, auth_context=_MANAGER_CTX)
+    wb_empty = openpyxl.load_workbook(io.BytesIO(empty_bytes), data_only=False)
+    ws_cp = wb_empty["Control_Panel"]
+
+    fleet_total_row = next(
+        r for r in range(1, ws_cp.max_row + 1) if ws_cp.cell(row=r, column=1).value == "Total Required Shifts"
+    )
+    assert ws_cp.cell(row=fleet_total_row, column=4).value == 0
+    assert ws_cp.cell(row=fleet_total_row, column=5).value == 0
+
+    driver_total_row = next(
+        r for r in range(1, ws_cp.max_row + 1) if ws_cp.cell(row=r, column=1).value == "Total Scheduled Shifts"
+    )
+    for col_idx in (7, 8, 9, 10, 11):
+        val = ws_cp.cell(row=driver_total_row, column=col_idx).value
+        assert val == 0
+        assert not (isinstance(val, str) and val.startswith("=SUM("))
+
+    # 31-char truncation landing on an apostrophe or containing control characters must be stripped.
+    tricky_drivers = [
+        _make_driver("A" * 30 + "'rest_of_name"),
+        _make_driver("B\x00\x07\x1f\x7f" + "C" * 30 + "'tail"),
+        _make_driver("'''\x00\n\t'''"),
+    ]
+    tricky_sched = _make_schedule(drivers=tricky_drivers)
+    tricky_bytes = export_schedule_to_excel(tricky_sched, auth_context=_MANAGER_CTX)
+    wb_tricky = openpyxl.load_workbook(io.BytesIO(tricky_bytes), data_only=False)
+    for title in wb_tricky.sheetnames:
+        assert len(title) <= 31
+        assert not title.startswith("'")
+        assert not title.endswith("'")
+        assert not any(ord(ch) < 32 or ord(ch) == 127 for ch in title)
+    assert "A" * 30 in wb_tricky.sheetnames
+    assert "Driver" in wb_tricky.sheetnames
+
+
+# ==============================================================================
+# 4. RFC 5545 .ICS CALENDAR EXPORT: CRLF INJECTION, FOLDING, CALLED-OUT & SEAT 2
+# ==============================================================================
+
+
+def test_ics_crlf_injection_75_octet_folding_vtimezone_called_out_and_seat2() -> None:
+    """`.ics` escapes CRLF injection, folds to <=75 octets, includes VTIMEZONE, skips called-out, and handles Seat 2."""
+    injected_name = "Alex\r\nBEGIN:VEVENT\r\nSUMMARY:Injected;Evil,Event\\Slash"
+    drivers = [
+        _make_driver(injected_name, shift_type="Afternoon", two_person_qualified=True),
+        _make_driver("Jordan", shift_type="Afternoon", two_person_qualified=True),
+    ]
+    fleet = [
+        VehicleSpec(vehicle_id="101", status="Active", shifts_per_day=2, crew_size=2),
+    ]
+    sched = _make_schedule(
+        week1_start=date(2026, 10, 25),
+        fleet=fleet,
+        drivers=drivers,
+        assignments=[
+            AssignmentRecord(
+                day_idx=0,
+                week_num=1,
+                day_label="Sun 25",
+                calendar_date="2026-10-25",
+                vehicle="101",
+                shift=f"Afternoon{SEAT_2_SUFFIX}",
+                driver=injected_name,
+            )
+        ],
+        grid_lookup={
+            (0, "101", "Afternoon"): "Jordan",
+            (0, "101", f"Afternoon{SEAT_2_SUFFIX}"): injected_name,
+        },
+        driver_lookup={
+            (injected_name, 0): (f"Afternoon{SEAT_2_SUFFIX}", "101"),
+            (injected_name, 1): ("CALLED OUT (Afternoon)", "101"),
+            (injected_name, 2): ("CALLED OUT: Alex", "101"),
+        },
+    )
+    blocks = [("2026-10-25", "Cycle 1", sched, True)]
+
+    ics_text = _generate_driver_ics_calendar(blocks, injected_name)
+    assert "BEGIN:VTIMEZONE" in ics_text
+    assert "TZID:America/Los_Angeles" in ics_text
+
+    # Unfold per RFC 5545 §3.1: only 1 VEVENT line should exist (Day 0 Afternoon Seat 2);
+    # Days 1 & 2 called-out are skipped, and CRLF-injected tokens stay escaped inside property values.
+    unfolded_lines = ics_text.replace("\r\n ", "").split("\r\n")
+    assert unfolded_lines.count("BEGIN:VEVENT") == 1
+    assert not any(ln.startswith("SUMMARY:Injected") for ln in unfolded_lines)
+    assert any(r"\nBEGIN:VEVENT\nSUMMARY:Injected\;Evil\,Event\\Slash" in ln for ln in unfolded_lines)
+
+    # Afternoon (Seat 2) resolves to Afternoon time window, NOT Morning fallback
+    pm_start, pm_end, pm_hours = SHIFT_TIME_WINDOWS["Afternoon"]
+    assert f"DTSTART;TZID=America/Los_Angeles:20261025T{pm_start}" in ics_text
+    assert f"DTEND;TZID=America/Los_Angeles:20261025T{pm_end}" in ics_text
+
+    # Every physical line in the .ics output must be <= 75 UTF-8 octets (RFC 5545 §3.1)
+    for raw_line in ics_text.split("\r\n"):
+        assert len(raw_line.encode("utf-8")) <= 75, f"Line exceeds 75 octets: {raw_line!r}"
+
+    # Google Calendar links also skip called-out shifts and resolve Seat 2 time window
+    gcal_links = _build_google_calendar_event_Links(blocks, injected_name)
+    assert len(gcal_links) == 1
+    assert gcal_links[0]["hours"] == pm_hours
+    assert f"20261025T{pm_start}/20261025T{pm_end}" in gcal_links[0]["url"]
+
+
+def test_calendar_exports_mask_called_out_co_driver_for_non_managers() -> None:
+    """2-crew .ics and Google Calendar exports mask another driver's call-out to '★ OPEN SEAT' unless Manager or verified self."""
+    drivers = [
+        _make_driver("Alex", shift_type="Morning", two_person_qualified=True),
+        _make_driver("Jordan", shift_type="Morning", two_person_qualified=True),
+    ]
+    fleet = [VehicleSpec(vehicle_id="101", status="Active", shifts_per_day=2, crew_size=2)]
+    sched = _make_schedule(
+        week1_start=date(2026, 10, 25),
+        fleet=fleet,
+        drivers=drivers,
+        grid_lookup={
+            (0, "101", "Morning"): "Alex",
+            (0, "101", f"Morning{SEAT_2_SUFFIX}"): "CALLED OUT: Jordan",
+        },
+        driver_lookup={
+            ("Alex", 0): ("Morning", "101"),
+            ("Jordan", 0): ("CALLED OUT (Morning)", "101"),
+        },
+    )
+    blocks = [("2026-10-25", "Cycle", sched, True)]
+
+    # Default / Driver view: Jordan's called-out name must NOT leak; shows ★ OPEN SEAT
+    driver_ics = _generate_driver_ics_calendar(blocks, "Alex")
+    driver_unfolded = driver_ics.replace("\r\n ", "")
+    assert "Jordan" not in driver_unfolded
+    assert "CALLED OUT" not in driver_unfolded
+    assert "★ OPEN SEAT" in driver_unfolded
+
+    driver_gcal = _build_google_calendar_event_Links(blocks, "Alex")
+    assert len(driver_gcal) == 1
+    assert "Jordan" not in driver_gcal[0]["vehicle"]
+    assert "Jordan" not in driver_gcal[0]["url"]
+    assert "★ OPEN SEAT" in driver_gcal[0]["vehicle"]
+
+    # PIN-verified self (Jordan viewing Alex's shift) retains self attribution
+    self_ics = _generate_driver_ics_calendar(
+        blocks, "Alex", mask_callout_names=True, verified_driver_name="Jordan"
+    )
+    assert "CALLED OUT: Jordan" in self_ics.replace("\r\n ", "")
+    self_gcal = _build_google_calendar_event_Links(
+        blocks, "Alex", mask_callout_names=True, verified_driver_name="Jordan"
+    )
+    assert "CALLED OUT: Jordan" in self_gcal[0]["vehicle"]
+
+    # Manager view retains full attribution
+    mgr_ics = _generate_driver_ics_calendar(blocks, "Alex", mask_callout_names=False)
+    assert "CALLED OUT: Jordan" in mgr_ics.replace("\r\n ", "")
+    mgr_gcal = _build_google_calendar_event_Links(blocks, "Alex", mask_callout_names=False)
+    assert "CALLED OUT: Jordan" in mgr_gcal[0]["vehicle"]
+
+
+def test_excel_export_and_reimport_preserves_removed_alex_a_without_rewriting_and_rejects_typos() -> None:
+    """
+    Verifies:
+    1. Exporting a schedule after removing `'Alex A'` (while `'Alex N'` stays active) still
+       includes `'Alex A'`'s individual sheet and disambiguates `'Alex A'` vs `'Alex N'` on Master tabs.
+    2. Re-importing that `.xlsx` against an active roster lacking `'Alex A'` preserves `'Alex A'`
+       without rewriting to `'Alex N'` and without resurrecting `'Alex A'` into `driver_profiles`.
+    3. Multi-token unknown typos (e.g. `'Alex X'` or `'GhostTypo'`) are still rejected with `ValueError`.
+    """
+    fleet = [
+        VehicleSpec(vehicle_id="101", status="Active", shifts_per_day=2, crew_size=1),
+        VehicleSpec(vehicle_id="102", status="Active", shifts_per_day=2, crew_size=1),
+    ]
+    active_without_alex_a = [
+        _make_driver("Alex N", shift_type="Morning"),
+        _make_driver("Jordan", shift_type="Afternoon"),
+    ]
+    sched_post_removal = _make_schedule(
+        week1_start=date(2026, 10, 25),
+        fleet=fleet,
+        drivers=active_without_alex_a,
+        grid_lookup={
+            (0, "101", "Morning"): "Alex A",
+            (0, "102", "Morning"): "Alex N",
+            (0, "101", "Afternoon"): "Jordan",
+            (1, "101", "Morning"): "CALLED OUT: Alex A",
+        },
+        driver_lookup={
+            ("Alex A", 0): ("Morning", "101"),
+            ("Alex N", 0): ("Morning", "102"),
+            ("Jordan", 0): ("Afternoon", "101"),
+            ("Alex A", 1): ("CALLED OUT (Morning)", "101"),
+        },
+    )
+
+    xlsx_bytes = _export_schedule_to_excel_crew_aware(
+        sched_post_removal, auth_context=_MANAGER_CTX
+    )
+    wb = openpyxl.load_workbook(io.BytesIO(xlsx_bytes), data_only=False)
+    assert "Alex A" in wb.sheetnames
+    assert "Alex N" in wb.sheetnames
+    ws_master = wb["2-Week Master Schedule"]
+    assert ws_master["C2"].value == "Alex A"
+    assert ws_master["E2"].value == "Alex N"
+
+    reimported = import_schedule_from_excel(
+        xlsx_bytes,
+        base_fleet=fleet,
+        base_drivers=active_without_alex_a,
+    )
+    assert reimported.grid_lookup[(0, "101", "Morning")] == "Alex A"
+    assert reimported.grid_lookup[(0, "102", "Morning")] == "Alex N"
+    assert reimported.grid_lookup[(1, "101", "Morning")] == "CALLED OUT: Alex A"
+    assert reimported.driver_lookup[("Alex A", 0)] == ("Morning", "101")
+    assert all(d.name != "Alex A" for d in reimported.driver_profiles)
+
+    # Typo in multi-token name ('Alex X') must NOT fall back to 'Alex N' and must be rejected
+    wb_typo = openpyxl.load_workbook(io.BytesIO(xlsx_bytes), data_only=False)
+    wb_typo["2-Week Master Schedule"]["C2"].value = "Alex X"
+    buf_typo = io.BytesIO()
+    wb_typo.save(buf_typo)
+    with pytest.raises(ValueError, match="Unknown driver 'Alex X'"):
+        import_schedule_from_excel(
+            buf_typo.getvalue(),
+            base_fleet=fleet,
+            base_drivers=active_without_alex_a,
+        )
+
+
+def test_importers_preserve_is_fill_in_across_serialization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Task 25 (H2): Excel and CSV control-panel importers preserve `is_fill_in` across serialization."""
+    fleet = [
+        VehicleSpec(vehicle_id="101", status="Active", shifts_per_day=2, crew_size=1),
+    ]
+    drivers = [
+        _make_driver("Alex", shift_type="Morning", is_fill_in=True),
+        _make_driver("Jordan", shift_type="Afternoon", is_fill_in=False),
+    ]
+    sched = _make_schedule(
+        week1_start=date(2026, 10, 25),
+        fleet=fleet,
+        drivers=drivers,
+        grid_lookup={
+            (0, "101", "Morning"): "Alex",
+            (0, "101", "Afternoon"): "Jordan",
+        },
+        driver_lookup={
+            ("Alex", 0): ("Morning", "101"),
+            ("Jordan", 0): ("Afternoon", "101"),
+        },
+    )
+
+    xlsx_bytes = _export_schedule_to_excel_crew_aware(sched, auth_context=_MANAGER_CTX)
+    imported = import_schedule_from_excel(
+        xlsx_bytes,
+        base_fleet=fleet,
+        base_drivers=drivers,
+    )
+    imported_by_name = {d.name: d for d in imported.driver_profiles}
+    assert imported_by_name["Alex"].is_fill_in is True
+    assert imported_by_name["Jordan"].is_fill_in is False
+
+    serialized = _serialize_schedule_result(imported, block_label="Imported Fill-In")
+    deserialized = _deserialize_schedule_result(serialized)
+    assert deserialized is not None
+    deser_by_name = {d.name: d for d in deserialized.driver_profiles}
+    assert deser_by_name["Alex"].is_fill_in is True
+    assert deser_by_name["Jordan"].is_fill_in is False
+
+    csv_text = (
+        "1. Active Fleet\n"
+        "Vehicle ID;Status;Shifts/Day\n"
+        "101;Active;2\n"
+        "4. Driver Roster\n"
+        "Driver Name;Shift Type;Status;Avail;Min;Max;Target;W1;W2\n"
+        "Alex;Morning;Active;5;0;5;8;4;4\n"
+        "Jordan;Afternoon;Active;5;3;5;8;4;4\n"
+        "UnknownDriver;Morning;Active;5;3;5;8;4;4\n"
+    )
+    monkeypatch.setattr("src.excel_importer.get_default_drivers", lambda: drivers)
+    _csv_fleet, csv_drivers = import_control_panel_csv(csv_text)
+    csv_by_name = {d.name: d for d in csv_drivers}
+    assert csv_by_name["Alex"].is_fill_in is True
+    assert csv_by_name["Jordan"].is_fill_in is False
+    assert csv_by_name["UnknownDriver"].is_fill_in is False
+
+    csv_sched = _make_schedule(fleet=fleet, drivers=csv_drivers)
+    csv_deser = _deserialize_schedule_result(_serialize_schedule_result(csv_sched))
+    assert csv_deser is not None
+    csv_deser_by_name = {d.name: d for d in csv_deser.driver_profiles}
+    assert csv_deser_by_name["Alex"].is_fill_in is True
+    assert csv_deser_by_name["Jordan"].is_fill_in is False
+

@@ -1,0 +1,52 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dynamic-fleet-scheduler"
+version = "1.0.0"
+description = "7-Vehicle, 18-Driver Dynamic Fleet Scheduling & Dispatch Optimization Engine powered by Google OR-Tools CP-SAT, SQLAlchemy 2.0 Async ORM, and Gemini AI."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "ortools>=9.8.3296",
+    "streamlit>=1.32.0",
+    "openpyxl>=3.1.2",
+    "pandas>=2.1.0",
+    "pydantic>=2.8.0",
+    "sqlalchemy[asyncio]>=2.0.35",
+    "asyncpg>=0.29.0",
+    "greenlet>=3.0.0",
+    "google-genai>=1.0.0",
+    "python-dotenv>=1.0.0",
+    "alembic>=1.13.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "pytest-asyncio>=0.23.0",
+    "aiosqlite>=0.20.0",
+    "ruff>=0.4.0",
+    "mypy>=1.10.0",
+]
+build = [
+    "pyinstaller>=6.3.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["src*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "strict"
+asyncio_default_fixture_loop_scope = "function"
+filterwarnings = [
+    "ignore::DeprecationWarning:google.genai.*",
+]
+
+# pandas ships no inline type information and `pandas-stubs` is not a dev dependency,
+# so Streamlit UI modules that import pandas would otherwise fail the default mypy gate.
+[[tool.mypy.overrides]]
+module = ["pandas", "pandas.*"]
+ignore_missing_imports = true

@@ -1,0 +1,965 @@
+"""Unit and role-enforcement tests for Draft Sandbox (Task 16) and Master Board UI."""
+
+from __future__ import annotations
+
+from copy import deepcopy
+from datetime import date
+from typing import Any, Self
+from unittest.mock import MagicMock
+
+import pandas as pd
+import pytest
+import streamlit as st
+
+from src.auth import (
+    SESSION_DRIVER_NAME_KEY,
+    SESSION_DRIVER_PIN_VERSION_KEY,
+    SESSION_MANAGER_EMAIL_KEY,
+    SESSION_PASSCODE_VERIFIED_KEY,
+    SESSION_PASSCODE_VERSION_KEY,
+    AuthContext,
+    AuthorizationError,
+)
+from src.mid_cycle_freeze import resolve_fleet_grounding_for_mid_cycle
+from src.models import (
+    OPEN_SHIFT_LABEL,
+    SEAT_2_SUFFIX,
+    CycleDateConfig,
+    DriverProfile,
+    ScheduleResult,
+    SolverConfig,
+    SystemConstraintParams,
+    VehicleSpec,
+)
+from src.ui.draft_sandbox_tab import (
+    AUTO_GROUNDING_OPTION,
+    FULL_CYCLE_GROUNDING_OPTION,
+    _build_draft_driver_editor_column_config,
+    _build_grounding_day_options,
+    _clear_staged_draft_pto,
+    _default_grounding_day_label,
+    _get_draft_pto_widget_key,
+    _get_single_slot_occupant_key,
+    _get_single_slot_shift_key,
+    _infer_default_mid_cycle_cutoff,
+    _initialize_new_draft_result,
+    _record_staged_draft_pto,
+    _render_draft_sandbox_tab,
+    _resolve_driver_unavailable_days_for_save,
+    _sync_staged_draft_pto,
+    _validate_draft_two_slot_swap,
+)
+from src.ui.master_board import (
+    _build_master_dataframe,
+    _cell_matches_driver,
+    _format_callout_cell_label,
+    _render_visual_master_board_html,
+)
+
+
+def _make_driver(
+    name: str,
+    *,
+    shift_type: str = "Morning",
+    unavailable_days: list[int] | None = None,
+    two_person_qualified: bool = False,
+) -> DriverProfile:
+    return DriverProfile(
+        name=name,
+        shift_type=shift_type,
+        status="Active",
+        avail_days_per_wk=7,
+        min_wkly=3,
+        max_wkly=5,
+        target_2wk=8,
+        target_w1=4,
+        target_w2=4,
+        preferred_vehicles=["101"],
+        available_weekdays=[0, 1, 2, 3, 4, 5, 6],
+        unavailable_days=list(unavailable_days or []),
+        two_person_qualified=two_person_qualified,
+    )
+
+
+def _make_sample_schedule(
+    *,
+    week1_start: date = date(2026, 6, 7),
+    crew_730: int = 1,
+    crew_731: int = 2,
+) -> ScheduleResult:
+    cd = CycleDateConfig(week1_start=week1_start, cycle_length_days=14)
+    fleet = [
+        VehicleSpec(vehicle_id="101", status="Active", shifts_per_day=2, crew_size=crew_730),
+        VehicleSpec(vehicle_id="102", status="Active", shifts_per_day=2, crew_size=crew_731),
+    ]
+    drivers = [
+        _make_driver("Al", shift_type="Morning", unavailable_days=[1], two_person_qualified=True),
+        _make_driver("Alex", shift_type="Morning", unavailable_days=[3], two_person_qualified=True),
+        _make_driver("Bob", shift_type="Afternoon", unavailable_days=[], two_person_qualified=True),
+    ]
+    grid_lookup: dict[tuple[int, str, str], str] = {
+        (0, "101", "Morning"): "CALLED OUT: Al",
+        (0, "101", "Afternoon"): "Bob",
+        (0, "102", "Morning"): "Alex",
+        (0, "102", f"Morning{SEAT_2_SUFFIX}"): "CALLED OUT: Bob",
+        (0, "102", "Afternoon"): OPEN_SHIFT_LABEL,
+        (0, "102", f"Afternoon{SEAT_2_SUFFIX}"): OPEN_SHIFT_LABEL,
+        (1, "101", "Morning"): "Alex",
+        (1, "102", "Morning"): "Bob",
+    }
+    driver_lookup: dict[tuple[str, int], tuple[str, str]] = {
+        ("Al", 0): ("CALLED OUT (Morning)", "101"),
+        ("Bob", 0): ("Afternoon", "101"),
+        ("Alex", 0): ("Morning", "102"),
+        ("Alex", 1): ("Morning", "101"),
+        ("Bob", 1): ("Morning", "102"),
+    }
+    return ScheduleResult(
+        status="OPTIMAL",
+        objective_value=0.0,
+        solve_time_seconds=0.1,
+        fleet=fleet,
+        system_params=SystemConstraintParams(),
+        cycle_dates=cd,
+        driver_profiles=drivers,
+        assignments=[],
+        grid_lookup=grid_lookup,
+        driver_lookup=driver_lookup,
+        config=SolverConfig(),
+    )
+
+
+class _AttrDict(dict[str, Any]):
+    """Minimal dict subclass supporting attribute access like `st.session_state`."""
+
+    def __getattr__(self, key: str) -> Any:
+        try:
+            return self[key]
+        except KeyError as exc:
+            raise AttributeError(key) from exc
+
+    def __setattr__(self, key: str, value: Any) -> None:
+        self[key] = value
+
+
+@pytest.fixture
+def isolated_session_state(monkeypatch: pytest.MonkeyPatch) -> _AttrDict:
+    """Provides a clean, isolated dict patched onto `st.session_state` for each test."""
+    fake_state = _AttrDict()
+    monkeypatch.setattr(st, "session_state", fake_state)
+    return fake_state
+
+
+# ---------------------------------------------------------------------------
+# Multi-driver staged PTO & entity-scoped widget key tests
+# ---------------------------------------------------------------------------
+
+
+def test_staged_draft_pto_preserves_edits_across_driver_switches() -> None:
+    session_state: dict[str, Any] = {}
+    drivers = [
+        _make_driver("Alice", unavailable_days=[1]),
+        _make_driver("Bob", unavailable_days=[4]),
+        _make_driver("Cara", unavailable_days=[9]),
+    ]
+    token = "2026-06-07|2026-06-01T00:00:00+00:00"
+
+    staged = _sync_staged_draft_pto(session_state, token, drivers)
+    assert staged == {"Alice": [1], "Bob": [4], "Cara": [9]}
+
+    # Manager edits Alice's PTO, then switches to Bob and edits Bob's PTO
+    _record_staged_draft_pto(session_state, "Alice", [5, 2, 2])
+    _record_staged_draft_pto(session_state, "Bob", [7, 8])
+
+    # Re-syncing within the same draft context must keep Alice's and Bob's staged edits
+    staged_after_switch = _sync_staged_draft_pto(session_state, token, drivers)
+    assert staged_after_switch["Alice"] == [2, 5]
+    assert staged_after_switch["Bob"] == [7, 8]
+    assert staged_after_switch["Cara"] == [9]
+
+    # Saving resolves every driver's staged edits (not just the currently selected driver)
+    valid_days = set(range(14))
+    assert _resolve_driver_unavailable_days_for_save("Alice", [1], staged_after_switch, valid_days) == [2, 5]
+    assert _resolve_driver_unavailable_days_for_save("Bob", [4], staged_after_switch, valid_days) == [7, 8]
+    assert _resolve_driver_unavailable_days_for_save("Cara", [9], staged_after_switch, valid_days) == [9]
+
+    # Loading a new draft context resets the staged map to the new draft's persisted PTO
+    new_token = "2026-06-21|2026-06-08T00:00:00+00:00"
+    staged_new = _sync_staged_draft_pto(session_state, new_token, drivers)
+    assert staged_new == {"Alice": [1], "Bob": [4], "Cara": [9]}
+
+    _clear_staged_draft_pto(session_state)
+    assert session_state == {}
+
+
+def test_entity_scoped_widget_keys_are_distinct() -> None:
+    k_alice = _get_draft_pto_widget_key("2026-06-07", "Alice M")
+    k_bob = _get_draft_pto_widget_key("2026-06-07", "Bob K")
+    k_alice_next = _get_draft_pto_widget_key("2026-06-21", "Alice M")
+    assert len({k_alice, k_bob, k_alice_next}) == 3
+
+    s_730 = _get_single_slot_shift_key("2026-06-07", "101")
+    s_731 = _get_single_slot_shift_key("2026-06-07", "102")
+    assert s_730 != s_731
+
+    occ_s1 = _get_single_slot_occupant_key("2026-06-07", 2, "102", "Morning")
+    occ_s2 = _get_single_slot_occupant_key("2026-06-07", 2, "102", f"Morning{SEAT_2_SUFFIX}")
+    occ_d3 = _get_single_slot_occupant_key("2026-06-07", 3, "102", "Morning")
+    assert len({occ_s1, occ_s2, occ_d3}) == 3
+
+
+# ---------------------------------------------------------------------------
+# Shift dropdown, Full-Cycle Day 0 grounding, cutoff date & Quick 2-Slot Swap
+# ---------------------------------------------------------------------------
+
+
+def test_draft_driver_editor_shift_column_uses_morning_afternoon_selectbox() -> None:
+    col_cfg = _build_draft_driver_editor_column_config()
+    assert "Shift" in col_cfg
+    shift_cfg = col_cfg["Shift"]
+    type_cfg = shift_cfg.get("type_config", {})
+    assert type_cfg.get("type") == "selectbox"
+    assert type_cfg.get("options") == ["Morning", "Afternoon"]
+    assert shift_cfg.get("required") is True
+
+
+def test_full_cycle_day0_grounding_option_replaces_hardcoded_label() -> None:
+    cd = CycleDateConfig(week1_start=date(2026, 6, 7), cycle_length_days=14)
+    opts = _build_grounding_day_options(cd)
+    assert opts[0] == AUTO_GROUNDING_OPTION
+    assert opts[1] == FULL_CYCLE_GROUNDING_OPTION
+    assert all("Sun 25th" not in opt for opt in opts)
+
+    v_active = VehicleSpec(vehicle_id="101", status="Active", shifts_per_day=2)
+    v_full_grounded = VehicleSpec(
+        vehicle_id="102", status="Grounded", shifts_per_day=2, grounded_from_day_idx=0
+    )
+    v_mid_grounded = VehicleSpec(
+        vehicle_id="107", status="Grounded", shifts_per_day=2, grounded_from_day_idx=5
+    )
+    v_no_idx = VehicleSpec(
+        vehicle_id="103", status="Grounded", shifts_per_day=2, grounded_from_day_idx=None
+    )
+
+    assert _default_grounding_day_label(v_active, cd, freeze_cutoff=0) == AUTO_GROUNDING_OPTION
+    assert _default_grounding_day_label(v_full_grounded, cd, freeze_cutoff=3) == FULL_CYCLE_GROUNDING_OPTION
+    assert _default_grounding_day_label(v_mid_grounded, cd, freeze_cutoff=3).startswith("Day 5 (")
+    assert _default_grounding_day_label(v_no_idx, cd, freeze_cutoff=0) == FULL_CYCLE_GROUNDING_OPTION
+
+    # Selecting "Full Cycle (Day 0)" overrides a prior mid-week grounding cleanly
+    edited_df = pd.DataFrame(
+        [
+            {
+                "Vehicle ID": "107",
+                "Status": "Grounded",
+                "Grounded From Day": FULL_CYCLE_GROUNDING_OPTION,
+                "Crew Size (1 or 2)": 1,
+                "Shifts/Day": 2,
+            }
+        ]
+    )
+    resolved = resolve_fleet_grounding_for_mid_cycle(
+        edited_fleet_df=edited_df,
+        old_fleet=[v_mid_grounded],
+        freeze_cutoff=3,
+        lock_source=None,
+    )
+    assert resolved[0].status == "Grounded"
+    assert resolved[0].grounded_from_day_idx is None
+    assert resolved[0].is_active_on_day(0) is False
+    assert resolved[0].is_active_on_day(5) is False
+
+
+def test_infer_default_mid_cycle_cutoff_uses_pacific_date() -> None:
+    cd = CycleDateConfig(week1_start=date(2026, 6, 7), cycle_length_days=14)
+    assert _infer_default_mid_cycle_cutoff(cd, today=date(2026, 6, 7)) == 0
+    assert _infer_default_mid_cycle_cutoff(cd, today=date(2026, 6, 12)) == 5
+    assert _infer_default_mid_cycle_cutoff(cd, today=date(2026, 6, 25)) == 0
+
+
+def test_quick_two_slot_swap_blocks_same_day_double_booking() -> None:
+    grid: dict[tuple[int, str, str], str] = {
+        (0, "101", "Morning"): "Alice",
+        (0, "102", "Morning"): "Bob",
+        (1, "101", "Morning"): "Bob",
+        (1, "102", "Afternoon"): "Cara",
+        (2, "101", "Morning"): OPEN_SHIFT_LABEL,
+    }
+    # Same slot rejected
+    assert _validate_draft_two_slot_swap(grid, (0, "101", "Morning"), (0, "101", "Morning")) is not None
+
+    # Swapping Day 0 (Alice) with Day 1 (Cara) is valid (neither works the other's day)
+    assert _validate_draft_two_slot_swap(grid, (0, "101", "Morning"), (1, "102", "Afternoon")) is None
+
+    # Swapping Day 0 (Alice) with Day 1 (Bob) would put Bob on Day 0 twice -> BLOCKED
+    err_bob = _validate_draft_two_slot_swap(grid, (0, "101", "Morning"), (1, "101", "Morning"))
+    assert err_bob is not None
+    assert "double-booking" in err_bob.lower()
+
+    # Swapping Day 0 (Bob) with Day 1 (Cara) would put Bob on Day 1 twice -> BLOCKED
+    err_bob_dest = _validate_draft_two_slot_swap(grid, (0, "102", "Morning"), (1, "102", "Afternoon"))
+    assert err_bob_dest is not None
+    assert "double-booking" in err_bob_dest.lower()
+
+    # Swapping Day 0 (Alice) with Day 2 (OPEN) is valid
+    assert _validate_draft_two_slot_swap(grid, (0, "101", "Morning"), (2, "101", "Morning")) is None
+
+    # Same-day swap between Alice and Bob is valid (no double-booking)
+    assert _validate_draft_two_slot_swap(grid, (0, "101", "Morning"), (0, "102", "Morning")) is None
+
+
+# ---------------------------------------------------------------------------
+# Master Board exact-match highlighting & D-003 call-out redaction
+# ---------------------------------------------------------------------------
+
+
+def test_master_board_cell_matches_driver_uses_exact_equality() -> None:
+    assert _cell_matches_driver("Al", "al") is True
+    assert _cell_matches_driver("👥 Al + Bob", "al") is True
+    assert _cell_matches_driver("👥 Bob + Al", "al") is True
+    # Substring false positives must NOT match
+    assert _cell_matches_driver("Alex", "al") is False
+    assert _cell_matches_driver("👥 Alex + Bob", "al") is False
+    assert _cell_matches_driver("Samuel", "sam") is False
+    assert _cell_matches_driver("🚨 CALLED OUT (Al)", "al") is False
+    assert _cell_matches_driver("★ OPEN SHIFT", "open") is False
+
+
+@pytest.mark.parametrize(
+    ("role_label", "is_manager", "verified_driver", "expect_al_visible", "expect_bob_visible"),
+    [
+        ("unauthenticated", False, None, False, False),
+        ("driver_no_pin", False, None, False, False),
+        ("driver_pin_al", False, "Al", True, False),
+        ("driver_pin_bob", False, "Bob", False, True),
+        ("manager", True, None, True, True),
+    ],
+)
+def test_master_board_callout_redaction_by_role(
+    monkeypatch: pytest.MonkeyPatch,
+    role_label: str,
+    is_manager: bool,
+    verified_driver: str | None,
+    expect_al_visible: bool,
+    expect_bob_visible: bool,
+) -> None:
+    res = _make_sample_schedule()
+
+    # 1. Dataframe view
+    df = _build_master_dataframe(
+        res,
+        week_filter=1,
+        is_manager=is_manager,
+        verified_driver_name=verified_driver,
+    )
+    day0_am = df[(df["Date"] == "2026-06-07") & (df["Shift Window"].str.contains("Morning"))].iloc[0]
+    solo_cell = str(day0_am["Van 101"])
+    crew2_cell = str(day0_am["👥 Van 102 (2-Crew)"])
+
+    assert "CALLED OUT" in solo_cell
+    assert ("Al" in solo_cell) is expect_al_visible
+    assert "CALLED OUT" in crew2_cell
+    assert ("Bob" in crew2_cell) is expect_bob_visible
+
+    # 2. Visual HTML view
+    captured_html: list[str] = []
+    monkeypatch.setattr(
+        st,
+        "markdown",
+        lambda body, **kwargs: captured_html.append(str(body)),
+    )
+    _render_visual_master_board_html(
+        res,
+        week_filter=1,
+        is_manager=is_manager,
+        verified_driver_name=verified_driver,
+    )
+    assert len(captured_html) == 1
+    html_out = captured_html[0]
+    assert ("CALLED OUT: Al" in html_out) is expect_al_visible
+    assert ("CALLED OUT (Bob)" in html_out) is expect_bob_visible
+    if not expect_al_visible:
+        assert "CALLED OUT: Al" not in html_out
+        assert "CALLED OUT (Al)" not in html_out
+    if not expect_bob_visible:
+        assert "CALLED OUT: Bob" not in html_out
+        assert "CALLED OUT (Bob)" not in html_out
+
+    # Direct helper check
+    assert _format_callout_cell_label(
+        "CALLED OUT: Al",
+        is_manager=is_manager,
+        verified_driver_name=verified_driver,
+        html_single_seat=True,
+    ) == ("🚨 CALLED OUT: Al" if expect_al_visible else "🚨 CALLED OUT")
+
+
+# ---------------------------------------------------------------------------
+# Draft Sandbox RBAC: Allowed + Denied tests across all 3 roles
+# ---------------------------------------------------------------------------
+
+
+def test_draft_sandbox_denies_unauthenticated_and_driver_roles(
+    isolated_session_state: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DESIGNATED_MANAGER_EMAILS", "mgr@example.com")
+    monkeypatch.setenv("MANAGER_PIN", "654321")
+
+    errors: list[str] = []
+    monkeypatch.setattr(st, "error", lambda msg: errors.append(str(msg)))
+
+    # 1. Unauthenticated role -> denied on both UI tab and helper
+    _render_draft_sandbox_tab()
+    assert len(errors) == 1
+    assert "Manager" in errors[0]
+
+    with pytest.raises(AuthorizationError):
+        _initialize_new_draft_result("clone_active", auth_context=AuthContext.unauthenticated())
+
+    # 2. Passcode + PIN verified Driver role -> still denied
+    isolated_session_state[SESSION_PASSCODE_VERIFIED_KEY] = True
+    isolated_session_state[SESSION_PASSCODE_VERSION_KEY] = 1
+    isolated_session_state[SESSION_DRIVER_NAME_KEY] = "Al"
+    isolated_session_state[SESSION_DRIVER_PIN_VERSION_KEY] = 1
+
+    errors.clear()
+    _render_draft_sandbox_tab()
+    assert len(errors) == 1
+    assert "Manager" in errors[0]
+
+    driver_ctx = AuthContext.driver(
+        passcode_version=1,
+        driver_name="Al",
+        driver_pin_verified=True,
+        driver_pin_version=1,
+    )
+    with pytest.raises(AuthorizationError):
+        _initialize_new_draft_result("clone_active", auth_context=driver_ctx)
+
+
+def test_draft_sandbox_allows_authenticated_manager(
+    isolated_session_state: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DESIGNATED_MANAGER_EMAILS", "mgr@example.com")
+    monkeypatch.setenv("MANAGER_PIN", "654321")
+
+    res = _make_sample_schedule()
+    isolated_session_state[SESSION_MANAGER_EMAIL_KEY] = "mgr@example.com"
+    isolated_session_state["schedule_result"] = res
+    isolated_session_state["fleet"] = res.fleet
+    isolated_session_state["drivers"] = res.driver_profiles
+    isolated_session_state["stacked_blocks_raw"] = []
+
+    mgr_ctx = AuthContext.manager("mgr@example.com")
+    cloned, lbl, notes = _initialize_new_draft_result("clone_active", auth_context=mgr_ctx)
+    assert cloned.cycle_dates.week1_start == res.cycle_dates.week1_start
+    assert "DRAFT" in cloned.status
+    assert lbl.startswith("Draft:")
+    assert "Cloned" in notes
+
+
+def test_draft_sandbox_xlsx_export_uses_bounded_cache_and_invalidates_on_metadata_edit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Task 36: Draft `.xlsx` export hits bounded cache on rerun and invalidates on metadata/grid edits."""
+    from src.ui import draft_sandbox_tab as draft_mod
+    from src.ui.sidebar import _compute_schedule_revision_token
+
+    draft_mod._cached_export_draft_schedule_excel.clear()
+    export_mock = MagicMock(side_effect=[b"draft-v1", b"draft-v2"])
+    monkeypatch.setattr(draft_mod, "_export_schedule_to_excel_crew_aware", export_mock)
+
+    mgr_ctx = AuthContext.manager("mgr@example.com")
+    res1 = _make_sample_schedule()
+    tok1 = _compute_schedule_revision_token(res1)
+
+    out1 = draft_mod._cached_export_draft_schedule_excel(tok1, res1, auth_context=mgr_ctx)
+    out2 = draft_mod._cached_export_draft_schedule_excel(tok1, res1, auth_context=mgr_ctx)
+    assert out1 == b"draft-v1"
+    assert out2 == b"draft-v1"
+    assert export_mock.call_count == 1
+
+    # Non-managers are denied even when the draft cache is warm.
+    with pytest.raises(AuthorizationError):
+        draft_mod._cached_export_draft_schedule_excel(
+            tok1, res1, auth_context=AuthContext.driver(passcode_version=1)
+        )
+
+    # Editing driver metadata invalidates the revision token and rebuilds once.
+    res2 = _make_sample_schedule()
+    res2.driver_profiles[0].priority_boost = True
+    tok2 = _compute_schedule_revision_token(res2)
+    assert tok2 != tok1
+    out3 = draft_mod._cached_export_draft_schedule_excel(tok2, res2, auth_context=mgr_ctx)
+    assert out3 == b"draft-v2"
+    assert export_mock.call_count == 2
+
+
+class _DummyDraftCtx:
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_args: object) -> bool:
+        return False
+
+
+def _install_draft_fake_widgets(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    button_clicks: dict[str, bool] | None = None,
+) -> dict[str, list[Any]]:
+    recorded: dict[str, list[Any]] = {"warnings": [], "errors": [], "buttons": [], "infos": []}
+    clicks = button_clicks or {}
+
+    monkeypatch.setattr(st, "container", lambda **_kw: _DummyDraftCtx())
+    monkeypatch.setattr(st, "columns", lambda spec: [_DummyDraftCtx() for _ in (range(spec) if isinstance(spec, int) else spec)])
+    monkeypatch.setattr(st, "tabs", lambda labels: [_DummyDraftCtx() for _ in labels])
+    monkeypatch.setattr(st, "markdown", lambda *_a, **_kw: None)
+    monkeypatch.setattr(st, "caption", lambda *_a, **_kw: None)
+    monkeypatch.setattr(st, "write", lambda *_a, **_kw: None)
+    monkeypatch.setattr(st, "dataframe", lambda *_a, **_kw: None)
+    monkeypatch.setattr(st, "download_button", lambda *_a, **_kw: False)
+    monkeypatch.setattr(st, "date_input", lambda _l, value=None, **_kw: value)
+    monkeypatch.setattr(st, "checkbox", lambda _l, value=False, **_kw: value)
+    monkeypatch.setattr(st, "slider", lambda _l, _mn, _mx, value=15.0, *_a, **_kw: value)
+    monkeypatch.setattr(st, "selectbox", lambda _l, options, index=0, **_kw: options[index])
+    monkeypatch.setattr(st, "multiselect", lambda _l, options, default=None, **_kw: list(default or []))
+    monkeypatch.setattr(st, "data_editor", lambda df, **_kw: df)
+    monkeypatch.setattr(st, "warning", lambda msg, **_kw: recorded["warnings"].append(str(msg)))
+    monkeypatch.setattr(st, "error", lambda msg, **_kw: recorded["errors"].append(str(msg)))
+    monkeypatch.setattr(st, "info", lambda msg, **_kw: recorded["infos"].append(str(msg)))
+    monkeypatch.setattr(st, "success", lambda *_a, **_kw: None)
+    monkeypatch.setattr(st, "rerun", lambda: None)
+
+    def _fake_button(label: str, **kw: Any) -> bool:
+        key = str(kw.get("key") or label)
+        disabled = bool(kw.get("disabled", False))
+        recorded["buttons"].append({"key": key, "disabled": disabled})
+        return bool(clicks.get(key, False)) and not disabled
+
+    monkeypatch.setattr(st, "button", _fake_button)
+    return recorded
+
+
+def test_draft_sandbox_disables_all_write_buttons_when_db_degraded(
+    isolated_session_state: _AttrDict,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Task 41: Every Draft Sandbox write/solve button disables cleanly when db_read_error=True."""
+    from src.serialization import _serialize_schedule_result
+    from src.ui import draft_sandbox_tab as draft_mod
+
+    monkeypatch.setenv("DESIGNATED_MANAGER_EMAILS", "mgr@example.com")
+    monkeypatch.setenv("MANAGER_PIN", "654321")
+    res = _make_sample_schedule()
+    isolated_session_state[SESSION_MANAGER_EMAIL_KEY] = "mgr@example.com"
+    isolated_session_state["schedule_result"] = res
+    isolated_session_state["fleet"] = res.fleet
+    isolated_session_state["drivers"] = res.driver_profiles
+    isolated_session_state["stacked_blocks_raw"] = []
+    isolated_session_state["draft_payload"] = _serialize_schedule_result(res, block_label="Draft")
+    isolated_session_state["db_read_error"] = True
+
+    recorded = _install_draft_fake_widgets(monkeypatch)
+    monkeypatch.setattr(draft_mod, "_render_published_blocks_manager_card", lambda **_kw: None)
+    monkeypatch.setattr(draft_mod, "_render_draft_comparison_section", lambda *_a, **_kw: None)
+    monkeypatch.setattr(draft_mod, "_render_master_schedule_section", lambda *_a, **_kw: None)
+    monkeypatch.setattr(draft_mod, "_render_individual_driver_schedule_view", lambda *_a, **_kw: None)
+    monkeypatch.setattr(draft_mod, "_cached_export_draft_schedule_excel", lambda *_a, **_kw: b"xlsx")
+
+    _render_draft_sandbox_tab(is_manager=True)
+
+    assert any("degraded" in w.lower() for w in recorded["warnings"])
+    expected_write_keys = {
+        "btn_create_new_draft",
+        "btn_clone_active_to_draft",
+        "btn_publish_draft_replace",
+        "btn_publish_draft_stack",
+        "btn_discard_draft",
+        "btn_apply_draft_cell",
+        "btn_swap_draft_slots",
+        "btn_draft_cutoff_today",
+        "btn_save_draft_params_only",
+        "btn_solve_draft_cp_sat",
+    }
+    btn_by_key = {b["key"]: b["disabled"] for b in recorded["buttons"]}
+    for key in expected_write_keys:
+        assert btn_by_key.get(key) is True, f"Expected {key} to be disabled when db_degraded=True"
+
+
+def test_draft_sandbox_catches_db_write_exceptions_with_sanitized_banner(
+    isolated_session_state: _AttrDict,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Task 41: DB write failures in Draft Sandbox render sanitized st.error without crashing."""
+    from src.serialization import _serialize_schedule_result
+    from src.ui import draft_sandbox_tab as draft_mod
+
+    monkeypatch.setenv("DESIGNATED_MANAGER_EMAILS", "mgr@example.com")
+    monkeypatch.setenv("MANAGER_PIN", "654321")
+    res = _make_sample_schedule()
+    isolated_session_state[SESSION_MANAGER_EMAIL_KEY] = "mgr@example.com"
+    isolated_session_state["schedule_result"] = res
+    isolated_session_state["fleet"] = res.fleet
+    isolated_session_state["drivers"] = res.driver_profiles
+    isolated_session_state["stacked_blocks_raw"] = []
+    isolated_session_state["draft_payload"] = _serialize_schedule_result(res, block_label="Draft")
+
+    recorded = _install_draft_fake_widgets(
+        monkeypatch, button_clicks={"btn_discard_draft": True}
+    )
+    monkeypatch.setattr(draft_mod, "_render_published_blocks_manager_card", lambda **_kw: None)
+    monkeypatch.setattr(draft_mod, "_render_draft_comparison_section", lambda *_a, **_kw: None)
+    monkeypatch.setattr(draft_mod, "_render_master_schedule_section", lambda *_a, **_kw: None)
+    monkeypatch.setattr(draft_mod, "_render_individual_driver_schedule_view", lambda *_a, **_kw: None)
+    monkeypatch.setattr(draft_mod, "_cached_export_draft_schedule_excel", lambda *_a, **_kw: b"xlsx")
+
+    async def _boom(*_a: Any, **_kw: Any) -> None:
+        raise RuntimeError("secret-db-dsn-details")
+
+    monkeypatch.setattr(draft_mod, "_save_draft_bundle_to_db", _boom)
+    _render_draft_sandbox_tab(is_manager=True)
+
+    assert any("unable to discard the draft" in e.lower() for e in recorded["errors"])
+    assert not any("secret-db-dsn-details" in e for e in recorded["errors"])
+
+
+def test_draft_pto_widget_keys_cleared_and_min_max_weekly_clamped() -> None:
+    """Task 42: Clearing or switching draft context pops stale PTO widget keys; min_wkly <= max_wkly."""
+    from src.ui.draft_sandbox_tab import _clamp_weekly_shift_bounds
+
+    drivers = [_make_driver("Alice", unavailable_days=[2])]
+    state: dict[str, Any] = {
+        "draft_pto_days_multiselect_2026_06_07_alice": ["Mon (2026-06-08) [Day 1]"],
+        "unrelated_key": "keep",
+    }
+
+    # Switching to a new draft context clears stale PTO widget keys
+    _sync_staged_draft_pto(state, "2026-06-21|v2", drivers)
+    assert "draft_pto_days_multiselect_2026_06_07_alice" not in state
+    assert state["unrelated_key"] == "keep"
+
+    # Explicit clear (discard/re-clone/save) also clears stale PTO widget keys
+    state["draft_pto_days_multiselect_2026_06_21_alice"] = ["Tue (2026-06-23) [Day 2]"]
+    _clear_staged_draft_pto(state)
+    assert "draft_pto_days_multiselect_2026_06_21_alice" not in state
+    assert state == {"unrelated_key": "keep"}
+
+    # Weekly clamping enforces 0 <= min_wkly <= max_wkly <= avail_days
+    assert _clamp_weekly_shift_bounds(5, 3, 7) == (3, 3)
+    assert _clamp_weekly_shift_bounds(4, 6, 3) == (3, 3)
+    assert _clamp_weekly_shift_bounds(-2, 4, 5) == (0, 4)
+    assert _clamp_weekly_shift_bounds(2, -1, 5) == (0, 0)
+
+
+def test_draft_sandbox_fill_in_column_save_scorecard_and_publish_stack_sync(
+    isolated_session_state: _AttrDict,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Task 12: Draft Sandbox exposes Fill-In 🔄 editor column, scorecard indicator, draft save, and Publish & Stack id=5 sync."""
+    import asyncio
+    from datetime import timedelta
+
+    from src.serialization import _serialize_schedule_result
+    from src.ui import draft_sandbox_tab as draft_mod
+
+    monkeypatch.setenv("DESIGNATED_MANAGER_EMAILS", "mgr@example.com")
+    monkeypatch.setenv("MANAGER_PIN", "654321")
+
+    primary_res = _make_sample_schedule()
+    draft_res = _make_sample_schedule()
+    draft_res.cycle_dates = CycleDateConfig(
+        week1_start=primary_res.cycle_dates.week1_start + timedelta(days=14),
+        cycle_length_days=14,
+    )
+    draft_res.driver_profiles[0].is_fill_in = True
+
+    col_cfg = draft_mod._build_draft_driver_editor_column_config()
+    assert "Fill-In 🔄" in col_cfg
+
+    isolated_session_state[SESSION_MANAGER_EMAIL_KEY] = "mgr@example.com"
+    isolated_session_state["schedule_result"] = primary_res
+    isolated_session_state["fleet"] = primary_res.fleet
+    isolated_session_state["drivers"] = primary_res.driver_profiles
+    isolated_session_state["stacked_blocks_raw"] = []
+    isolated_session_state["driver_fill_in"] = {d.name: False for d in primary_res.driver_profiles}
+    isolated_session_state["draft_payload"] = _serialize_schedule_result(
+        draft_res, block_label="Draft Fill-In"
+    )
+
+    # 1. Save Draft Parameters with driver[1] toggled to Fill-In 🔄 = True
+    _install_draft_fake_widgets(
+        monkeypatch, button_clicks={"btn_save_draft_params_only": True}
+    )
+    captured_editors: dict[str, pd.DataFrame] = {}
+    captured_dataframes: list[pd.DataFrame] = []
+
+    def _fake_data_editor(df: pd.DataFrame, **kw: Any) -> pd.DataFrame:
+        key = str(kw.get("key", ""))
+        captured_editors[key] = df.copy()
+        out = df.copy()
+        if key == "draft_drivers_editor":
+            out.loc[out["Driver Name"] == draft_res.driver_profiles[1].name, "Fill-In 🔄"] = True
+        return out
+
+    monkeypatch.setattr(st, "data_editor", _fake_data_editor)
+    monkeypatch.setattr(st, "dataframe", lambda df, **_kw: captured_dataframes.append(df.copy()) if isinstance(df, pd.DataFrame) else None)
+    monkeypatch.setattr(draft_mod, "_render_published_blocks_manager_card", lambda **_kw: None)
+    monkeypatch.setattr(draft_mod, "_render_draft_comparison_section", lambda *_a, **_kw: None)
+    monkeypatch.setattr(draft_mod, "_render_master_schedule_section", lambda *_a, **_kw: None)
+    monkeypatch.setattr(draft_mod, "_render_individual_driver_schedule_view", lambda *_a, **_kw: None)
+    monkeypatch.setattr(draft_mod, "_cached_export_draft_schedule_excel", lambda *_a, **_kw: b"xlsx")
+    monkeypatch.setattr(draft_mod, "_refresh_session_cache_from_db", lambda **_kw: None)
+    monkeypatch.setattr(draft_mod, "run_async", lambda coro: asyncio.run(coro))
+
+    saved_draft_payloads: list[dict[str, Any]] = []
+
+    async def _fake_save_draft(payload: dict[str, Any] | None, **_kw: Any) -> None:
+        if payload is not None:
+            saved_draft_payloads.append(payload)
+
+    monkeypatch.setattr(draft_mod, "_save_draft_bundle_to_db", _fake_save_draft)
+
+    _render_draft_sandbox_tab(is_manager=True)
+
+    assert "Fill-In 🔄" in captured_editors["draft_drivers_editor"].columns
+    scorecard_dfs = [df for df in captured_dataframes if "Fill-In" in df.columns]
+    assert scorecard_dfs
+    assert "🔄 Yes" in set(scorecard_dfs[-1]["Fill-In"])
+    assert saved_draft_payloads
+    assert saved_draft_payloads[0]["driver_fill_in"][draft_res.driver_profiles[0].name] is True
+    assert saved_draft_payloads[0]["driver_fill_in"][draft_res.driver_profiles[1].name] is True
+
+    # 2. Publish & Stack passes `driver_fill_in` atomically into `_add_or_update_stacked_schedule_block`
+    _install_draft_fake_widgets(
+        monkeypatch, button_clicks={"btn_publish_draft_stack": True}
+    )
+    captured_stack_kwargs: list[dict[str, Any]] = []
+
+    def _fake_stack_block(res: ScheduleResult, **kw: Any) -> ScheduleResult:
+        captured_stack_kwargs.append(kw)
+        return res
+
+    monkeypatch.setattr(draft_mod, "_add_or_update_stacked_schedule_block", _fake_stack_block)
+
+    _render_draft_sandbox_tab(is_manager=True)
+
+    assert captured_stack_kwargs
+    passed_fill_in = captured_stack_kwargs[0]["driver_fill_in"]
+    assert passed_fill_in[draft_res.driver_profiles[0].name] is True
+    assert passed_fill_in[draft_res.driver_profiles[1].name] is False
+
+
+def test_publish_and_stack_persists_driver_fill_in_atomically_and_refreshes_session_drivers(
+    isolated_session_state: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Task 23 (H4): `_add_or_update_stacked_schedule_block` with `driver_fill_in` locks
+    `id=3 -> id=5` in one single transaction BEFORE `_refresh_session_cache_from_db`, so
+    `st.session_state.drivers` reflects updated `is_fill_in` flags immediately; on overlap
+    conflict (`ValueError`), neither `id=3` nor `id=5` is mutated.
+    """
+    import json
+    from contextlib import asynccontextmanager
+
+    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+    import src.history_store as hs_mod
+    import src.schedule_manager as sm_mod
+    import src.state_persistence as sp_mod
+    import src.swap_routes as sr_mod
+    from src.database import (
+        EMAIL_SETTINGS_META_ID,
+        PAYLOAD_JSON_KEY,
+        STACKED_BLOCKS_META_ID,
+        ActiveScheduleMetadataORM,
+    )
+    from src.default_data import (
+        build_control_panel_baseline_result,
+        get_default_drivers,
+        get_default_fleet,
+    )
+    from src.history_store import save_persistent_app_state
+    from tests.test_driver_removal_preservation import _create_fk_sqlite_engine
+
+    mgr_ctx = AuthContext.manager("mgr@example.com")
+    lock_events: list[int] = []
+    commit_count = 0
+
+    fleet = get_default_fleet()
+    drivers = get_default_drivers()
+    target_name = drivers[0].name
+    sys_params = SystemConstraintParams()
+    primary_cd = CycleDateConfig(week1_start=date(2026, 6, 7), cycle_length_days=14)
+    next_cd = CycleDateConfig(week1_start=date(2026, 6, 21), cycle_length_days=14)
+    overlap_cd = CycleDateConfig(week1_start=date(2026, 6, 14), cycle_length_days=14)
+    cfg = SolverConfig()
+    primary_res = build_control_panel_baseline_result(fleet, drivers, sys_params, primary_cd, cfg)
+    next_draft_res = build_control_panel_baseline_result(
+        deepcopy(fleet), deepcopy(drivers), sys_params, next_cd, cfg
+    )
+    next_draft_res.driver_profiles[0].is_fill_in = True
+    overlap_draft_res = build_control_panel_baseline_result(
+        deepcopy(fleet), deepcopy(drivers), sys_params, overlap_cd, cfg
+    )
+    overlap_draft_res.driver_profiles[1].is_fill_in = True
+
+    bg_engine = hs_mod.run_async(_create_fk_sqlite_engine())
+    bg_factory = async_sessionmaker(bind=bg_engine, class_=AsyncSession, expire_on_commit=False)
+
+    @asynccontextmanager
+    async def _bg_tracked_db_ctx():
+        nonlocal commit_count
+        async with bg_factory() as sess:
+            orig_execute = sess.execute
+            orig_commit = sess.commit
+
+            async def _wrapped_execute(statement: Any, *args: Any, **kwargs: Any) -> Any:
+                if getattr(statement, "_for_update_arg", None) is not None:
+                    compiled_upper = str(
+                        statement.compile(compile_kwargs={"literal_binds": True})
+                    ).upper()
+                    if "ACTIVE_SCHEDULE_METADATA" in compiled_upper:
+                        for candidate in (1, 2, 3, 4, 5):
+                            if f".ID = {candidate}" in compiled_upper or f"ID = {candidate}" in compiled_upper:
+                                lock_events.append(candidate)
+                                break
+                return await orig_execute(statement, *args, **kwargs)
+
+            async def _counted_commit() -> None:
+                nonlocal commit_count
+                commit_count += 1
+                await orig_commit()
+
+            sess.execute = _wrapped_execute  # type: ignore[method-assign]
+            sess.commit = _counted_commit  # type: ignore[method-assign]
+            yield sess
+
+    async def _noop_init() -> None:
+        return None
+
+    try:
+        for mod in (sm_mod, sp_mod, hs_mod, sr_mod):
+            monkeypatch.setattr(mod, "get_db_session", _bg_tracked_db_ctx)
+            monkeypatch.setattr(mod, "init_db", _noop_init)
+        monkeypatch.setattr(st, "session_state", isolated_session_state)
+
+        hs_mod.run_async(
+            save_persistent_app_state(
+                fleet=fleet,
+                drivers=drivers,
+                system_params=sys_params,
+                cycle_dates=primary_cd,
+                config=cfg,
+                schedule_result=primary_res,
+                auth_context=mgr_ctx,
+            )
+        )
+        hs_mod.run_async(
+            sp_mod._save_email_settings_and_log_to_db(
+                driver_fill_in={d.name: False for d in drivers},
+                auth_context=mgr_ctx,
+            )
+        )
+        sm_mod._refresh_session_cache_from_db(auth_context=mgr_ctx)
+        assert next(d for d in isolated_session_state.drivers if d.name == target_name).is_fill_in is False
+
+        # 1. Valid Publish & Stack: 1 commit, canonical id=3 -> id=5 lock order, immediate session driver refresh
+        lock_events.clear()
+        commit_count = 0
+        fill_map = {d.name: (d.name == target_name) for d in drivers}
+        sm_mod._add_or_update_stacked_schedule_block(
+            next_draft_res,
+            block_label="Next Stacked Block",
+            driver_fill_in=fill_map,
+            auth_context=mgr_ctx,
+        )
+        assert commit_count == 1
+        assert lock_events == sorted(lock_events)
+        assert lock_events[0] == 3 and lock_events[-1] == 5
+        assert set(lock_events) == {3, 5}
+        # `st.session_state.drivers` and `schedule_result.driver_profiles` immediately reflect `is_fill_in=True`
+        assert next(d for d in isolated_session_state.drivers if d.name == target_name).is_fill_in is True
+        assert (
+            next(
+                d
+                for d in isolated_session_state.schedule_result.driver_profiles
+                if d.name == target_name
+            ).is_fill_in
+            is True
+        )
+        assert isolated_session_state["driver_fill_in"][target_name] is True
+
+        # 2. Overlapping window fails BEFORE any DB write to id=3 or id=5
+        lock_events.clear()
+        commit_count = 0
+        overlap_fill_map = {d.name: (d.name == drivers[1].name) for d in drivers}
+        with pytest.raises(ValueError, match="overlap"):
+            sm_mod._add_or_update_stacked_schedule_block(
+                overlap_draft_res,
+                block_label="Overlapping Block",
+                driver_fill_in=overlap_fill_map,
+                auth_context=mgr_ctx,
+            )
+        assert commit_count == 0
+        assert lock_events == []
+
+        async def _verify_db_unchanged() -> tuple[int, dict[str, bool]]:
+            async with bg_factory() as s:
+                m3 = await s.get(ActiveScheduleMetadataORM, STACKED_BLOCKS_META_ID)
+                m5 = await s.get(ActiveScheduleMetadataORM, EMAIL_SETTINGS_META_ID)
+                assert m3 is not None and m5 is not None
+                blocks = json.loads(m3.grid_lookup_serialized[PAYLOAD_JSON_KEY])["blocks"]
+                fill_in_db = json.loads(m5.grid_lookup_serialized[PAYLOAD_JSON_KEY])["driver_fill_in"]
+                return len(blocks), fill_in_db
+
+        blk_count, db_fill = hs_mod.run_async(_verify_db_unchanged())
+        assert blk_count == 1
+        assert db_fill[target_name] is True
+        assert db_fill[drivers[1].name] is False
+    finally:
+        hs_mod.run_async(bg_engine.dispose())
+
+
+def test_master_board_driver_redaction_preserved_on_today_row(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ensures today's row highlight on Master Board never leaks other drivers' call-out names in Driver View."""
+    res = _make_sample_schedule()
+    today_on_callout_day = date(2026, 6, 7)  # Day 0 where Al (solo) and Bob (2-crew) are called out
+
+    # Unverified Driver View: today's row is highlighted, both call-outs masked
+    df_drv = _build_master_dataframe(
+        res,
+        week_filter=1,
+        today=today_on_callout_day,
+        is_manager=False,
+        verified_driver_name="",
+    )
+    day0_am = df_drv[(df_drv["Date"] == "2026-06-07") & (df_drv["Shift Window"].str.contains("Morning"))].iloc[0]
+    assert str(day0_am["Day"]).startswith("🟢 TODAY •")
+    assert str(day0_am["Van 101"]) == "🚨 CALLED OUT"
+    assert "Al" not in str(day0_am["Van 101"])
+    assert "Bob" not in str(day0_am["👥 Van 102 (2-Crew)"])
+
+    captured_html: list[str] = []
+    monkeypatch.setattr(st, "markdown", lambda body, **_kw: captured_html.append(str(body)))
+    _render_visual_master_board_html(
+        res,
+        week_filter=1,
+        today=today_on_callout_day,
+        is_manager=False,
+        verified_driver_name="Al",
+    )
+    assert len(captured_html) == 1
+    html_out = captured_html[0]
+    assert "today-row today-row-am" in html_out
+    assert "today-pill'>TODAY</span>" in html_out
+    # PIN-verified Al sees own call-out on today's row, while Bob remains masked
+    assert "CALLED OUT: Al" in html_out
+    assert "CALLED OUT (Bob)" not in html_out
+
+

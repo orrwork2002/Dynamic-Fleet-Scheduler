@@ -1,0 +1,2848 @@
+"""Non-mocked Neon Serverless PostgreSQL integration tests (opt-in via RUN_NEON_INTEGRATION_TESTS=1).
+
+All tests execute against the direct (non-`-pooler`) Neon dev branch configured in
+`LOCAL_DEV_DATABASE_URL`, isolated inside an ephemeral PostgreSQL schema (`neon_it_<hex>`)
+that is created before each test and dropped via `DROP SCHEMA ... CASCADE` on teardown so
+shared `public` dev data is never modified or polluted.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import re
+import uuid
+from collections.abc import AsyncGenerator, Callable
+from contextlib import asynccontextmanager
+from copy import deepcopy
+from datetime import UTC, date, datetime, timedelta
+from typing import Any
+from urllib.parse import urlsplit
+
+import pytest
+import pytest_asyncio
+import streamlit as st
+from alembic.config import Config
+from dotenv import dotenv_values
+from ortools.sat.python import cp_model
+from sqlalchemy import delete, event, select, text
+from sqlalchemy.engine import Connection
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import (
+    AsyncEngine,
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
+)
+from sqlalchemy.pool import NullPool
+
+import src.schedule_manager as schedule_manager_mod
+import src.state_persistence as state_persistence_mod
+import src.swap_routes as swap_routes_mod
+from alembic import command
+from src.attendance_service import _db_list_tardiness_records, _db_record_tardiness
+from src.auth import (
+    AuthContext,
+    AuthorizationError,
+    authenticate_app_passcode,
+    authenticate_driver_pin,
+    manager_reset_driver_pin,
+    register_driver_pin,
+    rotate_shared_app_passcode,
+    verify_session_driver_pin_current,
+    verify_session_passcode_current,
+)
+from src.auth_store import (
+    CLEARED_DRIVER_PIN_HASH,
+    DriverPinAlreadySetError,
+    get_driver_pin_status,
+)
+from src.database import (
+    ARCHIVE_SNAPSHOTS_META_ID,
+    DRAFT_SANDBOX_META_ID,
+    EMAIL_SETTINGS_META_ID,
+    PAYLOAD_JSON_KEY,
+    PRIMARY_ACTIVE_META_ID,
+    STACKED_BLOCKS_META_ID,
+    ActiveScheduleMetadataORM,
+    AppSecuritySettingsORM,
+    AssignmentRecordORM,
+    DriverPinORM,
+    DriverProfileORM,
+    EmailDispatchLogORM,
+    HistoricalCycleRecordORM,
+    HistoricalGridCellORM,
+    SwapRequest,
+    SystemConstraintParamsORM,
+    build_asyncpg_connect_args,
+    normalize_database_url,
+)
+from src.email_service import (
+    append_email_dispatch_log,
+    load_recent_email_dispatch_logs,
+    save_smtp_configuration,
+)
+from src.excel_exporter import export_schedule_to_excel
+from src.history_store import (
+    archive_current_schedule,
+    load_persistent_app_state,
+    load_schedule_history,
+    reset_persistent_app_state,
+    save_persistent_app_state,
+)
+from src.models import (
+    SEAT_2_SUFFIX,
+    AssignmentRecord,
+    CycleDateConfig,
+    DriverProfile,
+    ScheduleResult,
+    SolverConfig,
+    SystemConstraintParams,
+    VehicleSpec,
+    _get_vehicle_crew_size,
+)
+from src.schedule_manager import (
+    _activate_schedule_result_as_primary,
+    _add_or_update_stacked_schedule_block,
+)
+from src.serialization import _serialize_schedule_result
+from src.state_persistence import (
+    _add_new_driver_to_roster_db,
+    _load_extended_state_from_db,
+    _persist_and_sync_state_async,
+    _remove_driver_from_roster_db,
+    _save_draft_bundle_to_db,
+    _save_email_settings_and_log_to_db,
+)
+from src.swap_routes import (
+    SwapConflictError,
+    SwapRequestCreatePayload,
+    SwapStatusUpdatePayload,
+    _execute_swap_status_update,
+    _load_roster_drivers_from_db,
+    list_swap_requests_db,
+    submit_swap_request_db,
+    update_swap_status_db,
+)
+from tests.conftest import REPO_ROOT, AttrDict, install_thread_isolated_session_state
+
+_SCHEMA_NAME_RE = re.compile(r"^neon_it_[0-9a-f]{12}$")
+_MGR_CTX = AuthContext.manager("fleet.manager@example.com")
+_UNAUTH_CTX = AuthContext.unauthenticated()
+
+
+def _resolve_direct_neon_dev_url() -> str:
+    """
+    Resolves `LOCAL_DEV_DATABASE_URL` when `RUN_NEON_INTEGRATION_TESTS=1` is enabled.
+    Reads `.env` via `dotenv_values()` without mutating `os.environ` if the variable is not
+    already exported, and skips cleanly when opt-in integration testing is disabled.
+    """
+    if os.getenv("RUN_NEON_INTEGRATION_TESTS", "").strip().lower() not in ("1", "true", "yes"):
+        pytest.skip("Set RUN_NEON_INTEGRATION_TESTS=1 and LOCAL_DEV_DATABASE_URL to run Neon integration tests.")
+
+    raw_url = os.getenv("LOCAL_DEV_DATABASE_URL", "").strip()
+    if not raw_url:
+        env_path = REPO_ROOT / ".env"
+        if env_path.is_file():
+            raw_url = str(dotenv_values(env_path).get("LOCAL_DEV_DATABASE_URL") or "").strip()
+
+    if not raw_url:
+        pytest.skip("LOCAL_DEV_DATABASE_URL is not configured.")
+
+    normalized = normalize_database_url(raw_url)
+    hostname = (urlsplit(normalized).hostname or "").strip().lower()
+    if not hostname or any(tok in hostname for tok in ("<", ">", "ep-example", "ep-your-dev-branch")):
+        pytest.fail("LOCAL_DEV_DATABASE_URL points to a placeholder host; configure a real Neon dev branch.")
+    if "-pooler" in hostname:
+        pytest.fail("LOCAL_DEV_DATABASE_URL must target a direct (non-'-pooler') Neon dev endpoint for DDL/tests.")
+    return normalized
+
+
+def _make_alembic_config(alembic_url: str) -> Config:
+    """Builds an Alembic Config targeting `alembic/` with the given database URL."""
+    cfg = Config(str(REPO_ROOT / "alembic.ini"))
+    cfg.set_main_option("script_location", str(REPO_ROOT / "alembic"))
+    cfg.set_main_option("sqlalchemy.url", alembic_url)
+    return cfg
+
+
+def _build_schema_engine(normalized_url: str, schema_name: str | None = None) -> AsyncEngine:
+    """
+    Builds a NullPool AsyncEngine with verified Neon TLS and optional isolated `search_path`.
+    Uses a SQLAlchemy `connect` listener executing `SET search_path` because Neon's serverless
+    proxy ignores `search_path` in the PostgreSQL startup packet (`server_settings`).
+    """
+    clean_url, connect_args = build_asyncpg_connect_args(normalized_url)
+    if schema_name is not None and not _SCHEMA_NAME_RE.fullmatch(schema_name):
+        raise ValueError(f"Unsafe ephemeral schema name: {schema_name!r}")
+
+    engine = create_async_engine(
+        clean_url,
+        poolclass=NullPool,
+        connect_args=connect_args,
+        echo=False,
+    )
+    if schema_name is not None:
+
+        @event.listens_for(engine.sync_engine, "connect")
+        def _set_isolated_search_path(dbapi_connection: Any, _connection_record: Any) -> None:
+            cursor = dbapi_connection.cursor()
+            cursor.execute(f'SET search_path TO "{schema_name}"')
+            cursor.close()
+
+    return engine
+
+
+async def _run_alembic_on_engine(
+    engine: AsyncEngine,
+    alembic_url: str,
+    op_fn: Callable[[Config], None],
+) -> None:
+    """Executes an Alembic command on a live Neon connection with `lock_timeout` and `statement_timeout`."""
+    cfg = _make_alembic_config(alembic_url)
+    async with engine.connect() as conn:
+        await conn.execute(text("SET lock_timeout = '5s'"))
+        await conn.execute(text("SET statement_timeout = '30s'"))
+        await conn.commit()
+
+        def _sync_migrate(sync_conn: Connection) -> None:
+            cfg.attributes["connection"] = sync_conn
+            op_fn(cfg)
+
+        await conn.run_sync(_sync_migrate)
+        if conn.in_transaction():
+            await conn.commit()
+
+
+async def _noop_init_db(*_args: object, **_kwargs: object) -> None:
+    """No-op replacement for `swap_routes.init_db` when the ephemeral Neon schema is already Alembic-migrated."""
+
+
+@pytest_asyncio.fixture
+async def neon_raw_schema() -> AsyncGenerator[tuple[AsyncEngine, str, str], None]:
+    """
+    Creates an empty ephemeral PostgreSQL schema on `LOCAL_DEV_DATABASE_URL`, yields
+    `(schema_engine, schema_name, normalized_url)`, and drops the schema on teardown.
+    """
+    normalized_url = _resolve_direct_neon_dev_url()
+    schema_name = f"neon_it_{uuid.uuid4().hex[:12]}"
+    assert _SCHEMA_NAME_RE.fullmatch(schema_name)
+
+    admin_engine = _build_schema_engine(normalized_url)
+    async with admin_engine.begin() as conn:
+        await conn.execute(text(f'CREATE SCHEMA "{schema_name}"'))
+
+    schema_engine = _build_schema_engine(normalized_url, schema_name=schema_name)
+    try:
+        # Fail closed before yielding if the connection did not bind to the ephemeral schema
+        async with schema_engine.connect() as verify_conn:
+            active_schema = (await verify_conn.execute(text("SELECT current_schema()"))).scalar_one()
+            assert active_schema == schema_name, (
+                f"Refusing to run integration test: expected schema {schema_name!r}, got {active_schema!r}"
+            )
+        yield schema_engine, schema_name, normalized_url
+    finally:
+        await schema_engine.dispose()
+        try:
+            async with admin_engine.begin() as conn:
+                await conn.execute(text(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE'))
+        finally:
+            await admin_engine.dispose()
+
+
+@pytest_asyncio.fixture
+async def neon_migrated_factory(
+    neon_raw_schema: tuple[AsyncEngine, str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> AsyncGenerator[tuple[async_sessionmaker[AsyncSession], AsyncEngine, str], None]:
+    """
+    Upgrades the ephemeral Neon schema to Alembic `head` and yields a session factory capable
+    of opening multiple independent concurrent PostgreSQL connections.
+    """
+    schema_engine, schema_name, normalized_url = neon_raw_schema
+    await _run_alembic_on_engine(schema_engine, normalized_url, lambda cfg: command.upgrade(cfg, "head"))
+
+    # Schema is already migrated by Alembic; keep `swap_routes` from touching the default `public` engine.
+    monkeypatch.setattr(swap_routes_mod, "init_db", _noop_init_db)
+
+    factory = async_sessionmaker(
+        bind=schema_engine,
+        class_=AsyncSession,
+        expire_on_commit=False,
+        autoflush=False,
+    )
+    yield factory, schema_engine, schema_name
+
+
+def _make_two_person_bundle(
+    *,
+    long_driver_name: str = "D" * 64,
+    week1_start: date = date(2026, 10, 25),
+) -> tuple[
+    list[VehicleSpec],
+    list[DriverProfile],
+    SystemConstraintParams,
+    CycleDateConfig,
+    SolverConfig,
+    ScheduleResult,
+]:
+    """Builds a minimal 2-person crew schedule containing `'Afternoon (Seat 2)'` and a 76-char called-out cell."""
+    fleet = [
+        VehicleSpec(vehicle_id="102", status="Active", shifts_per_day=2, crew_size=2),
+        VehicleSpec(vehicle_id="101", status="Active", shifts_per_day=2, crew_size=1),
+    ]
+    drivers = [
+        DriverProfile(
+            name="Alex",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=7,
+            min_wkly=3,
+            max_wkly=5,
+            target_2wk=8,
+            target_w1=4,
+            target_w2=4,
+            two_person_qualified=True,
+        ),
+        DriverProfile(
+            name="Jordan",
+            shift_type="Afternoon",
+            status="Active",
+            avail_days_per_wk=7,
+            min_wkly=3,
+            max_wkly=5,
+            target_2wk=8,
+            target_w1=4,
+            target_w2=4,
+            two_person_qualified=True,
+        ),
+        DriverProfile(
+            name=long_driver_name,
+            shift_type="Afternoon",
+            status="Active",
+            avail_days_per_wk=7,
+            min_wkly=3,
+            max_wkly=5,
+            target_2wk=8,
+            target_w1=4,
+            target_w2=4,
+            two_person_qualified=True,
+        ),
+    ]
+    sys_params = SystemConstraintParams(
+        total_driver_headcount=3,
+        morning_drivers_headcount=1,
+        afternoon_drivers_headcount=2,
+    )
+    cycle_dates = CycleDateConfig(week1_start=week1_start, cycle_length_days=14)
+    config = SolverConfig()
+
+    seat2_shift = f"Afternoon{SEAT_2_SUFFIX}"
+    day0_lbl, day0_iso = cycle_dates.day_labels[0][2], cycle_dates.day_labels[0][3]
+    day1_lbl, day1_iso = cycle_dates.day_labels[1][2], cycle_dates.day_labels[1][3]
+    day2_lbl, day2_iso = cycle_dates.day_labels[2][2], cycle_dates.day_labels[2][3]
+
+    assignments = [
+        AssignmentRecord(
+            day_idx=0,
+            week_num=1,
+            day_label=day0_lbl,
+            calendar_date=day0_iso,
+            vehicle="102",
+            shift=seat2_shift,
+            driver=long_driver_name,
+        ),
+        AssignmentRecord(
+            day_idx=1,
+            week_num=1,
+            day_label=day1_lbl,
+            calendar_date=day1_iso,
+            vehicle="102",
+            shift="Morning",
+            driver="Alex",
+        ),
+        AssignmentRecord(
+            day_idx=2,
+            week_num=1,
+            day_label=day2_lbl,
+            calendar_date=day2_iso,
+            vehicle="102",
+            shift="Morning",
+            driver="Jordan",
+        ),
+    ]
+    grid_lookup: dict[tuple[int, str, str], str] = {
+        (0, "102", seat2_shift): long_driver_name,
+        (0, "102", "Afternoon"): f"CALLED OUT: {long_driver_name}",
+        (1, "102", "Morning"): "Alex",
+        (2, "102", "Morning"): "Jordan",
+    }
+    driver_lookup: dict[tuple[str, int], tuple[str, str]] = {
+        (d.name, day_idx): ("OFF", "—")
+        for d in drivers
+        for day_idx in range(cycle_dates.cycle_length_days)
+    }
+    driver_lookup[(long_driver_name, 0)] = (seat2_shift, "102")
+    driver_lookup[("Alex", 1)] = ("Morning", "102")
+    driver_lookup[("Jordan", 2)] = ("Morning", "102")
+
+    res = ScheduleResult(
+        status="OPTIMAL",
+        objective_value=42.0,
+        solve_time_seconds=0.12,
+        fleet=fleet,
+        system_params=sys_params,
+        cycle_dates=cycle_dates,
+        driver_profiles=drivers,
+        assignments=assignments,
+        grid_lookup=grid_lookup,
+        driver_lookup=driver_lookup,
+        config=config,
+    )
+    return fleet, drivers, sys_params, cycle_dates, config, res
+
+
+# ==============================================================================
+# 1. ALEMBIC UPGRADE -> DOWNGRADE -> UPGRADE & POSTGRESQL CONSTRAINT VERIFICATION
+# ==============================================================================
+
+
+@pytest.mark.asyncio
+async def test_neon_alembic_upgrade_downgrade_upgrade_and_constraints(
+    neon_raw_schema: tuple[AsyncEngine, str, str],
+) -> None:
+    """Verifies real Alembic 0001+0002+0003 upgrade/downgrade/upgrade, column widths, functional index, driver FK drop, JSONB/TIMESTAMPTZ, and CheckConstraints."""
+    schema_engine, schema_name, normalized_url = neon_raw_schema
+
+    async def _inspect_pg_schema() -> tuple[set[str], dict[tuple[str, str], tuple[str, int | None, str]]]:
+        async with schema_engine.connect() as conn:
+            tbl_rows = (
+                await conn.execute(
+                    text(
+                        "SELECT table_name FROM information_schema.tables "
+                        "WHERE table_schema = :schema"
+                    ),
+                    {"schema": schema_name},
+                )
+            ).scalars().all()
+            col_rows = (
+                await conn.execute(
+                    text(
+                        "SELECT table_name, column_name, data_type, character_maximum_length, is_nullable "
+                        "FROM information_schema.columns "
+                        "WHERE table_schema = :schema"
+                    ),
+                    {"schema": schema_name},
+                )
+            ).all()
+        cols = {(r[0], r[1]): (str(r[2]), r[3], str(r[4])) for r in col_rows}
+        return set(tbl_rows), cols
+
+    async def _inspect_assignment_fks() -> list[tuple[str, str, str, bool]]:
+        async with schema_engine.connect() as conn:
+            rows = (
+                await conn.execute(
+                    text(
+                        "SELECT c.conname, a.attname, ref_c.relname, c.convalidated "
+                        "FROM pg_constraint c "
+                        "JOIN pg_class rel ON rel.oid = c.conrelid "
+                        "JOIN pg_namespace n ON n.oid = rel.relnamespace "
+                        "JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = ANY(c.conkey) "
+                        "JOIN pg_class ref_c ON ref_c.oid = c.confrelid "
+                        "WHERE n.nspname = :schema AND rel.relname = 'assignment_records' AND c.contype = 'f'"
+                    ),
+                    {"schema": schema_name},
+                )
+            ).all()
+        return [(str(r[0]), str(r[1]), str(r[2]), bool(r[3])) for r in rows]
+
+    # 1. Upgrade to head (0001 -> 0002 -> 0003)
+    await _run_alembic_on_engine(schema_engine, normalized_url, lambda cfg: command.upgrade(cfg, "head"))
+    tables, cols = await _inspect_pg_schema()
+    assert {"app_security_settings", "driver_pins", "email_dispatch_logs", "alembic_version"}.issubset(tables)
+    assert cols[("assignment_records", "shift")][1] == 32
+    assert cols[("historical_grid_cells", "shift")][1] == 32
+    assert cols[("historical_grid_cells", "assigned_value")][1] == 128
+    assert cols[("swap_requests", "pto_day_indices")][0] == "jsonb"
+    assert cols[("swap_requests", "vacated_slots")][0] == "jsonb"
+    assert cols[("swap_requests", "request_kind")][2] == "YES"
+    assert cols[("app_security_settings", "updated_at")][0] == "timestamp with time zone"
+
+    fks_head = await _inspect_assignment_fks()
+    assert not any(col == "driver" and ref == "driver_profiles" for _, col, ref, _ in fks_head)
+    assert any(col == "vehicle" and ref == "vehicle_specs" for _, col, ref, _ in fks_head)
+
+    async with schema_engine.connect() as conn:
+        rev_head = (await conn.execute(text("SELECT version_num FROM alembic_version"))).scalar_one()
+        assert rev_head == "0003_drop_assignment_driver_fk"
+        convalidated = (
+            await conn.execute(
+                text(
+                    "SELECT c.convalidated FROM pg_constraint c "
+                    "JOIN pg_namespace n ON n.oid = c.connamespace "
+                    "WHERE n.nspname = :schema AND c.conname = 'ck_swap_requests_request_kind'"
+                ),
+                {"schema": schema_name},
+            )
+        ).scalar_one()
+        assert convalidated is True
+        idx_def = (
+            await conn.execute(
+                text(
+                    "SELECT indexdef FROM pg_indexes "
+                    "WHERE schemaname = :schema AND tablename = 'driver_pins' "
+                    "AND indexname = 'uq_driver_pins_lower_name'"
+                ),
+                {"schema": schema_name},
+            )
+        ).scalar_one()
+        assert "UNIQUE INDEX" in idx_def.upper()
+        assert "lower((driver_name)::text)" in idx_def.lower()
+
+    # Verify Alembic 0002 functional unique index rejects case-variant duplicate driver PINs
+    async with schema_engine.begin() as conn:
+        await conn.execute(
+            text(
+                "INSERT INTO driver_pins (driver_name, pin_hash, pin_salt, pin_version) "
+                "VALUES ('Alex', 'scrypt$a', 'salt-a', 1)"
+            )
+        )
+    with pytest.raises(IntegrityError):
+        async with schema_engine.begin() as conn:
+            await conn.execute(
+                text(
+                    "INSERT INTO driver_pins (driver_name, pin_hash, pin_salt, pin_version) "
+                    "VALUES ('alex', 'scrypt$b', 'salt-b', 1)"
+                )
+            )
+
+    # 2. Downgrade -1 cleanly reverses 0003 (restores validated fk_assignment_records_driver)
+    await _run_alembic_on_engine(schema_engine, normalized_url, lambda cfg: command.downgrade(cfg, "-1"))
+    async with schema_engine.connect() as conn:
+        rev_0002 = (await conn.execute(text("SELECT version_num FROM alembic_version"))).scalar_one()
+        assert rev_0002 == "0002_driver_pins_lower_unique"
+    fks_0002 = await _inspect_assignment_fks()
+    assert any(
+        name == "fk_assignment_records_driver"
+        and col == "driver"
+        and ref == "driver_profiles"
+        and validated is True
+        for name, col, ref, validated in fks_0002
+    )
+
+    # 3. Downgrade -1 cleanly reverses 0002 (drops functional index while preserving driver_pins rows)
+    await _run_alembic_on_engine(schema_engine, normalized_url, lambda cfg: command.downgrade(cfg, "-1"))
+    async with schema_engine.connect() as conn:
+        rev_0001 = (await conn.execute(text("SELECT version_num FROM alembic_version"))).scalar_one()
+        assert rev_0001 == "0001_neon_hardening_and_auth"
+        idx_cnt = (
+            await conn.execute(
+                text(
+                    "SELECT COUNT(*) FROM pg_indexes "
+                    "WHERE schemaname = :schema AND indexname = 'uq_driver_pins_lower_name'"
+                ),
+                {"schema": schema_name},
+            )
+        ).scalar_one()
+        assert idx_cnt == 0
+        surviving_pin = (await conn.execute(text("SELECT driver_name FROM driver_pins"))).scalar_one()
+        assert surviving_pin == "Alex"
+
+    # 4. Downgrade -1 again cleanly reverses 0001 without dropping baseline tables
+    await _run_alembic_on_engine(schema_engine, normalized_url, lambda cfg: command.downgrade(cfg, "-1"))
+    tables_down, cols_down = await _inspect_pg_schema()
+    assert {"app_security_settings", "driver_pins", "email_dispatch_logs"}.isdisjoint(tables_down)
+    assert cols_down[("assignment_records", "shift")][1] == 16
+    assert cols_down[("historical_grid_cells", "shift")][1] == 16
+    assert cols_down[("historical_grid_cells", "assigned_value")][1] == 64
+    assert ("swap_requests", "request_kind") not in cols_down
+
+    # 5. Seed pre-0001 legacy rows and re-upgrade to head (0001 -> 0002 -> 0003) to confirm lossless migration
+    async with schema_engine.begin() as conn:
+        await conn.execute(
+            text("INSERT INTO vehicle_specs (vehicle_id, status, shifts_per_day, display_order) VALUES ('102', 'Active', 2, 0)")
+        )
+        await conn.execute(
+            text(
+                "INSERT INTO driver_profiles "
+                "(name, shift_type, status, avail_days_per_wk, min_wkly, max_wkly, target_2wk, "
+                "target_w1, target_w2, require_consecutive_days, min_weekend_days_off, "
+                "max_consecutive_days, priority_boost, previous_cycle_shifts, last_30_days_shifts, "
+                "custom_notes, roster_order) "
+                "VALUES ('Alex', 'Morning', 'Active', 7, 3, 5, 8, 4, 4, false, 0, 5, false, 0, 8, '', 0)"
+            )
+        )
+        await conn.execute(
+            text(
+                "INSERT INTO assignment_records "
+                "(day_idx, week_num, day_label, calendar_date, vehicle, shift, driver) "
+                "VALUES (0, 1, 'Sun 10/25', '2026-10-25', '102', 'Morning', 'Alex')"
+            )
+        )
+        await conn.execute(
+            text(
+                "INSERT INTO swap_requests "
+                "(id, submitted_at, week_of, driver1, driver2, driver1_day, driver1_shift, "
+                "driver1_vehicle, driver2_day, driver2_shift, driver2_vehicle, "
+                "open_shift_request_mode, notes, status) VALUES "
+                "('legacy-pg-1', '2026-10-25', '2026-10-25', 'Alex', 'Jordan', 'Sun 10/25', "
+                "'Morning', '102', 'Mon 10/26', 'Morning', '102', 'swap', 'pre-0001 row', 'Pending')"
+            )
+        )
+
+    await _run_alembic_on_engine(schema_engine, normalized_url, lambda cfg: command.upgrade(cfg, "head"))
+    tables_up, cols_up = await _inspect_pg_schema()
+    assert {"app_security_settings", "driver_pins", "email_dispatch_logs"}.issubset(tables_up)
+    assert cols_up[("assignment_records", "shift")][1] == 32
+    fks_final = await _inspect_assignment_fks()
+    assert not any(col == "driver" and ref == "driver_profiles" for _, col, ref, _ in fks_final)
+    assert any(col == "vehicle" and ref == "vehicle_specs" for _, col, ref, _ in fks_final)
+
+    async with schema_engine.connect() as conn:
+        rev_final = (await conn.execute(text("SELECT version_num FROM alembic_version"))).scalar_one()
+        assert rev_final == "0003_drop_assignment_driver_fk"
+        idx_rebuilt = (
+            await conn.execute(
+                text(
+                    "SELECT COUNT(*) FROM pg_indexes "
+                    "WHERE schemaname = :schema AND indexname = 'uq_driver_pins_lower_name'"
+                ),
+                {"schema": schema_name},
+            )
+        ).scalar_one()
+        assert idx_rebuilt == 1
+
+    factory = async_sessionmaker(bind=schema_engine, class_=AsyncSession, expire_on_commit=False)
+    async with factory() as session:
+        legacy_assign = (await session.execute(select(AssignmentRecordORM))).scalar_one()
+        legacy_swap = await session.get(SwapRequest, "legacy-pg-1")
+        assert (legacy_assign.shift, legacy_assign.driver) == ("Morning", "Alex")
+        assert legacy_swap is not None and legacy_swap.request_kind is None and legacy_swap.notes == "pre-0001 row"
+
+        # Verify PostgreSQL CheckConstraints reject invalid rows
+        for invalid_obj in (
+            AppSecuritySettingsORM(id=2, passcode_hash="x", passcode_salt="s", passcode_version=1),
+            EmailDispatchLogORM(category="Swap", subject="Bad", recipients=[], delivery_status="bogus"),
+            SwapRequest(
+                id="bad-kind-pg",
+                driver1="Alex",
+                driver2="Jordan",
+                openShiftRequestMode="swap",
+                request_kind="invalid_kind",
+                status="Pending",
+            ),
+        ):
+            session.add(invalid_obj)
+            with pytest.raises(IntegrityError):
+                await session.commit()
+            await session.rollback()
+
+
+# ==============================================================================
+# 2. 2-PERSON AFTERNOON SEAT 2 SAVE / LOAD / ARCHIVE & SCOPED FACTORY RESET
+# ==============================================================================
+
+
+@pytest.mark.asyncio
+async def test_neon_two_person_seat2_save_archive_and_scoped_reset(
+    neon_migrated_factory: tuple[async_sessionmaker[AsyncSession], AsyncEngine, str],
+) -> None:
+    """Verifies `'Afternoon (Seat 2)'` and 76-char `CALLED OUT` cells persist, archive, and survive scoped reset."""
+    factory, _, _ = neon_migrated_factory
+    long_driver = "D" * 64
+    seat2_shift = f"Afternoon{SEAT_2_SUFFIX}"
+    called_out_cell = f"CALLED OUT: {long_driver}"
+    fleet, drivers, sys_params, cycle_dates, config, res = _make_two_person_bundle(
+        long_driver_name=long_driver
+    )
+
+    async with factory() as session:
+        await save_persistent_app_state(
+            fleet, drivers, sys_params, cycle_dates, config, res, session=session, auth_context=_MGR_CTX
+        )
+        # Seed Draft (`id=2`), Stacked (`id=3`), and Settings (`id=5`) rows to verify reset scoping
+        now_utc = datetime.now(UTC)
+        session.add_all(
+            [
+                ActiveScheduleMetadataORM(
+                    id=DRAFT_SANDBOX_META_ID,
+                    status="DRAFT",
+                    objective_value=0.0,
+                    solve_time_seconds=0.0,
+                    grid_lookup_serialized={PAYLOAD_JSON_KEY: '{"draft": true}'},
+                    driver_lookup_serialized={},
+                    saved_at=now_utc,
+                ),
+                ActiveScheduleMetadataORM(
+                    id=STACKED_BLOCKS_META_ID,
+                    status="STACKED",
+                    objective_value=0.0,
+                    solve_time_seconds=0.0,
+                    grid_lookup_serialized={PAYLOAD_JSON_KEY: '{"blocks": []}'},
+                    driver_lookup_serialized={},
+                    saved_at=now_utc,
+                ),
+                ActiveScheduleMetadataORM(
+                    id=EMAIL_SETTINGS_META_ID,
+                    status="EMAIL_SETTINGS",
+                    objective_value=0.0,
+                    solve_time_seconds=0.0,
+                    grid_lookup_serialized={PAYLOAD_JSON_KEY: '{"smtp_config": {"host": "smtp.example.com"}}'},
+                    driver_lookup_serialized={},
+                    saved_at=now_utc,
+                ),
+            ]
+        )
+        archived = await archive_current_schedule(
+            res,
+            cycle_label="Neon Seat 2 Cycle",
+            notes="2-crew integration check",
+            session=session,
+            auth_context=_MGR_CTX,
+        )
+        await session.commit()
+
+    # Load from a fresh PostgreSQL session and verify zero truncation + read RBAC
+    driver_ctx = AuthContext.driver(passcode_version=1)
+    async with factory() as session:
+        with pytest.raises(AuthorizationError):
+            await load_persistent_app_state(
+                session=session, raise_on_error=False, auth_context=_UNAUTH_CTX
+            )
+        loaded = await load_persistent_app_state(session=session, auth_context=driver_ctx)
+        assert loaded is not None
+        _, _, _, _, _, loaded_res = loaded
+        assert _get_vehicle_crew_size("102", result=loaded_res) == 2
+        assert any(a.shift == seat2_shift and a.driver == long_driver for a in loaded_res.assignments)
+        assert loaded_res.grid_lookup[(0, "102", seat2_shift)] == long_driver
+        assert loaded_res.grid_lookup[(0, "102", "Afternoon")] == called_out_cell
+
+        cells = (
+            await session.execute(
+                select(HistoricalGridCellORM).where(HistoricalGridCellORM.record_id == archived.record_id)
+            )
+        ).scalars().all()
+        cell_map = {(c.day_idx, c.vehicle_id, c.shift): c.assigned_value for c in cells}
+        assert cell_map[(0, "102", seat2_shift)] == long_driver
+        assert cell_map[(0, "102", "Afternoon")] == called_out_cell
+
+        # Scoped Factory Reset clears primary state (id=1) while preserving id=2,3,5 and archives
+        await reset_persistent_app_state(session=session, auth_context=_MGR_CTX)
+        await session.commit()
+
+    async with factory() as session:
+        assert await load_persistent_app_state(session=session, auth_context=_MGR_CTX) is None
+        assert await session.get(ActiveScheduleMetadataORM, PRIMARY_ACTIVE_META_ID) is None
+        assert await session.get(ActiveScheduleMetadataORM, DRAFT_SANDBOX_META_ID) is not None
+        assert await session.get(ActiveScheduleMetadataORM, STACKED_BLOCKS_META_ID) is not None
+        assert await session.get(ActiveScheduleMetadataORM, EMAIL_SETTINGS_META_ID) is not None
+        history = await load_schedule_history(session=session, auth_context=_MGR_CTX)
+        assert any(rec.record_id == archived.record_id for rec in history)
+
+
+# ==============================================================================
+# 3. PASSCODE ROTATION & IMMEDIATE STALE-SESSION KICKOUT ON REAL POSTGRESQL
+# ==============================================================================
+
+
+@pytest.mark.asyncio
+async def test_neon_passcode_rotation_invalidates_driver_session(
+    neon_migrated_factory: tuple[async_sessionmaker[AsyncSession], AsyncEngine, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verifies salted scrypt passcode seeding, rotation via FOR UPDATE, and stale Driver session kickout."""
+    factory, _, _ = neon_migrated_factory
+    monkeypatch.setenv("APP_ACCESS_PASSCODE", "neon-initial-2026")
+    driver_state = AttrDict()
+
+    async with factory() as session:
+        ok, err = await authenticate_app_passcode(
+            "neon-initial-2026", session=session, session_state=driver_state
+        )
+        assert ok is True and err == ""
+        assert driver_state["app_passcode_verified"] is True
+        assert driver_state["app_passcode_version"] == 1
+        await session.commit()
+
+    # Active Driver session passes check at version 1
+    async with factory() as session:
+        ctx = await verify_session_passcode_current(session=session, session_state=driver_state)
+        assert ctx.is_driver and ctx.passcode_version == 1
+
+        # Unauthenticated and Driver callers are denied passcode rotation
+        with pytest.raises(AuthorizationError):
+            await rotate_shared_app_passcode("hijack-9999", auth_context=_UNAUTH_CTX, session=session)
+        with pytest.raises(AuthorizationError):
+            await rotate_shared_app_passcode("hijack-9999", auth_context=ctx, session=session)
+
+        # Dispatch Manager rotates shared passcode -> passcode_version increments atomically to 2
+        rotated = await rotate_shared_app_passcode(
+            "neon-rotated-2026", auth_context=_MGR_CTX, session=session
+        )
+        assert rotated.passcode_version == 2
+        assert rotated.updated_by == "fleet.manager@example.com"
+        await session.commit()
+
+    # Open Driver session (holding version 1) is immediately kicked out on next check
+    async with factory() as session:
+        with pytest.raises(AuthorizationError, match="rotated"):
+            await verify_session_passcode_current(session=session, session_state=driver_state)
+        assert driver_state["app_passcode_verified"] is False
+        assert "app_passcode_version" not in driver_state
+
+        # Old passcode is rejected; new passcode succeeds at version 2
+        bad_ok, _ = await authenticate_app_passcode(
+            "neon-initial-2026", session=session, session_state=driver_state
+        )
+        assert bad_ok is False
+        good_ok, _ = await authenticate_app_passcode(
+            "neon-rotated-2026", session=session, session_state=driver_state
+        )
+        assert good_ok is True
+        assert driver_state["app_passcode_version"] == 2
+
+
+# ==============================================================================
+# 4. DRIVER PIN SELF-SETUP, DUPLICATE REFUSAL, MANAGER RESET & ROSTER SURVIVAL
+# ==============================================================================
+
+
+@pytest.mark.asyncio
+async def test_neon_driver_pin_lifecycle_and_manager_reset(
+    neon_migrated_factory: tuple[async_sessionmaker[AsyncSession], AsyncEngine, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verifies Driver PIN self-setup, duplicate refusal, Manager reset invalidation, and roster-delete survival."""
+    factory, _, _ = neon_migrated_factory
+    monkeypatch.setenv("APP_ACCESS_PASSCODE", "neon-pin-gate")
+    driver_state = AttrDict()
+
+    async with factory() as session:
+        session.add(DriverProfileORM(name="Alex", shift_type="Morning", status="Active"))
+        await session.flush()
+        ok, _ = await authenticate_app_passcode("neon-pin-gate", session=session, session_state=driver_state)
+        assert ok is True
+
+        # Initial self-registration succeeds at pin_version=1
+        reg = await register_driver_pin("Alex", "4829", session=session, session_state=driver_state)
+        assert reg.has_pin is True and reg.pin_version == 1
+        await session.commit()
+
+    async with factory() as session:
+        # Exact and case-variant duplicate self-registrations are refused (enforced by uq_driver_pins_lower_name)
+        with pytest.raises(DriverPinAlreadySetError):
+            await register_driver_pin("Alex", "7391", session=session, session_state=driver_state)
+        with pytest.raises(DriverPinAlreadySetError):
+            await register_driver_pin("alex", "8462", session=session, session_state=driver_state)
+
+        # Wrong PIN fails; correct PIN verifies; session check passes
+        bad_pin, _ = await authenticate_driver_pin("Alex", "0000", session=session, session_state=driver_state)
+        assert bad_pin is False
+        ok_pin, _ = await authenticate_driver_pin("Alex", "4829", session=session, session_state=driver_state)
+        assert ok_pin is True
+        verified_ctx = await verify_session_driver_pin_current(session=session, session_state=driver_state)
+        assert verified_ctx.driver_pin_verified is True and verified_ctx.driver_pin_version == 1
+
+        # Unauthenticated and Driver callers are denied Manager PIN reset
+        with pytest.raises(AuthorizationError):
+            await manager_reset_driver_pin("Alex", auth_context=_UNAUTH_CTX, session=session)
+        with pytest.raises(AuthorizationError):
+            await manager_reset_driver_pin("Alex", auth_context=verified_ctx, session=session)
+
+        # Manager clears PIN -> row keeps CLEARED marker & bumps pin_version to 2
+        cleared = await manager_reset_driver_pin("Alex", new_pin=None, auth_context=_MGR_CTX, session=session)
+        assert cleared.has_pin is False
+        await session.commit()
+
+    async with factory() as session:
+        raw_pin_row = await session.get(DriverPinORM, "Alex")
+        assert raw_pin_row is not None
+        assert raw_pin_row.pin_hash == CLEARED_DRIVER_PIN_HASH
+        assert raw_pin_row.pin_version == 2
+
+        # Previously verified Driver session (pin_version=1) loses PIN identity immediately
+        with pytest.raises(AuthorizationError, match="reset"):
+            await verify_session_driver_pin_current(session=session, session_state=driver_state)
+        assert "verified_driver_name" not in driver_state
+
+        # Re-registration continues monotonic sequence to pin_version=3 (never repeats 1)
+        rereg = await register_driver_pin("Alex", "6174", session=session, session_state=driver_state)
+        assert rereg.has_pin is True and rereg.pin_version == 3
+
+        # Delete `driver_profiles` row; `driver_pins` survives roster reloads (read-only status)
+        # while active-roster PIN registration/verification fails closed
+        await session.execute(delete(DriverProfileORM))
+        await session.commit()
+
+        surviving = await get_driver_pin_status("Alex", session=session)
+        assert surviving.has_pin is True and surviving.pin_version == 3
+        with pytest.raises(AuthorizationError, match="active roster"):
+            await authenticate_driver_pin("Alex", "6174", session=session, session_state=driver_state)
+        with pytest.raises(AuthorizationError, match="active roster"):
+            await verify_session_driver_pin_current(session=session, session_state=driver_state)
+
+
+# ==============================================================================
+# 5. CONCURRENT SWAP APPROVAL ROW LOCKING & STRUCTURED MULTI-DAY PTO ON POSTGRES
+# ==============================================================================
+
+
+@pytest.mark.asyncio
+async def test_neon_concurrent_swap_row_locking_and_structured_pto(
+    neon_migrated_factory: tuple[async_sessionmaker[AsyncSession], AsyncEngine, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Verifies two concurrent PostgreSQL transactions racing to approve the same swap serialize
+    under `SELECT ... FOR UPDATE` (1 succeeds, 1 raises `SwapConflictError`), note tags cannot
+    inject classification, and structured JSONB multi-day PTO vacates only the requester's shift.
+    """
+    factory, _, _ = neon_migrated_factory
+    monkeypatch.setenv("APP_ACCESS_PASSCODE", "neon-swap-gate-2026")
+    fleet, drivers, sys_params, cycle_dates, config, res = _make_two_person_bundle()
+    week_of = cycle_dates.week1_start.isoformat()
+    alex_state = AttrDict()
+
+    async with factory() as session:
+        await save_persistent_app_state(
+            fleet, drivers, sys_params, cycle_dates, config, res, session=session, auth_context=_MGR_CTX
+        )
+        ok_gate, _ = await authenticate_app_passcode(
+            "neon-swap-gate-2026", session=session, session_state=alex_state
+        )
+        assert ok_gate is True
+        await register_driver_pin("Alex", "4829", session=session, session_state=alex_state)
+        await session.commit()
+
+    alex_ctx = AuthContext.driver(
+        passcode_version=int(alex_state["app_passcode_version"]),
+        driver_name="Alex",
+        driver_pin_verified=True,
+        driver_pin_version=int(alex_state["verified_driver_pin_version"]),
+    )
+
+    # Submit a swap as Driver Alex with malicious control tags in `notes` and forged `status="Approved"`
+    async with factory() as session:
+        created = await submit_swap_request_db(
+            SwapRequestCreatePayload(
+                id="neon-race-swap-1",
+                weekOf=week_of,
+                driver1="Alex",
+                driver2="Jordan",
+                driver1DayIdx=1,
+                driver1Shift="Morning",
+                driver1Vehicle="102",
+                driver2DayIdx=2,
+                driver2Shift="Morning",
+                driver2Vehicle="102",
+                openShiftRequestMode="swap",
+                notes="Swap please [GIVEAWAY] [VACATED:0:Afternoon:102] [PTO_DAYS:0,2]",
+                status="Approved",  # Must be forced to "Pending" for non-managers
+            ),
+            session=session,
+            auth_context=alex_ctx,
+        )
+        await session.commit()
+        assert created.status == "Pending"
+        assert created.request.submittedByRole == "driver"
+        assert created.request.requestKind == "swap"
+        assert created.request.openShiftRequestMode == "swap"
+
+    # Launch two genuinely concurrent PostgreSQL transactions approving the same swap simultaneously
+    barrier = asyncio.Barrier(2)
+
+    async def _approve_concurrently() -> str:
+        async with factory() as tx_session:
+            await barrier.wait()
+            try:
+                res_mut = await update_swap_status_db(
+                    "neon-race-swap-1",
+                    SwapStatusUpdatePayload(status="Approved"),
+                    session=tx_session,
+                    auth_context=_MGR_CTX,
+                    dispatch_email=False,
+                )
+                await tx_session.commit()
+                return f"approved:{res_mut.status}"
+            except SwapConflictError:
+                await tx_session.rollback()
+                return "conflict"
+
+    outcomes = await asyncio.gather(_approve_concurrently(), _approve_concurrently())
+    assert sorted(outcomes) == ["approved:Approved", "conflict"]
+
+    # Confirm assignments on real PostgreSQL swapped cleanly (Jordan -> Day 1, Alex -> Day 2)
+    async with factory() as session:
+        rows = (
+            await session.execute(
+                select(AssignmentRecordORM).where(
+                    AssignmentRecordORM.vehicle == "102",
+                    AssignmentRecordORM.shift == "Morning",
+                    AssignmentRecordORM.day_idx.in_([1, 2]),
+                )
+            )
+        ).scalars().all()
+        by_day = {r.day_idx: r.driver for r in rows}
+        assert by_day == {1: "Jordan", 2: "Alex"}
+
+        # Multi-day PTO covering an OFF day (day 3) + worked day (day 2, now Alex's) via JSONB columns
+        pto_created = await submit_swap_request_db(
+            SwapRequestCreatePayload(
+                id="neon-pto-1",
+                weekOf=week_of,
+                driver1="Alex",
+                driver2="TIME OFF",
+                requestKind="time_off",
+                ptoDayIndices=[2, 3],
+                vacatedSlots=[{"day_idx": 2, "shift": "Morning", "vehicle": "102"}],
+                notes="Personal travel",
+            ),
+            session=session,
+            auth_context=alex_ctx,
+        )
+        assert pto_created.request.ptoDayIndices == [2, 3]
+        assert pto_created.request.vacatedSlots == [{"day_idx": 2, "shift": "Morning", "vehicle": "102"}]
+
+        pto_approved = await update_swap_status_db(
+            "neon-pto-1",
+            SwapStatusUpdatePayload(status="Approved"),
+            session=session,
+            auth_context=_MGR_CTX,
+            dispatch_email=False,
+        )
+        await session.commit()
+        assert pto_approved.status == "Approved"
+
+        # Alex's Day 2 shift was vacated while Jordan's Day 1 shift stayed untouched
+        remaining = (
+            await session.execute(
+                select(AssignmentRecordORM).where(
+                    AssignmentRecordORM.vehicle == "102",
+                    AssignmentRecordORM.shift == "Morning",
+                    AssignmentRecordORM.day_idx.in_([1, 2]),
+                )
+            )
+        ).scalars().all()
+        assert {(r.day_idx, r.driver) for r in remaining} == {(1, "Jordan")}
+
+
+# ==============================================================================
+# 6. ALLOWED + DENIED ROLE ENFORCEMENT MATRIX & EMAIL LOG ISOLATION ON POSTGRES
+# ==============================================================================
+
+
+@pytest.mark.asyncio
+async def test_neon_role_enforcement_matrix_and_email_log_isolation(
+    neon_migrated_factory: tuple[async_sessionmaker[AsyncSession], AsyncEngine, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Verifies allowed + denied RBAC enforcement across Unauthenticated, Driver (passcode-only and
+    PIN-verified), and Dispatch Manager against live PostgreSQL, including read/export guards,
+    Driver note redaction, tardiness guards, and normalized `EmailDispatchLogORM` round-trips
+    without mutating `id=5`.
+    """
+    factory, _, _ = neon_migrated_factory
+    monkeypatch.setattr(st, "session_state", AttrDict())
+    monkeypatch.setenv("APP_ACCESS_PASSCODE", "neon-rbac-gate-2026")
+    fleet, drivers, sys_params, cycle_dates, config, res = _make_two_person_bundle()
+    week_of = cycle_dates.week1_start.isoformat()
+
+    alex_state = AttrDict()
+    jordan_state = AttrDict()
+    async with factory() as session:
+        session.add_all(
+            [
+                DriverProfileORM(name="Alex", shift_type="Morning", status="Active"),
+                DriverProfileORM(name="Jordan", shift_type="Afternoon", status="Active"),
+            ]
+        )
+        await session.flush()
+        ok_a, _ = await authenticate_app_passcode("neon-rbac-gate-2026", session=session, session_state=alex_state)
+        ok_j, _ = await authenticate_app_passcode("neon-rbac-gate-2026", session=session, session_state=jordan_state)
+        assert ok_a is True and ok_j is True
+        await register_driver_pin("Alex", "4829", session=session, session_state=alex_state)
+        await register_driver_pin("Jordan", "6174", session=session, session_state=jordan_state)
+        await session.commit()
+
+    driver_passcode_only = AuthContext.driver(passcode_version=1)
+    alex_pin_ctx = AuthContext.driver(
+        passcode_version=1,
+        driver_name="Alex",
+        driver_pin_verified=True,
+        driver_pin_version=1,
+    )
+    jordan_pin_ctx = AuthContext.driver(
+        passcode_version=1,
+        driver_name="Jordan",
+        driver_pin_verified=True,
+        driver_pin_version=1,
+    )
+
+    async with factory() as session:
+        # 1. Manager-only schedule/history/read/export guards: Unauthenticated & Driver denied
+        for denied_ctx in (_UNAUTH_CTX, driver_passcode_only, alex_pin_ctx):
+            with pytest.raises(AuthorizationError):
+                await save_persistent_app_state(
+                    fleet, drivers, sys_params, cycle_dates, config, res, session=session, auth_context=denied_ctx
+                )
+            with pytest.raises(AuthorizationError):
+                await archive_current_schedule(res, "Denied", session=session, auth_context=denied_ctx)
+            with pytest.raises(AuthorizationError):
+                await reset_persistent_app_state(session=session, auth_context=denied_ctx)
+            with pytest.raises(AuthorizationError):
+                await load_schedule_history(session=session, auth_context=denied_ctx)
+            with pytest.raises(AuthorizationError):
+                await _db_record_tardiness("2026-10-26", "Alex", "102", "Morning", session=session, auth_context=denied_ctx)
+            with pytest.raises(AuthorizationError):
+                await _db_list_tardiness_records(session=session, auth_context=denied_ctx)
+            with pytest.raises(AuthorizationError):
+                await save_smtp_configuration(
+                    {"host": "smtp.example.com", "port": 587, "user": "ops@example.com"},
+                    auth_context=denied_ctx,
+                    session=session,
+                )
+            with pytest.raises(AuthorizationError):
+                await load_recent_email_dispatch_logs(session=session, auth_context=denied_ctx)
+            with pytest.raises(AuthorizationError):
+                export_schedule_to_excel(res, auth_context=denied_ctx)
+
+        # Denied `load_schedule_history` calls must never trigger the empty-table seed write
+        assert len((await session.execute(select(HistoricalCycleRecordORM))).scalars().all()) == 0
+
+        # Unauthenticated denied on passcode-gated reads even with `raise_on_error=False`
+        with pytest.raises(AuthorizationError):
+            await load_persistent_app_state(session=session, raise_on_error=False, auth_context=_UNAUTH_CTX)
+        with pytest.raises(AuthorizationError):
+            await _load_extended_state_from_db(session=session, auth_context=_UNAUTH_CTX)
+
+        # Manager allowed on all privileged writes & `.xlsx` export
+        await save_persistent_app_state(
+            fleet, drivers, sys_params, cycle_dates, config, res, session=session, auth_context=_MGR_CTX
+        )
+        tardy = await _db_record_tardiness(
+            "2026-10-26", "Alex", "102", "Morning", notes="10m late", session=session, auth_context=_MGR_CTX
+        )
+        assert tardy["driver"] == "Alex"
+        tardy_rows = await _db_list_tardiness_records(session=session, auth_context=_MGR_CTX)
+        assert len(tardy_rows) == 1
+
+        xlsx_bytes = export_schedule_to_excel(res, auth_context=_MGR_CTX)
+        assert xlsx_bytes[:2] == b"PK" and len(xlsx_bytes) > 512
+
+        # Seed Draft (`id=2`), Archive Snapshot (`id=4`), and Settings (`id=5`) to verify extended-state RBAC
+        await _save_draft_bundle_to_db(
+            {"block_label": "Secret Draft", "grid": {"0|102|Morning": "Alex"}},
+            session=session,
+            auth_context=_MGR_CTX,
+        )
+        session.add(
+            ActiveScheduleMetadataORM(
+                id=ARCHIVE_SNAPSHOTS_META_ID,
+                status="ARCHIVE_SNAPSHOTS (1)",
+                objective_value=0.0,
+                solve_time_seconds=0.0,
+                grid_lookup_serialized={PAYLOAD_JSON_KEY: '{"snapshots": {"c-1": {"label": "Prior"}}}'},
+                driver_lookup_serialized={},
+                saved_at=datetime.now(UTC),
+            )
+        )
+        await _save_email_settings_and_log_to_db(
+            custom_emails={"Alex": "alex.private@example.com"},
+            smtp_config={"host": "smtp.example.com", "port": 587, "user": "dispatch@example.com", "password": "secret"},
+            vehicle_crew_sizes={"102": 2, "101": 1},
+            driver_two_person_qualified={"Alex": True, "Jordan": True},
+            session=session,
+            auth_context=_MGR_CTX,
+        )
+        await session.commit()
+
+        # Extended-state RBAC: Driver sees zero drafts/archives/emails/SMTP, keeps operational crew/grid maps
+        d_draft, _d_stacked, d_arch, d_meta = await _load_extended_state_from_db(
+            session=session, auth_context=driver_passcode_only
+        )
+        assert d_draft is None
+        assert d_arch == {}
+        assert d_meta.get("vehicle_crew_sizes") == {"102": 2, "101": 1}
+        assert d_meta.get("driver_two_person_qualified") == {"Alex": True, "Jordan": True}
+        assert "__primary_grid_serialized__" in d_meta
+        assert "custom_driver_emails" not in d_meta
+        assert "smtp_config" not in d_meta
+        assert "email_dispatch_log" not in d_meta
+
+        # Manager sees drafts, archives, and settings (with SMTP password stripped and no email_dispatch_log)
+        m_draft, _m_stacked, m_arch, m_meta = await _load_extended_state_from_db(
+            session=session, auth_context=_MGR_CTX
+        )
+        assert m_draft is not None and m_draft["block_label"] == "Secret Draft"
+        assert "c-1" in m_arch
+        assert m_meta["custom_driver_emails"]["Alex"] == "alex.private@example.com"
+        assert "password" not in m_meta["smtp_config"]
+        assert "email_dispatch_log" not in m_meta
+
+        # Normalized `EmailDispatchLogORM` round-trip: newest-first ordering without mutating `id=5`
+        before_id5 = await session.get(ActiveScheduleMetadataORM, EMAIL_SETTINGS_META_ID)
+        assert before_id5 is not None
+        before_id5_payload = dict(before_id5.grid_lookup_serialized or {})
+
+        older_ts = datetime(2026, 10, 25, 10, 0, 0, tzinfo=UTC)
+        newer_ts = older_ts + timedelta(minutes=5)
+        older_log = await append_email_dispatch_log(
+            {
+                "created_at": older_ts,
+                "category": "Swap",
+                "subject": "Older Neon Dispatch",
+                "recipients": ["alex@example.com"],
+                "delivery_status": "prepared",
+                "delivery": "Logged older event",
+            },
+            session=session,
+        )
+        newer_log = await append_email_dispatch_log(
+            {
+                "created_at": newer_ts,
+                "category": "Alert",
+                "subject": "Newer Neon Dispatch",
+                "recipients": ["alex@example.com", "jordan@example.com"],
+                "delivery_status": "sent",
+                "delivery": "Delivered over TLS",
+            },
+            session=session,
+        )
+        await session.commit()
+        assert older_log.id is not None and newer_log.id is not None
+
+        recent_logs = await load_recent_email_dispatch_logs(
+            limit=10, auth_context=_MGR_CTX, session=session
+        )
+        assert [entry["subject"] for entry in recent_logs] == [
+            "Newer Neon Dispatch",
+            "Older Neon Dispatch",
+        ]
+        assert recent_logs[0]["delivery_status"] == "sent"
+        assert isinstance(recent_logs[0]["created_at"], str)
+        assert recent_logs[0]["recipients"] == ["alex@example.com", "jordan@example.com"]
+
+        after_id5 = await session.get(ActiveScheduleMetadataORM, EMAIL_SETTINGS_META_ID)
+        assert after_id5 is not None
+        assert after_id5.grid_lookup_serialized == before_id5_payload
+
+        # 2. Swap submission & listing RBAC + Driver View privacy redaction
+        alex_payload = SwapRequestCreatePayload(
+            id="neon-rbac-swap-1",
+            weekOf=week_of,
+            driver1="Alex",
+            driver2="TIME OFF",
+            requestKind="time_off",
+            ptoDayIndices=[1],
+            notes="Confidential medical appointment",
+        )
+        for denied_submit in (_UNAUTH_CTX, driver_passcode_only, jordan_pin_ctx):
+            with pytest.raises(AuthorizationError):
+                await submit_swap_request_db(alex_payload, session=session, auth_context=denied_submit)
+
+        # Own PIN-verified Driver allowed to submit
+        submitted = await submit_swap_request_db(alex_payload, session=session, auth_context=alex_pin_ctx)
+        await session.commit()
+        assert submitted.status == "Pending"
+
+        # Listing: Unauthenticated denied; Jordan sees redacted notes; Alex & Manager see full notes
+        with pytest.raises(AuthorizationError):
+            await list_swap_requests_db(session, auth_context=_UNAUTH_CTX)
+
+        jordan_view = await list_swap_requests_db(session, auth_context=jordan_pin_ctx)
+        assert len(jordan_view) == 1 and jordan_view[0].notes == ""
+
+        alex_view = await list_swap_requests_db(session, auth_context=alex_pin_ctx)
+        assert len(alex_view) == 1 and alex_view[0].notes == "Confidential medical appointment"
+
+        mgr_view = await list_swap_requests_db(session, auth_context=_MGR_CTX)
+        assert len(mgr_view) == 1 and mgr_view[0].notes == "Confidential medical appointment"
+
+        # Approval: Unauthenticated & Drivers denied; Manager allowed
+        for denied_approve in (_UNAUTH_CTX, driver_passcode_only, alex_pin_ctx, jordan_pin_ctx):
+            with pytest.raises(AuthorizationError):
+                await update_swap_status_db(
+                    "neon-rbac-swap-1",
+                    SwapStatusUpdatePayload(status="Declined"),
+                    session=session,
+                    auth_context=denied_approve,
+                    dispatch_email=False,
+                )
+
+        declined = await update_swap_status_db(
+            "neon-rbac-swap-1",
+            SwapStatusUpdatePayload(status="Declined"),
+            session=session,
+            auth_context=_MGR_CTX,
+            dispatch_email=False,
+        )
+        await session.commit()
+        assert declined.status == "Declined"
+
+        # Confirm `HistoricalCycleRecordORM` remains clean when no archive was created in this test
+        hist_count = len((await session.execute(select(HistoricalCycleRecordORM))).scalars().all())
+        assert hist_count == 0
+
+
+# ==============================================================================
+# 7. CANONICAL LOCK ORDER & CONCURRENT ROSTER/PERSISTENCE SAFETY ON POSTGRES
+# ==============================================================================
+
+
+@pytest.mark.asyncio
+async def test_neon_canonical_lock_order_and_concurrent_roster_writes(
+    neon_migrated_factory: tuple[async_sessionmaker[AsyncSession], AsyncEngine, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Verifies Wave 6 canonical lock ordering (`SystemConstraintParamsORM(1)` -> `ActiveScheduleMetadataORM(1)`
+    -> `ActiveScheduleMetadataORM(5)`) on live PostgreSQL SQL traces and confirms concurrent roster/settings
+    transactions complete cleanly without PostgreSQL deadlocks.
+    """
+    factory, schema_engine, _ = neon_migrated_factory
+    fleet, drivers, sys_params, cycle_dates, config, res = _make_two_person_bundle()
+
+    @asynccontextmanager
+    async def _ephemeral_db_session() -> AsyncGenerator[AsyncSession, None]:
+        async with factory() as sess:
+            yield sess
+
+    monkeypatch.setattr(state_persistence_mod, "get_db_session", _ephemeral_db_session)
+    monkeypatch.setattr(state_persistence_mod, "init_db", _noop_init_db)
+
+    # Seed initial state + id=5 settings row so FOR UPDATE statements lock real PostgreSQL rows
+    async with factory() as session:
+        await save_persistent_app_state(
+            fleet, drivers, sys_params, cycle_dates, config, res, session=session, auth_context=_MGR_CTX
+        )
+        await _save_email_settings_and_log_to_db(
+            custom_emails={"Alex": "alex@example.com"},
+            vehicle_crew_sizes={"102": 2, "101": 1},
+            driver_two_person_qualified={"Alex": True, "Jordan": True},
+            session=session,
+            auth_context=_MGR_CTX,
+        )
+        await session.commit()
+
+    lock_events: list[str] = []
+
+    def _record_locks(
+        _conn: Any,
+        _cursor: Any,
+        statement: str,
+        parameters: Any,
+        _context: Any,
+        _executemany: bool,
+    ) -> None:
+        sql_up = " ".join(statement.upper().split())
+        if "FOR UPDATE" not in sql_up and "ON CONFLICT" not in sql_up:
+            return
+        if "SYSTEM_CONSTRAINT_PARAMS" in sql_up:
+            lock_events.append("sys_params:1")
+        elif "DRIVER_PROFILES" in sql_up and "FOR UPDATE" in sql_up:
+            lock_events.append("driver_profiles")
+        elif "ACTIVE_SCHEDULE_METADATA" in sql_up and "FOR UPDATE" in sql_up:
+            param_vals = (
+                list(parameters.values())
+                if isinstance(parameters, dict)
+                else list(parameters)
+                if isinstance(parameters, (list, tuple))
+                else []
+            )
+            row_id = next((v for v in param_vals if isinstance(v, int)), None)
+            lock_events.append(f"meta:{row_id}")
+        elif "DRIVER_PINS" in sql_up and "FOR UPDATE" in sql_up:
+            lock_events.append("driver_pins")
+
+    event.listen(schema_engine.sync_engine, "before_cursor_execute", _record_locks)
+    try:
+        # 1. `_add_new_driver_to_roster_db`: sys_params:1 -> driver_profiles -> meta:1 -> meta:5
+        lock_events.clear()
+        casey = DriverProfile(
+            name="Casey",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=5,
+            min_wkly=3,
+            max_wkly=5,
+            target_2wk=8,
+            target_w1=4,
+            target_w2=4,
+            two_person_qualified=True,
+        )
+        async with factory() as session:
+            await _add_new_driver_to_roster_db(
+                casey, "casey@example.com", session=session, auth_context=_MGR_CTX
+            )
+            await session.commit()
+        assert lock_events == ["sys_params:1", "driver_profiles", "meta:1", "meta:5"]
+
+        # 2. `_remove_driver_from_roster_db`: sys_params:1 -> driver_profiles -> meta:1 -> meta:5 -> driver_pins
+        lock_events.clear()
+        async with factory() as session:
+            await _remove_driver_from_roster_db(
+                "Casey", session=session, auth_context=_MGR_CTX
+            )
+            await session.commit()
+        assert lock_events == ["sys_params:1", "driver_profiles", "meta:1", "meta:5", "driver_pins"]
+
+        # 3. `_persist_and_sync_state_async(re_solve=False)`: sys_params:1 -> meta:1 -> meta:5
+        lock_events.clear()
+        await _persist_and_sync_state_async(
+            re_solve=False,
+            anchor_ref=False,
+            target_fleet=fleet,
+            target_drivers=drivers,
+            target_sys_params=sys_params,
+            target_cycle_dates=cycle_dates,
+            target_config=config,
+            updated_crew_sizes={"102": 2, "101": 1},
+            updated_driver_qual={"Alex": True, "Jordan": True},
+            auth_context=_MGR_CTX,
+        )
+        assert lock_events == ["sys_params:1", "meta:1", "meta:5"]
+
+        # 3b. `_execute_swap_status_update()` Case 2 (primary cycle with stacked mirror):
+        # MUST acquire PostgreSQL `FOR UPDATE` on `meta:1` strictly BEFORE `meta:3` (D-008).
+        monkeypatch.setattr(swap_routes_mod, "get_db_session", _ephemeral_db_session)
+        monkeypatch.setattr(swap_routes_mod, "init_db", _noop_init_db)
+        monkeypatch.setattr(
+            swap_routes_mod,
+            "send_status_notification_email",
+            lambda *_a, **_kw: {"sent": False, "recipients": [], "error": None},
+        )
+        week_of = cycle_dates.week1_start.isoformat()
+        mirror_block = _serialize_schedule_result(res, block_label="Primary Mirror")
+        async with factory() as session:
+            session.add(
+                ActiveScheduleMetadataORM(
+                    id=STACKED_BLOCKS_META_ID,
+                    status="STACKED_BLOCKS (1)",
+                    objective_value=0.0,
+                    solve_time_seconds=0.0,
+                    grid_lookup_serialized={PAYLOAD_JSON_KEY: json.dumps({"blocks": [mirror_block]})},
+                    driver_lookup_serialized={},
+                    saved_at=datetime.now(UTC),
+                )
+            )
+            await submit_swap_request_db(
+                SwapRequestCreatePayload(
+                    id="neon-lock-order-swap-1",
+                    weekOf=week_of,
+                    driver1="Alex",
+                    driver2="Jordan",
+                    driver1DayIdx=1,
+                    driver1Shift="Morning",
+                    driver1Vehicle="102",
+                    driver2DayIdx=2,
+                    driver2Shift="Morning",
+                    driver2Vehicle="102",
+                    openShiftRequestMode="swap",
+                ),
+                session=session,
+                auth_context=_MGR_CTX,
+            )
+            await session.commit()
+
+        lock_events.clear()
+        approved_swap = await _execute_swap_status_update(
+            "neon-lock-order-swap-1",
+            SwapStatusUpdatePayload(status="Approved"),
+            auth_context=_MGR_CTX,
+        )
+        assert approved_swap.status == "Approved"
+        assert approved_swap.scheduleUpdated is True
+        assert lock_events[0] == "meta:1"
+        assert set(lock_events[1:]) == {"meta:3"}
+
+        lock_events.clear()
+        reverted_swap = await _execute_swap_status_update(
+            "neon-lock-order-swap-1",
+            SwapStatusUpdatePayload(status="Pending"),
+            auth_context=_MGR_CTX,
+            allow_revert=True,
+        )
+        assert reverted_swap.status == "Pending"
+        assert reverted_swap.scheduleUpdated is True
+        assert lock_events[0] == "meta:1"
+        assert set(lock_events[1:]) == {"meta:3"}
+
+        # 3c. `update_swap_status_db()` default `dispatch_email=False` performs zero SMTP I/O
+        # inside an open PostgreSQL transaction, and explicit `dispatch_email=True` raises RuntimeError.
+        smtp_calls: list[tuple[Any, ...]] = []
+
+        def _fail_if_smtp_called(*args: Any, **_kwargs: Any) -> dict[str, Any]:
+            smtp_calls.append(args)
+            raise AssertionError("SMTP must not run inside an uncommitted PostgreSQL transaction")
+
+        monkeypatch.setattr(swap_routes_mod, "send_status_notification_email", _fail_if_smtp_called)
+        async with factory() as tx_session:
+            mut_res = await update_swap_status_db(
+                "neon-lock-order-swap-1",
+                SwapStatusUpdatePayload(status="Approved"),
+                session=tx_session,
+                auth_context=_MGR_CTX,
+            )
+            assert mut_res.status == "Approved"
+            assert mut_res.emailSent is False
+            assert tx_session.in_transaction() is True
+            assert smtp_calls == []
+            assert (await tx_session.execute(select(EmailDispatchLogORM))).scalars().all() == []
+            await tx_session.rollback()
+
+        async with factory() as tx_session:
+            # Start an explicit transaction via a read, then verify dispatch_email=True is rejected
+            assert await tx_session.get(SwapRequest, "neon-lock-order-swap-1") is not None
+            assert tx_session.in_transaction() is True
+            with pytest.raises(RuntimeError, match="uncommitted caller transaction"):
+                await update_swap_status_db(
+                    "neon-lock-order-swap-1",
+                    SwapStatusUpdatePayload(status="Approved"),
+                    session=tx_session,
+                    auth_context=_MGR_CTX,
+                    dispatch_email=True,
+                )
+            assert smtp_calls == []
+            await tx_session.rollback()
+    finally:
+        event.remove(schema_engine.sync_engine, "before_cursor_execute", _record_locks)
+
+    # 4. Concurrent PostgreSQL transactions adding distinct drivers serialize with zero deadlock
+    barrier = asyncio.Barrier(2)
+
+    async def _add_concurrent_driver(name: str, email: str) -> str:
+        drv = DriverProfile(
+            name=name,
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=5,
+            min_wkly=3,
+            max_wkly=5,
+            target_2wk=8,
+            target_w1=4,
+            target_w2=4,
+        )
+        async with factory() as tx_session:
+            await barrier.wait()
+            await _add_new_driver_to_roster_db(drv, email, session=tx_session, auth_context=_MGR_CTX)
+            await tx_session.commit()
+        return name
+
+    added = await asyncio.wait_for(
+        asyncio.gather(
+            _add_concurrent_driver("Taylor", "taylor@example.com"),
+            _add_concurrent_driver("Riley", "riley@example.com"),
+        ),
+        timeout=20.0,
+    )
+    assert sorted(added) == ["Riley", "Taylor"]
+
+    async with factory() as session:
+        roster_names = set((await session.execute(select(DriverProfileORM.name))).scalars().all())
+        assert {"Taylor", "Riley"}.issubset(roster_names)
+        _, _, _, meta_bundle = await _load_extended_state_from_db(
+            session=session, auth_context=_MGR_CTX
+        )
+        assert meta_bundle["custom_driver_emails"]["Taylor"] == "taylor@example.com"
+        assert meta_bundle["custom_driver_emails"]["Riley"] == "riley@example.com"
+        pre_race_drivers = await _load_roster_drivers_from_db(session)
+
+    # 5. Concurrent `_remove_driver_from_roster_db("Taylor")` vs. `_persist_and_sync_state_async(re_solve=False)`
+    # Both acquire `sys_params:1` before `driver_profiles` -> `meta:1` -> `meta:5` (H3: zero PostgreSQL AB-BA deadlock).
+    save_remove_barrier = asyncio.Barrier(2)
+
+    async def _remove_taylor_concurrently() -> str:
+        async with factory() as tx_session:
+            await save_remove_barrier.wait()
+            await _remove_driver_from_roster_db("Taylor", session=tx_session, auth_context=_MGR_CTX)
+            await tx_session.commit()
+        return "removed:Taylor"
+
+    async def _save_state_concurrently() -> str:
+        await save_remove_barrier.wait()
+        await _persist_and_sync_state_async(
+            re_solve=False,
+            anchor_ref=False,
+            target_fleet=fleet,
+            target_drivers=pre_race_drivers,
+            target_sys_params=SystemConstraintParams(
+                total_driver_headcount=len(pre_race_drivers),
+                morning_drivers_headcount=sum(
+                    1 for d in pre_race_drivers if d.shift_type == "Morning"
+                ),
+                afternoon_drivers_headcount=sum(
+                    1 for d in pre_race_drivers if d.shift_type == "Afternoon"
+                ),
+            ),
+            target_cycle_dates=cycle_dates,
+            target_config=config,
+            updated_crew_sizes={"102": 2, "101": 1},
+            updated_driver_qual={d.name: d.two_person_qualified for d in pre_race_drivers},
+            auth_context=_MGR_CTX,
+        )
+        return "saved:state"
+
+    save_remove_outcomes = await asyncio.wait_for(
+        asyncio.gather(_remove_taylor_concurrently(), _save_state_concurrently()),
+        timeout=20.0,
+    )
+    assert sorted(save_remove_outcomes) == ["removed:Taylor", "saved:state"]
+
+    # 6. 3-way concurrent race: `_remove_driver_from_roster_db("Riley")` vs. `_add_new_driver_to_roster_db("Morgan")`
+    # vs. `register_driver_pin("Riley")` -> canonical lock order prevents deadlocks and closes PIN re-entry (B1 + H3).
+    monkeypatch.setenv("APP_ACCESS_PASSCODE", "neon-race-gate-2026")
+    riley_state = AttrDict()
+    async with factory() as session:
+        ok_gate, _ = await authenticate_app_passcode(
+            "neon-race-gate-2026", session=session, session_state=riley_state
+        )
+        assert ok_gate is True
+        await session.commit()
+
+    three_way_barrier = asyncio.Barrier(3)
+
+    async def _remove_riley_tx() -> str:
+        async with factory() as tx_session:
+            await three_way_barrier.wait()
+            await _remove_driver_from_roster_db("Riley", session=tx_session, auth_context=_MGR_CTX)
+            await tx_session.commit()
+        return "removed:Riley"
+
+    async def _add_morgan_tx() -> str:
+        morgan = DriverProfile(
+            name="Morgan",
+            shift_type="Afternoon",
+            status="Active",
+            avail_days_per_wk=5,
+            min_wkly=0,
+            max_wkly=5,
+            target_2wk=0,
+            target_w1=0,
+            target_w2=0,
+            is_fill_in=True,
+        )
+        async with factory() as tx_session:
+            await three_way_barrier.wait()
+            await _add_new_driver_to_roster_db(
+                morgan, "morgan@example.com", session=tx_session, auth_context=_MGR_CTX
+            )
+            await tx_session.commit()
+        return "added:Morgan"
+
+    async def _register_riley_pin_tx() -> str:
+        async with factory() as tx_session:
+            await three_way_barrier.wait()
+            try:
+                await register_driver_pin(
+                    "Riley", "7391", session=tx_session, session_state=riley_state
+                )
+                await tx_session.commit()
+                return "pin:registered_before_removal"
+            except AuthorizationError:
+                await tx_session.rollback()
+                return "pin:denied_after_removal"
+
+    three_way_outcomes = await asyncio.wait_for(
+        asyncio.gather(_remove_riley_tx(), _add_morgan_tx(), _register_riley_pin_tx()),
+        timeout=20.0,
+    )
+    assert "removed:Riley" in three_way_outcomes
+    assert "added:Morgan" in three_way_outcomes
+    assert any(o.startswith("pin:") for o in three_way_outcomes)
+
+    async with factory() as session:
+        final_names = set((await session.execute(select(DriverProfileORM.name))).scalars().all())
+        assert "Morgan" in final_names
+        assert "Riley" not in final_names
+        _, _, _, post_race_meta = await _load_extended_state_from_db(
+            session=session, auth_context=_MGR_CTX
+        )
+        assert post_race_meta["custom_driver_emails"]["Morgan"] == "morgan@example.com"
+        assert "Riley" not in post_race_meta["custom_driver_emails"]
+
+        # Regardless of race order, Riley's PIN is either never created or immediately revoked,
+        # and post-removal registration/authentication always fails closed.
+        riley_pin_row = await session.get(DriverPinORM, "Riley")
+        if riley_pin_row is not None:
+            assert riley_pin_row.pin_hash == CLEARED_DRIVER_PIN_HASH
+            assert riley_pin_row.pin_version >= 2
+        with pytest.raises(AuthorizationError, match="active roster"):
+            await register_driver_pin("Riley", "6174", session=session, session_state=riley_state)
+        with pytest.raises(AuthorizationError, match="active roster"):
+            await authenticate_driver_pin("Riley", "7391", session=session, session_state=riley_state)
+
+
+# ==============================================================================
+# 8. NON-SOLUTION (`INFEASIBLE`) SOLVE PRESERVES LIVE PRIMARY SCHEDULE ON POSTGRES
+# ==============================================================================
+
+
+@pytest.mark.asyncio
+async def test_neon_infeasible_solve_preserves_primary_assignments_and_metadata(
+    neon_migrated_factory: tuple[async_sessionmaker[AsyncSession], AsyncEngine, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Verifies a real OR-Tools `INFEASIBLE` solve via `_persist_and_sync_state_async(re_solve=True)`
+    preserves live `AssignmentRecordORM` rows and `ActiveScheduleMetadataORM(id=1)` on Neon PostgreSQL
+    (`B4` / `D-008`) with zero worker-thread `st.session_state` access.
+    """
+    factory, _, _ = neon_migrated_factory
+    thread_state = install_thread_isolated_session_state(
+        monkeypatch, fail_on_foreign_write=True
+    )
+    fleet, drivers, sys_params, cycle_dates, config, res = _make_two_person_bundle()
+
+    @asynccontextmanager
+    async def _ephemeral_db_session() -> AsyncGenerator[AsyncSession, None]:
+        async with factory() as sess:
+            yield sess
+
+    monkeypatch.setattr(state_persistence_mod, "get_db_session", _ephemeral_db_session)
+    monkeypatch.setattr(state_persistence_mod, "init_db", _noop_init_db)
+
+    async with factory() as session:
+        await save_persistent_app_state(
+            fleet, drivers, sys_params, cycle_dates, config, res, session=session, auth_context=_MGR_CTX
+        )
+        await session.commit()
+
+        before_meta = await session.get(ActiveScheduleMetadataORM, PRIMARY_ACTIVE_META_ID)
+        assert before_meta is not None and before_meta.status == "OPTIMAL"
+        before_grid = dict(before_meta.grid_lookup_serialized or {})
+        before_assigns = sorted(
+            (r.day_idx, r.vehicle, r.shift, r.driver)
+            for r in (await session.execute(select(AssignmentRecordORM))).scalars().all()
+        )
+        assert len(before_assigns) == 3
+
+    # Simulate external OR-Tools CpSolver returning INFEASIBLE without mocking any local `src/` seam
+    monkeypatch.setattr(cp_model.CpSolver, "Solve", lambda _self, _model: cp_model.INFEASIBLE)
+
+    solved = await _persist_and_sync_state_async(
+        re_solve=True,
+        anchor_ref=False,
+        target_fleet=fleet,
+        target_drivers=drivers,
+        target_sys_params=sys_params,
+        target_cycle_dates=cycle_dates,
+        target_config=SolverConfig(time_limit_seconds=5.0, num_search_workers=2),
+        updated_crew_sizes={"102": 2, "101": 1},
+        updated_driver_qual={d.name: d.two_person_qualified for d in drivers},
+        auth_context=_MGR_CTX,
+    )
+    assert solved is not None
+    assert solved.status == "INFEASIBLE"
+    assert solved.assignments == []
+    assert thread_state.foreign_reads == []
+    assert thread_state.foreign_writes == []
+
+    # Live primary assignments and id=1 metadata must remain untouched on Neon PostgreSQL
+    async with factory() as session:
+        after_meta = await session.get(ActiveScheduleMetadataORM, PRIMARY_ACTIVE_META_ID)
+        assert after_meta is not None
+        assert after_meta.status == "OPTIMAL"
+        assert after_meta.grid_lookup_serialized == before_grid
+        after_assigns = sorted(
+            (r.day_idx, r.vehicle, r.shift, r.driver)
+            for r in (await session.execute(select(AssignmentRecordORM))).scalars().all()
+        )
+        assert after_assigns == before_assigns
+
+
+# ==============================================================================
+# 9. STALE VERSION RE-CHECKS, SWAP REVERT SAFETY & WRONG-CYCLE GUARD ON POSTGRES
+# ==============================================================================
+
+
+@pytest.mark.asyncio
+async def test_neon_stale_versions_swap_revert_and_wrong_cycle_guard(
+    neon_migrated_factory: tuple[async_sessionmaker[AsyncSession], AsyncEngine, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Verifies Wave 6 Task 25/27 live PostgreSQL safeguards:
+    1. Fail-closed DB re-checks reject stale `passcode_version` and `pin_version` in `swap_routes`.
+    2. Optimistic `expected_saved_at` rejects stale metadata writes on `id=2` and `id=5`.
+    3. Swap `Approved -> Pending` revert requires `allow_revert=True`, restores assignments, rejects
+       mutated-occupant reverts, and wrong-cycle `weekOf` approvals raise `LookupError`.
+    """
+    factory, _, _ = neon_migrated_factory
+    monkeypatch.setenv("APP_ACCESS_PASSCODE", "neon-stale-v1")
+    fleet, drivers, sys_params, cycle_dates, config, res = _make_two_person_bundle()
+    week_of = cycle_dates.week1_start.isoformat()
+    alex_state = AttrDict()
+
+    async with factory() as session:
+        await save_persistent_app_state(
+            fleet, drivers, sys_params, cycle_dates, config, res, session=session, auth_context=_MGR_CTX
+        )
+        ok_gate, _ = await authenticate_app_passcode("neon-stale-v1", session=session, session_state=alex_state)
+        assert ok_gate is True
+        await register_driver_pin("Alex", "4829", session=session, session_state=alex_state)
+        await session.commit()
+
+    stale_passcode_ctx = AuthContext.driver(
+        passcode_version=1,
+        driver_name="Alex",
+        driver_pin_verified=True,
+        driver_pin_version=1,
+    )
+    probe_payload = SwapRequestCreatePayload(
+        id="neon-stale-probe-1",
+        weekOf=week_of,
+        driver1="Alex",
+        driver2="TIME OFF",
+        requestKind="time_off",
+        ptoDayIndices=[1],
+        notes="Version check",
+    )
+
+    # 1a. Rotate passcode (v1 -> v2) -> stale Driver ctx rejected by DB re-check even without explicit version args
+    async with factory() as session:
+        await rotate_shared_app_passcode("neon-stale-v2", auth_context=_MGR_CTX, session=session)
+        await session.commit()
+
+    async with factory() as session:
+        with pytest.raises(AuthorizationError):
+            await submit_swap_request_db(probe_payload, session=session, auth_context=stale_passcode_ctx)
+        with pytest.raises(AuthorizationError):
+            await list_swap_requests_db(session, auth_context=stale_passcode_ctx)
+
+    # 1b. Reset Alex's PIN (v1 -> v2) -> passcode v2 + stale PIN v1 rejected by DB re-check
+    stale_pin_ctx = AuthContext.driver(
+        passcode_version=2,
+        driver_name="Alex",
+        driver_pin_verified=True,
+        driver_pin_version=1,
+    )
+    async with factory() as session:
+        await manager_reset_driver_pin("Alex", new_pin="6174", auth_context=_MGR_CTX, session=session)
+        await session.commit()
+
+    async with factory() as session:
+        with pytest.raises(AuthorizationError):
+            await submit_swap_request_db(probe_payload, session=session, auth_context=stale_pin_ctx)
+        with pytest.raises(AuthorizationError):
+            await list_swap_requests_db(session, auth_context=stale_pin_ctx)
+
+    # Fresh passcode v2 + PIN v2 succeeds
+    fresh_alex_ctx = AuthContext.driver(
+        passcode_version=2,
+        driver_name="Alex",
+        driver_pin_verified=True,
+        driver_pin_version=2,
+    )
+
+    # 2. Stale `expected_saved_at` optimistic concurrency checks on `id=2` (Draft) and `id=5` (Settings)
+    async with factory() as session:
+        await _save_draft_bundle_to_db(
+            {"block_label": "Draft V1"}, session=session, auth_context=_MGR_CTX
+        )
+        await _save_email_settings_and_log_to_db(
+            custom_emails={"Alex": "v1@example.com"}, session=session, auth_context=_MGR_CTX
+        )
+        await session.commit()
+
+        draft_v1 = await session.get(ActiveScheduleMetadataORM, DRAFT_SANDBOX_META_ID)
+        settings_v1 = await session.get(ActiveScheduleMetadataORM, EMAIL_SETTINGS_META_ID)
+        assert draft_v1 is not None and settings_v1 is not None
+        stale_draft_ts = draft_v1.saved_at
+        stale_settings_ts = settings_v1.saved_at
+
+    await asyncio.sleep(0.02)
+    async with factory() as session:
+        await _save_draft_bundle_to_db(
+            {"block_label": "Draft V2"},
+            session=session,
+            auth_context=_MGR_CTX,
+            expected_saved_at=stale_draft_ts,
+        )
+        await _save_email_settings_and_log_to_db(
+            custom_emails={"Alex": "v2@example.com"},
+            session=session,
+            auth_context=_MGR_CTX,
+            expected_saved_at=stale_settings_ts,
+        )
+        await session.commit()
+
+    async with factory() as session:
+        with pytest.raises(ValueError, match="Stale metadata version"):
+            await _save_draft_bundle_to_db(
+                {"block_label": "Stale Overwrite"},
+                session=session,
+                auth_context=_MGR_CTX,
+                expected_saved_at=stale_draft_ts,
+            )
+        with pytest.raises(ValueError, match="Stale metadata version"):
+            await _save_email_settings_and_log_to_db(
+                custom_emails={"Alex": "stale@example.com"},
+                session=session,
+                auth_context=_MGR_CTX,
+                expected_saved_at=stale_settings_ts,
+            )
+
+    # 3. Swap revert (`allow_revert=True`/`False`), occupant safety & wrong-cycle `weekOf` guard
+    async with factory() as session:
+        await submit_swap_request_db(
+            SwapRequestCreatePayload(
+                id="neon-revert-swap-1",
+                weekOf=week_of,
+                driver1="Alex",
+                driver2="Jordan",
+                driver1DayIdx=1,
+                driver1Shift="Morning",
+                driver1Vehicle="102",
+                driver2DayIdx=2,
+                driver2Shift="Morning",
+                driver2Vehicle="102",
+                openShiftRequestMode="swap",
+                notes="Revert test",
+            ),
+            session=session,
+            auth_context=fresh_alex_ctx,
+        )
+        await update_swap_status_db(
+            "neon-revert-swap-1",
+            SwapStatusUpdatePayload(status="Approved"),
+            session=session,
+            auth_context=_MGR_CTX,
+            dispatch_email=False,
+        )
+        await session.commit()
+
+    async with factory() as session:
+        # Terminal Approved -> Pending denied unless allow_revert=True
+        with pytest.raises(SwapConflictError):
+            await update_swap_status_db(
+                "neon-revert-swap-1",
+                SwapStatusUpdatePayload(status="Pending"),
+                session=session,
+                auth_context=_MGR_CTX,
+                allow_revert=False,
+                dispatch_email=False,
+            )
+
+        # Approved -> Pending with allow_revert=True restores original {1: Alex, 2: Jordan}
+        reverted = await update_swap_status_db(
+            "neon-revert-swap-1",
+            SwapStatusUpdatePayload(status="Pending"),
+            session=session,
+            auth_context=_MGR_CTX,
+            allow_revert=True,
+            dispatch_email=False,
+        )
+        await session.commit()
+        assert reverted.status == "Pending"
+
+        rows = (
+            await session.execute(
+                select(AssignmentRecordORM).where(
+                    AssignmentRecordORM.vehicle == "102",
+                    AssignmentRecordORM.shift == "Morning",
+                    AssignmentRecordORM.day_idx.in_([1, 2]),
+                )
+            )
+        ).scalars().all()
+        assert {r.day_idx: r.driver for r in rows} == {1: "Alex", 2: "Jordan"}
+
+        # Re-approve, then mutate Day 1 occupant so revert must refuse via SwapConflictError
+        await update_swap_status_db(
+            "neon-revert-swap-1",
+            SwapStatusUpdatePayload(status="Approved"),
+            session=session,
+            auth_context=_MGR_CTX,
+            dispatch_email=False,
+        )
+        day1_row = (
+            await session.execute(
+                select(AssignmentRecordORM).where(
+                    AssignmentRecordORM.day_idx == 1,
+                    AssignmentRecordORM.vehicle == "102",
+                    AssignmentRecordORM.shift == "Morning",
+                )
+            )
+        ).scalar_one()
+        day1_row.driver = "D" * 64
+        await session.commit()
+
+    async with factory() as session:
+        with pytest.raises(SwapConflictError):
+            await update_swap_status_db(
+                "neon-revert-swap-1",
+                SwapStatusUpdatePayload(status="Pending"),
+                session=session,
+                auth_context=_MGR_CTX,
+                allow_revert=True,
+                dispatch_email=False,
+            )
+        await session.rollback()
+
+        # Wrong-cycle weekOf approval raises LookupError without mutating primary assignments
+        await submit_swap_request_db(
+            SwapRequestCreatePayload(
+                id="neon-wrong-cycle-1",
+                weekOf="2026-11-08",
+                driver1="Alex",
+                driver2="TIME OFF",
+                requestKind="time_off",
+                ptoDayIndices=[2],
+                vacatedSlots=[{"day_idx": 2, "shift": "Morning", "vehicle": "102"}],
+                notes="Different cycle",
+            ),
+            session=session,
+            auth_context=fresh_alex_ctx,
+        )
+        await session.flush()
+
+        with pytest.raises(LookupError, match="does not match"):
+            await update_swap_status_db(
+                "neon-wrong-cycle-1",
+                SwapStatusUpdatePayload(status="Approved"),
+                session=session,
+                auth_context=_MGR_CTX,
+                dispatch_email=False,
+            )
+        await session.rollback()
+
+
+# ==============================================================================
+# 10. ALEMBIC 0003 LEGACY UNNAMED FK DROP & IDEMPOTENCY ON LIVE POSTGRESQL
+# ==============================================================================
+
+
+@pytest.mark.asyncio
+async def test_neon_alembic_0003_legacy_unnamed_fk_idempotent_drop_and_downgrade(
+    neon_raw_schema: tuple[AsyncEngine, str, str],
+) -> None:
+    """
+    Verifies Alembic `0003_drop_assignment_driver_fk` against live PostgreSQL:
+    1. Drops legacy PostgreSQL default-named `assignment_records_driver_fkey` while preserving
+       vehicle FK, unique constraint, and driver/day index.
+    2. Permits FK-free driver inserts and driver profile deletion while enforcing vehicle FK.
+    3. Acts as an idempotent no-op when the driver FK is already absent.
+    4. Fails `downgrade -1` validation when orphan rows exist, then restores validated
+       `fk_assignment_records_driver` cleanly once orphans are removed.
+    """
+    schema_engine, schema_name, normalized_url = neon_raw_schema
+
+    async def _driver_fk_names() -> list[str]:
+        async with schema_engine.connect() as conn:
+            rows = (
+                await conn.execute(
+                    text(
+                        "SELECT c.conname FROM pg_constraint c "
+                        "JOIN pg_class rel ON rel.oid = c.conrelid "
+                        "JOIN pg_namespace n ON n.oid = rel.relnamespace "
+                        "JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = ANY(c.conkey) "
+                        "JOIN pg_class ref_c ON ref_c.oid = c.confrelid "
+                        "WHERE n.nspname = :schema AND rel.relname = 'assignment_records' "
+                        "AND c.contype = 'f' AND ref_c.relname = 'driver_profiles' AND a.attname = 'driver'"
+                    ),
+                    {"schema": schema_name},
+                )
+            ).scalars().all()
+        return [str(r) for r in rows]
+
+    # 1. Upgrade to 0002, swap named FK for legacy PG `assignment_records_driver_fkey`
+    await _run_alembic_on_engine(
+        schema_engine, normalized_url, lambda cfg: command.upgrade(cfg, "0002_driver_pins_lower_unique")
+    )
+    async with schema_engine.begin() as conn:
+        await conn.execute(
+            text("ALTER TABLE assignment_records DROP CONSTRAINT fk_assignment_records_driver")
+        )
+        await conn.execute(
+            text(
+                "ALTER TABLE assignment_records ADD CONSTRAINT assignment_records_driver_fkey "
+                "FOREIGN KEY (driver) REFERENCES driver_profiles (name) ON DELETE CASCADE"
+            )
+        )
+        await conn.execute(
+            text("INSERT INTO vehicle_specs (vehicle_id, status, shifts_per_day, display_order) VALUES ('102', 'Active', 2, 0)")
+        )
+        await conn.execute(
+            text(
+                "INSERT INTO driver_profiles "
+                "(name, shift_type, status, avail_days_per_wk, min_wkly, max_wkly, target_2wk, "
+                "target_w1, target_w2, require_consecutive_days, min_weekend_days_off, "
+                "max_consecutive_days, priority_boost, previous_cycle_shifts, last_30_days_shifts, "
+                "custom_notes, roster_order) "
+                "VALUES ('Alex', 'Morning', 'Active', 7, 3, 5, 8, 4, 4, false, 0, 5, false, 0, 8, '', 0)"
+            )
+        )
+        await conn.execute(
+            text(
+                "INSERT INTO assignment_records "
+                "(day_idx, week_num, day_label, calendar_date, vehicle, shift, driver) "
+                "VALUES (0, 1, 'Sun 10/25', '2026-10-25', '102', 'Morning', 'Alex')"
+            )
+        )
+    assert await _driver_fk_names() == ["assignment_records_driver_fkey"]
+
+    # Before 0003, inserting an assignment for a departed driver fails FK check
+    with pytest.raises(IntegrityError):
+        async with schema_engine.begin() as conn:
+            await conn.execute(
+                text(
+                    "INSERT INTO assignment_records "
+                    "(day_idx, week_num, day_label, calendar_date, vehicle, shift, driver) "
+                    "VALUES (1, 1, 'Mon 10/26', '2026-10-26', '102', 'Morning', 'Former Driver')"
+                )
+            )
+
+    # 2. Upgrade to head (0003) -> legacy unnamed FK dropped; vehicle FK & unique/index preserved
+    await _run_alembic_on_engine(schema_engine, normalized_url, lambda cfg: command.upgrade(cfg, "head"))
+    assert await _driver_fk_names() == []
+
+    async with schema_engine.begin() as conn:
+        await conn.execute(
+            text(
+                "INSERT INTO assignment_records "
+                "(day_idx, week_num, day_label, calendar_date, vehicle, shift, driver) "
+                "VALUES (1, 1, 'Mon 10/26', '2026-10-26', '102', 'Morning', 'Former Driver')"
+            )
+        )
+        await conn.execute(text("DELETE FROM driver_profiles WHERE name = 'Alex'"))
+
+    async with schema_engine.connect() as conn:
+        preserved = (
+            await conn.execute(
+                text("SELECT day_idx, driver FROM assignment_records ORDER BY day_idx")
+            )
+        ).all()
+        assert preserved == [(0, "Alex"), (1, "Former Driver")]
+        idx_exists = (
+            await conn.execute(
+                text(
+                    "SELECT COUNT(*) FROM pg_indexes "
+                    "WHERE schemaname = :schema AND tablename = 'assignment_records' "
+                    "AND indexname = 'ix_assignment_records_driver_day'"
+                ),
+                {"schema": schema_name},
+            )
+        ).scalar_one()
+        assert idx_exists == 1
+
+    # Vehicle FK remains enforced
+    with pytest.raises(IntegrityError):
+        async with schema_engine.begin() as conn:
+            await conn.execute(
+                text(
+                    "INSERT INTO assignment_records "
+                    "(day_idx, week_num, day_label, calendar_date, vehicle, shift, driver) "
+                    "VALUES (2, 1, 'Tue 10/27', '2026-10-27', '999', 'Morning', 'Former Driver')"
+                )
+            )
+
+    # 3. Idempotent re-run when FK is already absent (stamp 0002 -> upgrade head)
+    await _run_alembic_on_engine(
+        schema_engine, normalized_url, lambda cfg: command.stamp(cfg, "0002_driver_pins_lower_unique")
+    )
+    await _run_alembic_on_engine(schema_engine, normalized_url, lambda cfg: command.upgrade(cfg, "head"))
+    assert await _driver_fk_names() == []
+    async with schema_engine.connect() as conn:
+        assert (
+            await conn.execute(text("SELECT version_num FROM alembic_version"))
+        ).scalar_one() == "0003_drop_assignment_driver_fk"
+
+    # 4. Downgrade -1 fails while orphan rows exist, then succeeds cleanly once orphans are cleared
+    with pytest.raises(IntegrityError):
+        await _run_alembic_on_engine(
+            schema_engine, normalized_url, lambda cfg: command.downgrade(cfg, "-1")
+        )
+
+    async with schema_engine.begin() as conn:
+        await conn.execute(text("DELETE FROM assignment_records"))
+
+    await _run_alembic_on_engine(
+        schema_engine, normalized_url, lambda cfg: command.downgrade(cfg, "-1")
+    )
+    assert await _driver_fk_names() == ["fk_assignment_records_driver"]
+
+    await _run_alembic_on_engine(schema_engine, normalized_url, lambda cfg: command.upgrade(cfg, "head"))
+    assert await _driver_fk_names() == []
+
+
+# ==============================================================================
+# 11. DRIVER REMOVAL PRESERVATION & ATOMIC PIN REVOCATION ON LIVE POSTGRESQL
+# ==============================================================================
+
+
+@pytest.mark.asyncio
+async def test_neon_driver_removal_preservation_and_pin_revocation(
+    neon_migrated_factory: tuple[async_sessionmaker[AsyncSession], AsyncEngine, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Verifies end-to-end Driver Removal Preservation on live PostgreSQL (Alembic 0003):
+    1. `_remove_driver_from_roster_db` denies Unauthenticated and Driver callers (`AuthorizationError`).
+    2. Removing scheduled drivers (including a 64-char `Afternoon (Seat 2)` driver) deletes their
+       `driver_profiles` rows and updates headcounts while keeping `assignment_records` and `Meta(1)` intact.
+    3. Revokes the removed driver's `driver_pins` row inside the same transaction (`pin_version` bump +
+       `CLEARED_DRIVER_PIN_HASH`), immediately invalidating their session and blocking swap access.
+    4. Removes departed drivers from `id=5` settings (`custom_driver_emails`, `driver_two_person_qualified`,
+       `driver_fill_in`) while `load_persistent_app_state` reloads preserved shifts cleanly.
+    """
+    factory, _, _ = neon_migrated_factory
+    monkeypatch.setenv("APP_ACCESS_PASSCODE", "neon-removal-gate-2026")
+    long_driver = "D" * 64
+    seat2_shift = f"Afternoon{SEAT_2_SUFFIX}"
+    fleet, drivers, sys_params, cycle_dates, config, res = _make_two_person_bundle(
+        long_driver_name=long_driver
+    )
+    week_of = cycle_dates.week1_start.isoformat()
+    alex_state = AttrDict()
+
+    async with factory() as session:
+        await save_persistent_app_state(
+            fleet, drivers, sys_params, cycle_dates, config, res, session=session, auth_context=_MGR_CTX
+        )
+        await _save_email_settings_and_log_to_db(
+            custom_emails={
+                "Alex": "alex@example.com",
+                "Jordan": "jordan@example.com",
+                long_driver: "long@example.com",
+            },
+            vehicle_crew_sizes={"102": 2, "101": 1},
+            driver_two_person_qualified={"Alex": True, "Jordan": True, long_driver: True},
+            driver_fill_in={"Alex": False, "Jordan": False, long_driver: False},
+            session=session,
+            auth_context=_MGR_CTX,
+        )
+        ok_gate, _ = await authenticate_app_passcode(
+            "neon-removal-gate-2026", session=session, session_state=alex_state
+        )
+        assert ok_gate is True
+        reg = await register_driver_pin("Alex", "4829", session=session, session_state=alex_state)
+        assert reg.has_pin is True and reg.pin_version == 1
+        await session.commit()
+
+        before_meta = await session.get(ActiveScheduleMetadataORM, PRIMARY_ACTIVE_META_ID)
+        assert before_meta is not None
+        before_saved_at = before_meta.saved_at
+
+    alex_ctx = AuthContext.driver(
+        passcode_version=int(alex_state["app_passcode_version"]),
+        driver_name="Alex",
+        driver_pin_verified=True,
+        driver_pin_version=int(alex_state["verified_driver_pin_version"]),
+    )
+
+    # 1. RBAC: Unauthenticated & Driver callers denied removal
+    async with factory() as session:
+        for denied_ctx in (_UNAUTH_CTX, AuthContext.driver(passcode_version=1), alex_ctx):
+            with pytest.raises(AuthorizationError):
+                await _remove_driver_from_roster_db("Alex", session=session, auth_context=denied_ctx)
+
+    # 2. Manager removes Alex & long_driver (both have live assignments, including Afternoon Seat 2)
+    await asyncio.sleep(0.02)
+    async with factory() as session:
+        preserved_alex = await _remove_driver_from_roster_db(
+            "Alex", session=session, auth_context=_MGR_CTX
+        )
+        preserved_long = await _remove_driver_from_roster_db(
+            long_driver, session=session, auth_context=_MGR_CTX
+        )
+        await session.commit()
+    assert preserved_alex == 1
+    assert preserved_long == 1
+
+    # 3. Verify fresh PostgreSQL session state: roster updated, shifts preserved, PIN revoked, id=5 cleaned
+    async with factory() as session:
+        remaining_profiles = (
+            await session.execute(select(DriverProfileORM.name))
+        ).scalars().all()
+        assert list(remaining_profiles) == ["Jordan"]
+
+        sp_row = await session.get(SystemConstraintParamsORM, 1)
+        assert sp_row is not None
+        assert (
+            sp_row.total_driver_headcount,
+            sp_row.morning_drivers_headcount,
+            sp_row.afternoon_drivers_headcount,
+        ) == (1, 0, 1)
+
+        assign_rows = (
+            await session.execute(
+                select(
+                    AssignmentRecordORM.day_idx,
+                    AssignmentRecordORM.vehicle,
+                    AssignmentRecordORM.shift,
+                    AssignmentRecordORM.driver,
+                ).order_by(AssignmentRecordORM.day_idx)
+            )
+        ).all()
+        assert assign_rows == [
+            (0, "102", seat2_shift, long_driver),
+            (1, "102", "Morning", "Alex"),
+            (2, "102", "Morning", "Jordan"),
+        ]
+
+        after_meta = await session.get(ActiveScheduleMetadataORM, PRIMARY_ACTIVE_META_ID)
+        assert after_meta is not None and before_saved_at is not None
+        assert after_meta.saved_at is not None and after_meta.saved_at > before_saved_at
+
+        # PIN row atomically revoked with monotonic version bump
+        pin_row = await session.get(DriverPinORM, "Alex")
+        assert pin_row is not None
+        assert pin_row.pin_hash == CLEARED_DRIVER_PIN_HASH
+        assert pin_row.pin_version == 2
+
+        with pytest.raises(AuthorizationError, match="active roster"):
+            await verify_session_driver_pin_current(session=session, session_state=alex_state)
+        assert "verified_driver_name" not in alex_state
+
+        # Removed driver cannot self-register a new PIN or verify old PIN
+        with pytest.raises(AuthorizationError, match="active roster"):
+            await register_driver_pin("Alex", "6174", session=session, session_state=alex_state)
+        with pytest.raises(AuthorizationError, match="active roster"):
+            await authenticate_driver_pin("Alex", "4829", session=session, session_state=alex_state)
+
+        # Inactive roster driver (row exists with status="Inactive") is also denied PIN access
+        session.add(DriverProfileORM(name="InactiveSam", shift_type="Morning", status="Inactive"))
+        await session.flush()
+        with pytest.raises(AuthorizationError, match="active roster"):
+            await register_driver_pin("InactiveSam", "6174", session=session, session_state=alex_state)
+        with pytest.raises(AuthorizationError, match="active roster"):
+            await authenticate_driver_pin("InactiveSam", "6174", session=session, session_state=alex_state)
+        await session.execute(delete(DriverProfileORM).where(DriverProfileORM.name == "InactiveSam"))
+        await session.flush()
+
+        with pytest.raises(AuthorizationError):
+            await submit_swap_request_db(
+                SwapRequestCreatePayload(
+                    id="neon-removed-driver-swap",
+                    weekOf=week_of,
+                    driver1="Alex",
+                    driver2="TIME OFF",
+                    requestKind="time_off",
+                    ptoDayIndices=[1],
+                    notes="Revoked session attempt",
+                ),
+                session=session,
+                auth_context=alex_ctx,
+            )
+
+        # id=5 cleaned of departed drivers while preserving Jordan
+        _, _, _, mgr_meta = await _load_extended_state_from_db(session=session, auth_context=_MGR_CTX)
+        assert set(mgr_meta["custom_driver_emails"].keys()) == {"Jordan"}
+        assert set(mgr_meta["driver_two_person_qualified"].keys()) == {"Jordan"}
+        assert set(mgr_meta["driver_fill_in"].keys()) == {"Jordan"}
+
+        # Reloading persistent app state keeps all preserved assignments intact
+        reloaded = await load_persistent_app_state(session=session, auth_context=_MGR_CTX)
+        assert reloaded is not None
+        _, reloaded_drivers, _, _, _, reloaded_res = reloaded
+        assert [d.name for d in reloaded_drivers] == ["Jordan"]
+        assert {(a.day_idx, a.shift, a.driver) for a in reloaded_res.assignments} == {
+            (0, seat2_shift, long_driver),
+            (1, "Morning", "Alex"),
+            (2, "Morning", "Jordan"),
+        }
+
+
+# ==============================================================================
+# 12. FILL-IN PERSISTENCE (`id=5`), RBAC HYDRATION & PASS-2 SOLVER ON POSTGRESQL
+# ==============================================================================
+
+
+@pytest.mark.asyncio
+async def test_neon_fill_in_persistence_rbac_and_two_pass_solver(
+    neon_migrated_factory: tuple[async_sessionmaker[AsyncSession], AsyncEngine, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Verifies Fill-In Driver support end-to-end on live PostgreSQL:
+    1. `_persist_and_sync_state_async(re_solve=True)` runs CP-SAT Pass 1 + Pass 2 against a
+       custom non-default fleet (`801`) with zero foreign-thread `st.session_state` access,
+       scheduling primary drivers first and filling remaining `OPEN` slots cross-shift with Fill-In drivers.
+    2. `driver_fill_in` persists in `ActiveScheduleMetadataORM(id=5)` and is readable by both
+       Driver and Manager callers while Driver reads still strip manager-only email/SMTP fields.
+    3. `_add_new_driver_to_roster_db`, `_load_roster_drivers_from_db`, and `_remove_driver_from_roster_db`
+       persist, hydrate, and clean up `is_fill_in` accurately on PostgreSQL.
+    """
+    factory, _, _ = neon_migrated_factory
+    thread_state = install_thread_isolated_session_state(
+        monkeypatch, fail_on_foreign_write=True
+    )
+
+    @asynccontextmanager
+    async def _ephemeral_db_session() -> AsyncGenerator[AsyncSession, None]:
+        async with factory() as sess:
+            yield sess
+
+    monkeypatch.setattr(state_persistence_mod, "get_db_session", _ephemeral_db_session)
+    monkeypatch.setattr(state_persistence_mod, "init_db", _noop_init_db)
+
+    fleet = [
+        VehicleSpec(vehicle_id="801", status="Active", shifts_per_day=2, crew_size=1),
+    ]
+    reg_driver = DriverProfile(
+        name="RegAM",
+        shift_type="Morning",
+        status="Active",
+        avail_days_per_wk=7,
+        available_weekdays=[0, 1, 2, 3, 4, 5, 6],
+        min_wkly=1,
+        max_wkly=2,
+        target_2wk=2,
+        target_w1=2,
+        target_w2=0,
+        preferred_vehicles=["801"],
+        is_fill_in=False,
+    )
+    fill_driver = DriverProfile(
+        name="FillPM",
+        shift_type="Afternoon",
+        status="Active",
+        avail_days_per_wk=7,
+        available_weekdays=[0, 1, 2, 3, 4, 5, 6],
+        min_wkly=0,
+        max_wkly=4,
+        target_2wk=0,
+        target_w1=0,
+        target_w2=0,
+        preferred_vehicles=["801"],
+        is_fill_in=True,
+    )
+    drivers = [reg_driver, fill_driver]
+    sys_params = SystemConstraintParams(
+        total_driver_headcount=2,
+        morning_drivers_headcount=1,
+        afternoon_drivers_headcount=1,
+    )
+    cycle_dates = CycleDateConfig(week1_start=date(2026, 11, 1), cycle_length_days=7)
+    config = SolverConfig(time_limit_seconds=10.0, num_search_workers=2)
+
+    # Seed id=5 with manager-only SMTP/email data first to verify merge & RBAC stripping
+    async with factory() as session:
+        await _save_email_settings_and_log_to_db(
+            custom_emails={"RegAM": "reg@example.com", "FillPM": "fill@example.com"},
+            smtp_config={"host": "smtp.example.com", "port": 587, "user": "dispatch@example.com"},
+            vehicle_crew_sizes={"801": 1},
+            driver_two_person_qualified={"RegAM": False, "FillPM": False},
+            driver_fill_in={"RegAM": False, "FillPM": True},
+            session=session,
+            auth_context=_MGR_CTX,
+        )
+        await session.commit()
+
+    # 1. Run Pass 1 + Pass 2 CP-SAT solve and persist atomically to Neon PostgreSQL
+    solved = await _persist_and_sync_state_async(
+        re_solve=True,
+        anchor_ref=False,
+        target_fleet=fleet,
+        target_drivers=drivers,
+        target_sys_params=sys_params,
+        target_cycle_dates=cycle_dates,
+        target_config=config,
+        updated_crew_sizes={"801": 1},
+        updated_driver_qual={"RegAM": False, "FillPM": False},
+        updated_driver_fill_in={"RegAM": False, "FillPM": True},
+        auth_context=_MGR_CTX,
+    )
+    assert solved is not None
+    assert solved.status.startswith(("OPTIMAL", "FEASIBLE"))
+    assert thread_state.foreign_reads == []
+    assert thread_state.foreign_writes == []
+
+    reg_assigns = [a for a in solved.assignments if a.driver == "RegAM"]
+    fill_assigns = [a for a in solved.assignments if a.driver == "FillPM"]
+    assert len(reg_assigns) == 2
+    assert all(a.shift == "Morning" and a.vehicle == "801" for a in reg_assigns)
+    assert 1 <= len(fill_assigns) <= 4
+    # Fill-In never double-books on the same calendar day
+    assert len({a.day_idx for a in fill_assigns}) == len(fill_assigns)
+
+    # 2. Verify PostgreSQL persistence & RBAC hydration of `driver_fill_in`
+    driver_ctx = AuthContext.driver(passcode_version=1)
+    async with factory() as session:
+        persisted_rows = (await session.execute(select(AssignmentRecordORM))).scalars().all()
+        assert len(persisted_rows) == len(solved.assignments)
+        assert {r.driver for r in persisted_rows} == {"RegAM", "FillPM"}
+
+        _, _, _, drv_meta = await _load_extended_state_from_db(
+            session=session, auth_context=driver_ctx
+        )
+        assert drv_meta["driver_fill_in"] == {"RegAM": False, "FillPM": True}
+        assert "custom_driver_emails" not in drv_meta
+        assert "smtp_config" not in drv_meta
+
+        _, _, _, mgr_meta = await _load_extended_state_from_db(
+            session=session, auth_context=_MGR_CTX
+        )
+        assert mgr_meta["driver_fill_in"] == {"RegAM": False, "FillPM": True}
+        assert mgr_meta["custom_driver_emails"]["FillPM"] == "fill@example.com"
+
+        hydrated = await _load_roster_drivers_from_db(session)
+        by_name = {d.name: d for d in hydrated}
+        assert by_name["RegAM"].is_fill_in is False
+        assert by_name["FillPM"].is_fill_in is True
+
+        # 3. Add a second Fill-In driver -> persists to id=5 and hydrates via `_load_roster_drivers_from_db`
+        extra_fill = DriverProfile(
+            name="BackupSam",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=5,
+            min_wkly=0,
+            max_wkly=3,
+            target_2wk=0,
+            target_w1=0,
+            target_w2=0,
+            preferred_vehicles=["801"],
+            is_fill_in=True,
+        )
+        await _add_new_driver_to_roster_db(
+            extra_fill, "sam@example.com", session=session, auth_context=_MGR_CTX
+        )
+        await session.commit()
+
+    async with factory() as session:
+        hydrated_after_add = {d.name: d for d in await _load_roster_drivers_from_db(session)}
+        assert hydrated_after_add["BackupSam"].is_fill_in is True
+        assert hydrated_after_add["BackupSam"].preferred_vehicles == ["801"]
+
+        # Remove BackupSam -> driver_fill_in entry is cleaned up in id=5
+        await _remove_driver_from_roster_db("BackupSam", session=session, auth_context=_MGR_CTX)
+        await session.commit()
+
+    async with factory() as session:
+        _, _, _, final_meta = await _load_extended_state_from_db(
+            session=session, auth_context=_MGR_CTX
+        )
+        assert "BackupSam" not in final_meta["driver_fill_in"]
+        assert final_meta["driver_fill_in"] == {"RegAM": False, "FillPM": True}
+
+
+# ==============================================================================
+# 13. DB-FIRST ACTIVATION RECONCILIATION & ATOMIC STACKED FILL-IN PUBLISH (H4/H5)
+# ==============================================================================
+
+
+@pytest.mark.asyncio
+async def test_neon_db_first_activation_and_stacked_publish_fill_in_sync(
+    neon_migrated_factory: tuple[async_sessionmaker[AsyncSession], AsyncEngine, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Verifies Wave 6 `H5` and `H4` end-to-end on live Neon PostgreSQL:
+    1. `_activate_schedule_result_as_primary` acquires `SystemConstraintParamsORM(1)` `FOR UPDATE`
+       strictly before reading `driver_profiles`, locks metadata rows strictly ascending
+       (`id=1 -> id=3 -> id=4 -> id=5`), reconciles against the authoritative DB roster (never
+       resurrecting removed drivers or dropping new hires from stale sessions), and preserves
+       former-driver assignments without FK errors (Alembic 0003).
+    2. Past-schedule restore (`preserve_active_roster_profiles=True`) from the same stale session
+       also preserves the authoritative DB roster and `is_fill_in` flags.
+    3. `_add_or_update_stacked_schedule_block(driver_fill_in=...)` rejects overlapping windows
+       before writing, and on valid publish locks `meta:3 -> meta:5` atomically so both the
+       stacked block and updated `driver_fill_in` persist together in PostgreSQL.
+    """
+    factory, schema_engine, _ = neon_migrated_factory
+
+    @asynccontextmanager
+    async def _ephemeral_db_session() -> AsyncGenerator[AsyncSession, None]:
+        async with factory() as sess:
+            yield sess
+
+    fleet = [
+        VehicleSpec(vehicle_id="801", status="Active", shifts_per_day=2, crew_size=2),
+    ]
+    alex = DriverProfile(
+        name="Alex",
+        shift_type="Morning",
+        status="Active",
+        avail_days_per_wk=5,
+        min_wkly=3,
+        max_wkly=5,
+        target_2wk=8,
+        target_w1=4,
+        target_w2=4,
+        two_person_qualified=True,
+        is_fill_in=False,
+    )
+    jordan = DriverProfile(
+        name="Jordan",
+        shift_type="Afternoon",
+        status="Active",
+        avail_days_per_wk=5,
+        min_wkly=3,
+        max_wkly=5,
+        target_2wk=8,
+        target_w1=4,
+        target_w2=4,
+        two_person_qualified=True,
+        is_fill_in=False,
+    )
+    morgan = DriverProfile(
+        name="Morgan",
+        shift_type="Afternoon",
+        status="Active",
+        avail_days_per_wk=5,
+        min_wkly=0,
+        max_wkly=5,
+        target_2wk=0,
+        target_w1=0,
+        target_w2=0,
+        two_person_qualified=True,
+        is_fill_in=True,
+    )
+
+    def _build_block(
+        week1_start: date,
+        res_drivers: list[DriverProfile],
+        *,
+        shift_driver: str = "Alex",
+    ) -> ScheduleResult:
+        cd = CycleDateConfig(week1_start=week1_start, cycle_length_days=14)
+        day0_lbl, day0_iso = cd.day_labels[0][2], cd.day_labels[0][3]
+        day1_lbl, day1_iso = cd.day_labels[1][2], cd.day_labels[1][3]
+        assigns = [
+            AssignmentRecord(
+                day_idx=0,
+                week_num=1,
+                day_label=day0_lbl,
+                calendar_date=day0_iso,
+                vehicle="801",
+                shift="Morning",
+                driver=shift_driver,
+            ),
+            AssignmentRecord(
+                day_idx=1,
+                week_num=1,
+                day_label=day1_lbl,
+                calendar_date=day1_iso,
+                vehicle="801",
+                shift="Afternoon",
+                driver="Jordan",
+            ),
+        ]
+        grid_lk = {
+            (0, "801", "Morning"): shift_driver,
+            (1, "801", "Afternoon"): "Jordan",
+        }
+        drv_lk: dict[tuple[str, int], tuple[str, str]] = {
+            (d.name, day_idx): ("OFF", "—")
+            for d in res_drivers
+            for day_idx in range(cd.cycle_length_days)
+        }
+        drv_lk[(shift_driver, 0)] = ("Morning", "801")
+        drv_lk[("Jordan", 1)] = ("Afternoon", "801")
+        return ScheduleResult(
+            status="OPTIMAL",
+            objective_value=10.0,
+            solve_time_seconds=0.05,
+            fleet=deepcopy(fleet),
+            system_params=SystemConstraintParams(
+                total_driver_headcount=len(res_drivers),
+                morning_drivers_headcount=sum(1 for d in res_drivers if d.shift_type == "Morning"),
+                afternoon_drivers_headcount=sum(1 for d in res_drivers if d.shift_type == "Afternoon"),
+            ),
+            cycle_dates=cd,
+            driver_profiles=deepcopy(res_drivers),
+            assignments=assigns,
+            grid_lookup=grid_lk,
+            driver_lookup=drv_lk,
+            config=SolverConfig(),
+        )
+
+    # DB holds authoritative active roster [Jordan, Morgan] (Alex was removed by Manager A)
+    primary_res = _build_block(date(2026, 10, 25), [jordan, morgan], shift_driver="Alex")
+    stacked_target = _build_block(date(2026, 11, 8), [alex, jordan], shift_driver="Alex")
+    stacked_serialized = _serialize_schedule_result(stacked_target, block_label="Cycle: Nov 08")
+
+    async with factory() as session:
+        await save_persistent_app_state(
+            fleet=fleet,
+            drivers=[jordan, morgan],
+            system_params=primary_res.system_params,
+            cycle_dates=primary_res.cycle_dates,
+            config=primary_res.config,
+            schedule_result=primary_res,
+            session=session,
+            auth_context=_MGR_CTX,
+        )
+        session.add(
+            ActiveScheduleMetadataORM(
+                id=STACKED_BLOCKS_META_ID,
+                status="STACKED_BLOCKS (1)",
+                objective_value=0.0,
+                solve_time_seconds=0.0,
+                grid_lookup_serialized={PAYLOAD_JSON_KEY: json.dumps({"blocks": [stacked_serialized]})},
+                driver_lookup_serialized={},
+                saved_at=datetime.now(UTC),
+            )
+        )
+        await _save_email_settings_and_log_to_db(
+            vehicle_crew_sizes={"801": 2},
+            driver_two_person_qualified={"Jordan": True, "Morgan": True},
+            driver_fill_in={"Jordan": False, "Morgan": True},
+            session=session,
+            auth_context=_MGR_CTX,
+        )
+        await session.commit()
+
+    # Manager B's stale session still lists [Alex, Jordan] and lacks Morgan
+    stale_session = AttrDict(
+        schedule_result=primary_res,
+        fleet=deepcopy(fleet),
+        drivers=[deepcopy(alex), deepcopy(jordan)],
+        stacked_blocks_raw=[stacked_serialized],
+        driver_two_person_qualified={"Alex": True, "Jordan": True},
+        driver_fill_in={"Alex": False, "Jordan": False},
+    )
+    pending_coros: list[Any] = []
+    monkeypatch.setattr(st, "session_state", stale_session)
+    monkeypatch.setattr(schedule_manager_mod, "get_db_session", _ephemeral_db_session)
+    monkeypatch.setattr(schedule_manager_mod, "init_db", _noop_init_db)
+    monkeypatch.setattr(schedule_manager_mod, "run_async", lambda coro: pending_coros.append(coro))
+    monkeypatch.setattr(schedule_manager_mod, "_refresh_session_cache_from_db", lambda **_k: None)
+
+    sql_trace: list[str] = []
+
+    def _trace_activation_sql(
+        _conn: Any,
+        _cursor: Any,
+        statement: str,
+        parameters: Any,
+        _context: Any,
+        _executemany: bool,
+    ) -> None:
+        sql_up = " ".join(statement.upper().split())
+        if "SYSTEM_CONSTRAINT_PARAMS" in sql_up and "FOR UPDATE" in sql_up:
+            sql_trace.append("lock:sys_params:1")
+        elif sql_up.startswith("SELECT") and "FROM DRIVER_PROFILES" in sql_up and "FOR UPDATE" not in sql_up:
+            sql_trace.append("select:driver_profiles")
+        elif "ACTIVE_SCHEDULE_METADATA" in sql_up and "FOR UPDATE" in sql_up:
+            param_vals = (
+                list(parameters.values())
+                if isinstance(parameters, dict)
+                else list(parameters)
+                if isinstance(parameters, (list, tuple))
+                else []
+            )
+            row_id = next((v for v in param_vals if isinstance(v, int)), None)
+            if row_id is not None:
+                sql_trace.append(f"lock:meta:{row_id}")
+
+    event.listen(schema_engine.sync_engine, "before_cursor_execute", _trace_activation_sql)
+    try:
+        # 1. Promote stale stacked block (containing Alex, missing Morgan) with archive + prune
+        sql_trace.clear()
+        _activate_schedule_result_as_primary(
+            stacked_target,
+            archive_outgoing=True,
+            outgoing_label="Cycle: Oct 25",
+            remove_from_stacked_if_present=True,
+            preserve_active_roster_profiles=False,
+            auth_context=_MGR_CTX,
+        )
+        assert len(pending_coros) == 1
+        await pending_coros.pop()
+
+        assert "lock:sys_params:1" in sql_trace
+        assert "select:driver_profiles" in sql_trace
+        assert sql_trace.index("lock:sys_params:1") < sql_trace.index("select:driver_profiles")
+
+        meta_locks = [int(ev.split(":")[-1]) for ev in sql_trace if ev.startswith("lock:meta:")]
+        assert meta_locks == sorted(meta_locks)
+        assert list(dict.fromkeys(meta_locks)) == [1, 3, 4, 5]
+
+        async with factory() as session:
+            db_names = sorted(
+                (await session.execute(select(DriverProfileORM.name))).scalars().all()
+            )
+            assert db_names == ["Jordan", "Morgan"]
+
+            sp_row = await session.get(SystemConstraintParamsORM, 1)
+            assert sp_row is not None
+            assert (
+                sp_row.total_driver_headcount,
+                sp_row.morning_drivers_headcount,
+                sp_row.afternoon_drivers_headcount,
+            ) == (2, 0, 2)
+
+            # Preserved assignment for removed driver Alex survived activation without FK error
+            assign_drivers = {
+                (r.day_idx, r.driver)
+                for r in (await session.execute(select(AssignmentRecordORM))).scalars().all()
+            }
+            assert assign_drivers == {(0, "Alex"), (1, "Jordan")}
+
+            _, stacked_after, arch_after, meta_after = await _load_extended_state_from_db(
+                session=session, auth_context=_MGR_CTX
+            )
+            assert stacked_after == []
+            assert len(arch_after) == 1
+            assert "Alex" not in meta_after["driver_fill_in"]
+            assert meta_after["driver_fill_in"] == {"Jordan": False, "Morgan": True}
+            assert meta_after["driver_two_person_qualified"] == {"Jordan": True, "Morgan": True}
+
+        # 2. Restore a past schedule from the same stale session (preserve_active_roster_profiles=True)
+        past_target = _build_block(date(2026, 10, 11), [alex, jordan], shift_driver="Alex")
+        sql_trace.clear()
+        _activate_schedule_result_as_primary(
+            past_target,
+            archive_outgoing=False,
+            remove_from_stacked_if_present=False,
+            preserve_active_roster_profiles=True,
+            auth_context=_MGR_CTX,
+        )
+        assert len(pending_coros) == 1
+        await pending_coros.pop()
+        assert sql_trace.index("lock:sys_params:1") < sql_trace.index("select:driver_profiles")
+
+        async with factory() as session:
+            restored_roster = await _load_roster_drivers_from_db(session)
+            assert [(d.name, d.is_fill_in) for d in sorted(restored_roster, key=lambda x: x.name)] == [
+                ("Jordan", False),
+                ("Morgan", True),
+            ]
+
+        # 3. Atomic stacked-block publish with `driver_fill_in` (`H4`):
+        #    - Overlapping window raises ValueError before touching id=3 or id=5
+        #    - Valid future block locks `meta:3 -> meta:5` and updates both atomically
+        stale_session.schedule_result = past_target
+        stale_session.stacked_blocks_raw = []
+
+        overlap_block = _build_block(date(2026, 10, 11), [jordan, morgan], shift_driver="Jordan")
+        sql_trace.clear()
+        with pytest.raises(ValueError, match="overlaps the live Primary Active"):
+            _add_or_update_stacked_schedule_block(
+                overlap_block,
+                driver_fill_in={"Jordan": True, "Morgan": False},
+                auth_context=_MGR_CTX,
+            )
+        assert pending_coros == []
+        assert sql_trace == []
+
+        future_block = _build_block(date(2026, 11, 22), [jordan, morgan], shift_driver="Jordan")
+        sql_trace.clear()
+        _add_or_update_stacked_schedule_block(
+            future_block,
+            block_label=f"Cycle: {future_block.cycle_dates.window_summary}",
+            driver_fill_in={"Jordan": True, "Morgan": False},
+            auth_context=_MGR_CTX,
+        )
+        assert len(pending_coros) == 1
+        await pending_coros.pop()
+
+        stack_meta_locks = [int(ev.split(":")[-1]) for ev in sql_trace if ev.startswith("lock:meta:")]
+        assert stack_meta_locks == [3, 5]
+
+        async with factory() as session:
+            _, stacked_final, _, meta_final = await _load_extended_state_from_db(
+                session=session, auth_context=_MGR_CTX
+            )
+            assert len(stacked_final) == 1
+            assert stacked_final[0]["cycle_dates"]["week1_start"] == "2026-11-22"
+            assert meta_final["driver_fill_in"] == {"Jordan": True, "Morgan": False}
+
+            hydrated_final = {d.name: d for d in await _load_roster_drivers_from_db(session)}
+            assert hydrated_final["Jordan"].is_fill_in is True
+            assert hydrated_final["Morgan"].is_fill_in is False
+    finally:
+        event.remove(schema_engine.sync_engine, "before_cursor_execute", _trace_activation_sql)

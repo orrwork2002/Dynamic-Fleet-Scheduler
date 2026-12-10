@@ -1,0 +1,1182 @@
+"""Tests for Alembic migrations, Neon TLS hardening, schema widening, and `run_async` safety."""
+
+from __future__ import annotations
+
+import asyncio
+import concurrent.futures
+import inspect as py_inspect
+import os
+import re
+import ssl
+import sys
+import uuid
+from datetime import UTC, datetime
+from pathlib import Path
+from types import ModuleType
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock, patch
+from urllib.parse import urlsplit
+
+import pytest
+import streamlit as st
+from alembic.config import Config
+from dotenv import dotenv_values
+from sqlalchemy import create_engine, delete, event, inspect, select, text
+from sqlalchemy.engine import Connection
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+from sqlalchemy.pool import NullPool
+
+import src.database as db_mod
+from alembic import command
+from src.auth_store import (
+    DriverPinAlreadySetError,
+    set_driver_pin_if_unset,
+    validate_driver_pin_format,
+)
+from src.database import (
+    AppSecuritySettingsORM,
+    AssignmentRecordORM,
+    DatabaseConfigurationError,
+    DriverPinORM,
+    DriverProfileORM,
+    EmailDispatchLogORM,
+    HistoricalCycleRecordORM,
+    HistoricalGridCellORM,
+    SwapRequest,
+    VehicleSpecORM,
+    build_asyncpg_connect_args,
+    normalize_database_url,
+    run_async,
+)
+from tests.conftest import REPO_ROOT, install_thread_isolated_session_state
+
+_NEW_TABLES = {"app_security_settings", "driver_pins", "email_dispatch_logs"}
+_STRUCTURED_SWAP_COLS = ("request_kind", "pto_day_indices", "vacated_slots", "submitted_by_role")
+_EPHEMERAL_SCHEMA_RE = re.compile(r"^neon_mig_[0-9a-f]{12}$")
+
+
+def _make_alembic_config(db_url: str) -> Config:
+    """Builds an Alembic Config pointing at `alembic.ini` and `db_url`."""
+    cfg = Config(str(REPO_ROOT / "alembic.ini"))
+    cfg.set_main_option("script_location", str(REPO_ROOT / "alembic"))
+    cfg.set_main_option("sqlalchemy.url", db_url)
+    return cfg
+
+
+def _sqlite_schema_snapshot(sync_url: str) -> tuple[set[str], dict[str, dict[str, Any]]]:
+    """Returns `(table_names, {table: {col_name: col_info}})` for key migrated tables."""
+    eng = create_engine(sync_url)
+    try:
+        insp = inspect(eng)
+        tables = set(insp.get_table_names())
+        cols = {
+            tbl: {c["name"]: c for c in insp.get_columns(tbl)}
+            for tbl in ("assignment_records", "historical_grid_cells", "swap_requests")
+            if tbl in tables
+        }
+        return tables, cols
+    finally:
+        eng.dispose()
+
+
+@pytest.mark.asyncio
+async def test_widened_shift_and_called_out_assigned_value_persistence(
+    async_db_session: AsyncSession,
+) -> None:
+    """Verifies `'Afternoon (Seat 2)'` and `'CALLED OUT: '` + 64-char driver names persist cleanly."""
+    assert AssignmentRecordORM.__table__.c.shift.type.length == 32
+    assert HistoricalGridCellORM.__table__.c.shift.type.length == 32
+    assert HistoricalGridCellORM.__table__.c.assigned_value.type.length == 128
+
+    long_driver, seat2_shift = "D" * 64, "Afternoon (Seat 2)"
+    called_out_cell = f"CALLED OUT: {long_driver}"
+
+    async_db_session.add_all(
+        [
+            VehicleSpecORM(vehicle_id="102", status="Active", shifts_per_day=2, display_order=0),
+            DriverProfileORM(name=long_driver, shift_type="Afternoon", status="Active"),
+        ]
+    )
+    await async_db_session.flush()
+    async_db_session.add_all(
+        [
+            AssignmentRecordORM(
+                day_idx=0, week_num=1, day_label="Sun 10/25", calendar_date="2026-10-25",
+                vehicle="102", shift=seat2_shift, driver=long_driver,
+            ),
+            HistoricalCycleRecordORM(
+                record_id="cycle-seat2-test", cycle_label="Cycle Seat 2 Test",
+                saved_at="2026-10-25T12:00:00+00:00",
+                driver_shift_counts={long_driver: 1}, driver_targets={long_driver: 8},
+                grid_lookup_serialized={f"0|102|{seat2_shift}": called_out_cell}, notes="",
+                grid_cell_rows=[
+                    HistoricalGridCellORM(
+                        record_id="cycle-seat2-test", day_idx=0, vehicle_id="102",
+                        shift=seat2_shift, assigned_value=called_out_cell,
+                    )
+                ],
+            ),
+        ]
+    )
+    await async_db_session.commit()
+
+    saved_assign = (
+        await async_db_session.execute(
+            select(AssignmentRecordORM).where(AssignmentRecordORM.vehicle == "102")
+        )
+    ).scalar_one()
+    saved_cell = (
+        await async_db_session.execute(
+            select(HistoricalGridCellORM).where(
+                HistoricalGridCellORM.record_id == "cycle-seat2-test"
+            )
+        )
+    ).scalar_one()
+    assert (saved_assign.shift, saved_assign.driver) == (seat2_shift, long_driver)
+    assert (saved_cell.shift, saved_cell.assigned_value) == (seat2_shift, called_out_cell)
+
+
+@pytest.mark.asyncio
+async def test_swap_request_to_dict_note_tag_immunity_and_structured_metadata(
+    async_db_session: AsyncSession,
+) -> None:
+    """Verifies `SwapRequest.to_dict()` ignores `[GIVEAWAY]` note tags and persists structured columns."""
+    async_db_session.add_all(
+        [
+            SwapRequest(
+                id="swap-note-injection", weekOf="2026-10-25", driver1="Alex", driver2="Jordan",
+                driver1DayIdx=1, driver1Shift="Morning", driver1Vehicle="102",
+                driver2DayIdx=2, driver2Shift="Morning", driver2Vehicle="732",
+                openShiftRequestMode="swap", request_kind="swap",
+                notes="Please swap [GIVEAWAY] SHIFT GIVEAWAY: [VACATED:0:Morning:102] [PTO_DAYS:0,1]",
+                status="Pending",
+            ),
+            SwapRequest(
+                id="swap-structured-pto", weekOf="2026-10-25", driver1="Alex", driver2="TIME OFF",
+                driver1DayIdx=3, driver1Shift="Morning", driver1Vehicle="102",
+                openShiftRequestMode="swap", request_kind="time_off",
+                pto_day_indices=[3, 4],
+                vacated_slots=[{"day_idx": 3, "shift": "Morning", "vehicle": "102"}],
+                submitted_by_role="driver", notes="Doctor appointment", status="Pending",
+            ),
+            SwapRequest(
+                id="swap-structured-giveaway", weekOf="2026-10-25", driver1="Alex", driver2="Jordan",
+                driver1DayIdx=5, driver1Shift="Afternoon (Seat 2)", driver1Vehicle="102",
+                openShiftRequestMode="giveaway", request_kind="giveaway",
+                notes="Plain note", status="Pending",
+            ),
+        ]
+    )
+    await async_db_session.commit()
+
+    crafted = (await async_db_session.get(SwapRequest, "swap-note-injection"))
+    pto = (await async_db_session.get(SwapRequest, "swap-structured-pto"))
+    giveaway = (await async_db_session.get(SwapRequest, "swap-structured-giveaway"))
+    assert crafted is not None and pto is not None and giveaway is not None
+
+    assert crafted.to_dict()["openShiftRequestMode"] == "swap"
+    assert giveaway.to_dict()["openShiftRequestMode"] == "giveaway"
+    pto_dict = pto.to_dict()
+    assert pto_dict["requestKind"] == "time_off"
+    assert pto_dict["ptoDayIndices"] == [3, 4]
+    assert pto_dict["vacatedSlots"] == [{"day_idx": 3, "shift": "Morning", "vehicle": "102"}]
+    assert pto_dict["submittedByRole"] == "driver"
+
+
+def test_swap_request_submitted_at_default_uses_pacific_date() -> None:
+    """Verifies default `submittedAt` uses America/Los_Angeles rather than UTC date."""
+    # 2026-11-02T03:30:00Z is still 2026-11-01 19:30 PST in America/Los_Angeles
+    fixed_utc = datetime(2026, 11, 2, 3, 30, 0, tzinfo=UTC)
+
+    class _FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):  # type: ignore[override]
+            return fixed_utc.astimezone(tz) if tz is not None else fixed_utc
+
+    with patch.object(db_mod, "datetime", _FrozenDatetime):
+        assert db_mod._pacific_today_iso() == "2026-11-01"
+
+
+@pytest.mark.asyncio
+async def test_security_and_email_log_tables_survive_roster_reload(
+    async_db_session: AsyncSession,
+) -> None:
+    """Verifies new security/email tables persist and `driver_pins` survives `driver_profiles` deletes."""
+    async_db_session.add_all(
+        [
+            AppSecuritySettingsORM(
+                id=1, passcode_hash="scrypt$hash", passcode_salt="salt",
+                passcode_version=1, updated_by="manager@example.com",
+            ),
+            DriverProfileORM(name="Alex", shift_type="Morning", status="Active"),
+            DriverPinORM(driver_name="Alex", pin_hash="scrypt$phash", pin_salt="psalt", pin_version=1),
+            EmailDispatchLogORM(
+                category="Swap", subject="Approved", recipients=["alex@example.com"],
+                delivery_status="sent", delivery_summary="Sent via SMTP", body_preview="Approved",
+            ),
+        ]
+    )
+    await async_db_session.commit()
+
+    await async_db_session.execute(delete(DriverProfileORM))
+    await async_db_session.commit()
+    assert await async_db_session.get(DriverPinORM, "Alex") is not None
+
+    log_dict = (await async_db_session.execute(select(EmailDispatchLogORM))).scalar_one().to_dict()
+    assert log_dict["deliveryStatus"] == "sent"
+    assert log_dict["recipients"] == ["alex@example.com"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "invalid_row",
+    [
+        AppSecuritySettingsORM(id=2, passcode_hash="x", passcode_salt="s", passcode_version=1),
+        EmailDispatchLogORM(category="Swap", subject="Bad", recipients=[], delivery_status="invalid"),
+        SwapRequest(
+            id="swap-bad-kind", driver1="Alex", driver2="Jordan",
+            openShiftRequestMode="swap", request_kind="not_valid", status="Pending",
+        ),
+    ],
+    ids=["non-singleton-security", "invalid-email-status", "invalid-request-kind"],
+)
+async def test_check_constraints_reject_invalid_values(
+    async_db_session: AsyncSession, invalid_row: Any
+) -> None:
+    """Verifies named CheckConstraints reject invalid singleton, email status, and request_kind rows."""
+    async_db_session.add(invalid_row)
+    with pytest.raises(IntegrityError):
+        await async_db_session.commit()
+    await async_db_session.rollback()
+
+
+@pytest.mark.parametrize(
+    ("raw_url", "expected_ssl_query", "expect_ctx", "expect_hostname"),
+    [
+        (
+            "postgres://u:p@ep-dev.us-west-2.aws.neon.tech/neondb?sslmode=verify-full&channel_binding=require",
+            "ssl=verify-full", True, True,
+        ),
+        (
+            "postgresql://u:p@ep-dev.us-west-2.aws.neon.tech/neondb?sslmode=verify_full",
+            "ssl=verify-full", True, True,
+        ),
+        (
+            "postgresql://u:p@ep-dev.us-west-2.aws.neon.tech/neondb?sslmode=verify-ca",
+            "ssl=verify-ca", True, False,
+        ),
+        (
+            "postgresql://u:p@ep-dev.us-west-2.aws.neon.tech/neondb?sslmode=verify_ca",
+            "ssl=verify-ca", True, False,
+        ),
+        (
+            "postgresql://u:p@ep-dev.us-west-2.aws.neon.tech/neondb?sslmode=require",
+            "ssl=require", False, None,
+        ),
+        (
+            "postgresql://u:p@ep-dev.us-west-2.aws.neon.tech/neondb?ssl=true",
+            "ssl=require", False, None,
+        ),
+        (
+            "postgresql://u:p@ep-dev.us-west-2.aws.neon.tech/neondb?ssl=1",
+            "ssl=require", False, None,
+        ),
+        (
+            "postgresql://u:p@ep-dev.us-west-2.aws.neon.tech/neondb?sslmode=YES",
+            "ssl=require", False, None,
+        ),
+    ],
+)
+def test_tls_url_normalization_and_connect_args(
+    raw_url: str, expected_ssl_query: str, expect_ctx: bool, expect_hostname: bool | None
+) -> None:
+    """Verifies `verify-full`/`verify-ca`, underscore normalization, and truthy TLS mappings."""
+    normalized = normalize_database_url(raw_url)
+    assert normalized.startswith("postgresql+asyncpg://")
+    assert expected_ssl_query in normalized
+    assert "channel_binding" not in normalized
+
+    clean_url, args = build_asyncpg_connect_args(normalized)
+    assert "ssl=" not in clean_url
+    assert args["statement_cache_size"] == 0 and args["command_timeout"] == 30
+    if expect_ctx:
+        assert isinstance(args["ssl"], ssl.SSLContext)
+        assert args["ssl"].verify_mode == ssl.CERT_REQUIRED
+        assert args["ssl"].check_hostname is expect_hostname
+    else:
+        assert args["ssl"] == "require"
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "postgresql://u:p@ep-dev.us-west-2.aws.neon.tech/neondb?sslmode=strict",
+        "postgresql://u:p@ep-dev.us-west-2.aws.neon.tech/neondb?ssl=bogus",
+        "postgresql://u:p@ep-dev.us-west-2.aws.neon.tech/neondb?ssl=false",
+        "postgresql://u:p@ep-dev.us-west-2.aws.neon.tech/neondb?ssl=",
+        "postgresql://u:p@ep-dev.us-west-2.aws.neon.tech/neondb?sslmode=",
+    ],
+)
+def test_unrecognized_ssl_params_fail_closed(bad_url: str) -> None:
+    """Verifies unknown or blank `ssl`/`sslmode` values raise `DatabaseConfigurationError`."""
+    with pytest.raises(DatabaseConfigurationError, match="Unrecognized PostgreSQL ssl/sslmode"):
+        normalize_database_url(bad_url)
+    with pytest.raises(DatabaseConfigurationError, match="Unrecognized PostgreSQL ssl/sslmode"):
+        build_asyncpg_connect_args(bad_url)
+
+
+def test_engine_lock_reentrancy_prevents_self_deadlock(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verifies `get_session_factory()` cannot self-deadlock after `reset_engine_cache()`."""
+    monkeypatch.setenv("LOCAL_DEV_DATABASE_URL", "sqlite+aiosqlite:///:memory:")
+    db_mod.reset_engine_cache()
+
+    def _worker() -> bool:
+        with db_mod._engine_lock:
+            factory = db_mod.get_session_factory()
+            assert factory is not None
+            # Resetting engine while holding _engine_lock and re-calling must remain re-entrant
+            db_mod.reset_engine_cache()
+            factory2 = db_mod.get_session_factory()
+            assert factory2 is not None
+            assert factory2 is not factory
+        return True
+
+    try:
+        executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        future = executor.submit(_worker)
+        try:
+            assert future.result(timeout=2.0) is True
+        except concurrent.futures.TimeoutError:
+            pytest.fail("get_session_factory() deadlocked on _engine_lock")
+        finally:
+            executor.shutdown(wait=False)
+    finally:
+        db_mod.reset_engine_cache()
+
+
+def test_missing_database_url_fails_loudly_and_lazy_engine(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verifies missing DB URL raises `DatabaseConfigurationError` and `get_async_db` is removed."""
+    assert not hasattr(db_mod, "get_async_db")
+    for key in ("LOCAL_DEV_DATABASE_URL", "DATABASE_URL", "NEON_DATABASE_URL"):
+        monkeypatch.delenv(key, raising=False)
+
+    fake_st = ModuleType("streamlit")
+    fake_st.secrets = {}  # type: ignore[attr-defined]
+    with (
+        patch.dict(sys.modules, {"streamlit": fake_st}),
+        pytest.raises(DatabaseConfigurationError, match="LOCAL_DEV_DATABASE_URL"),
+    ):
+        db_mod._resolve_neon_database_url()
+
+    db_mod.reset_engine_cache()
+    assert db_mod.engine is None
+
+
+def test_run_async_timeout_and_reentrancy_guard() -> None:
+    """Verifies `run_async()` rejects re-entrant calls on `_bg_loop` and enforces bounded timeouts."""
+
+    async def _reentrant() -> None:
+        run_async(asyncio.sleep(0))
+
+    with pytest.raises(RuntimeError, match="re-entrantly"):
+        run_async(_reentrant(), timeout=2.0)
+
+    with pytest.raises(TimeoutError, match="timed out"):
+        run_async(asyncio.sleep(5.0), timeout=0.05)
+
+    coro = asyncio.sleep(0)
+    with pytest.raises(ValueError, match="positive"):
+        run_async(coro, timeout=0.0)
+    assert py_inspect.getcoroutinestate(coro) == py_inspect.CORO_CLOSED
+
+    coro_neg = asyncio.sleep(0)
+    with pytest.raises(ValueError, match="positive"):
+        run_async(coro_neg, timeout=-1.5)
+    assert py_inspect.getcoroutinestate(coro_neg) == py_inspect.CORO_CLOSED
+
+
+@pytest.mark.asyncio
+async def test_driver_pins_case_insensitive_unique_index_and_ascii_pin_validation(
+    async_db_session: AsyncSession,
+    tmp_path: Path,
+) -> None:
+    """Verifies `uq_driver_pins_lower_name` rejects case variants, `set_driver_pin_if_unset` translates races, and PINs require ASCII digits."""
+    # ASCII-only 4-6 digit validation
+    assert validate_driver_pin_format("0482") == "0482"
+    assert validate_driver_pin_format("940725") == "940725"
+    for bad_pin in ("\u0661\u0662\u0663\u0664", "\u0967\u0968\u0969\u096a", "123", "1234567", "12a4"):
+        with pytest.raises(ValueError, match="4 to 6 digits"):
+            validate_driver_pin_format(bad_pin)
+
+    # ORM-level functional unique index rejects case-variant duplicates directly
+    async_db_session.add_all(
+        [
+            DriverProfileORM(name="Alex", shift_type="Morning", status="Active"),
+            DriverPinORM(driver_name="Alex", pin_hash="scrypt$h1", pin_salt="s1", pin_version=1),
+        ]
+    )
+    await async_db_session.commit()
+    async_db_session.add(
+        DriverPinORM(driver_name="alex", pin_hash="scrypt$h2", pin_salt="s2", pin_version=1)
+    )
+    with pytest.raises(IntegrityError):
+        await async_db_session.commit()
+    await async_db_session.rollback()
+
+    # Service-level call rejects case-variant duplicate cleanly
+    with pytest.raises(DriverPinAlreadySetError):
+        await set_driver_pin_if_unset("ALEX", "7391", session=async_db_session)
+
+    # Simulated concurrent race: two connections insert case variants where the second hits IntegrityError
+    race_db = tmp_path / "pin_race.db"
+    race_engine = create_async_engine(f"sqlite+aiosqlite:///{race_db.as_posix()}")
+    try:
+        async with race_engine.begin() as conn:
+            await conn.run_sync(db_mod.Base.metadata.create_all)
+
+        async with AsyncSession(race_engine, expire_on_commit=False) as s1:
+            s1.add(DriverProfileORM(name="Jordan", shift_type="Morning", status="Active"))
+            await s1.flush()
+            await set_driver_pin_if_unset("Jordan", "4829", session=s1)
+            await s1.commit()
+
+        # Bypass initial SELECT check to prove DB IntegrityError translates to DriverPinAlreadySetError
+        async with AsyncSession(race_engine, expire_on_commit=False) as s2:
+            real_execute = s2.execute
+
+            async def _miss_first_select(statement: Any, *args: Any, **kwargs: Any) -> Any:
+                if "SELECT" in str(statement).upper() and "driver_pins" in str(statement):
+                    class _EmptyScalars:
+                        def first(self) -> None:
+                            return None
+
+                    class _EmptyResult:
+                        def scalars(self) -> _EmptyScalars:
+                            return _EmptyScalars()
+
+                    return _EmptyResult()
+                return await real_execute(statement, *args, **kwargs)
+
+            with (
+                patch.object(s2, "execute", side_effect=_miss_first_select),
+                pytest.raises(DriverPinAlreadySetError),
+            ):
+                await set_driver_pin_if_unset("jordan", "6174", session=s2)
+    finally:
+        await race_engine.dispose()
+
+
+def test_thread_isolated_session_state_hides_owner_keys_on_bg_loop_and_to_thread(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verifies `ThreadAwareSessionState` gives `_bg_loop` and `asyncio.to_thread` empty session state."""
+    state = install_thread_isolated_session_state(
+        monkeypatch,
+        {"authenticated_manager_email": "lead@example.com", "custom_driver_emails": {"Alex": "a@b.co"}},
+    )
+    assert st.session_state["authenticated_manager_email"] == "lead@example.com"
+
+    async def _probe_worker_threads() -> tuple[Any, Any]:
+        bg_seen = st.session_state.get("authenticated_manager_email")
+        st.session_state["bg_leaked_write"] = "should-not-touch-owner"
+        to_thread_seen = await asyncio.to_thread(
+            lambda: st.session_state.get("custom_driver_emails")
+        )
+        return bg_seen, to_thread_seen
+
+    bg_seen, to_thread_seen = run_async(_probe_worker_threads(), timeout=5.0)
+    assert bg_seen is None
+    assert to_thread_seen is None
+    assert "bg_leaked_write" not in state
+    assert state["authenticated_manager_email"] == "lead@example.com"
+    assert len(state.foreign_reads) >= 2
+    assert any(key == "bg_leaked_write" for _, key in state.foreign_writes)
+
+
+@pytest.mark.parametrize(
+    ("bad_url", "match"),
+    [
+        ("postgresql+asyncpg://u:p@ep-dev-pooler.us-west-2.aws.neon.tech/neondb?ssl=verify-full", "-pooler"),
+        ("postgresql+asyncpg://u:p@<ep-dev-host>.us-west-2.aws.neon.tech/neondb?ssl=verify-full", "placeholder"),
+        ("postgresql+asyncpg://u:p@ep-your-dev-branch.us-west-2.aws.neon.tech/neondb?ssl=verify-full", "placeholder"),
+    ],
+)
+def test_alembic_env_rejects_disallowed_hosts(bad_url: str, match: str) -> None:
+    """Verifies `alembic/env.py` refuses `-pooler` endpoints and template placeholder hosts."""
+    with pytest.raises(RuntimeError, match=match):
+        command.upgrade(_make_alembic_config(bad_url), "head")
+
+
+def test_alembic_env_does_not_mutate_os_environ_from_dotenv(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verifies executing `alembic/env.py` reads `.env` via `dotenv_values()` without mutating `os.environ`."""
+    for key in (
+        "ALEMBIC_DATABASE_URL",
+        "LOCAL_DEV_DATABASE_URL",
+        "DATABASE_URL",
+        "NEON_DATABASE_URL",
+        "ALEMBIC_ENV_TEST_SENTINEL",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    before_env = dict(os.environ)
+
+    orig_is_file = Path.is_file
+
+    def _fake_is_file(self: Path) -> bool:
+        if self == REPO_ROOT / ".env":
+            return True
+        return orig_is_file(self)
+
+    monkeypatch.setattr(Path, "is_file", _fake_is_file)
+    monkeypatch.setattr(
+        "dotenv.dotenv_values",
+        lambda _path: {
+            "LOCAL_DEV_DATABASE_URL": (
+                "postgresql://u:p@ep-from-dotenv.us-west-2.aws.neon.tech/neondb?sslmode=verify-full"
+            ),
+            "ALEMBIC_ENV_TEST_SENTINEL": "must-not-leak",
+        },
+    )
+
+    cfg = _make_alembic_config("")
+    command.upgrade(cfg, "head", sql=True)
+    sql_out = capsys.readouterr().out
+
+    assert "CREATE UNIQUE INDEX uq_driver_pins_lower_name" in sql_out
+    assert "LOCAL_DEV_DATABASE_URL" not in os.environ
+    assert "ALEMBIC_ENV_TEST_SENTINEL" not in os.environ
+    assert dict(os.environ) == before_env
+
+
+def test_alembic_offline_sql_emits_postgres_expand_ddl(capsys: pytest.CaptureFixture[str]) -> None:
+    """Verifies offline SQL rendering emits 0001 + 0002 + 0003 DDL including timeouts and FK drop."""
+    cfg = _make_alembic_config(
+        "postgresql://u:p@ep-dev-direct.us-west-2.aws.neon.tech/neondb?sslmode=verify-full"
+    )
+    command.upgrade(cfg, "head", sql=True)
+    sql_out = capsys.readouterr().out
+    for expected in (
+        "ALTER TABLE assignment_records ALTER COLUMN shift TYPE VARCHAR(32)",
+        "ALTER TABLE historical_grid_cells ALTER COLUMN shift TYPE VARCHAR(32)",
+        "ALTER TABLE historical_grid_cells ALTER COLUMN assigned_value TYPE VARCHAR(128)",
+        "CREATE TABLE app_security_settings",
+        "CREATE TABLE driver_pins",
+        "CREATE TABLE email_dispatch_logs",
+        "NOT VALID",
+        "VALIDATE CONSTRAINT ck_swap_requests_request_kind",
+        "SET lock_timeout = '5s'",
+        "SET statement_timeout = '30s'",
+        "CREATE UNIQUE INDEX uq_driver_pins_lower_name ON driver_pins (lower(driver_name))",
+        "pg_constraint",
+        "DROP CONSTRAINT IF EXISTS",
+        "0003_drop_assignment_driver_fk",
+    ):
+        assert expected in sql_out
+
+
+def test_alembic_0003_offline_postgres_upgrade_and_downgrade_sql(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verifies Alembic `0003` offline PostgreSQL SQL emits timeouts, schema-scoped FK drop, and NOT VALID restore."""
+    cfg = _make_alembic_config(
+        "postgresql://u:p@ep-dev-direct.us-west-2.aws.neon.tech/neondb?sslmode=verify-full"
+    )
+    command.upgrade(cfg, "0002_driver_pins_lower_unique:0003_drop_assignment_driver_fk", sql=True)
+    upgrade_sql = capsys.readouterr().out
+    for expected in (
+        "SET lock_timeout = '5s'",
+        "SET statement_timeout = '30s'",
+        "current_schema()",
+        "to_regclass",
+        "a.attname = 'driver'",
+        "DROP CONSTRAINT IF EXISTS",
+    ):
+        assert expected in upgrade_sql
+
+    command.downgrade(cfg, "0003_drop_assignment_driver_fk:0002_driver_pins_lower_unique", sql=True)
+    downgrade_sql = capsys.readouterr().out
+    for expected in (
+        "SET lock_timeout = '5s'",
+        "SET statement_timeout = '30s'",
+        "fk_assignment_records_driver",
+        "NOT VALID",
+        "VALIDATE CONSTRAINT",
+    ):
+        assert expected in downgrade_sql
+
+
+def _sqlite_assignment_fks(sync_url: str) -> list[dict[str, Any]]:
+    """Returns reflected SQLite foreign key descriptors for `assignment_records`."""
+    eng = create_engine(sync_url)
+    try:
+        return list(inspect(eng).get_foreign_keys("assignment_records"))
+    finally:
+        eng.dispose()
+
+
+def _create_sqlite_engine_with_fk_enforcement(sync_url: str) -> Any:
+    """Creates a sync SQLite engine with `PRAGMA foreign_keys=ON` on every connection."""
+    eng = create_engine(sync_url)
+
+    @event.listens_for(eng, "connect")
+    def _enable_fk(dbapi_connection: Any, _connection_record: Any) -> None:
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.close()
+
+    return eng
+
+
+def test_alembic_upgrade_downgrade_upgrade_round_trip_and_row_preservation_sqlite(
+    tmp_path: Path,
+) -> None:
+    """Verifies Alembic `0001` + `0002` + `0003` upgrade, downgrade, row preservation, index, and FK drop."""
+    db_file = tmp_path / "alembic_roundtrip.db"
+    sync_url = f"sqlite:///{db_file.as_posix()}"
+    cfg = _make_alembic_config(f"sqlite+aiosqlite:///{db_file.as_posix()}")
+
+    # 1. Upgrade to head (0003) and verify expanded schema, functional unique index, and dropped driver FK
+    command.upgrade(cfg, "head")
+    tables, cols = _sqlite_schema_snapshot(sync_url)
+    assert (_NEW_TABLES | {"assignment_records", "historical_grid_cells", "swap_requests", "alembic_version"}).issubset(tables)
+    assert cols["assignment_records"]["shift"]["type"].length == 32
+    assert cols["historical_grid_cells"]["shift"]["type"].length == 32
+    assert cols["historical_grid_cells"]["assigned_value"]["type"].length == 128
+    assert all(cols["swap_requests"][c]["nullable"] is True for c in _STRUCTURED_SWAP_COLS)
+
+    fks_at_head = _sqlite_assignment_fks(sync_url)
+    assert not any(fk["referred_table"] == "driver_profiles" for fk in fks_at_head)
+    assert any(fk["referred_table"] == "vehicle_specs" for fk in fks_at_head)
+
+    def _sqlite_driver_pin_indexes(engine: Any) -> set[str]:
+        with engine.connect() as conn:
+            rows = conn.execute(
+                text(
+                    "SELECT name FROM sqlite_master "
+                    "WHERE type = 'index' AND tbl_name = 'driver_pins'"
+                )
+            ).scalars().all()
+        return {str(name) for name in rows}
+
+    eng = create_engine(sync_url)
+    try:
+        assert "uq_driver_pins_lower_name" in _sqlite_driver_pin_indexes(eng)
+        with eng.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO driver_pins (driver_name, pin_hash, pin_salt, pin_version) "
+                    "VALUES ('Alex', 'scrypt$a', 's1', 1)"
+                )
+            )
+        with pytest.raises(IntegrityError), eng.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO driver_pins (driver_name, pin_hash, pin_salt, pin_version) "
+                    "VALUES ('alex', 'scrypt$b', 's2', 1)"
+                )
+            )
+    finally:
+        eng.dispose()
+
+    # 2. Downgrade -1 reverses 0003 only (restores driver FK, keeps 0002 index and driver_pins)
+    command.downgrade(cfg, "-1")
+    fks_at_0002 = _sqlite_assignment_fks(sync_url)
+    assert any(
+        fk["referred_table"] == "driver_profiles" and fk["constrained_columns"] == ["driver"]
+        for fk in fks_at_0002
+    )
+    assert any(fk["referred_table"] == "vehicle_specs" for fk in fks_at_0002)
+
+    # 3. Downgrade -1 reverses 0002 only (drops uq_driver_pins_lower_name, preserves driver_pins)
+    command.downgrade(cfg, "-1")
+    eng = create_engine(sync_url)
+    try:
+        assert "uq_driver_pins_lower_name" not in _sqlite_driver_pin_indexes(eng)
+        with eng.connect() as conn:
+            assert conn.execute(text("SELECT driver_name FROM driver_pins")).scalar_one() == "Alex"
+    finally:
+        eng.dispose()
+
+    # 4. Downgrade -1 again reverses 0001 cleanly without dropping legacy tables
+    command.downgrade(cfg, "-1")
+    tables, cols = _sqlite_schema_snapshot(sync_url)
+    assert _NEW_TABLES.isdisjoint(tables)
+    assert cols["assignment_records"]["shift"]["type"].length == 16
+    assert cols["historical_grid_cells"]["shift"]["type"].length == 16
+    assert cols["historical_grid_cells"]["assigned_value"]["type"].length == 64
+    assert all(c not in cols["swap_requests"] for c in _STRUCTURED_SWAP_COLS)
+
+    # 5. Seed legacy pre-0001 rows, re-upgrade to head (0003), and confirm data, index, and FK drop survive
+    eng = create_engine(sync_url)
+    try:
+        with eng.begin() as conn:
+            conn.execute(text("INSERT INTO vehicle_specs VALUES ('102', 'Active', 2, 0)"))
+            conn.execute(
+                text(
+                    "INSERT INTO driver_profiles VALUES "
+                    "('Alex','Morning','Active',7,3,5,8,4,4,0,0,5,0,8,16,'',0)"
+                )
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO assignment_records "
+                    "(day_idx, week_num, day_label, calendar_date, vehicle, shift, driver) "
+                    "VALUES (0, 1, 'Sun 10/25', '2026-10-25', '102', 'Morning', 'Alex')"
+                )
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO swap_requests "
+                    "(id, submitted_at, week_of, driver1, driver2, driver1_day, driver1_shift, "
+                    "driver1_vehicle, driver2_day, driver2_shift, driver2_vehicle, "
+                    "open_shift_request_mode, notes, status) VALUES "
+                    "('legacy-1','2026-10-25','2026-10-25','Alex','Jordan','Sun 10/25','Morning',"
+                    "'102','Mon 10/26','Morning','732','swap','legacy row','Pending')"
+                )
+            )
+    finally:
+        eng.dispose()
+
+    command.upgrade(cfg, "head")
+    tables, cols = _sqlite_schema_snapshot(sync_url)
+    assert _NEW_TABLES.issubset(tables) and cols["assignment_records"]["shift"]["type"].length == 32
+    fks_reupgraded = _sqlite_assignment_fks(sync_url)
+    assert not any(fk["referred_table"] == "driver_profiles" for fk in fks_reupgraded)
+    assert any(fk["referred_table"] == "vehicle_specs" for fk in fks_reupgraded)
+    eng = create_engine(sync_url)
+    try:
+        assert "uq_driver_pins_lower_name" in _sqlite_driver_pin_indexes(eng)
+        with eng.connect() as conn:
+            assert conn.execute(text("SELECT shift, driver FROM assignment_records")).one() == ("Morning", "Alex")
+            assert conn.execute(text("SELECT id, request_kind, notes FROM swap_requests")).one() == ("legacy-1", None, "legacy row")
+    finally:
+        eng.dispose()
+
+
+def test_alembic_0003_drops_named_and_unnamed_driver_fk_and_is_idempotent_sqlite(
+    tmp_path: Path,
+) -> None:
+    """
+    Verifies Alembic `0003`:
+    1. Drops named `fk_assignment_records_driver` from `0002` while preserving `vehicle` FK,
+       unique constraint, and index; permits FK-free driver inserts and driver deletion under `PRAGMA foreign_keys=ON`.
+    2. Drops legacy unnamed `assignment_records.driver -> driver_profiles.name` FKs cleanly.
+    3. Acts as a safe no-op when the driver FK was already dropped before `0003`.
+    4. Cleanly restores the FK on `downgrade -1` and re-drops it on `upgrade head`.
+    """
+    # --- Case 1: Named FK from 0001 -> 0002 ---
+    named_db = tmp_path / "named_fk.db"
+    named_sync = f"sqlite:///{named_db.as_posix()}"
+    named_cfg = _make_alembic_config(f"sqlite+aiosqlite:///{named_db.as_posix()}")
+
+    command.upgrade(named_cfg, "0002_driver_pins_lower_unique")
+    assert any(
+        fk["referred_table"] == "driver_profiles" and fk["name"] == "fk_assignment_records_driver"
+        for fk in _sqlite_assignment_fks(named_sync)
+    )
+
+    eng = _create_sqlite_engine_with_fk_enforcement(named_sync)
+    try:
+        with eng.begin() as conn:
+            conn.execute(text("INSERT INTO vehicle_specs VALUES ('102', 'Active', 2, 0)"))
+            conn.execute(
+                text(
+                    "INSERT INTO driver_profiles VALUES "
+                    "('Alex','Morning','Active',7,3,5,8,4,4,0,0,5,0,8,16,'',0)"
+                )
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO assignment_records "
+                    "(day_idx, week_num, day_label, calendar_date, vehicle, shift, driver) "
+                    "VALUES (0, 1, 'Sun 10/25', '2026-10-25', '102', 'Morning', 'Alex')"
+                )
+            )
+        # Before 0003, orphan driver insert is rejected by the driver FK
+        with pytest.raises(IntegrityError), eng.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO assignment_records "
+                    "(day_idx, week_num, day_label, calendar_date, vehicle, shift, driver) "
+                    "VALUES (1, 1, 'Mon 10/26', '2026-10-26', '102', 'Morning', 'Former Driver')"
+                )
+            )
+    finally:
+        eng.dispose()
+
+    # Upgrade to 0003
+    command.upgrade(named_cfg, "head")
+    fks_after = _sqlite_assignment_fks(named_sync)
+    assert not any(fk["referred_table"] == "driver_profiles" for fk in fks_after)
+    assert any(fk["referred_table"] == "vehicle_specs" for fk in fks_after)
+
+    eng = _create_sqlite_engine_with_fk_enforcement(named_sync)
+    try:
+        insp = inspect(eng)
+        idx_names = {idx["name"] for idx in insp.get_indexes("assignment_records")}
+        uq_names = {uq["name"] for uq in insp.get_unique_constraints("assignment_records")}
+        assert "ix_assignment_records_driver_day" in idx_names
+        assert "uq_assignment_day_vehicle_shift" in uq_names
+
+        # After 0003, FK-free driver insert succeeds AND deleting Alex preserves Alex's shift
+        with eng.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO assignment_records "
+                    "(day_idx, week_num, day_label, calendar_date, vehicle, shift, driver) "
+                    "VALUES (1, 1, 'Mon 10/26', '2026-10-26', '102', 'Morning', 'Former Driver')"
+                )
+            )
+            conn.execute(text("DELETE FROM driver_profiles WHERE name = 'Alex'"))
+
+        with eng.connect() as conn:
+            rows = conn.execute(
+                text("SELECT day_idx, driver FROM assignment_records ORDER BY day_idx")
+            ).all()
+        assert rows == [(0, "Alex"), (1, "Former Driver")]
+
+        # Vehicle FK is still enforced under PRAGMA foreign_keys=ON
+        with pytest.raises(IntegrityError), eng.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO assignment_records "
+                    "(day_idx, week_num, day_label, calendar_date, vehicle, shift, driver) "
+                    "VALUES (2, 1, 'Tue 10/27', '2026-10-27', '999', 'Morning', 'Former Driver')"
+                )
+            )
+
+        # Clean up orphan rows so downgrade -1 can cleanly restore the driver FK
+        with eng.begin() as conn:
+            conn.execute(text("DELETE FROM assignment_records"))
+            conn.execute(
+                text(
+                    "INSERT INTO driver_profiles VALUES "
+                    "('Alex','Morning','Active',7,3,5,8,4,4,0,0,5,0,8,16,'',0)"
+                )
+            )
+    finally:
+        eng.dispose()
+
+    # Downgrade -1 restores driver FK and re-enforces orphan rejection; re-upgrade drops it again
+    command.downgrade(named_cfg, "-1")
+    assert any(
+        fk["referred_table"] == "driver_profiles" and fk["name"] == "fk_assignment_records_driver"
+        for fk in _sqlite_assignment_fks(named_sync)
+    )
+    eng = _create_sqlite_engine_with_fk_enforcement(named_sync)
+    try:
+        with pytest.raises(IntegrityError), eng.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO assignment_records "
+                    "(day_idx, week_num, day_label, calendar_date, vehicle, shift, driver) "
+                    "VALUES (3, 1, 'Wed 10/28', '2026-10-28', '102', 'Morning', 'Ghost Driver')"
+                )
+            )
+    finally:
+        eng.dispose()
+
+    command.upgrade(named_cfg, "head")
+    assert not any(fk["referred_table"] == "driver_profiles" for fk in _sqlite_assignment_fks(named_sync))
+
+    # --- Case 2: Legacy unnamed FK (pre-Alembic Base.metadata.create_all) ---
+    unnamed_db = tmp_path / "unnamed_fk.db"
+    unnamed_sync = f"sqlite:///{unnamed_db.as_posix()}"
+    unnamed_cfg = _make_alembic_config(f"sqlite+aiosqlite:///{unnamed_db.as_posix()}")
+
+    eng = create_engine(unnamed_sync)
+    try:
+        with eng.begin() as conn:
+            conn.execute(
+                text(
+                    "CREATE TABLE vehicle_specs ("
+                    "vehicle_id VARCHAR(16) NOT NULL PRIMARY KEY, "
+                    "status VARCHAR(16) NOT NULL, "
+                    "shifts_per_day INTEGER NOT NULL, "
+                    "display_order INTEGER NOT NULL)"
+                )
+            )
+            conn.execute(
+                text(
+                    "CREATE TABLE driver_profiles ("
+                    "name VARCHAR(64) NOT NULL PRIMARY KEY)"
+                )
+            )
+            conn.execute(
+                text(
+                    "CREATE TABLE assignment_records ("
+                    "id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT, "
+                    "day_idx INTEGER NOT NULL, "
+                    "week_num INTEGER NOT NULL, "
+                    "day_label VARCHAR(32) NOT NULL, "
+                    "calendar_date VARCHAR(16) NOT NULL, "
+                    "vehicle VARCHAR(16) NOT NULL REFERENCES vehicle_specs (vehicle_id) ON DELETE CASCADE, "
+                    "shift VARCHAR(32) NOT NULL, "
+                    "driver VARCHAR(64) NOT NULL REFERENCES driver_profiles (name) ON DELETE CASCADE, "
+                    "CONSTRAINT uq_assignment_day_vehicle_shift UNIQUE (day_idx, vehicle, shift))"
+                )
+            )
+            conn.execute(
+                text("CREATE INDEX ix_assignment_records_driver_day ON assignment_records (driver, day_idx)")
+            )
+            conn.execute(text("INSERT INTO vehicle_specs VALUES ('102', 'Active', 2, 0)"))
+            conn.execute(text("INSERT INTO driver_profiles VALUES ('Alex')"))
+            conn.execute(
+                text(
+                    "INSERT INTO assignment_records "
+                    "(day_idx, week_num, day_label, calendar_date, vehicle, shift, driver) "
+                    "VALUES (0, 1, 'Sun 10/25', '2026-10-25', '102', 'Morning', 'Alex')"
+                )
+            )
+    finally:
+        eng.dispose()
+
+    unnamed_fks_before = _sqlite_assignment_fks(unnamed_sync)
+    assert any(
+        fk["referred_table"] == "driver_profiles" and fk["name"] is None
+        for fk in unnamed_fks_before
+    )
+
+    command.stamp(unnamed_cfg, "0002_driver_pins_lower_unique")
+    command.upgrade(unnamed_cfg, "head")
+
+    unnamed_fks_after = _sqlite_assignment_fks(unnamed_sync)
+    assert not any(fk["referred_table"] == "driver_profiles" for fk in unnamed_fks_after)
+    assert any(fk["referred_table"] == "vehicle_specs" for fk in unnamed_fks_after)
+    eng = create_engine(unnamed_sync)
+    try:
+        with eng.connect() as conn:
+            assert conn.execute(text("SELECT driver FROM assignment_records")).scalar_one() == "Alex"
+            assert (
+                conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
+                == "0003_drop_assignment_driver_fk"
+            )
+    finally:
+        eng.dispose()
+
+    # --- Case 3: Idempotent no-op when driver FK is already absent ---
+    noop_db = tmp_path / "already_dropped_fk.db"
+    noop_sync = f"sqlite:///{noop_db.as_posix()}"
+    noop_cfg = _make_alembic_config(f"sqlite+aiosqlite:///{noop_db.as_posix()}")
+
+    eng = create_engine(noop_sync)
+    try:
+        db_mod.Base.metadata.create_all(eng)
+    finally:
+        eng.dispose()
+
+    assert not any(fk["referred_table"] == "driver_profiles" for fk in _sqlite_assignment_fks(noop_sync))
+    command.stamp(noop_cfg, "0002_driver_pins_lower_unique")
+    command.upgrade(noop_cfg, "head")
+    assert not any(fk["referred_table"] == "driver_profiles" for fk in _sqlite_assignment_fks(noop_sync))
+    eng = create_engine(noop_sync)
+    try:
+        with eng.connect() as conn:
+            assert (
+                conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
+                == "0003_drop_assignment_driver_fk"
+            )
+    finally:
+        eng.dispose()
+
+
+@pytest.mark.asyncio
+async def test_orm_assignment_record_driver_fk_removed_and_init_db_zero_runtime_ddl(
+    async_db_session: AsyncSession,
+) -> None:
+    """
+    Verifies `AssignmentRecordORM.driver` has no FK to `driver_profiles.name`, supports
+    FK-free inserts and driver deletion preservation under `PRAGMA foreign_keys=ON`,
+    and `init_db()` runs zero runtime DDL (no `_drop_legacy_assignment_driver_fk`).
+    """
+    fk_targets = {fk.target_fullname for fk in AssignmentRecordORM.__table__.foreign_keys}
+    assert "vehicle_specs.vehicle_id" in fk_targets
+    assert "driver_profiles.name" not in fk_targets
+    assert not hasattr(db_mod, "_drop_legacy_assignment_driver_fk")
+
+    # 1. Insert assignment for a driver absent from driver_profiles + verify delete preservation
+    async_db_session.add_all(
+        [
+            VehicleSpecORM(vehicle_id="102", status="Active", shifts_per_day=2, display_order=0),
+            DriverProfileORM(name="Active Driver", shift_type="Morning", status="Active"),
+        ]
+    )
+    await async_db_session.flush()
+    async_db_session.add_all(
+        [
+            AssignmentRecordORM(
+                day_idx=0, week_num=1, day_label="Sun 10/25", calendar_date="2026-10-25",
+                vehicle="102", shift="Morning", driver="Departed Driver",
+            ),
+            AssignmentRecordORM(
+                day_idx=1, week_num=1, day_label="Mon 10/26", calendar_date="2026-10-26",
+                vehicle="102", shift="Morning", driver="Active Driver",
+            ),
+        ]
+    )
+    await async_db_session.commit()
+
+    await async_db_session.execute(
+        delete(DriverProfileORM).where(DriverProfileORM.name == "Active Driver")
+    )
+    await async_db_session.commit()
+
+    remaining = (
+        await async_db_session.execute(
+            select(AssignmentRecordORM.driver).order_by(AssignmentRecordORM.day_idx)
+        )
+    ).scalars().all()
+    assert list(remaining) == ["Departed Driver", "Active Driver"]
+
+    # 2. init_db() must only run Base.metadata.create_all and execute zero runtime DDL on PostgreSQL
+    mock_conn = MagicMock()
+    mock_conn.dialect.name = "postgresql"
+    mock_conn.run_sync = AsyncMock()
+    mock_conn.execute = AsyncMock()
+    mock_ctx = MagicMock()
+    mock_ctx.__aenter__ = AsyncMock(return_value=mock_conn)
+    mock_ctx.__aexit__ = AsyncMock(return_value=None)
+    fake_pg_engine = MagicMock()
+    fake_pg_engine.begin.return_value = mock_ctx
+
+    await db_mod.init_db(target_engine=fake_pg_engine)
+    mock_conn.run_sync.assert_awaited_once_with(db_mod.Base.metadata.create_all)
+    mock_conn.execute.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_alembic_0002_round_trip_against_neon_dev_ephemeral_schema() -> None:
+    """Opt-in Neon PostgreSQL test verifying Alembic `0002` upgrade/downgrade/upgrade inside an ephemeral schema."""
+    if os.getenv("RUN_NEON_INTEGRATION_TESTS", "").strip().lower() not in ("1", "true", "yes"):
+        pytest.skip("Set RUN_NEON_INTEGRATION_TESTS=1 and LOCAL_DEV_DATABASE_URL to run Neon migration tests.")
+
+    raw_url = os.getenv("LOCAL_DEV_DATABASE_URL", "").strip()
+    if not raw_url:
+        env_path = REPO_ROOT / ".env"
+        if env_path.is_file():
+            raw_url = str(dotenv_values(env_path).get("LOCAL_DEV_DATABASE_URL") or "").strip()
+    if not raw_url:
+        pytest.skip("LOCAL_DEV_DATABASE_URL is not set.")
+
+    normalized_url = normalize_database_url(raw_url)
+    hostname = (urlsplit(normalized_url).hostname or "").strip().lower()
+    if not hostname or any(tok in hostname for tok in ("<", ">", "ep-example", "ep-your-dev-branch")):
+        pytest.fail("LOCAL_DEV_DATABASE_URL points to a placeholder host.")
+    if "-pooler" in hostname:
+        pytest.fail("LOCAL_DEV_DATABASE_URL must target a direct (non-'-pooler') Neon endpoint.")
+
+    schema_name = f"neon_mig_{uuid.uuid4().hex[:12]}"
+    assert _EPHEMERAL_SCHEMA_RE.fullmatch(schema_name)
+
+    clean_url, connect_args = build_asyncpg_connect_args(normalized_url)
+    admin_engine = create_async_engine(clean_url, poolclass=NullPool, connect_args=connect_args)
+    async with admin_engine.begin() as conn:
+        await conn.execute(text(f'CREATE SCHEMA "{schema_name}"'))
+
+    schema_engine = create_async_engine(clean_url, poolclass=NullPool, connect_args=connect_args)
+
+    @event.listens_for(schema_engine.sync_engine, "connect")
+    def _bind_schema(dbapi_connection: Any, _connection_record: Any) -> None:
+        cursor = dbapi_connection.cursor()
+        cursor.execute(f'SET search_path TO "{schema_name}"')
+        cursor.close()
+
+    async def _run_alembic(op_fn: Any) -> None:
+        cfg = _make_alembic_config(normalized_url)
+        async with schema_engine.connect() as conn:
+            active_schema = (await conn.execute(text("SELECT current_schema()"))).scalar_one()
+            assert active_schema == schema_name, (
+                f"Expected ephemeral schema {schema_name!r}, got {active_schema!r}"
+            )
+            await conn.execute(text("SET lock_timeout = '5s'"))
+            await conn.execute(text("SET statement_timeout = '30s'"))
+            await conn.commit()
+
+            def _sync_migrate(sync_conn: Connection) -> None:
+                cfg.attributes["connection"] = sync_conn
+                op_fn(cfg)
+
+            await conn.run_sync(_sync_migrate)
+            if conn.in_transaction():
+                await conn.commit()
+
+    try:
+        # 1. Upgrade to 0002 (0001 -> 0002) and verify functional unique index + collision rejection
+        await _run_alembic(lambda cfg: command.upgrade(cfg, "0002_driver_pins_lower_unique"))
+        async with schema_engine.connect() as conn:
+            rev = (await conn.execute(text("SELECT version_num FROM alembic_version"))).scalar_one()
+            assert rev == "0002_driver_pins_lower_unique"
+            idx_def = (
+                await conn.execute(
+                    text(
+                        "SELECT indexdef FROM pg_indexes "
+                        "WHERE schemaname = :schema AND tablename = 'driver_pins' "
+                        "AND indexname = 'uq_driver_pins_lower_name'"
+                    ),
+                    {"schema": schema_name},
+                )
+            ).scalar_one()
+            assert "UNIQUE INDEX" in idx_def.upper()
+            assert "lower((driver_name)::text)" in idx_def.lower()
+
+        async with schema_engine.begin() as conn:
+            await conn.execute(
+                text(
+                    "INSERT INTO driver_pins (driver_name, pin_hash, pin_salt, pin_version) "
+                    "VALUES ('Alex', 'scrypt$pg1', 'salt1', 1)"
+                )
+            )
+        with pytest.raises(IntegrityError):
+            async with schema_engine.begin() as conn:
+                await conn.execute(
+                    text(
+                        "INSERT INTO driver_pins (driver_name, pin_hash, pin_salt, pin_version) "
+                        "VALUES ('alex', 'scrypt$pg2', 'salt2', 1)"
+                    )
+                )
+
+        # 2. Downgrade -1 (0002 -> 0001) drops uq_driver_pins_lower_name while keeping driver_pins row
+        await _run_alembic(lambda cfg: command.downgrade(cfg, "-1"))
+        async with schema_engine.connect() as conn:
+            rev = (await conn.execute(text("SELECT version_num FROM alembic_version"))).scalar_one()
+            assert rev == "0001_neon_hardening_and_auth"
+            idx_count = (
+                await conn.execute(
+                    text(
+                        "SELECT COUNT(*) FROM pg_indexes "
+                        "WHERE schemaname = :schema AND indexname = 'uq_driver_pins_lower_name'"
+                    ),
+                    {"schema": schema_name},
+                )
+            ).scalar_one()
+            assert idx_count == 0
+            existing_name = (
+                await conn.execute(text("SELECT driver_name FROM driver_pins"))
+            ).scalar_one()
+            assert existing_name == "Alex"
+
+        # 3. Re-upgrade to 0002 (0001 -> 0002) restores uq_driver_pins_lower_name
+        await _run_alembic(lambda cfg: command.upgrade(cfg, "0002_driver_pins_lower_unique"))
+        async with schema_engine.connect() as conn:
+            rev = (await conn.execute(text("SELECT version_num FROM alembic_version"))).scalar_one()
+            assert rev == "0002_driver_pins_lower_unique"
+            idx_count = (
+                await conn.execute(
+                    text(
+                        "SELECT COUNT(*) FROM pg_indexes "
+                        "WHERE schemaname = :schema AND indexname = 'uq_driver_pins_lower_name'"
+                    ),
+                    {"schema": schema_name},
+                )
+            ).scalar_one()
+            assert idx_count == 1
+    finally:
+        await schema_engine.dispose()
+        try:
+            async with admin_engine.begin() as conn:
+                await conn.execute(text(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE'))
+        finally:
+            await admin_engine.dispose()
