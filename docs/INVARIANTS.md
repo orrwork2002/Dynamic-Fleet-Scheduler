@@ -9,6 +9,7 @@
 ## Data Integrity, Locking & Layer Boundaries
 - **Canonical Lock Order (`D-008`):** Acquire `SELECT ... FOR UPDATE` strictly as `SystemConstraintParamsORM(1)` → `ActiveScheduleMetadataORM` ascending (`1 → 2 → 3 → 4 → 5`); live primary commits keep `AssignmentRecordORM` and `ActiveScheduleMetadataORM(id=1)` strictly synchronized.
 - **Optimistic Concurrency:** Both draft (`id=2`) and live (`id=1`/`id=3`) batch commits verify `expected_saved_at` / `expected_version_token` inside the row-locked transaction and raise `BoardConflictError` on mismatch with zero partial writes.
+- **Call-Out Cell & Tap Boundaries (`D-009` / `D-010`):** Drivers may tap only `OPEN` slots (never masked `CALLED OUT` cells); Managers may drop a replacement driver onto a non-draggable `CALLED OUT` cell to backfill it (vacating any source shift to `OPEN` and preserving `CallOutRecordORM` and the original driver's `CALLED OUT` lookup entry).
 - **Zero New `streamlit` Imports in `src/`:** `src/board_actions.py` is pure Python with zero `streamlit` imports and never reads or mutates `st.session_state` inside `run_async()` / `_bg_loop` coroutines.
 - **Reuse Canonical Helpers:** Delegate open-shift submission to `src/swap_routes.py`, diffs to `src/schedule_diff.py`, streaks to `src/guardrails.py`, emails to `src/email_service.py`, and PIN gates to `src/ui/individual_schedule.py`.
 
