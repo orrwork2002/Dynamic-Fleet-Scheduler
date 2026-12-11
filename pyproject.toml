@@ -10,7 +10,7 @@ readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
     "ortools>=9.8.3296",
-    "streamlit>=1.32.0",
+    "streamlit>=1.37.0",
     "openpyxl>=3.1.2",
     "pandas>=2.1.0",
     "pydantic>=2.8.0",
@@ -36,6 +36,9 @@ build = [
 
 [tool.setuptools.packages.find]
 include = ["src*"]
+
+[tool.setuptools.package-data]
+"src.ui.interactive_board" = ["frontend/build/*", "frontend/build/**/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
