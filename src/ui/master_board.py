@@ -1,14 +1,24 @@
 from __future__ import annotations
 
 import html
+import logging
+from collections.abc import Callable
 from datetime import date
-from typing import Any
+from typing import Any, Literal
 
 import pandas as pd
 import streamlit as st
 from pandas.io.formats.style import Styler
+from sqlalchemy.exc import SQLAlchemyError
 
-from src.auth import get_current_auth_context
+from src.auth import AuthContext, get_current_auth_context
+from src.board_actions import (
+    BoardMode,
+    build_board_payload,
+    get_live_schedule_version_token,
+)
+from src.database import DatabaseConfigurationError
+from src.history_store import run_async
 from src.models import (
     SEAT_2_SUFFIX,
     CycleDateConfig,
@@ -20,6 +30,27 @@ from src.models import (
     get_hub_today,
 )
 from src.serialization import _collect_grid_driver_shift_votes
+from src.ui.board_dialogs import (
+    BOARD_FLASH_NOTICE_KEY,
+    PENDING_LIVE_EDIT_KEY,
+    PENDING_PICKUP_EVENT_KEY,
+    live_edit_review_dialog,
+    open_shift_pickup_dialog,
+)
+from src.ui.interactive_board import (
+    InteractiveBoardPickupEvent,
+    InteractiveBoardSaveEvent,
+    render_interactive_board,
+)
+
+logger = logging.getLogger(__name__)
+
+MasterBoardMode = Literal[
+    "read_only",
+    "driver_pickup",
+    "manager_live_edit",
+    "manager_draft_edit",
+]
 
 
 def _resolve_master_board_viewer_context(
@@ -480,6 +511,145 @@ def _render_visual_master_board_html(
     st.markdown(table_html, unsafe_allow_html=True)
 
 
+def _render_visual_board_for_block(
+    block_res: ScheduleResult,
+    *,
+    auth_ctx: AuthContext,
+    component_mode: BoardMode | None,
+    master_mode: MasterBoardMode,
+    block_id: str,
+    block_label: str,
+    is_primary: bool,
+    week_filter: int,
+    week_offset: int,
+    highlight_driver: str,
+    today: date,
+    is_manager: bool,
+    verified_driver_name: str | None,
+    all_blocks: list[tuple[str, str, ScheduleResult, bool]],
+    db_degraded: bool,
+    version_token: str | None,
+    component_key: str,
+    dialog_key_prefix: str,
+    on_draft_save_event: Callable[[InteractiveBoardSaveEvent], None] | None,
+) -> None:
+    """Renders either the static HTML board or the bidirectional interactive board component."""
+    if component_mode is None:
+        _render_visual_master_board_html(
+            block_res,
+            week_filter=week_filter,
+            highlight_driver=highlight_driver,
+            week_offset=week_offset,
+            today=today,
+            is_manager=is_manager,
+            verified_driver_name=verified_driver_name,
+        )
+        return
+
+    fallback_html = _build_visual_master_board_html(
+        block_res,
+        week_filter=week_filter,
+        highlight_driver=highlight_driver,
+        week_offset=week_offset,
+        today=today,
+        is_manager=is_manager,
+        verified_driver_name=verified_driver_name,
+    )
+    payload = build_board_payload(
+        block_res,
+        auth_context=auth_ctx,
+        board_mode=component_mode,
+        week_filter=week_filter,
+        week_offset=week_offset,
+        highlight_driver=highlight_driver,
+        block_label=block_label,
+        is_primary=is_primary,
+        today=today,
+        all_blocks=all_blocks,
+        db_read_error=db_degraded,
+        version_token=version_token,
+    )
+    event = render_interactive_board(
+        payload,
+        key=component_key,
+        fallback_html=fallback_html,
+    )
+
+    if db_degraded:
+        return
+
+    if (
+        isinstance(event, InteractiveBoardPickupEvent)
+        and master_mode == "driver_pickup"
+    ):
+        st.session_state[PENDING_PICKUP_EVENT_KEY] = {
+            "block_id": block_id,
+            "slot": event.slot,
+        }
+        open_shift_pickup_dialog(
+            block_res,
+            event.slot,
+            published_blocks=all_blocks,
+            key_prefix=dialog_key_prefix,
+        )
+        return
+
+    if isinstance(event, InteractiveBoardSaveEvent):
+        if master_mode == "manager_live_edit" and is_manager:
+            st.session_state[PENDING_LIVE_EDIT_KEY] = {
+                "block_id": block_id,
+                "edits": event.edits,
+                "version_token": event.version_token or version_token,
+            }
+            live_edit_review_dialog(
+                block_res,
+                event.edits,
+                block_id=block_id,
+                expected_version_token=event.version_token or version_token,
+                published_blocks=all_blocks,
+                key_prefix=dialog_key_prefix,
+            )
+            return
+        if (
+            master_mode == "manager_draft_edit"
+            and is_manager
+            and on_draft_save_event is not None
+        ):
+            on_draft_save_event(event)
+            return
+
+    # Resume an already-open modal across Streamlit reruns (e.g., after Driver PIN unlock)
+    if master_mode == "driver_pickup":
+        pending_pickup = st.session_state.get(PENDING_PICKUP_EVENT_KEY)
+        if (
+            isinstance(pending_pickup, dict)
+            and pending_pickup.get("block_id") == block_id
+            and pending_pickup.get("slot") is not None
+        ):
+            open_shift_pickup_dialog(
+                block_res,
+                pending_pickup["slot"],
+                published_blocks=all_blocks,
+                key_prefix=dialog_key_prefix,
+            )
+    elif master_mode == "manager_live_edit" and is_manager:
+        pending_live = st.session_state.get(PENDING_LIVE_EDIT_KEY)
+        if (
+            isinstance(pending_live, dict)
+            and pending_live.get("block_id") == block_id
+            and pending_live.get("edits")
+        ):
+            live_edit_review_dialog(
+                block_res,
+                pending_live["edits"],
+                block_id=block_id,
+                expected_version_token=pending_live.get("version_token")
+                or version_token,
+                published_blocks=all_blocks,
+                key_prefix=dialog_key_prefix,
+            )
+
+
 def _render_master_schedule_section(
     res: ScheduleResult | None = None,
     cd: CycleDateConfig | None = None,
@@ -490,6 +660,9 @@ def _render_master_schedule_section(
     *,
     is_manager: bool | None = None,
     verified_driver_name: str | None = None,
+    board_mode: MasterBoardMode = "read_only",
+    version_token: str | None = None,
+    on_draft_save_event: Callable[[InteractiveBoardSaveEvent], None] | None = None,
 ) -> None:
     """Renders the 7-Vehicle Master Schedule with single-block or multi-block stacked support."""
     auth_ctx = get_current_auth_context()
@@ -499,7 +672,11 @@ def _render_master_schedule_section(
         )
         return
 
-    # Defense-in-depth: never allow a non-Manager session to escalate to Manager attribution.
+    flash_notice = st.session_state.pop(BOARD_FLASH_NOTICE_KEY, None)
+    if isinstance(flash_notice, str) and flash_notice.strip():
+        st.success(flash_notice)
+
+    # Defense-in-depth: never allow a non-Manager session to escalate to Manager attribution or edit mode.
     requested_manager = (
         auth_ctx.is_manager
         if is_manager is None
@@ -509,6 +686,14 @@ def _render_master_schedule_section(
         is_manager=requested_manager,
         verified_driver_name=verified_driver_name if auth_ctx.is_manager else None,
     )
+    eff_board_mode: MasterBoardMode = board_mode
+    if (
+        eff_board_mode in ("manager_live_edit", "manager_draft_edit")
+        and not eff_is_manager
+    ):
+        eff_board_mode = "read_only"
+
+    db_degraded = bool(st.session_state.get("db_read_error", False))
     res = res if res is not None else st.session_state.schedule_result
     cd = cd if cd is not None else res.cycle_dates
     active_today = today or get_hub_today()
@@ -585,16 +770,77 @@ def _render_master_schedule_section(
             key=f"{key_prefix}_master_display_mode",
         )
 
+    component_mode: BoardMode | None = None
+    active_version_token = version_token
+
+    if eff_board_mode == "driver_pickup":
+        component_mode = "driver_pickup"
+        if db_degraded:
+            st.caption(
+                "⚠️ Open-shift tap-to-pick-up is disabled while PostgreSQL is in read-only mode."
+            )
+    elif eff_board_mode == "manager_live_edit" and eff_is_manager:
+        live_edit_enabled = st.toggle(
+            "✏️ Edit Live Schedule",
+            value=False,
+            disabled=db_degraded,
+            key=f"{key_prefix}_live_edit_toggle",
+        )
+        if live_edit_enabled and not db_degraded:
+            if active_version_token is None:
+                try:
+                    active_version_token = run_async(
+                        get_live_schedule_version_token(auth_context=auth_ctx)
+                    )
+                except (
+                    SQLAlchemyError,
+                    DatabaseConfigurationError,
+                    OSError,
+                    TimeoutError,
+                    RuntimeError,
+                ):
+                    logger.exception("Failed to read live schedule version token.")
+                    st.warning(
+                        "Unable to verify live schedule revision right now; showing read-only board."
+                    )
+                    live_edit_enabled = False
+            if live_edit_enabled:
+                component_mode = "manager_edit"
+                st.caption(
+                    "Drag drivers between slots or from the roster rail (or tap source → target on mobile). "
+                    "Drop onto a `CALLED OUT` cell to backfill while preserving the 60-day call-out ledger."
+                )
+    elif eff_board_mode == "manager_draft_edit" and eff_is_manager:
+        component_mode = "read_only" if db_degraded else "manager_edit"
+        if db_degraded:
+            st.caption(
+                "⚠️ Draft drag-and-drop editing is disabled while PostgreSQL is in read-only mode."
+            )
+
     if len(blocks_list) == 1:
+        b_id, b_lbl, b_res, is_prim = blocks_list[0]
         wf = 0 if "Full" in view_mode else (1 if "Week 1" in view_mode else 2)
         if "Visual" in display_style:
-            _render_visual_master_board_html(
-                res,
+            _render_visual_board_for_block(
+                b_res,
+                auth_ctx=auth_ctx,
+                component_mode=component_mode,
+                master_mode=eff_board_mode,
+                block_id=b_id,
+                block_label=b_lbl,
+                is_primary=is_prim,
                 week_filter=wf,
+                week_offset=0,
                 highlight_driver=hl_driver,
                 today=active_today,
                 is_manager=eff_is_manager,
                 verified_driver_name=eff_verified_driver,
+                all_blocks=blocks_list,
+                db_degraded=db_degraded,
+                version_token=active_version_token,
+                component_key=f"{key_prefix}_iboard_0_{b_id}",
+                dialog_key_prefix=f"{key_prefix}_dlg_0",
+                on_draft_save_event=on_draft_save_event,
             )
         else:
             master_df = _build_master_dataframe(
@@ -625,7 +871,7 @@ def _render_master_schedule_section(
             ]
 
         if "Visual" in display_style:
-            for idx, _, b_lbl, b_res, is_prim in selected_blocks:
+            for idx, b_id, b_lbl, b_res, is_prim in selected_blocks:
                 wk_offset = idx * 2
                 cls_extra = "" if is_prim else "stacked"
                 role_tag = "Primary Active Block" if is_prim else "Stacked Block"
@@ -641,14 +887,26 @@ def _render_master_schedule_section(
                     """,
                     unsafe_allow_html=True,
                 )
-                _render_visual_master_board_html(
+                _render_visual_board_for_block(
                     b_res,
+                    auth_ctx=auth_ctx,
+                    component_mode=component_mode,
+                    master_mode=eff_board_mode,
+                    block_id=b_id,
+                    block_label=b_lbl,
+                    is_primary=is_prim,
                     week_filter=0,
-                    highlight_driver=hl_driver,
                     week_offset=wk_offset,
+                    highlight_driver=hl_driver,
                     today=active_today,
                     is_manager=eff_is_manager,
                     verified_driver_name=eff_verified_driver,
+                    all_blocks=blocks_list,
+                    db_degraded=db_degraded,
+                    version_token=active_version_token,
+                    component_key=f"{key_prefix}_iboard_{idx}_{b_id}",
+                    dialog_key_prefix=f"{key_prefix}_dlg_{idx}",
+                    on_draft_save_event=on_draft_save_event,
                 )
         else:
             dfs = [

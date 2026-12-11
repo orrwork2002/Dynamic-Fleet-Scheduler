@@ -237,6 +237,7 @@ def main() -> None:
                 st.session_state.get("schedule_result"),
                 published_blocks=published_blocks,
                 key_prefix="driver_master",
+                board_mode="driver_pickup",
             )
         with driver_tabs[1]:
             _render_individual_driver_schedule_view(
@@ -278,6 +279,7 @@ def main() -> None:
                 st.session_state.get("schedule_result"),
                 published_blocks=published_blocks,
                 key_prefix="mgr_master",
+                board_mode="manager_live_edit",
             )
         with tab_indiv:
             _render_individual_driver_schedule_view(
