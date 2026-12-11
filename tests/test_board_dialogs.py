@@ -1,0 +1,747 @@
+"""Tests for Driver tap-to-pickup and Manager live-edit review dialogs (`src/ui/board_dialogs.py`)."""
+
+from __future__ import annotations
+
+from datetime import UTC, date, datetime
+from typing import Any, Self
+from unittest.mock import MagicMock
+
+import pytest
+import streamlit as st
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+
+from src.auth import (
+    SESSION_DRIVER_NAME_KEY,
+    SESSION_DRIVER_PIN_VERSION_KEY,
+    SESSION_MANAGER_EMAIL_KEY,
+    SESSION_PASSCODE_VERIFIED_KEY,
+    SESSION_PASSCODE_VERSION_KEY,
+    AuthContext,
+    AuthorizationError,
+)
+from src.board_actions import (
+    BoardConflictError,
+    BoardEditAction,
+    BoardSlotRef,
+    get_live_schedule_version_token,
+)
+from src.database import (
+    PRIMARY_ACTIVE_META_ID,
+    ActiveScheduleMetadataORM,
+    AssignmentRecordORM,
+    Base,
+    CycleDateConfigORM,
+    DriverProfileORM,
+    SolverConfigORM,
+    SystemConstraintParamsORM,
+    VehicleSpecORM,
+)
+from src.models import (
+    OPEN_SHIFT_LABEL,
+    CycleDateConfig,
+    DriverProfile,
+    ScheduleResult,
+    SolverConfig,
+    SystemConstraintParams,
+    VehicleSpec,
+)
+from src.ui.board_dialogs import (
+    BOARD_FLASH_NOTICE_KEY,
+    PENDING_LIVE_EDIT_KEY,
+    PENDING_PICKUP_EVENT_KEY,
+    _notify_affected_drivers_of_live_edits,
+    _render_live_edit_review_body,
+    _render_open_shift_pickup_body,
+    _resolve_active_roster_names,
+    live_edit_review_dialog,
+    open_shift_pickup_dialog,
+)
+from src.ui.swap_portal_tab import SWAP_SUBMIT_RATE_LIMIT_KEY
+
+
+class _AttrDict(dict[str, Any]):
+    def __getattr__(self, key: str) -> Any:
+        try:
+            return self[key]
+        except KeyError as exc:
+            raise AttributeError(key) from exc
+
+    def __setattr__(self, key: str, value: Any) -> None:
+        self[key] = value
+
+
+@pytest.fixture
+def isolated_session_state(monkeypatch: pytest.MonkeyPatch) -> _AttrDict:
+    fake_state = _AttrDict()
+    monkeypatch.setattr(st, "session_state", fake_state)
+    return fake_state
+
+
+def _make_driver(
+    name: str,
+    *,
+    shift_type: str = "Morning",
+    status: str = "Active",
+    unavailable_days: list[int] | None = None,
+    two_person_qualified: bool = True,
+) -> DriverProfile:
+    return DriverProfile(
+        name=name,
+        shift_type=shift_type,
+        status=status,
+        avail_days_per_wk=7,
+        min_wkly=3,
+        max_wkly=5,
+        target_2wk=8,
+        target_w1=4,
+        target_w2=4,
+        preferred_vehicles=["101"],
+        available_weekdays=[0, 1, 2, 3, 4, 5, 6],
+        unavailable_days=list(unavailable_days or []),
+        two_person_qualified=two_person_qualified,
+    )
+
+
+def _make_schedule() -> ScheduleResult:
+    cd = CycleDateConfig(week1_start=date(2026, 7, 5), cycle_length_days=14)
+    fleet = [
+        VehicleSpec(vehicle_id="101", status="Active", shifts_per_day=2, crew_size=1),
+        VehicleSpec(vehicle_id="102", status="Active", shifts_per_day=2, crew_size=2),
+    ]
+    drivers = [
+        _make_driver("Alice", shift_type="Morning", two_person_qualified=True),
+        _make_driver("Bob", shift_type="Afternoon", two_person_qualified=False),
+        _make_driver("FormerDan", shift_type="Morning", status="Inactive"),
+    ]
+    grid_lookup: dict[tuple[int, str, str], str] = {
+        (0, "101", "Morning"): "Alice",
+        (0, "101", "Afternoon"): OPEN_SHIFT_LABEL,
+        (0, "102", "Morning"): OPEN_SHIFT_LABEL,
+        (0, "102", "Morning (Seat 2)"): OPEN_SHIFT_LABEL,
+        (0, "102", "Afternoon"): "Bob",
+        (0, "102", "Afternoon (Seat 2)"): OPEN_SHIFT_LABEL,
+        (1, "101", "Morning"): OPEN_SHIFT_LABEL,
+        (1, "101", "Afternoon"): "Bob",
+    }
+    driver_lookup: dict[tuple[str, int], tuple[str, str]] = {
+        ("Alice", 0): ("Morning", "101"),
+        ("Bob", 0): ("Afternoon", "102"),
+        ("Bob", 1): ("Afternoon", "101"),
+    }
+    return ScheduleResult(
+        status="OPTIMAL",
+        objective_value=0.0,
+        solve_time_seconds=0.1,
+        fleet=fleet,
+        system_params=SystemConstraintParams(),
+        cycle_dates=cd,
+        driver_profiles=drivers,
+        assignments=[],
+        grid_lookup=grid_lookup,
+        driver_lookup=driver_lookup,
+        config=SolverConfig(),
+    )
+
+
+class _DummyCtx:
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        return None
+
+
+def _patch_basic_streamlit_ui(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    button_clicks: dict[str, bool] | None = None,
+    selectbox_value: str | None = None,
+    checkbox_value: bool = False,
+    text_input_value: str = "",
+) -> dict[str, list[str]]:
+    captured: dict[str, list[str]] = {
+        "error": [],
+        "warning": [],
+        "info": [],
+        "success": [],
+        "rerun": [],
+    }
+    clicks = button_clicks or {}
+
+    monkeypatch.setattr(st, "markdown", lambda *a, **kw: None)
+    monkeypatch.setattr(st, "caption", lambda *a, **kw: None)
+    monkeypatch.setattr(st, "divider", lambda *a, **kw: None)
+    monkeypatch.setattr(st, "dataframe", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        st, "error", lambda msg, *a, **kw: captured["error"].append(str(msg))
+    )
+    monkeypatch.setattr(
+        st, "warning", lambda msg, *a, **kw: captured["warning"].append(str(msg))
+    )
+    monkeypatch.setattr(
+        st, "info", lambda msg, *a, **kw: captured["info"].append(str(msg))
+    )
+    monkeypatch.setattr(
+        st, "success", lambda msg, *a, **kw: captured["success"].append(str(msg))
+    )
+    monkeypatch.setattr(st, "rerun", lambda: captured["rerun"].append("rerun"))
+    monkeypatch.setattr(
+        st,
+        "columns",
+        lambda spec, **kw: [
+            _DummyCtx() for _ in range(spec if isinstance(spec, int) else len(spec))
+        ],
+    )
+    monkeypatch.setattr(st, "text_input", lambda *a, **kw: text_input_value)
+    monkeypatch.setattr(st, "checkbox", lambda *a, **kw: checkbox_value)
+    monkeypatch.setattr(
+        st,
+        "selectbox",
+        lambda label, options, **kw: (
+            selectbox_value
+            if selectbox_value is not None and selectbox_value in options
+            else options[0]
+        ),
+    )
+
+    def _fake_button(label: str, **kw: Any) -> bool:
+        if kw.get("disabled"):
+            return False
+        key = str(kw.get("key", ""))
+        if key and key in clicks:
+            return bool(clicks[key])
+        return bool(clicks.get(label, False))
+
+    monkeypatch.setattr(st, "button", _fake_button)
+    return captured
+
+
+def test_dialog_wrappers_are_callable() -> None:
+    assert callable(open_shift_pickup_dialog)
+    assert callable(live_edit_review_dialog)
+
+
+def test_resolve_active_roster_names_excludes_inactive_drivers() -> None:
+    res = _make_schedule()
+    names = _resolve_active_roster_names(res)
+    assert names == ["Alice", "Bob"]
+    assert "FormerDan" not in names
+
+
+def test_pickup_dialog_blocks_unauthenticated_session(
+    isolated_session_state: _AttrDict,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    res = _make_schedule()
+    captured = _patch_basic_streamlit_ui(monkeypatch)
+    pin_gate_mock = MagicMock()
+    monkeypatch.setattr("src.ui.board_dialogs._render_driver_pin_gate", pin_gate_mock)
+
+    _render_open_shift_pickup_body(
+        res,
+        BoardSlotRef(day_idx=1, vehicle_id="101", shift_key="Morning"),
+        key_prefix="test_unauth",
+    )
+
+    assert captured["error"]
+    assert "passcode" in captured["error"][0].lower()
+    pin_gate_mock.assert_not_called()
+
+
+def test_pickup_dialog_prompts_driver_selector_and_pin_gate_when_unverified(
+    isolated_session_state: _AttrDict,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    res = _make_schedule()
+    isolated_session_state[SESSION_PASSCODE_VERIFIED_KEY] = True
+    isolated_session_state[SESSION_PASSCODE_VERSION_KEY] = 1
+
+    captured = _patch_basic_streamlit_ui(monkeypatch, selectbox_value="Alice")
+    pin_gate_mock = MagicMock()
+    monkeypatch.setattr("src.ui.board_dialogs._render_driver_pin_gate", pin_gate_mock)
+
+    _render_open_shift_pickup_body(
+        res,
+        BoardSlotRef(day_idx=1, vehicle_id="101", shift_key="Morning"),
+        key_prefix="test_unverified",
+    )
+
+    pin_gate_mock.assert_called_once()
+    args, kwargs = pin_gate_mock.call_args
+    assert args[0] == "Alice"
+    assert kwargs["db_degraded"] is False
+    assert not captured["error"]
+
+
+def test_pickup_dialog_blocks_on_rate_limit(
+    isolated_session_state: _AttrDict,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    res = _make_schedule()
+    isolated_session_state[SESSION_PASSCODE_VERIFIED_KEY] = True
+    isolated_session_state[SESSION_PASSCODE_VERSION_KEY] = 1
+    isolated_session_state[SESSION_DRIVER_NAME_KEY] = "Alice"
+    isolated_session_state[SESSION_DRIVER_PIN_VERSION_KEY] = 1
+    isolated_session_state[SWAP_SUBMIT_RATE_LIMIT_KEY] = []
+
+    captured = _patch_basic_streamlit_ui(
+        monkeypatch,
+        button_clicks={"test_rl_pickup_submit_btn": True},
+    )
+    monkeypatch.setattr(
+        "src.ui.board_dialogs._check_swap_submission_rate_limit",
+        lambda **kw: (False, "Submission rate limit reached (5 requests per 60s)."),
+    )
+    submit_spy = MagicMock()
+    monkeypatch.setattr("src.ui.board_dialogs.submit_open_shift_pickup_db", submit_spy)
+
+    _render_open_shift_pickup_body(
+        res,
+        BoardSlotRef(day_idx=1, vehicle_id="101", shift_key="Morning"),
+        key_prefix="test_rl",
+    )
+
+    assert any("rate limit" in msg.lower() for msg in captured["error"])
+    submit_spy.assert_not_called()
+
+
+def test_pickup_dialog_blocks_when_db_degraded(
+    isolated_session_state: _AttrDict,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    res = _make_schedule()
+    isolated_session_state[SESSION_PASSCODE_VERIFIED_KEY] = True
+    isolated_session_state[SESSION_PASSCODE_VERSION_KEY] = 1
+    isolated_session_state[SESSION_DRIVER_NAME_KEY] = "Alice"
+    isolated_session_state[SESSION_DRIVER_PIN_VERSION_KEY] = 1
+    isolated_session_state["db_read_error"] = True
+
+    captured = _patch_basic_streamlit_ui(monkeypatch)
+    _render_open_shift_pickup_body(
+        res,
+        BoardSlotRef(day_idx=1, vehicle_id="101", shift_key="Morning"),
+        key_prefix="test_db_err",
+    )
+
+    assert any(
+        "read-only" in msg.lower() or "degraded" in msg.lower()
+        for msg in captured["error"]
+    )
+
+
+def test_live_edit_review_denies_driver_and_unauthenticated(
+    isolated_session_state: _AttrDict,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    res = _make_schedule()
+    edits = (
+        BoardEditAction(
+            kind="move",
+            source=BoardSlotRef(day_idx=0, vehicle_id="101", shift_key="Morning"),
+            target=BoardSlotRef(day_idx=1, vehicle_id="101", shift_key="Morning"),
+        ),
+    )
+
+    # Unauthenticated
+    captured_unauth = _patch_basic_streamlit_ui(monkeypatch)
+    _render_live_edit_review_body(
+        res,
+        edits,
+        block_id=res.cycle_dates.week1_start.isoformat(),
+        expected_version_token="tok-1",
+        key_prefix="test_mgr_unauth",
+    )
+    assert captured_unauth["error"]
+
+    # Driver (passcode + PIN, not manager)
+    isolated_session_state[SESSION_PASSCODE_VERIFIED_KEY] = True
+    isolated_session_state[SESSION_DRIVER_NAME_KEY] = "Alice"
+    isolated_session_state[SESSION_DRIVER_PIN_VERSION_KEY] = 1
+    captured_drv = _patch_basic_streamlit_ui(monkeypatch)
+    _render_live_edit_review_body(
+        res,
+        edits,
+        block_id=res.cycle_dates.week1_start.isoformat(),
+        expected_version_token="tok-1",
+        key_prefix="test_mgr_drv",
+    )
+    assert any("manager" in msg.lower() for msg in captured_drv["error"])
+
+
+def test_live_edit_review_surfaces_conflict_and_allows_reload(
+    isolated_session_state: _AttrDict,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DESIGNATED_MANAGER_EMAILS", "manager@example.com")
+    monkeypatch.setenv("MANAGER_PIN", "1234")
+    res = _make_schedule()
+    isolated_session_state[SESSION_PASSCODE_VERIFIED_KEY] = True
+    isolated_session_state[SESSION_PASSCODE_VERSION_KEY] = 1
+    isolated_session_state[SESSION_MANAGER_EMAIL_KEY] = "manager@example.com"
+    isolated_session_state[PENDING_LIVE_EDIT_KEY] = {
+        "block_id": res.cycle_dates.week1_start.isoformat()
+    }
+
+    edits = (
+        BoardEditAction(
+            kind="move",
+            source=BoardSlotRef(day_idx=0, vehicle_id="101", shift_key="Morning"),
+            target=BoardSlotRef(day_idx=1, vehicle_id="101", shift_key="Morning"),
+        ),
+    )
+
+    captured = _patch_basic_streamlit_ui(
+        monkeypatch,
+        button_clicks={
+            "test_conflict_live_confirm_btn": True,
+            "test_conflict_live_reload_btn": True,
+        },
+    )
+
+    async def _raise_conflict(*args: Any, **kwargs: Any) -> Any:
+        raise BoardConflictError("Live schedule changed in another session.")
+
+    sync_spy = MagicMock()
+    monkeypatch.setattr(
+        "src.ui.board_dialogs.commit_live_board_edits_db", _raise_conflict
+    )
+    monkeypatch.setattr("src.ui.board_dialogs._sync_session_schedule_from_db", sync_spy)
+
+    _render_live_edit_review_body(
+        res,
+        edits,
+        block_id=res.cycle_dates.week1_start.isoformat(),
+        expected_version_token="stale-token",
+        key_prefix="test_conflict",
+    )
+
+    assert any("conflict" in msg.lower() for msg in captured["error"])
+    sync_spy.assert_called_once()
+    assert PENDING_LIVE_EDIT_KEY not in isolated_session_state
+    assert captured["rerun"] == ["rerun"]
+
+
+def test_notify_affected_drivers_enforces_manager_rbac_and_sends_emails(
+    isolated_session_state: _AttrDict,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    res = _make_schedule()
+    driver_ctx = AuthContext.driver(
+        passcode_version=1,
+        driver_name="Alice",
+        driver_pin_verified=True,
+        driver_pin_version=1,
+    )
+    mgr_ctx = AuthContext.manager("manager@example.com", passcode_version=1)
+
+    from src.board_actions import apply_board_edits
+
+    applied = apply_board_edits(
+        res,
+        [
+            BoardEditAction(
+                kind="move",
+                source=BoardSlotRef(day_idx=0, vehicle_id="101", shift_key="Morning"),
+                target=BoardSlotRef(day_idx=1, vehicle_id="101", shift_key="Morning"),
+            )
+        ],
+    )
+
+    with pytest.raises(AuthorizationError):
+        _notify_affected_drivers_of_live_edits(
+            applied.updated_result,
+            applied.diff_report,
+            applied.affected_drivers,
+            auth_context=driver_ctx,
+        )
+
+    sent_calls: list[dict[str, Any]] = []
+
+    def _fake_send(
+        recipients: list[str],
+        subject: str,
+        body: str,
+        category: str = "Alert",
+        **kw: Any,
+    ) -> dict[str, Any]:
+        sent_calls.append(
+            {
+                "recipients": recipients,
+                "subject": subject,
+                "body": body,
+                "category": category,
+            }
+        )
+        return {"delivery_status": "sent", "recipients": recipients}
+
+    monkeypatch.setattr("src.ui.board_dialogs._send_hub_email_notification", _fake_send)
+    monkeypatch.setattr(
+        "src.ui.board_dialogs._get_driver_email_map",
+        lambda **kw: {"Alice": "alice@example.com", "Bob": "bob@example.com"},
+    )
+
+    outcome = _notify_affected_drivers_of_live_edits(
+        applied.updated_result,
+        applied.diff_report,
+        applied.affected_drivers,
+        auth_context=mgr_ctx,
+    )
+    assert outcome["delivery_status"] == "sent"
+    assert len(sent_calls) == 1
+    assert sent_calls[0]["recipients"] == ["alice@example.com"]
+    assert "Van 101" in sent_calls[0]["body"]
+
+
+def test_live_edit_review_commits_real_db_and_sends_optional_email(
+    isolated_session_state: _AttrDict,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+
+    monkeypatch.setenv("DESIGNATED_MANAGER_EMAILS", "manager@example.com")
+    monkeypatch.setenv("MANAGER_PIN", "1234")
+    res = _make_schedule()
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    session_factory = async_sessionmaker(
+        engine, expire_on_commit=False, class_=AsyncSession
+    )
+
+    async def _seed() -> str | None:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        async with session_factory() as db_sess:
+            now_utc = datetime.now(UTC)
+            sys_orm = SystemConstraintParamsORM.from_domain(res.system_params, row_id=1)
+            sys_orm.updated_at = now_utc
+            db_sess.add(sys_orm)
+            cd_orm = CycleDateConfigORM.from_domain(res.cycle_dates, row_id=1)
+            cd_orm.updated_at = now_utc
+            db_sess.add(cd_orm)
+            cfg_orm = SolverConfigORM.from_domain(res.config, row_id=1)
+            cfg_orm.updated_at = now_utc
+            db_sess.add(cfg_orm)
+            valid_vids = {v.vehicle_id for v in res.fleet}
+            for idx, v in enumerate(res.fleet):
+                db_sess.add(VehicleSpecORM.from_domain(v, display_order=idx))
+            for idx, d in enumerate(res.driver_profiles):
+                if d.status.strip().lower() != "active":
+                    continue
+                db_sess.add(
+                    DriverProfileORM.from_domain(
+                        d, roster_order=idx, valid_vehicle_ids=valid_vids
+                    )
+                )
+            await db_sess.flush()
+            for a_rec in res.assignments:
+                db_sess.add(AssignmentRecordORM.from_domain(a_rec))
+            db_sess.add(
+                ActiveScheduleMetadataORM(
+                    id=PRIMARY_ACTIVE_META_ID,
+                    status=res.status,
+                    objective_value=float(res.objective_value),
+                    solve_time_seconds=float(res.solve_time_seconds),
+                    grid_lookup_serialized={
+                        f"{k[0]}|{k[1]}|{k[2]}": v for k, v in res.grid_lookup.items()
+                    },
+                    driver_lookup_serialized={
+                        f"{k[0]}|{k[1]}": [v[0], v[1]]
+                        for k, v in res.driver_lookup.items()
+                    },
+                    saved_at=now_utc,
+                )
+            )
+            await db_sess.commit()
+            return await get_live_schedule_version_token(
+                auth_context=AuthContext.manager(
+                    "manager@example.com", passcode_version=1
+                ),
+                session=db_sess,
+            )
+
+    loop = asyncio.new_event_loop()
+    try:
+        ver_token = loop.run_until_complete(_seed())
+
+        # Wire real commit_live_board_edits_db against our in-memory SQLite session
+        from src.board_actions import commit_live_board_edits_db as _real_commit
+
+        async def _commit_in_mem(*args: Any, **kwargs: Any) -> Any:
+            async with session_factory() as tx_sess:
+                out = await _real_commit(*args, session=tx_sess, **kwargs)
+                await tx_sess.commit()
+                return out
+
+        isolated_session_state[SESSION_PASSCODE_VERIFIED_KEY] = True
+        isolated_session_state[SESSION_PASSCODE_VERSION_KEY] = 1
+        isolated_session_state[SESSION_MANAGER_EMAIL_KEY] = "manager@example.com"
+        isolated_session_state[PENDING_LIVE_EDIT_KEY] = {
+            "block_id": res.cycle_dates.week1_start.isoformat()
+        }
+
+        captured = _patch_basic_streamlit_ui(
+            monkeypatch,
+            button_clicks={"test_ok_live_confirm_btn": True},
+            checkbox_value=True,
+        )
+        email_spy = MagicMock(
+            return_value={
+                "delivery_status": "sent",
+                "recipients": ["alice@example.com"],
+            }
+        )
+        sync_spy = MagicMock()
+        monkeypatch.setattr(
+            "src.ui.board_dialogs.commit_live_board_edits_db", _commit_in_mem
+        )
+        monkeypatch.setattr(
+            "src.ui.board_dialogs._notify_affected_drivers_of_live_edits", email_spy
+        )
+        monkeypatch.setattr(
+            "src.ui.board_dialogs._sync_session_schedule_from_db", sync_spy
+        )
+        monkeypatch.setattr("src.ui.board_dialogs.run_async", loop.run_until_complete)
+
+        edits = (
+            BoardEditAction(
+                kind="move",
+                source=BoardSlotRef(day_idx=0, vehicle_id="101", shift_key="Morning"),
+                target=BoardSlotRef(day_idx=1, vehicle_id="101", shift_key="Morning"),
+            ),
+        )
+
+        _render_live_edit_review_body(
+            res,
+            edits,
+            block_id=res.cycle_dates.week1_start.isoformat(),
+            expected_version_token=ver_token,
+            key_prefix="test_ok",
+        )
+
+        assert not captured["error"]
+        email_spy.assert_called_once()
+        sync_spy.assert_called_once()
+        assert PENDING_LIVE_EDIT_KEY not in isolated_session_state
+        assert BOARD_FLASH_NOTICE_KEY in isolated_session_state
+        assert captured["rerun"] == ["rerun"]
+    finally:
+        loop.run_until_complete(engine.dispose())
+        loop.close()
+
+
+def test_pickup_dialog_verified_driver_submits_pending_request_and_notifies_managers(
+    isolated_session_state: _AttrDict,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verified Driver tapping an OPEN shift submits a Pending SwapRequest and notifies managers."""
+    import asyncio
+
+    from src.auth import register_driver_pin, rotate_shared_app_passcode
+    from src.board_actions import submit_open_shift_pickup_db as _real_submit
+
+    res = _make_schedule()
+    mgr_ctx = AuthContext.manager("manager@example.com", passcode_version=1)
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    session_factory = async_sessionmaker(
+        engine, expire_on_commit=False, class_=AsyncSession
+    )
+
+    async def _seed() -> int:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        async with session_factory() as db_sess:
+            passcode_rec = await rotate_shared_app_passcode(
+                "9999", auth_context=mgr_ctx, session=db_sess
+            )
+            passcode_ver = passcode_rec.passcode_version
+            now_utc = datetime.now(UTC)
+            sys_orm = SystemConstraintParamsORM.from_domain(res.system_params, row_id=1)
+            sys_orm.updated_at = now_utc
+            db_sess.add(sys_orm)
+            cd_orm = CycleDateConfigORM.from_domain(res.cycle_dates, row_id=1)
+            cd_orm.updated_at = now_utc
+            db_sess.add(cd_orm)
+            cfg_orm = SolverConfigORM.from_domain(res.config, row_id=1)
+            cfg_orm.updated_at = now_utc
+            db_sess.add(cfg_orm)
+            valid_vids = {v.vehicle_id for v in res.fleet}
+            for idx, v in enumerate(res.fleet):
+                db_sess.add(VehicleSpecORM.from_domain(v, display_order=idx))
+            for idx, d in enumerate(res.driver_profiles):
+                if d.status.strip().lower() != "active":
+                    continue
+                db_sess.add(
+                    DriverProfileORM.from_domain(
+                        d, roster_order=idx, valid_vehicle_ids=valid_vids
+                    )
+                )
+            await db_sess.flush()
+            await register_driver_pin(
+                "Alice",
+                "4829",
+                auth_context=AuthContext.driver(passcode_version=passcode_ver),
+                session=db_sess,
+            )
+            db_sess.add(
+                ActiveScheduleMetadataORM(
+                    id=PRIMARY_ACTIVE_META_ID,
+                    status=res.status,
+                    objective_value=float(res.objective_value),
+                    solve_time_seconds=float(res.solve_time_seconds),
+                    grid_lookup_serialized={
+                        f"{k[0]}|{k[1]}|{k[2]}": v for k, v in res.grid_lookup.items()
+                    },
+                    driver_lookup_serialized={
+                        f"{k[0]}|{k[1]}": [v[0], v[1]]
+                        for k, v in res.driver_lookup.items()
+                    },
+                    saved_at=now_utc,
+                )
+            )
+            await db_sess.commit()
+            return passcode_ver
+
+    loop = asyncio.new_event_loop()
+    try:
+        passcode_ver = loop.run_until_complete(_seed())
+
+        async def _submit_in_mem(*args: Any, **kwargs: Any) -> Any:
+            async with session_factory() as tx_sess:
+                out = await _real_submit(*args, session=tx_sess, **kwargs)
+                await tx_sess.commit()
+                return out
+
+        isolated_session_state[SESSION_PASSCODE_VERIFIED_KEY] = True
+        isolated_session_state[SESSION_PASSCODE_VERSION_KEY] = passcode_ver
+        isolated_session_state[SESSION_DRIVER_NAME_KEY] = "Alice"
+        isolated_session_state[SESSION_DRIVER_PIN_VERSION_KEY] = 1
+        isolated_session_state[PENDING_PICKUP_EVENT_KEY] = {"slot": "1|101|Morning"}
+
+        captured = _patch_basic_streamlit_ui(
+            monkeypatch,
+            button_clicks={"test_drv_ok_pickup_submit_btn": True},
+            text_input_value="Happy to cover!",
+        )
+        notify_spy = MagicMock(return_value={"delivery_status": "sent"})
+        monkeypatch.setattr(
+            "src.ui.board_dialogs.submit_open_shift_pickup_db", _submit_in_mem
+        )
+        monkeypatch.setattr(
+            "src.ui.board_dialogs._notify_on_new_driver_request", notify_spy
+        )
+        monkeypatch.setattr("src.ui.board_dialogs.run_async", loop.run_until_complete)
+
+        _render_open_shift_pickup_body(
+            res,
+            BoardSlotRef(day_idx=1, vehicle_id="101", shift_key="Morning"),
+            key_prefix="test_drv_ok",
+        )
+
+        assert not captured["error"]
+        notify_spy.assert_called_once()
+        assert len(isolated_session_state.get(SWAP_SUBMIT_RATE_LIMIT_KEY, [])) == 1
+        assert PENDING_PICKUP_EVENT_KEY not in isolated_session_state
+        assert BOARD_FLASH_NOTICE_KEY in isolated_session_state
+        assert captured["rerun"] == ["rerun"]
+    finally:
+        loop.run_until_complete(engine.dispose())
+        loop.close()

@@ -1,0 +1,570 @@
+"""Streamlit dialogs for Driver open-shift pickup and Manager live-edit review."""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Sequence
+from typing import Any
+
+import pandas as pd
+import streamlit as st
+from sqlalchemy.exc import SQLAlchemyError
+
+from src.auth import (
+    AuthContext,
+    AuthorizationError,
+    get_current_auth_context,
+    require_manager,
+    require_passcode,
+)
+from src.board_actions import (
+    BoardConflictError,
+    BoardEditAction,
+    BoardEditValidationError,
+    BoardSlotRef,
+    apply_board_edits,
+    commit_live_board_edits_db,
+    preview_open_shift_pickup,
+    submit_open_shift_pickup_db,
+)
+from src.database import DatabaseConfigurationError
+from src.email_service import (
+    _get_driver_email_map,
+    _notify_on_new_driver_request,
+    _send_hub_email_notification,
+)
+from src.history_store import run_async
+from src.models import (
+    MAX_CONSECUTIVE_DAYS_LIMIT,
+    DriverProfile,
+    ScheduleResult,
+    normalize_driver_name,
+)
+from src.schedule_diff import ScheduleDiffReport
+from src.swap_routes import SwapConflictError
+from src.ui.individual_schedule import _render_driver_pin_gate
+from src.ui.swap_portal_tab import (
+    _check_swap_submission_rate_limit,
+    _record_swap_submission,
+    _sync_session_schedule_from_db,
+)
+
+logger = logging.getLogger(__name__)
+
+PENDING_PICKUP_EVENT_KEY: str = "_iboard_pending_pickup"
+PENDING_LIVE_EDIT_KEY: str = "_iboard_pending_live_edit"
+BOARD_FLASH_NOTICE_KEY: str = "_iboard_flash_notice"
+
+
+def _resolve_active_roster_names(
+    result: ScheduleResult,
+    session_drivers: Sequence[DriverProfile] | None = None,
+) -> list[str]:
+    """
+    Returns sorted unique active driver names (`D-003` safe — excludes inactive/removed drivers).
+    Uses `session_drivers` when populated so live roster removals take effect immediately.
+    """
+    source = list(session_drivers) if session_drivers else list(result.driver_profiles)
+    active = {
+        normalize_driver_name(d.name)
+        for d in source
+        if str(d.status).strip().lower() != "inactive" and normalize_driver_name(d.name)
+    }
+    return sorted(active)
+
+
+def _notify_affected_drivers_of_live_edits(
+    block_res: ScheduleResult,
+    diff_report: ScheduleDiffReport,
+    affected_drivers: Sequence[str],
+    *,
+    auth_context: AuthContext | None = None,
+) -> dict[str, Any]:
+    """
+    Manager-only email alert to drivers whose shifts changed in a live board batch edit.
+    Delegates recipient resolution and TLS SMTP delivery to `src/email_service.py`.
+    """
+    ctx = auth_context if auth_context is not None else get_current_auth_context()
+    require_manager(ctx)
+
+    clean_drivers = sorted(
+        {
+            normalize_driver_name(name)
+            for name in affected_drivers
+            if normalize_driver_name(name)
+        }
+    )
+    email_map = _get_driver_email_map(drivers=block_res.driver_profiles)
+    recipients = sorted({email_map[d] for d in clean_drivers if email_map.get(d)})
+
+    change_lines: list[str] = []
+    for slot_diff in diff_report.changed_slots:
+        change_lines.append(
+            f"• {slot_diff.day_label} (W{slot_diff.week_num}, {slot_diff.iso_date}) — "
+            f"Van {slot_diff.vehicle_id} {slot_diff.shift_key}: "
+            f"{slot_diff.reference_value} → {slot_diff.draft_value}"
+        )
+
+    subject = f"📅 Live Schedule Update — Cycle {block_res.cycle_dates.window_summary}"
+    body = (
+        f"Hello {', '.join(clean_drivers) or 'Team'},\n\n"
+        f"Dispatch has updated the live schedule for cycle {block_res.cycle_dates.window_summary}:\n\n"
+        f"{chr(10).join(change_lines) if change_lines else '• Schedule assignments updated.'}\n\n"
+        "Please check your Individual Schedule tab in the Fleet Hub Portal for your latest shifts.\n\n"
+        "— Fleet Hub Dispatch"
+    )
+    outcome = _send_hub_email_notification(
+        recipients=recipients,
+        subject=subject,
+        body=body,
+        category="Live Schedule Update",
+    )
+    outcome["notified_drivers"] = clean_drivers
+    return outcome
+
+
+def _render_open_shift_pickup_body(
+    result: ScheduleResult,
+    slot: BoardSlotRef,
+    *,
+    published_blocks: list[tuple[str, str, ScheduleResult, bool]] | None = None,
+    key_prefix: str = "iboard",
+) -> None:
+    """
+    Renders the Driver PIN–gated open-shift pickup confirmation workflow (`D-009`).
+    Enforces passcode auth, `db_read_error` lockout, active-roster filtering (`D-003`),
+    `_render_driver_pin_gate` for unverified Drivers, per-session rate limiting, and
+    atomic `Pending` submission via `submit_open_shift_pickup_db`.
+    """
+    auth_ctx = get_current_auth_context()
+    try:
+        require_passcode(auth_ctx)
+    except AuthorizationError as exc:
+        st.error(str(exc))
+        return
+
+    db_degraded = bool(st.session_state.get("db_read_error", False))
+    if db_degraded:
+        st.error(
+            "Database is currently in read-only degraded mode. "
+            "Open-shift pickup requests are disabled until connectivity is restored."
+        )
+        return
+
+    day_labels = result.cycle_dates.day_labels
+    if 0 <= slot.day_idx < len(day_labels):
+        _, wk_num, day_lbl, iso_dt = day_labels[slot.day_idx]
+    else:
+        wk_num, day_lbl, iso_dt = (slot.day_idx // 7) + 1, f"Day {slot.day_idx}", ""
+
+    st.markdown(
+        f"**Target Shift:** {day_lbl} (Week {wk_num}, `{iso_dt}`) • "
+        f"**Van {slot.vehicle_id}** • `{slot.shift_key}`"
+    )
+
+    session_drivers = st.session_state.get("drivers")
+    active_roster = _resolve_active_roster_names(
+        result,
+        session_drivers if isinstance(session_drivers, Sequence) else None,
+    )
+    if not active_roster:
+        st.warning("No active drivers are available on the current roster.")
+        return
+
+    selected_driver: str
+    if auth_ctx.is_manager:
+        selected_driver = str(
+            st.selectbox(
+                "Requesting Driver (Dispatch Manager Submission):",
+                options=active_roster,
+                key=f"{key_prefix}_pickup_drv_select",
+            )
+            or active_roster[0]
+        )
+    elif (
+        auth_ctx.driver_pin_verified
+        and auth_ctx.driver_name
+        and normalize_driver_name(auth_ctx.driver_name) in active_roster
+    ):
+        selected_driver = normalize_driver_name(auth_ctx.driver_name)
+        st.caption(f"🔓 Verified Driver PIN active for **{selected_driver}**.")
+    else:
+        selected_driver = str(
+            st.selectbox(
+                "Select Your Name:",
+                options=active_roster,
+                key=f"{key_prefix}_pickup_drv_select",
+            )
+            or active_roster[0]
+        )
+        st.info(
+            "Verify your personal Driver PIN below to check live eligibility and submit "
+            "this open-shift pickup request."
+        )
+        _render_driver_pin_gate(
+            selected_driver,
+            key_prefix=f"{key_prefix}_pickup_pin",
+            db_degraded=db_degraded,
+        )
+        return
+
+    try:
+        preview = preview_open_shift_pickup(
+            result,
+            slot,
+            driver_name=selected_driver,
+            auth_context=auth_ctx,
+            all_blocks=published_blocks,
+        )
+    except AuthorizationError as exc:
+        st.error(str(exc))
+        return
+    except BoardEditValidationError as exc:
+        st.warning(str(exc))
+        if st.button(
+            "🔄 Reload Latest Schedule",
+            key=f"{key_prefix}_pickup_reload_invalid_btn",
+        ):
+            st.session_state.pop(PENDING_PICKUP_EVENT_KEY, None)
+            _sync_session_schedule_from_db(auth_context=auth_ctx)
+            st.rerun()
+        return
+
+    badge_col1, badge_col2, badge_col3 = st.columns(3)
+    with badge_col1:
+        avail_badge = (
+            "✅ Available" if preview.is_available_day else "⚠️ Marked Off / Unavail"
+        )
+        st.markdown(f"**Availability:** {avail_badge}")
+    with badge_col2:
+        if preview.crew_size == 2:
+            qual_badge = (
+                "✅ 2-Crew Qualified"
+                if preview.two_person_qualified
+                else "⚠️ Not 2-Crew Qualified"
+            )
+            st.markdown(f"**2-Crew Van:** {qual_badge}")
+        else:
+            st.markdown("**Crew Size:** 1-Person Van")
+    with badge_col3:
+        streak_badge = (
+            f"⚠️ {preview.projected_streak_days}d (>{MAX_CONSECUTIVE_DAYS_LIMIT}d cap)"
+            if preview.projected_streak_days > MAX_CONSECUTIVE_DAYS_LIMIT
+            else f"✅ {preview.projected_streak_days}d streak"
+        )
+        st.markdown(f"**6-Day Cap:** {streak_badge}")
+
+    for blocker in preview.blockers:
+        st.error(blocker)
+    for warning in preview.warnings:
+        st.warning(warning)
+
+    notes = st.text_input(
+        "Optional note for Dispatch:",
+        value="",
+        max_chars=240,
+        key=f"{key_prefix}_pickup_notes",
+    )
+
+    btn_col1, btn_col2 = st.columns(2)
+    with btn_col1:
+        submit_clicked = st.button(
+            "✅ Submit Pickup Request",
+            type="primary",
+            use_container_width=True,
+            disabled=db_degraded or not preview.is_eligible,
+            key=f"{key_prefix}_pickup_submit_btn",
+        )
+    with btn_col2:
+        cancel_clicked = st.button(
+            "Cancel",
+            use_container_width=True,
+            key=f"{key_prefix}_pickup_cancel_btn",
+        )
+
+    if cancel_clicked:
+        st.session_state.pop(PENDING_PICKUP_EVENT_KEY, None)
+        st.rerun()
+        return
+
+    if not submit_clicked:
+        return
+
+    if not auth_ctx.is_manager:
+        allowed, rate_err = _check_swap_submission_rate_limit()
+        if not allowed:
+            st.error(rate_err)
+            return
+
+    try:
+        mutation = run_async(
+            submit_open_shift_pickup_db(
+                result,
+                slot,
+                driver_name=selected_driver,
+                notes=notes,
+                auth_context=auth_ctx,
+                all_blocks=published_blocks,
+            )
+        )
+    except AuthorizationError as exc:
+        st.error(str(exc))
+        return
+    except (BoardConflictError, BoardEditValidationError, SwapConflictError) as exc:
+        st.error(str(exc))
+        if st.button(
+            "🔄 Reload Latest Schedule",
+            key=f"{key_prefix}_pickup_reload_conflict_btn",
+        ):
+            st.session_state.pop(PENDING_PICKUP_EVENT_KEY, None)
+            _sync_session_schedule_from_db(auth_context=auth_ctx)
+            st.rerun()
+        return
+    except (
+        SQLAlchemyError,
+        DatabaseConfigurationError,
+        OSError,
+        TimeoutError,
+        RuntimeError,
+    ):
+        logger.exception("Failed to submit open-shift pickup for %s.", selected_driver)
+        st.error("Unable to submit open-shift pickup right now. Please try again.")
+        return
+
+    if not auth_ctx.is_manager:
+        _record_swap_submission()
+
+    try:
+        _notify_on_new_driver_request(
+            mutation.request,
+            blocks_list=published_blocks,
+        )
+    except (OSError, TimeoutError, RuntimeError, ValueError, SQLAlchemyError):
+        logger.exception(
+            "Failed to dispatch manager email alert for pickup %s.", mutation.request.id
+        )
+
+    st.session_state.pop(PENDING_PICKUP_EVENT_KEY, None)
+    st.session_state[BOARD_FLASH_NOTICE_KEY] = (
+        f"Submitted Pending pickup request **{mutation.request.id}** for **{selected_driver}** "
+        f"({preview.day_label}, Van {preview.vehicle_id} {preview.shift_key}). "
+        "Dispatch Managers have been notified."
+    )
+    st.rerun()
+
+
+def _render_live_edit_review_body(
+    block_result: ScheduleResult,
+    edits: Sequence[BoardEditAction],
+    *,
+    block_id: str,
+    expected_version_token: str | None,
+    published_blocks: list[tuple[str, str, ScheduleResult, bool]] | None = None,
+    key_prefix: str = "iboard",
+) -> None:
+    """
+    Renders the Manager live-edit diff review & commit workflow (`D-010`).
+    Enforces `require_manager`, `db_read_error` lockout, dry-run diff preview, optional
+    affected-driver email notifications, and fail-closed `BoardConflictError` reload recovery.
+    """
+    auth_ctx = get_current_auth_context()
+    try:
+        require_manager(auth_ctx)
+    except AuthorizationError as exc:
+        st.error(str(exc))
+        return
+
+    db_degraded = bool(st.session_state.get("db_read_error", False))
+    if db_degraded:
+        st.error(
+            "Database is currently in read-only degraded mode. "
+            "Live schedule edits are disabled until connectivity is restored."
+        )
+        return
+
+    try:
+        preview = apply_board_edits(
+            block_result,
+            edits,
+            all_blocks=published_blocks,
+        )
+    except BoardEditValidationError as exc:
+        st.error(f"Cannot apply staged edits: {exc}")
+        if st.button("Close", key=f"{key_prefix}_live_close_invalid_btn"):
+            st.session_state.pop(PENDING_LIVE_EDIT_KEY, None)
+            st.rerun()
+        return
+
+    changed = preview.diff_report.changed_slots
+    st.markdown(
+        f"**Cycle:** {block_result.cycle_dates.window_summary} • "
+        f"**{len(changed)} slot change(s)** affecting "
+        f"**{len(preview.affected_drivers)} driver(s)**"
+    )
+    if preview.affected_drivers:
+        st.caption(f"Affected drivers: {', '.join(preview.affected_drivers)}")
+
+    if changed:
+        diff_rows = [
+            {
+                "Day": f"{s.day_label} (W{s.week_num})",
+                "Date": s.iso_date,
+                "Van": f"Van {s.vehicle_id}",
+                "Shift": s.shift_key,
+                "Before": s.reference_value,
+                "After": s.draft_value,
+            }
+            for s in changed
+        ]
+        st.dataframe(pd.DataFrame(diff_rows), use_container_width=True, hide_index=True)
+
+    for warning in preview.warnings:
+        st.warning(warning)
+
+    notify_drivers = st.checkbox(
+        "📧 Email affected drivers about this live schedule change",
+        value=False,
+        disabled=not preview.affected_drivers,
+        key=f"{key_prefix}_live_notify_chk",
+    )
+
+    btn_col1, btn_col2 = st.columns(2)
+    with btn_col1:
+        confirm_clicked = st.button(
+            "✅ Confirm & Apply Live Changes",
+            type="primary",
+            use_container_width=True,
+            disabled=db_degraded or not changed,
+            key=f"{key_prefix}_live_confirm_btn",
+        )
+    with btn_col2:
+        cancel_clicked = st.button(
+            "Cancel",
+            use_container_width=True,
+            key=f"{key_prefix}_live_cancel_btn",
+        )
+
+    if cancel_clicked:
+        st.session_state.pop(PENDING_LIVE_EDIT_KEY, None)
+        st.rerun()
+        return
+
+    if not confirm_clicked:
+        return
+
+    try:
+        commit_res = run_async(
+            commit_live_board_edits_db(
+                edits,
+                block_id=block_id,
+                auth_context=auth_ctx,
+                expected_version_token=expected_version_token,
+                all_blocks=published_blocks,
+            )
+        )
+    except AuthorizationError as exc:
+        st.error(str(exc))
+        return
+    except BoardConflictError as exc:
+        st.error(
+            f"⚠️ Schedule Conflict: {exc} "
+            "No changes were written. Reload the latest schedule before retrying."
+        )
+        if st.button(
+            "🔄 Reload Latest Schedule",
+            type="primary",
+            key=f"{key_prefix}_live_reload_btn",
+        ):
+            st.session_state.pop(PENDING_LIVE_EDIT_KEY, None)
+            _sync_session_schedule_from_db(auth_context=auth_ctx)
+            st.rerun()
+        return
+    except BoardEditValidationError as exc:
+        st.error(f"Validation failed on commit: {exc}")
+        return
+    except (
+        SQLAlchemyError,
+        DatabaseConfigurationError,
+        OSError,
+        TimeoutError,
+        RuntimeError,
+    ):
+        logger.exception("Failed to commit live board edits for block %s.", block_id)
+        st.error("Unable to save live schedule changes right now. Please try again.")
+        return
+
+    email_note = ""
+    if notify_drivers and commit_res.affected_drivers:
+        try:
+            email_res = _notify_affected_drivers_of_live_edits(
+                commit_res.updated_result,
+                commit_res.diff_report,
+                commit_res.affected_drivers,
+                auth_context=auth_ctx,
+            )
+            status_str = str(email_res.get("delivery_status", "prepared"))
+            email_note = f" Email notification status: `{status_str}`."
+        except (OSError, TimeoutError, RuntimeError, ValueError, SQLAlchemyError):
+            logger.exception(
+                "Failed to email affected drivers after live board commit."
+            )
+            email_note = " (Schedule saved, but driver email delivery failed — check SMTP settings.)"
+
+    _sync_session_schedule_from_db(auth_context=auth_ctx)
+    st.session_state.pop(PENDING_LIVE_EDIT_KEY, None)
+    st.session_state[BOARD_FLASH_NOTICE_KEY] = (
+        f"Applied **{len(commit_res.diff_report.changed_slots)}** live schedule change(s) to "
+        f"**{commit_res.updated_result.cycle_dates.window_summary}**.{email_note}"
+    )
+    st.rerun()
+
+
+@st.dialog("★ Pick Up Open Shift")
+def open_shift_pickup_dialog(
+    result: ScheduleResult,
+    slot: BoardSlotRef,
+    *,
+    published_blocks: list[tuple[str, str, ScheduleResult, bool]] | None = None,
+    key_prefix: str = "iboard",
+) -> None:
+    """Modal dialog for Driver PIN–gated open-shift pickup confirmation."""
+    _render_open_shift_pickup_body(
+        result,
+        slot,
+        published_blocks=published_blocks,
+        key_prefix=key_prefix,
+    )
+
+
+@st.dialog("📋 Review & Apply Live Schedule Changes")
+def live_edit_review_dialog(
+    block_result: ScheduleResult,
+    edits: Sequence[BoardEditAction],
+    *,
+    block_id: str,
+    expected_version_token: str | None,
+    published_blocks: list[tuple[str, str, ScheduleResult, bool]] | None = None,
+    key_prefix: str = "iboard",
+) -> None:
+    """Modal dialog for Manager live-edit diff review and optional driver email dispatch."""
+    _render_live_edit_review_body(
+        block_result,
+        edits,
+        block_id=block_id,
+        expected_version_token=expected_version_token,
+        published_blocks=published_blocks,
+        key_prefix=key_prefix,
+    )
+
+
+__all__ = [
+    "BOARD_FLASH_NOTICE_KEY",
+    "PENDING_LIVE_EDIT_KEY",
+    "PENDING_PICKUP_EVENT_KEY",
+    "_notify_affected_drivers_of_live_edits",
+    "_render_live_edit_review_body",
+    "_render_open_shift_pickup_body",
+    "_resolve_active_roster_names",
+    "live_edit_review_dialog",
+    "open_shift_pickup_dialog",
+]
