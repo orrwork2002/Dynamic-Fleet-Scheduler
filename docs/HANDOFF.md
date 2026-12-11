@@ -53,3 +53,17 @@
   - `npm run typecheck` (`tsc --noEmit`) — `[PASS]`.
   - `_receipt.py check --scoped` — `[PASS]` (5 branch changes verified, clean working tree).
 - **Open follow-ups:** Ready for Wave 2 / Chat 2B (`Tasks 6–8` — runtime types/guardrails/undo, React DnD board & roster rail, Python component wrapper, and dual-stack Stage 2).
+
+
+### Chat 2B — Interactive Board Frontend & Python Component Wrapper (Wave 2 / Tasks 6–8)
+- **Branch:** `feat/interactive-schedule-board`
+- **Changed files & commits:**
+  - `1dc2c4b` — `src/ui/interactive_board/frontend/src/{types.ts,guardrails.ts,guardrails.test.ts}` (`+1573/-0`): added runtime `isBoardPayload` / `BOARD_MODES` contract guards, green/amber/red drop-target guardrail evaluator (`D-010` `CALLED OUT` backfill targets, frozen/grounded/double-book blocks, 2-crew/PTO/availability/shift/>6d streak warnings), and Undo/Redo/Discard staging reducer.
+  - `6c199b0` — `src/ui/interactive_board/frontend/{src/{styles.css,DriverRosterRail.tsx,BoardGrid.tsx,App.tsx,main.tsx,BoardGrid.test.tsx,main.test.tsx,vite.config.test.ts},build/}` (`+2198/-61`): built dark-slate responsive React/dnd-kit schedule grid, 2-crew seat targeting, active Driver Roster rail, Driver tap-to-pickup (`D-009`), Manager tap-to-edit mobile fallback (`D-012`), `dbReadError` lockouts, and updated Vite production bundle in `build/` (`D-011`). Added `vite.config.test.ts` so `vite.config.ts` is runtime-tested without `--allow-untested`.
+  - `6031030` — `src/ui/interactive_board/__init__.py`, `tests/test_interactive_board_component.py` (`+717/-0`): added Streamlit `declare_component` wrapper with monotonic `event_id` rerun deduplication, mode/degraded-DB event gating, and automatic XSS-escaped static HTML fallback when `frontend/build/` is absent.
+- **Checks run:**
+  - TS Stage 2 `run_ts_checks.py --full-suite --security --build --audit ...` (from `frontend/`, all 11 TS targets including `vite.config.ts`) — `[PASS]` (TypeScript typecheck, Biome lint, commercial security scan, Vite build, 170-package license audit, `npm audit`, Vitest 14 passed / 0 skipped).
+  - `npm run format:check` (`biome format src vite.config.ts`) — `[PASS]` (12 files).
+  - Python Stage 2 `run_checks.py --full-suite --security --format-check src/board_actions.py src/ui/interactive_board/__init__.py tests/test_board_actions.py tests/test_interactive_board_component.py` — `[PASS]` (byte-compile, 2 import smoke checks, Ruff lint/format/security, Mypy, Pytest 500 passed / 14 skipped).
+  - `_evidence.py check` & `_receipt.py check --scoped` — `[PASS]` (Python 4 targets + TypeScript 11 targets verified; 15 branch changes verified, clean working tree).
+- **Open follow-ups:** Ready for Wave 3 / Chat 3A (`Tasks 9–11` — `@st.dialog` pickup/review modals, Live Master Board wiring, and Draft Sandbox drag-and-drop wiring).
