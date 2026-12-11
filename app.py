@@ -1,4 +1,4 @@
-﻿"""
+"""
 Tier 4 Application Root: Orchestrates Tier 3 UI Views.
 Enforces the shared app entry passcode gate and `passcode_version` check
 before hydrating operational data or rendering the top hub banner / sidebar.
@@ -64,10 +64,20 @@ def _render_entry_passcode_gate(*, notice: str | None = None) -> None:
             auth_snapshot = snapshot_auth_session_state()
             try:
                 ok, err_msg = run_async(
-                    authenticate_app_passcode(passcode_input, session_state=auth_snapshot)
+                    authenticate_app_passcode(
+                        passcode_input, session_state=auth_snapshot
+                    )
                 )
-            except (SQLAlchemyError, DatabaseConfigurationError, OSError, TimeoutError, RuntimeError):
-                logger.exception("Database error while verifying shared app passcode at entry gate.")
+            except (
+                SQLAlchemyError,
+                DatabaseConfigurationError,
+                OSError,
+                TimeoutError,
+                RuntimeError,
+            ):
+                logger.exception(
+                    "Database error while verifying shared app passcode at entry gate."
+                )
                 st.error(
                     "Unable to verify the shared passcode because the database is temporarily unreachable. "
                     "Please try again shortly."
@@ -117,7 +127,13 @@ def _drop_stale_driver_pin_session(auth_snapshot: dict[str, Any]) -> None:
     except AuthorizationError as exc:
         clear_driver_pin_session(session_state=auth_snapshot)
         st.warning(str(exc))
-    except (SQLAlchemyError, DatabaseConfigurationError, OSError, TimeoutError, RuntimeError):
+    except (
+        SQLAlchemyError,
+        DatabaseConfigurationError,
+        OSError,
+        TimeoutError,
+        RuntimeError,
+    ):
         logger.exception("Database error while verifying active Driver PIN version.")
         # Fail closed for personal data only: drop the PIN identity rather than trusting it.
         clear_driver_pin_session(session_state=auth_snapshot)
@@ -146,8 +162,16 @@ def _enforce_entry_passcode_gate() -> bool:
             run_async(verify_session_passcode_current(session_state=auth_snapshot))
         except AuthorizationError as exc:
             notice = str(exc)
-        except (SQLAlchemyError, DatabaseConfigurationError, OSError, TimeoutError, RuntimeError):
-            logger.exception("Database error while verifying active session passcode version.")
+        except (
+            SQLAlchemyError,
+            DatabaseConfigurationError,
+            OSError,
+            TimeoutError,
+            RuntimeError,
+        ):
+            logger.exception(
+                "Database error while verifying active session passcode version."
+            )
             # Fail closed by re-showing the gate, but leave `db_read_error` alone: only
             # `_init_session_state` clears it, and only on a fresh load, so setting it here
             # would pin an already-hydrated session in read-only mode after a transient blip.
@@ -201,11 +225,13 @@ def main() -> None:
     published_blocks = _get_published_schedule_blocks()
 
     if not is_manager:
-        driver_tabs = st.tabs([
-            "📅 Master Schedule Board",
-            "👤 My Individual Schedule",
-            "🔄 Shift Swap & Time-Off Portal",
-        ])
+        driver_tabs = st.tabs(
+            [
+                "📅 Master Schedule Board",
+                "👤 My Individual Schedule",
+                "🔄 Shift Swap & Time-Off Portal",
+            ]
+        )
         with driver_tabs[0]:
             _render_master_schedule_section(
                 st.session_state.get("schedule_result"),
@@ -230,16 +256,18 @@ def main() -> None:
             tab_history,
             tab_swaps,
             tab_stats,
-        ) = st.tabs([
-            "🎛️ Interactive Control Panel",
-            "🧪 Draft Schedule Sandbox",
-            "📅 7-Vehicle Master Schedule",
-            "👤 Individual Driver Schedules",
-            "📋 Driver Availability & Custom Rules",
-            "🗂️ Past Schedules & Priority Boosts",
-            "🔄 Shift Swap & Time-Off Portal",
-            "📊 Call-Out & Reliability Stats",
-        ])
+        ) = st.tabs(
+            [
+                "🎛️ Interactive Control Panel",
+                "🧪 Draft Schedule Sandbox",
+                "📅 7-Vehicle Master Schedule",
+                "👤 Individual Driver Schedules",
+                "📋 Driver Availability & Custom Rules",
+                "🗂️ Past Schedules & Priority Boosts",
+                "🔄 Shift Swap & Time-Off Portal",
+                "📊 Call-Out & Reliability Stats",
+            ]
+        )
 
         with tab_cp:
             _render_control_panel_tab()

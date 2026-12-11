@@ -123,17 +123,23 @@ def _build_master_dataframe(
                     "Week": f"W{disp_week_num}",
                     "Day": day_cell_val,
                     "Date": iso_date,
-                    "Shift Window": "☀️ Morning" if shift == "Morning" else "🌇 Afternoon",
+                    "Shift Window": "☀️ Morning"
+                    if shift == "Morning"
+                    else "🌇 Afternoon",
                 }
             )
             for v_spec in result.fleet:
                 v_id = v_spec.vehicle_id
                 c_size = _get_vehicle_crew_size(v_spec, result=result)
                 col_name = f"👥 Van {v_id} (2-Crew)" if c_size == 2 else f"Van {v_id}"
-                drv1 = str(result.grid_lookup.get((day_idx, v_id, shift), "UNASSIGNED")).strip()
+                drv1 = str(
+                    result.grid_lookup.get((day_idx, v_id, shift), "UNASSIGNED")
+                ).strip()
                 if c_size == 2:
                     drv2 = str(
-                        result.grid_lookup.get((day_idx, v_id, f"{shift}{SEAT_2_SUFFIX}"), "UNASSIGNED")
+                        result.grid_lookup.get(
+                            (day_idx, v_id, f"{shift}{SEAT_2_SUFFIX}"), "UNASSIGNED"
+                        )
                     ).strip()
                     if (
                         drv1 == "GROUNDED"
@@ -164,7 +170,9 @@ def _build_master_dataframe(
                         )
                         row_dict[col_name] = f"👥 {p1_lbl} + {p2_lbl}"
                 else:
-                    if drv1 == "GROUNDED" or (not v_spec.is_active_on_day(day_idx) and not is_locked_day):
+                    if drv1 == "GROUNDED" or (
+                        not v_spec.is_active_on_day(day_idx) and not is_locked_day
+                    ):
                         row_dict[col_name] = "— Grounded"
                     elif _is_called_out_cell(drv1):
                         row_dict[col_name] = _format_callout_cell_label(
@@ -172,7 +180,9 @@ def _build_master_dataframe(
                             is_manager=eff_is_manager,
                             verified_driver_name=eff_verified_driver,
                         )
-                    elif drv1.upper().startswith("OPEN") or drv1.upper().startswith("UNASSIGNED"):
+                    elif drv1.upper().startswith("OPEN") or drv1.upper().startswith(
+                        "UNASSIGNED"
+                    ):
                         row_dict[col_name] = "★ OPEN SHIFT"
                     else:
                         row_dict[col_name] = drv1
@@ -186,7 +196,11 @@ def _style_master_dataframe(
     today: date | None = None,
 ) -> Styler:
     """Applies semantic background colors to the 7-Vehicle Master Schedule table."""
-    hl = highlight_driver.strip().lower() if highlight_driver and highlight_driver != "ALL" else ""
+    hl = (
+        highlight_driver.strip().lower()
+        if highlight_driver and highlight_driver != "ALL"
+        else ""
+    )
     van_cols = [c for c in df.columns if c.startswith(("Van ", "👥 Van "))]
     today_iso = (today or get_hub_today()).isoformat()
 
@@ -198,27 +212,47 @@ def _style_master_dataframe(
             val = str(row[col])
             if col == "Shift Window":
                 if is_am:
-                    styles.append("background-color: rgba(14, 165, 233, 0.18); color: #7dd3fc; font-weight: 700;")
+                    styles.append(
+                        "background-color: rgba(14, 165, 233, 0.18); color: #7dd3fc; font-weight: 700;"
+                    )
                 else:
-                    styles.append("background-color: rgba(245, 158, 11, 0.18); color: #fcd34d; font-weight: 700;")
+                    styles.append(
+                        "background-color: rgba(245, 158, 11, 0.18); color: #fcd34d; font-weight: 700;"
+                    )
             elif col in van_cols:
                 if "Grounded" in val:
-                    styles.append("background-color: rgba(15, 23, 42, 0.45); color: #475569; font-style: italic;")
+                    styles.append(
+                        "background-color: rgba(15, 23, 42, 0.45); color: #475569; font-style: italic;"
+                    )
                 elif "CALLED OUT" in val.upper():
-                    styles.append("background-color: rgba(244, 63, 94, 0.28); color: #fda4af; font-weight: 800;")
+                    styles.append(
+                        "background-color: rgba(244, 63, 94, 0.28); color: #fda4af; font-weight: 800;"
+                    )
                 elif hl and _cell_matches_driver(val, hl):
-                    styles.append("background-color: rgba(56, 189, 248, 0.40); color: #ffffff; font-weight: 800;")
+                    styles.append(
+                        "background-color: rgba(56, 189, 248, 0.40); color: #ffffff; font-weight: 800;"
+                    )
                 elif "OPEN" in val.upper():
-                    styles.append("background-color: rgba(16, 185, 129, 0.22); color: #6ee7b7; font-weight: 800;")
+                    styles.append(
+                        "background-color: rgba(16, 185, 129, 0.22); color: #6ee7b7; font-weight: 800;"
+                    )
                 elif hl and not _cell_matches_driver(val, hl):
-                    styles.append("background-color: rgba(15, 23, 42, 0.35); color: #475569;")
+                    styles.append(
+                        "background-color: rgba(15, 23, 42, 0.35); color: #475569;"
+                    )
                 else:
                     if is_am:
-                        styles.append("background-color: rgba(14, 165, 233, 0.12); color: #e0f2fe; font-weight: 600;")
+                        styles.append(
+                            "background-color: rgba(14, 165, 233, 0.12); color: #e0f2fe; font-weight: 600;"
+                        )
                     else:
-                        styles.append("background-color: rgba(245, 158, 11, 0.12); color: #fef3c7; font-weight: 600;")
+                        styles.append(
+                            "background-color: rgba(245, 158, 11, 0.12); color: #fef3c7; font-weight: 600;"
+                        )
             elif is_today:
-                styles.append("background-color: rgba(74, 222, 128, 0.22); color: #bbf7d0; font-weight: 800;")
+                styles.append(
+                    "background-color: rgba(74, 222, 128, 0.22); color: #bbf7d0; font-weight: 800;"
+                )
             else:
                 styles.append("color: #cbd5e1; font-weight: 500;")
         return styles
@@ -241,7 +275,11 @@ def _build_visual_master_board_html(
         is_manager=is_manager,
         verified_driver_name=verified_driver_name,
     )
-    hl = highlight_driver.strip().lower() if highlight_driver and highlight_driver != "ALL" else ""
+    hl = (
+        highlight_driver.strip().lower()
+        if highlight_driver and highlight_driver != "ALL"
+        else ""
+    )
     freeze_cutoff = max(0, int(result.config.freeze_before_day_idx))
     today_iso = (today or get_hub_today()).isoformat()
 
@@ -254,7 +292,9 @@ def _build_visual_master_board_html(
                 f"<th>{status_dot} 👥 Van {html.escape(v_spec.vehicle_id)} (2-Crew)</th>"
             )
         else:
-            header_cells.append(f"<th>{status_dot} Van {html.escape(v_spec.vehicle_id)}</th>")
+            header_cells.append(
+                f"<th>{status_dot} Van {html.escape(v_spec.vehicle_id)}</th>"
+            )
 
     body_rows: list[str] = []
     for day_idx, week_num, day_label, iso_date in result.cycle_dates.day_labels:
@@ -278,7 +318,11 @@ def _build_visual_master_board_html(
                 if shift == "Morning"
                 else "<span class='pill-pm' style='padding:3px 8px;border-radius:5px;font-size:0.74rem;font-weight:700;'>🌇 PM</span>"
             )
-            today_badge = "<span class='today-pill'>TODAY</span>" if (is_today and s_idx == 0) else ""
+            today_badge = (
+                "<span class='today-pill'>TODAY</span>"
+                if (is_today and s_idx == 0)
+                else ""
+            )
             day_color = "#dcfce7" if is_today else "#f8fafc"
             date_color = "#86efac" if is_today else "#64748b"
             cells = [
@@ -293,17 +337,23 @@ def _build_visual_master_board_html(
             for v_spec in result.fleet:
                 v_id = v_spec.vehicle_id
                 c_size = _get_vehicle_crew_size(v_spec, result=result)
-                drv1 = str(result.grid_lookup.get((day_idx, v_id, shift), "UNASSIGNED")).strip()
+                drv1 = str(
+                    result.grid_lookup.get((day_idx, v_id, shift), "UNASSIGNED")
+                ).strip()
                 if c_size == 2:
                     drv2 = str(
-                        result.grid_lookup.get((day_idx, v_id, f"{shift}{SEAT_2_SUFFIX}"), "UNASSIGNED")
+                        result.grid_lookup.get(
+                            (day_idx, v_id, f"{shift}{SEAT_2_SUFFIX}"), "UNASSIGNED"
+                        )
                     ).strip()
                     if (
                         drv1 == "GROUNDED"
                         or drv2 == "GROUNDED"
                         or (not v_spec.is_active_on_day(day_idx) and not is_locked_day)
                     ):
-                        chip_html = "<div class='disp-chip disp-chip-grounded'>— Grounded</div>"
+                        chip_html = (
+                            "<div class='disp-chip disp-chip-grounded'>— Grounded</div>"
+                        )
                     else:
                         s1_co = _is_called_out_cell(drv1)
                         s2_co = _is_called_out_cell(drv2)
@@ -337,18 +387,30 @@ def _build_visual_master_board_html(
                             if s1_open or s2_open:
                                 base_cls = "disp-chip-open"
                             else:
-                                base_cls = "disp-chip-am" if shift == "Morning" else "disp-chip-pm"
+                                base_cls = (
+                                    "disp-chip-am"
+                                    if shift == "Morning"
+                                    else "disp-chip-pm"
+                                )
                             if hl:
                                 matches_pair = (not s1_open and drv1.lower() == hl) or (
                                     not s2_open and drv2.lower() == hl
                                 )
-                                extra_cls = "disp-chip-highlight" if matches_pair else "disp-chip-dim"
+                                extra_cls = (
+                                    "disp-chip-highlight"
+                                    if matches_pair
+                                    else "disp-chip-dim"
+                                )
                             else:
                                 extra_cls = ""
                             chip_html = f"<div class='disp-chip {base_cls} {extra_cls}'>{pair_text}</div>"
                 else:
-                    if drv1 == "GROUNDED" or (not v_spec.is_active_on_day(day_idx) and not is_locked_day):
-                        chip_html = "<div class='disp-chip disp-chip-grounded'>— Grounded</div>"
+                    if drv1 == "GROUNDED" or (
+                        not v_spec.is_active_on_day(day_idx) and not is_locked_day
+                    ):
+                        chip_html = (
+                            "<div class='disp-chip disp-chip-grounded'>— Grounded</div>"
+                        )
                     elif _is_called_out_cell(drv1):
                         co_label = _format_callout_cell_label(
                             drv1,
@@ -360,12 +422,22 @@ def _build_visual_master_board_html(
                             "<div class='disp-chip' style='background:rgba(244,63,94,0.25);border:1px solid rgba(244,63,94,0.55);color:#fda4af;font-weight:800;'>"
                             f"{html.escape(co_label)}</div>"
                         )
-                    elif drv1.upper().startswith("OPEN") or drv1.upper().startswith("UNASSIGNED"):
-                        chip_html = "<div class='disp-chip disp-chip-open'>★ OPEN SHIFT</div>"
+                    elif drv1.upper().startswith("OPEN") or drv1.upper().startswith(
+                        "UNASSIGNED"
+                    ):
+                        chip_html = (
+                            "<div class='disp-chip disp-chip-open'>★ OPEN SHIFT</div>"
+                        )
                     else:
-                        base_cls = "disp-chip-am" if shift == "Morning" else "disp-chip-pm"
+                        base_cls = (
+                            "disp-chip-am" if shift == "Morning" else "disp-chip-pm"
+                        )
                         if hl:
-                            extra_cls = "disp-chip-highlight" if drv1.lower() == hl else "disp-chip-dim"
+                            extra_cls = (
+                                "disp-chip-highlight"
+                                if drv1.lower() == hl
+                                else "disp-chip-dim"
+                            )
                         else:
                             extra_cls = ""
                         chip_html = (
@@ -422,7 +494,9 @@ def _render_master_schedule_section(
     """Renders the 7-Vehicle Master Schedule with single-block or multi-block stacked support."""
     auth_ctx = get_current_auth_context()
     if not auth_ctx.has_app_access:
-        st.warning("Shared app access passcode verification is required to view schedules.")
+        st.warning(
+            "Shared app access passcode verification is required to view schedules."
+        )
         return
 
     # Defense-in-depth: never allow a non-Manager session to escalate to Manager attribution.
@@ -438,7 +512,9 @@ def _render_master_schedule_section(
     res = res if res is not None else st.session_state.schedule_result
     cd = cd if cd is not None else res.cycle_dates
     active_today = today or get_hub_today()
-    blocks_arg = additional_blocks if additional_blocks is not None else published_blocks
+    blocks_arg = (
+        additional_blocks if additional_blocks is not None else published_blocks
+    )
     blocks_list: list[tuple[str, str, ScheduleResult, bool]] = (
         blocks_arg
         if blocks_arg and len(blocks_arg) > 1
@@ -479,15 +555,25 @@ def _render_master_schedule_section(
             # Driver View dropdown is strictly limited to active roster drivers (zero removed/called-out leaks).
             session_roster = list(st.session_state.get("drivers") or [])
             active_roster = (
-                [d for d in session_roster if str(d.status).strip().lower() != "inactive"]
+                [
+                    d
+                    for d in session_roster
+                    if str(d.status).strip().lower() != "inactive"
+                ]
                 if session_roster
-                else [d for d in res.driver_profiles if str(d.status).strip().lower() != "inactive"]
+                else [
+                    d
+                    for d in res.driver_profiles
+                    if str(d.status).strip().lower() != "inactive"
+                ]
             )
             driver_opts = ["ALL"] + sorted({d.name for d in active_roster})
         hl_driver_raw = st.selectbox(
             "🔍 Highlight Driver Across All Vans",
             options=driver_opts,
-            format_func=lambda x: "All Drivers (Standard View)" if x == "ALL" else f"🎯 Highlight {x}",
+            format_func=lambda x: (
+                "All Drivers (Standard View)" if x == "ALL" else f"🎯 Highlight {x}"
+            ),
             key=f"{key_prefix}_master_hl_driver",
         )
         hl_driver = str(hl_driver_raw or "ALL")
@@ -519,7 +605,9 @@ def _render_master_schedule_section(
                 verified_driver_name=eff_verified_driver,
             )
             st.dataframe(
-                _style_master_dataframe(master_df, highlight_driver=hl_driver, today=active_today),
+                _style_master_dataframe(
+                    master_df, highlight_driver=hl_driver, today=active_today
+                ),
                 use_container_width=True,
                 hide_index=True,
                 height=600,
@@ -548,7 +636,7 @@ def _render_master_schedule_section(
                             <div class="block-banner-title">📅 Block {idx + 1}: {html.escape(b_res.cycle_dates.window_summary)} (Weeks {wk_offset + 1}–{wk_offset + 2})</div>
                             <div class="block-banner-sub">{html.escape(b_lbl)}</div>
                         </div>
-                        <span class="hub-pill {'hub-pill-cycle' if is_prim else 'hub-pill-multiblock'}">{role_tag}</span>
+                        <span class="hub-pill {"hub-pill-cycle" if is_prim else "hub-pill-multiblock"}">{role_tag}</span>
                     </div>
                     """,
                     unsafe_allow_html=True,
@@ -577,7 +665,9 @@ def _render_master_schedule_section(
             ]
             combined_df = pd.concat(dfs, ignore_index=True)
             st.dataframe(
-                _style_master_dataframe(combined_df, highlight_driver=hl_driver, today=active_today),
+                _style_master_dataframe(
+                    combined_df, highlight_driver=hl_driver, today=active_today
+                ),
                 use_container_width=True,
                 hide_index=True,
                 height=650,
