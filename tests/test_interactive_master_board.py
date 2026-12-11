@@ -174,7 +174,12 @@ def _patch_master_board_st(
 def test_app_py_passes_explicit_board_modes_and_past_schedules_defaults_read_only() -> (
     None
 ):
-    """Static seam check: app.py passes driver_pickup & manager_live_edit; past_schedules_tab stays read_only."""
+    """Runtime + AST seam check: app.py imports cleanly and passes driver_pickup & manager_live_edit; past_schedules_tab stays read_only."""
+    import app as app_mod
+
+    assert callable(app_mod.main)
+    assert app_mod._render_master_schedule_section is _render_master_schedule_section
+
     app_src = Path("app.py").read_text(encoding="utf-8")
     tree = ast.parse(app_src)
     board_modes_in_app: list[str] = []
