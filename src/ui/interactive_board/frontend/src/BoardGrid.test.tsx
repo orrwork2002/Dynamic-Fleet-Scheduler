@@ -467,4 +467,68 @@ describe("Interactive Board UI components", () => {
     fireEvent.click(screen.getByRole("button", { name: /Assign or drag driver Taylor/i }));
     expect(onSelectRoster).toHaveBeenCalledWith("Taylor");
   });
+
+  it("displays full 14-day roster shift ratio under Week 1 filter and updates by staged delta", () => {
+    const payload = makeManagerPayload({
+      weekFilter: 1,
+      drivers: [
+        {
+          name: "Alex",
+          shiftType: "Morning",
+          isActive: true,
+          twoPersonQualified: true,
+          isFillIn: false,
+          availableWeekdays: [0, 1, 2, 3, 4, 6],
+          unavailableDays: [],
+          workedDates: ["2026-10-25"],
+          scheduledShifts: 5, // 1 visible in fixture + 4 in Week 2
+          target2wk: 8,
+        },
+        {
+          name: "Taylor",
+          shiftType: "Morning",
+          isActive: true,
+          twoPersonQualified: true,
+          isFillIn: false,
+          availableWeekdays: [0, 1, 2, 3, 4],
+          unavailableDays: [],
+          workedDates: ["2026-10-26"],
+          scheduledShifts: 4, // 1 visible in fixture + 3 in Week 2
+          target2wk: 8,
+        },
+        {
+          name: "Morgan",
+          shiftType: "Afternoon",
+          isActive: true,
+          twoPersonQualified: false,
+          isFillIn: true,
+          availableWeekdays: [0, 1, 2, 3, 4],
+          unavailableDays: [],
+          workedDates: [],
+          scheduledShifts: 3, // 0 visible in Week 1 + 3 in Week 2
+          target2wk: 6,
+        },
+      ],
+    });
+
+    render(<App payloadOverride={payload} />);
+
+    const alexChip = screen.getByRole("button", { name: /Assign or drag driver Alex/i });
+    const taylorChip = screen.getByRole("button", { name: /Assign or drag driver Taylor/i });
+    const morganChip = screen.getByRole("button", { name: /Assign or drag driver Morgan/i });
+
+    expect(alexChip.textContent).toContain("5/8");
+    expect(taylorChip.textContent).toContain("4/8");
+    expect(morganChip.textContent).toContain("3/6");
+
+    // Stage assigning Morgan onto Day 1 Van 101 Morning -> Morgan increments from 3/6 to 4/6
+    fireEvent.click(morganChip);
+    fireEvent.click(screen.getByTestId("seat-1-101-1"));
+    expect(morganChip.textContent).toContain("4/6");
+    expect(alexChip.textContent).toContain("5/8");
+
+    // Stage vacating Taylor on Day 1 Van 102 Seat 1 -> Taylor decrements from 4/8 to 3/8
+    fireEvent.click(screen.getByRole("button", { name: /Open slot for Taylor on Van 102/i }));
+    expect(taylorChip.textContent).toContain("3/8");
+  });
 });

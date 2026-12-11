@@ -17,7 +17,7 @@ import { DriverRosterRail } from "./DriverRosterRail";
 import {
   applyStagedEditsToRows,
   boardStagingReducer,
-  computeScheduledShiftCounts,
+  computeRosterShiftCounts,
   type DragSource,
   type DropEvaluation,
   evaluateDropTarget,
@@ -178,7 +178,12 @@ export function App({
     return applyStagedEditsToRows(payload, staging.edits);
   }, [payload, staging.edits]);
 
-  const shiftCounts = useMemo(() => computeScheduledShiftCounts(stagedRows), [stagedRows]);
+  const shiftCounts = useMemo(() => {
+    if (!payload) {
+      return new Map<string, number>();
+    }
+    return computeRosterShiftCounts(payload, stagedRows);
+  }, [payload, stagedRows]);
 
   useEffect(() => {
     if (typeof window !== "undefined") {

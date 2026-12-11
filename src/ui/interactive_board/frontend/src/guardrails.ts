@@ -458,6 +458,35 @@ export function computeScheduledShiftCounts(rows: readonly BoardRow[]): Map<stri
 }
 
 /**
+ * Computes full-cycle driver shift counts by applying the visible staged delta
+ * (`stagedRows` minus `payload.rows`) onto each driver's `scheduledShifts` baseline.
+ * Falls back to `stagedRows` counts when `scheduledShifts` is omitted.
+ */
+export function computeRosterShiftCounts(
+  payload: BoardPayload,
+  stagedRows: readonly BoardRow[],
+): Map<string, number> {
+  const baseCounts = computeScheduledShiftCounts(payload.rows);
+  const stagedCounts = computeScheduledShiftCounts(stagedRows);
+  const totals = new Map<string, number>();
+
+  for (const drv of payload.drivers) {
+    const key = drv.name.trim().toLowerCase();
+    const baseVisible = baseCounts.get(key) ?? 0;
+    const stagedVisible = stagedCounts.get(key) ?? 0;
+    const baseline = drv.scheduledShifts ?? baseVisible;
+    totals.set(key, Math.max(0, baseline + (stagedVisible - baseVisible)));
+  }
+
+  for (const [key, stagedVisible] of stagedCounts) {
+    if (!totals.has(key)) {
+      totals.set(key, stagedVisible);
+    }
+  }
+  return totals;
+}
+
+/**
  * Evaluates whether dropping `dragSource` onto `targetSlot` is valid (green),
  * allowed with soft guardrail warnings (amber), or blocked by hard rules (red).
  */

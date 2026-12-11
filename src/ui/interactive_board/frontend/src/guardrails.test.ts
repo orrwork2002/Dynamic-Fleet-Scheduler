@@ -3,6 +3,7 @@ import {
   applyStagedEditsToRows,
   boardStagingReducer,
   computeMaxConsecutiveStreak,
+  computeRosterShiftCounts,
   computeScheduledShiftCounts,
   type DragSource,
   evaluateDropTarget,
@@ -572,5 +573,74 @@ describe("guardrails evaluator and staging reducer", () => {
     state = boardStagingReducer(state, { type: "discard" });
     expect(state.edits).toEqual([]);
     expect(state.redoStack).toEqual([]);
+  });
+
+  it("computes full-cycle roster shift counts from scheduledShifts plus staged visible delta under week filters", () => {
+    const payload = makeSamplePayload({
+      weekFilter: 1,
+      drivers: [
+        {
+          name: "Alex",
+          shiftType: "Morning",
+          isActive: true,
+          twoPersonQualified: true,
+          isFillIn: false,
+          scheduledShifts: 5, // 3 visible in Week 1 rows + 2 in Week 2
+          target2wk: 8,
+        },
+        {
+          name: "Taylor",
+          shiftType: "Morning",
+          isActive: true,
+          twoPersonQualified: false,
+          isFillIn: false,
+          scheduledShifts: 4, // 1 visible in Week 1 rows + 3 in Week 2
+          target2wk: 8,
+        },
+        {
+          name: "Morgan",
+          shiftType: "Afternoon",
+          isActive: true,
+          twoPersonQualified: true,
+          isFillIn: true,
+          scheduledShifts: 3, // 0 visible in Week 1 rows + 3 in Week 2
+          target2wk: 6,
+        },
+      ],
+    });
+
+    // Unstaged: full 14-day baselines are preserved even though only Week 1 rows are present
+    const baseTotals = computeRosterShiftCounts(payload, payload.rows);
+    expect(baseTotals.get("alex")).toBe(5);
+    expect(baseTotals.get("taylor")).toBe(4);
+    expect(baseTotals.get("morgan")).toBe(3);
+
+    // Move Taylor onto CALLED OUT (net 0 delta), assign Morgan (+1), and vacate Alex (-1)
+    const stagedRows = applyStagedEditsToRows(payload, [
+      {
+        kind: "move",
+        source: { day_idx: 1, vehicle_id: "102", shift_key: "Morning" },
+        target: { day_idx: 1, vehicle_id: "106", shift_key: "Morning" },
+      },
+      {
+        kind: "assign",
+        target: { day_idx: 2, vehicle_id: "102", shift_key: "Afternoon" },
+        driver: "Morgan",
+      },
+      {
+        kind: "open",
+        target: { day_idx: 2, vehicle_id: "101", shift_key: "Afternoon" },
+      },
+    ]);
+    const stagedTotals = computeRosterShiftCounts(payload, stagedRows);
+    expect(stagedTotals.get("alex")).toBe(4);
+    expect(stagedTotals.get("taylor")).toBe(4);
+    expect(stagedTotals.get("morgan")).toBe(4);
+
+    // When scheduledShifts is omitted, falls back to visible staged counts
+    const noBaselinePayload = makeSamplePayload({ weekFilter: 2 });
+    const fallbackTotals = computeRosterShiftCounts(noBaselinePayload, stagedRows);
+    expect(fallbackTotals.get("alex")).toBe(2);
+    expect(fallbackTotals.get("morgan")).toBe(1);
   });
 });
