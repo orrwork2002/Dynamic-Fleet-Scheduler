@@ -1348,62 +1348,241 @@ def test_draft_board_save_event_surfaces_conflict_and_reloads_without_overwritin
     isolated_session_state: _AttrDict,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Stale draft version triggers BoardConflictError with reload recovery and zero writes."""
-    from datetime import UTC, datetime
+    """
+    Task 16 (High #1 / High #4): Two-pass Streamlit rerun test through `_render_draft_sandbox_tab`
+    and real `render_interactive_board` `event_id` deduplication. Pass 1 catches a real-DB
+    `BoardConflictError` with zero overwrites; Pass 2 deduplicates the component event yet still
+    renders and triggers `"🔄 Reload Latest Draft"`, refreshing session state and clearing the banner.
+    """
+    import asyncio
+    from datetime import timedelta
 
-    from src.board_actions import BoardConflictError, BoardEditAction, BoardSlotRef
-    from src.ui.draft_sandbox_tab import _handle_draft_board_save_event
-    from src.ui.interactive_board import InteractiveBoardSaveEvent
-
-    errors: list[str] = []
-    refresh_spy = MagicMock()
-    rerun_spy = MagicMock()
-
-    async def _raise_conflict(*args: Any, **kwargs: Any) -> Any:
-        raise BoardConflictError("Draft schedule was modified in another session.")
-
-    def _run_coro(coro: Any) -> Any:
-        import asyncio
-
-        return asyncio.run(coro)
-
-    monkeypatch.setattr(
-        "src.ui.draft_sandbox_tab.commit_draft_board_edits_db", _raise_conflict
-    )
-    monkeypatch.setattr("src.ui.draft_sandbox_tab.run_async", _run_coro)
-    monkeypatch.setattr(
-        "src.ui.draft_sandbox_tab._refresh_session_cache_from_db", refresh_spy
-    )
-    monkeypatch.setattr(st, "error", lambda msg, **kw: errors.append(str(msg)))
-    monkeypatch.setattr(
-        st,
-        "button",
-        lambda label, **kw: kw.get("key") == "draft_board_conflict_reload_btn",
-    )
-    monkeypatch.setattr(st, "rerun", rerun_spy)
-
-    mgr_ctx = AuthContext.manager("manager@example.com", passcode_version=1)
-    event = InteractiveBoardSaveEvent(
-        event_id=4,
-        block_id="2026-06-07",
-        version_token=datetime(2026, 6, 1, tzinfo=UTC).isoformat(),
-        edits=(
-            BoardEditAction(
-                kind="open",
-                target=BoardSlotRef(day_idx=1, vehicle_id="101", shift_key="Morning"),
-            ),
-        ),
+    from sqlalchemy.ext.asyncio import (
+        AsyncSession,
+        async_sessionmaker,
+        create_async_engine,
     )
 
-    ok = _handle_draft_board_save_event(
-        event,
-        auth_context=mgr_ctx,
-        expected_saved_at=datetime(2026, 6, 1, tzinfo=UTC),
+    from src.board_actions import (
+        BoardEditAction,
+        BoardSlotRef,
+        get_draft_schedule_version,
     )
-    assert ok is False
-    assert any("conflict" in msg.lower() for msg in errors)
-    refresh_spy.assert_called_once()
-    rerun_spy.assert_called_once()
+    from src.board_actions import commit_draft_board_edits_db as _real_commit_draft
+    from src.database import (
+        DRAFT_SANDBOX_META_ID,
+        ActiveScheduleMetadataORM,
+        Base,
+        DriverProfileORM,
+        VehicleSpecORM,
+    )
+    from src.serialization import _serialize_schedule_result
+    from src.state_persistence import (
+        _decode_meta_payload,
+        _load_extended_state_from_db,
+        _save_draft_bundle_to_db,
+    )
+    from src.ui import draft_sandbox_tab as draft_mod
+
+    monkeypatch.setenv("DESIGNATED_MANAGER_EMAILS", "mgr@example.com")
+    monkeypatch.setenv("MANAGER_PIN", "654321")
+
+    res = _make_sample_schedule()
+    mgr_ctx = AuthContext.manager("mgr@example.com", passcode_version=1)
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    session_factory = async_sessionmaker(
+        engine, expire_on_commit=False, class_=AsyncSession
+    )
+
+    async def _seed_and_advance() -> tuple[dict[str, Any], str, dict[str, Any], str]:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        async with session_factory() as db_sess:
+            valid_vids = {v.vehicle_id for v in res.fleet}
+            for idx, v in enumerate(res.fleet):
+                db_sess.add(VehicleSpecORM.from_domain(v, display_order=idx))
+            for idx, d in enumerate(res.driver_profiles):
+                db_sess.add(
+                    DriverProfileORM.from_domain(
+                        d, roster_order=idx, valid_vehicle_ids=valid_vids
+                    )
+                )
+            await db_sess.flush()
+            payload = _serialize_schedule_result(res, block_label="Draft Cycle")
+            await _save_draft_bundle_to_db(
+                payload, auth_context=mgr_ctx, session=db_sess
+            )
+            await db_sess.commit()
+
+        async with session_factory() as sess_a:
+            t1_draft, _, _, t1_bundle = await _load_extended_state_from_db(
+                auth_context=mgr_ctx, session=sess_a
+            )
+            t1_ver = await get_draft_schedule_version(
+                auth_context=mgr_ctx, session=sess_a
+            )
+            assert t1_draft is not None and t1_ver is not None
+
+        async with session_factory() as sess_b:
+            await _real_commit_draft(
+                [
+                    BoardEditAction(
+                        kind="move",
+                        source=BoardSlotRef(
+                            day_idx=1, vehicle_id="101", shift_key="Morning"
+                        ),
+                        target=BoardSlotRef(
+                            day_idx=2, vehicle_id="101", shift_key="Morning"
+                        ),
+                    )
+                ],
+                auth_context=mgr_ctx,
+                expected_saved_at=t1_ver,
+                session=sess_b,
+            )
+            row = await sess_b.get(ActiveScheduleMetadataORM, DRAFT_SANDBOX_META_ID)
+            assert row is not None
+            row.saved_at = t1_ver + timedelta(seconds=30)
+            await sess_b.commit()
+
+        async with session_factory() as sess_c:
+            t2_draft, _, _, t2_bundle = await _load_extended_state_from_db(
+                auth_context=mgr_ctx, session=sess_c
+            )
+            assert t2_draft is not None
+            return (
+                t1_draft,
+                str(t1_bundle["__draft_schedule_saved_at__"]),
+                t2_draft,
+                str(t2_bundle["__draft_schedule_saved_at__"]),
+            )
+
+    loop = asyncio.new_event_loop()
+    try:
+        t1_draft, t1_token, t2_draft, t2_token = loop.run_until_complete(
+            _seed_and_advance()
+        )
+        assert t1_token != t2_token
+
+        isolated_session_state[SESSION_MANAGER_EMAIL_KEY] = "mgr@example.com"
+        isolated_session_state["schedule_result"] = res
+        isolated_session_state["fleet"] = res.fleet
+        isolated_session_state["drivers"] = res.driver_profiles
+        isolated_session_state["stacked_blocks_raw"] = []
+        isolated_session_state["draft_payload"] = t1_draft
+        isolated_session_state["_draft_schedule_saved_at"] = t1_token
+        isolated_session_state["db_read_error"] = False
+
+        recorded = _install_draft_fake_widgets(monkeypatch)
+        rerun_spy = MagicMock()
+        monkeypatch.setattr(st, "rerun", rerun_spy)
+        monkeypatch.setattr(st, "expander", lambda *_a, **_kw: _DummyDraftCtx())
+        monkeypatch.setattr(st, "radio", lambda _l, options, **_kw: options[0])
+        monkeypatch.setattr(
+            draft_mod, "_render_published_blocks_manager_card", lambda **_kw: None
+        )
+        monkeypatch.setattr(
+            draft_mod, "_render_draft_comparison_section", lambda *_a, **_kw: None
+        )
+        monkeypatch.setattr(
+            draft_mod,
+            "_render_individual_driver_schedule_view",
+            lambda *_a, **_kw: None,
+        )
+        monkeypatch.setattr(
+            draft_mod, "_cached_export_draft_schedule_excel", lambda *_a, **_kw: b"xlsx"
+        )
+
+        async def _commit_in_mem(*args: Any, **kwargs: Any) -> Any:
+            async with session_factory() as tx_sess:
+                out = await _real_commit_draft(*args, session=tx_sess, **kwargs)
+                await tx_sess.commit()
+                return out
+
+        refresh_calls: list[str] = []
+
+        def _fake_refresh() -> None:
+            refresh_calls.append("refreshed")
+            isolated_session_state["draft_payload"] = t2_draft
+            isolated_session_state["_draft_schedule_saved_at"] = t2_token
+
+        monkeypatch.setattr(draft_mod, "commit_draft_board_edits_db", _commit_in_mem)
+        monkeypatch.setattr(draft_mod, "_refresh_session_cache_from_db", _fake_refresh)
+        monkeypatch.setattr(draft_mod, "run_async", loop.run_until_complete)
+
+        # Stub only the low-level Streamlit iframe bridge so real `render_interactive_board`
+        # deduplicates `event_id=42` on Pass 2 just like real Streamlit reruns.
+        raw_save_event = {
+            "event_id": 42,
+            "type": "save_edits",
+            "block_id": res.cycle_dates.week1_start.isoformat(),
+            "version_token": t1_token,
+            "edits": [
+                {
+                    "kind": "open",
+                    "target": {
+                        "day_idx": 1,
+                        "vehicle_id": "101",
+                        "shift_key": "Morning",
+                    },
+                }
+            ],
+        }
+        monkeypatch.setattr(
+            "src.ui.interactive_board.get_interactive_board_component",
+            lambda **kw: lambda **call_kw: raw_save_event,
+        )
+
+        # Pass 1: Stale draft save triggers real BoardConflictError -> conflict banner + reload button rendered
+        _render_draft_sandbox_tab(is_manager=True)
+        assert any("conflict" in msg.lower() for msg in recorded["errors"])
+        assert any(
+            btn["key"] == "draft_board_conflict_reload_btn"
+            for btn in recorded["buttons"]
+        )
+        assert refresh_calls == []
+        rerun_spy.assert_not_called()
+
+        # Pass 2: Manager clicks Reload Latest Draft -> render_interactive_board deduplicates event_id=42,
+        # yet top-level conflict banner still renders the button, reloads DB, and reruns.
+        recorded_p2 = _install_draft_fake_widgets(
+            monkeypatch,
+            button_clicks={"draft_board_conflict_reload_btn": True},
+        )
+        monkeypatch.setattr(st, "rerun", rerun_spy)
+        monkeypatch.setattr(st, "expander", lambda *_a, **_kw: _DummyDraftCtx())
+        monkeypatch.setattr(st, "radio", lambda _l, options, **_kw: options[0])
+        _render_draft_sandbox_tab(is_manager=True)
+        assert any("conflict" in msg.lower() for msg in recorded_p2["errors"])
+        assert refresh_calls == ["refreshed"]
+        assert isolated_session_state["_draft_schedule_saved_at"] == t2_token
+        rerun_spy.assert_called_once()
+
+        # Pass 3: After reload rerun, conflict banner is gone and DB still holds Manager B's T2 write
+        recorded_p3 = _install_draft_fake_widgets(monkeypatch)
+        monkeypatch.setattr(st, "rerun", rerun_spy)
+        monkeypatch.setattr(st, "expander", lambda *_a, **_kw: _DummyDraftCtx())
+        monkeypatch.setattr(st, "radio", lambda _l, options, **_kw: options[0])
+        _render_draft_sandbox_tab(is_manager=True)
+        assert not recorded_p3["errors"]
+
+        async def _verify_t2_intact() -> dict[str, Any]:
+            async with session_factory() as verify_sess:
+                row = await verify_sess.get(
+                    ActiveScheduleMetadataORM, DRAFT_SANDBOX_META_ID
+                )
+                decoded = _decode_meta_payload(row)
+                assert decoded is not None
+                return decoded
+
+        decoded_after = loop.run_until_complete(_verify_t2_intact())
+        assert decoded_after["grid_lookup_serialized"]["2|101|Morning"] == "Alex"
+        assert (
+            decoded_after["grid_lookup_serialized"]["1|101|Morning"] == OPEN_SHIFT_LABEL
+        )
+    finally:
+        loop.run_until_complete(engine.dispose())
+        loop.close()
 
 
 def test_draft_sandbox_tab_wires_manager_draft_edit_and_legacy_expander() -> None:
@@ -1450,7 +1629,10 @@ def test_draft_board_save_event_prefers_event_version_token_and_fails_closed(
     from datetime import UTC, datetime
 
     from src.board_actions import BoardEditAction, BoardSlotRef
-    from src.ui.draft_sandbox_tab import _handle_draft_board_save_event
+    from src.ui.draft_sandbox_tab import (
+        _handle_draft_board_save_event,
+        _render_draft_board_conflict_banner,
+    )
     from src.ui.interactive_board import InteractiveBoardSaveEvent
 
     t1 = datetime(2026, 7, 5, 10, 0, 0, tzinfo=UTC)
@@ -1512,6 +1694,7 @@ def test_draft_board_save_event_prefers_event_version_token_and_fails_closed(
         )
         is False
     )
+    _render_draft_board_conflict_banner(current_token=t2.isoformat())
     assert seen_expected == []
     assert any("conflict" in msg.lower() or "token" in msg.lower() for msg in errors)
 
@@ -1530,6 +1713,7 @@ def test_draft_board_save_event_prefers_event_version_token_and_fails_closed(
         )
         is False
     )
+    _render_draft_board_conflict_banner(current_token=None)
     assert seen_expected == []
     assert any("conflict" in msg.lower() or "token" in msg.lower() for msg in errors)
 

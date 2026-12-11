@@ -777,6 +777,48 @@ def _render_draft_comparison_section(
     return report
 
 
+DRAFT_BOARD_CONFLICT_KEY: str = "_iboard_draft_conflict"
+
+
+def _render_draft_board_conflict_banner(current_token: str | None = None) -> None:
+    """
+    Renders a persisted Draft Sandbox conflict banner and top-level
+    `"🔄 Reload Latest Draft"` button that remains reachable after
+    `render_interactive_board` deduplicates the conflicting `event_id`.
+    """
+    raw_conflict = st.session_state.get(DRAFT_BOARD_CONFLICT_KEY)
+    conflict_msg = ""
+    if isinstance(raw_conflict, dict):
+        stale_token = raw_conflict.get("stale_token")
+        if (
+            current_token is not None
+            and isinstance(stale_token, str)
+            and stale_token
+            and stale_token != current_token
+        ):
+            st.session_state.pop(DRAFT_BOARD_CONFLICT_KEY, None)
+            return
+        conflict_msg = str(raw_conflict.get("message") or "").strip()
+    elif isinstance(raw_conflict, str):
+        conflict_msg = raw_conflict.strip()
+    else:
+        return
+
+    if not conflict_msg:
+        st.session_state.pop(DRAFT_BOARD_CONFLICT_KEY, None)
+        return
+
+    st.error(conflict_msg)
+    if st.button(
+        "🔄 Reload Latest Draft",
+        type="primary",
+        key="draft_board_conflict_reload_btn",
+    ):
+        st.session_state.pop(DRAFT_BOARD_CONFLICT_KEY, None)
+        _refresh_session_cache_from_db()
+        st.rerun()
+
+
 def _handle_draft_board_save_event(
     event: InteractiveBoardSaveEvent,
     *,
@@ -786,8 +828,8 @@ def _handle_draft_board_save_event(
 ) -> bool:
     """
     Atomically commits a batch of Manager drag-and-drop edits to Draft Sandbox (`id=2`),
-    clears cached `.xlsx` exports, refreshes session cache, and surfaces stale-draft
-    conflicts without overwriting concurrent edits.
+    clears cached `.xlsx` exports, refreshes session cache, and persists stale-draft
+    conflicts for top-level reload recovery without overwriting concurrent edits.
     """
     try:
         require_manager(auth_context)
@@ -805,22 +847,31 @@ def _handle_draft_board_save_event(
     # Prefer the snapshot token echoed by the board component; fail closed if malformed or missing.
     resolved_saved_at: datetime | None = None
     raw_event_token = (event.version_token or "").strip()
+    stale_token_marker = (
+        expected_saved_at.isoformat() if expected_saved_at is not None else ""
+    )
     if raw_event_token:
         try:
             resolved_saved_at = datetime.fromisoformat(raw_event_token)
         except ValueError:
-            st.error(
-                "⚠️ Draft Conflict: Draft version token is invalid. "
-                "No changes were written. Reload the latest draft before retrying."
-            )
+            st.session_state[DRAFT_BOARD_CONFLICT_KEY] = {
+                "message": (
+                    "⚠️ Draft Conflict: Draft version token is invalid. "
+                    "No changes were written. Reload the latest draft before retrying."
+                ),
+                "stale_token": stale_token_marker,
+            }
             return False
     elif expected_saved_at is not None:
         resolved_saved_at = expected_saved_at
     else:
-        st.error(
-            "⚠️ Draft Conflict: Draft version token is missing. "
-            "No changes were written. Reload the latest draft before retrying."
-        )
+        st.session_state[DRAFT_BOARD_CONFLICT_KEY] = {
+            "message": (
+                "⚠️ Draft Conflict: Draft version token is missing. "
+                "No changes were written. Reload the latest draft before retrying."
+            ),
+            "stale_token": stale_token_marker,
+        }
         return False
 
     try:
@@ -836,17 +887,13 @@ def _handle_draft_board_save_event(
         st.error(str(exc))
         return False
     except BoardConflictError as exc:
-        st.error(
-            f"⚠️ Draft Conflict: {exc} "
-            "No changes were written. Reload the latest draft before retrying."
-        )
-        if st.button(
-            "🔄 Reload Latest Draft",
-            type="primary",
-            key="draft_board_conflict_reload_btn",
-        ):
-            _refresh_session_cache_from_db()
-            st.rerun()
+        st.session_state[DRAFT_BOARD_CONFLICT_KEY] = {
+            "message": (
+                f"⚠️ Draft Conflict: {exc} "
+                "No changes were written. Reload the latest draft before retrying."
+            ),
+            "stale_token": stale_token_marker or resolved_saved_at.isoformat(),
+        }
         return False
     except BoardEditValidationError as exc:
         st.error(f"Could not apply draft board edits: {exc}")
@@ -868,6 +915,7 @@ def _handle_draft_board_save_event(
             clear_fn()
     except (AttributeError, RuntimeError) as exc:
         logger.debug("Skipped draft Excel cache clear after board commit: %s", exc)
+    st.session_state.pop(DRAFT_BOARD_CONFLICT_KEY, None)
     _clear_staged_draft_pto(st.session_state)
     _refresh_session_cache_from_db()
     st.session_state[BOARD_FLASH_NOTICE_KEY] = (
@@ -2162,17 +2210,19 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
                 published_blocks=published,
             )
 
+        draft_token_str = (
+            draft_saved_at.isoformat() if draft_saved_at is not None else None
+        )
         _render_master_schedule_section(
             draft_res,
             draft_cd,
             key_prefix="draft_sandbox",
             is_manager=True,
             board_mode="manager_draft_edit",
-            version_token=(
-                draft_saved_at.isoformat() if draft_saved_at is not None else None
-            ),
+            version_token=draft_token_str,
             on_draft_save_event=_on_draft_save,
         )
+        _render_draft_board_conflict_banner(current_token=draft_token_str)
 
     with d_sub_indiv:
         d_names = [

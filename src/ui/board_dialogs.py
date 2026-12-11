@@ -54,6 +54,16 @@ logger = logging.getLogger(__name__)
 PENDING_PICKUP_EVENT_KEY: str = "_iboard_pending_pickup"
 PENDING_LIVE_EDIT_KEY: str = "_iboard_pending_live_edit"
 BOARD_FLASH_NOTICE_KEY: str = "_iboard_flash_notice"
+PICKUP_CONFLICT_KEY_PREFIX: str = "_iboard_pickup_conflict"
+LIVE_EDIT_CONFLICT_KEY_PREFIX: str = "_iboard_live_edit_conflict"
+
+
+def _pickup_conflict_key(key_prefix: str) -> str:
+    return f"{PICKUP_CONFLICT_KEY_PREFIX}::{key_prefix}"
+
+
+def _live_edit_conflict_key(key_prefix: str) -> str:
+    return f"{LIVE_EDIT_CONFLICT_KEY_PREFIX}::{key_prefix}"
 
 
 def _resolve_active_roster_names(
@@ -208,6 +218,8 @@ def _render_open_shift_pickup_body(
         )
         return
 
+    conflict_key = _pickup_conflict_key(key_prefix)
+
     try:
         preview = preview_open_shift_pickup(
             result,
@@ -225,6 +237,7 @@ def _render_open_shift_pickup_body(
             "🔄 Reload Latest Schedule",
             key=f"{key_prefix}_pickup_reload_invalid_btn",
         ):
+            st.session_state.pop(conflict_key, None)
             st.session_state.pop(PENDING_PICKUP_EVENT_KEY, None)
             _sync_session_schedule_from_db(auth_context=auth_ctx)
             st.rerun()
@@ -283,74 +296,84 @@ def _render_open_shift_pickup_body(
         )
 
     if cancel_clicked:
+        st.session_state.pop(conflict_key, None)
         st.session_state.pop(PENDING_PICKUP_EVENT_KEY, None)
         st.rerun()
         return
 
-    if not submit_clicked:
-        return
+    if submit_clicked:
+        if not auth_ctx.is_manager:
+            allowed, rate_err = _check_swap_submission_rate_limit()
+            if not allowed:
+                st.error(rate_err)
+                return
 
-    if not auth_ctx.is_manager:
-        allowed, rate_err = _check_swap_submission_rate_limit()
-        if not allowed:
-            st.error(rate_err)
+        try:
+            mutation = run_async(
+                submit_open_shift_pickup_db(
+                    result,
+                    slot,
+                    driver_name=selected_driver,
+                    notes=notes,
+                    auth_context=auth_ctx,
+                    all_blocks=published_blocks,
+                )
+            )
+        except AuthorizationError as exc:
+            st.error(str(exc))
+            return
+        except (BoardConflictError, BoardEditValidationError, SwapConflictError) as exc:
+            st.session_state[conflict_key] = str(exc)
+        except (
+            SQLAlchemyError,
+            DatabaseConfigurationError,
+            OSError,
+            TimeoutError,
+            RuntimeError,
+        ):
+            logger.exception(
+                "Failed to submit open-shift pickup for %s.", selected_driver
+            )
+            st.error("Unable to submit open-shift pickup right now. Please try again.")
+            return
+        else:
+            if not auth_ctx.is_manager:
+                _record_swap_submission()
+
+            try:
+                _notify_on_new_driver_request(
+                    mutation.request,
+                    blocks_list=published_blocks,
+                )
+            except (OSError, TimeoutError, RuntimeError, ValueError, SQLAlchemyError):
+                logger.exception(
+                    "Failed to dispatch manager email alert for pickup %s.",
+                    mutation.request.id,
+                )
+
+            st.session_state.pop(conflict_key, None)
+            st.session_state.pop(PENDING_PICKUP_EVENT_KEY, None)
+            st.session_state[BOARD_FLASH_NOTICE_KEY] = (
+                f"Submitted Pending pickup request **{mutation.request.id}** for **{selected_driver}** "
+                f"({preview.day_label}, Van {preview.vehicle_id} {preview.shift_key}). "
+                "Dispatch Managers have been notified."
+            )
+            st.rerun()
             return
 
-    try:
-        mutation = run_async(
-            submit_open_shift_pickup_db(
-                result,
-                slot,
-                driver_name=selected_driver,
-                notes=notes,
-                auth_context=auth_ctx,
-                all_blocks=published_blocks,
-            )
-        )
-    except AuthorizationError as exc:
-        st.error(str(exc))
-        return
-    except (BoardConflictError, BoardEditValidationError, SwapConflictError) as exc:
-        st.error(str(exc))
+    # Render persisted conflict banner + Reload button at top level so clicks survive Streamlit reruns.
+    conflict_msg = st.session_state.get(conflict_key)
+    if isinstance(conflict_msg, str) and conflict_msg.strip():
+        st.error(conflict_msg)
         if st.button(
             "🔄 Reload Latest Schedule",
+            type="primary",
             key=f"{key_prefix}_pickup_reload_conflict_btn",
         ):
+            st.session_state.pop(conflict_key, None)
             st.session_state.pop(PENDING_PICKUP_EVENT_KEY, None)
             _sync_session_schedule_from_db(auth_context=auth_ctx)
             st.rerun()
-        return
-    except (
-        SQLAlchemyError,
-        DatabaseConfigurationError,
-        OSError,
-        TimeoutError,
-        RuntimeError,
-    ):
-        logger.exception("Failed to submit open-shift pickup for %s.", selected_driver)
-        st.error("Unable to submit open-shift pickup right now. Please try again.")
-        return
-
-    if not auth_ctx.is_manager:
-        _record_swap_submission()
-
-    try:
-        _notify_on_new_driver_request(
-            mutation.request,
-            blocks_list=published_blocks,
-        )
-    except (OSError, TimeoutError, RuntimeError, ValueError, SQLAlchemyError):
-        logger.exception(
-            "Failed to dispatch manager email alert for pickup %s.", mutation.request.id
-        )
-
-    st.session_state.pop(PENDING_PICKUP_EVENT_KEY, None)
-    st.session_state[BOARD_FLASH_NOTICE_KEY] = (
-        f"Submitted Pending pickup request **{mutation.request.id}** for **{selected_driver}** "
-        f"({preview.day_label}, Van {preview.vehicle_id} {preview.shift_key}). "
-        "Dispatch Managers have been notified."
-    )
-    st.rerun()
 
 
 def _render_live_edit_review_body(
@@ -382,6 +405,8 @@ def _render_live_edit_review_body(
         )
         return
 
+    conflict_key = _live_edit_conflict_key(key_prefix)
+
     try:
         preview = apply_board_edits(
             block_result,
@@ -391,6 +416,7 @@ def _render_live_edit_review_body(
     except BoardEditValidationError as exc:
         st.error(f"Cannot apply staged edits: {exc}")
         if st.button("Close", key=f"{key_prefix}_live_close_invalid_btn"):
+            st.session_state.pop(conflict_key, None)
             st.session_state.pop(PENDING_LIVE_EDIT_KEY, None)
             st.rerun()
         return
@@ -445,78 +471,94 @@ def _render_live_edit_review_body(
         )
 
     if cancel_clicked:
+        st.session_state.pop(conflict_key, None)
         st.session_state.pop(PENDING_LIVE_EDIT_KEY, None)
         st.rerun()
         return
 
-    if not confirm_clicked:
-        return
-
-    try:
-        commit_res = run_async(
-            commit_live_board_edits_db(
-                edits,
-                block_id=block_id,
-                auth_context=auth_ctx,
-                expected_version_token=expected_version_token,
-                all_blocks=published_blocks,
+    if confirm_clicked:
+        try:
+            commit_res = run_async(
+                commit_live_board_edits_db(
+                    edits,
+                    block_id=block_id,
+                    auth_context=auth_ctx,
+                    expected_version_token=expected_version_token,
+                    all_blocks=published_blocks,
+                )
             )
-        )
-    except AuthorizationError as exc:
-        st.error(str(exc))
-        return
-    except BoardConflictError as exc:
-        st.error(
-            f"⚠️ Schedule Conflict: {exc} "
-            "No changes were written. Reload the latest schedule before retrying."
-        )
+        except AuthorizationError as exc:
+            st.error(str(exc))
+            return
+        except BoardConflictError as exc:
+            st.session_state[conflict_key] = (
+                f"⚠️ Schedule Conflict: {exc} "
+                "No changes were written. Reload the latest schedule before retrying."
+            )
+        except BoardEditValidationError as exc:
+            st.error(f"Validation failed on commit: {exc}")
+            return
+        except (
+            SQLAlchemyError,
+            DatabaseConfigurationError,
+            OSError,
+            TimeoutError,
+            RuntimeError,
+        ):
+            logger.exception(
+                "Failed to commit live board edits for block %s.", block_id
+            )
+            st.error(
+                "Unable to save live schedule changes right now. Please try again."
+            )
+            return
+        else:
+            email_note = ""
+            if notify_drivers and commit_res.affected_drivers:
+                try:
+                    email_res = _notify_affected_drivers_of_live_edits(
+                        commit_res.updated_result,
+                        commit_res.diff_report,
+                        commit_res.affected_drivers,
+                        auth_context=auth_ctx,
+                    )
+                    status_str = str(email_res.get("delivery_status", "prepared"))
+                    email_note = f" Email notification status: `{status_str}`."
+                except (
+                    OSError,
+                    TimeoutError,
+                    RuntimeError,
+                    ValueError,
+                    SQLAlchemyError,
+                ):
+                    logger.exception(
+                        "Failed to email affected drivers after live board commit."
+                    )
+                    email_note = " (Schedule saved, but driver email delivery failed — check SMTP settings.)"
+
+            _sync_session_schedule_from_db(auth_context=auth_ctx)
+            st.session_state.pop(conflict_key, None)
+            st.session_state.pop(PENDING_LIVE_EDIT_KEY, None)
+            st.session_state[BOARD_FLASH_NOTICE_KEY] = (
+                f"Applied **{len(commit_res.diff_report.changed_slots)}** live schedule change(s) to "
+                f"**{commit_res.updated_result.cycle_dates.window_summary}**.{email_note}"
+            )
+            st.rerun()
+            return
+
+    # Render persisted conflict banner + Reload button at top level so clicks survive Streamlit reruns.
+    conflict_msg = st.session_state.get(conflict_key)
+    if isinstance(conflict_msg, str) and conflict_msg.strip():
+        st.error(conflict_msg)
         if st.button(
             "🔄 Reload Latest Schedule",
             type="primary",
             key=f"{key_prefix}_live_reload_btn",
         ):
+            st.session_state.pop(conflict_key, None)
             st.session_state.pop(PENDING_LIVE_EDIT_KEY, None)
             _sync_session_schedule_from_db(auth_context=auth_ctx)
             st.rerun()
-        return
-    except BoardEditValidationError as exc:
-        st.error(f"Validation failed on commit: {exc}")
-        return
-    except (
-        SQLAlchemyError,
-        DatabaseConfigurationError,
-        OSError,
-        TimeoutError,
-        RuntimeError,
-    ):
-        logger.exception("Failed to commit live board edits for block %s.", block_id)
-        st.error("Unable to save live schedule changes right now. Please try again.")
-        return
-
-    email_note = ""
-    if notify_drivers and commit_res.affected_drivers:
-        try:
-            email_res = _notify_affected_drivers_of_live_edits(
-                commit_res.updated_result,
-                commit_res.diff_report,
-                commit_res.affected_drivers,
-                auth_context=auth_ctx,
-            )
-            status_str = str(email_res.get("delivery_status", "prepared"))
-            email_note = f" Email notification status: `{status_str}`."
-        except (OSError, TimeoutError, RuntimeError, ValueError, SQLAlchemyError):
-            logger.exception(
-                "Failed to email affected drivers after live board commit."
-            )
-            email_note = " (Schedule saved, but driver email delivery failed — check SMTP settings.)"
-
-    _sync_session_schedule_from_db(auth_context=auth_ctx)
-    st.session_state.pop(PENDING_LIVE_EDIT_KEY, None)
-    st.session_state[BOARD_FLASH_NOTICE_KEY] = (
-        f"Applied **{len(commit_res.diff_report.changed_slots)}** live schedule change(s) to "
-        f"**{commit_res.updated_result.cycle_dates.window_summary}**.{email_note}"
-    )
-    st.rerun()
 
 
 @st.dialog("★ Pick Up Open Shift")
@@ -559,9 +601,13 @@ def live_edit_review_dialog(
 
 __all__ = [
     "BOARD_FLASH_NOTICE_KEY",
+    "LIVE_EDIT_CONFLICT_KEY_PREFIX",
     "PENDING_LIVE_EDIT_KEY",
     "PENDING_PICKUP_EVENT_KEY",
+    "PICKUP_CONFLICT_KEY_PREFIX",
+    "_live_edit_conflict_key",
     "_notify_affected_drivers_of_live_edits",
+    "_pickup_conflict_key",
     "_render_live_edit_review_body",
     "_render_open_shift_pickup_body",
     "_resolve_active_roster_names",

@@ -372,6 +372,7 @@ def test_live_edit_review_surfaces_conflict_and_allows_reload(
     isolated_session_state: _AttrDict,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Task 16 (High #1 / High #4): Live-edit conflict persists across reruns so clicking Reload on pass 2 syncs DB."""
     monkeypatch.setenv("DESIGNATED_MANAGER_EMAILS", "manager@example.com")
     monkeypatch.setenv("MANAGER_PIN", "1234")
     res = _make_schedule()
@@ -390,14 +391,6 @@ def test_live_edit_review_surfaces_conflict_and_allows_reload(
         ),
     )
 
-    captured = _patch_basic_streamlit_ui(
-        monkeypatch,
-        button_clicks={
-            "test_conflict_live_confirm_btn": True,
-            "test_conflict_live_reload_btn": True,
-        },
-    )
-
     async def _raise_conflict(*args: Any, **kwargs: Any) -> Any:
         raise BoardConflictError("Live schedule changed in another session.")
 
@@ -407,6 +400,11 @@ def test_live_edit_review_surfaces_conflict_and_allows_reload(
     )
     monkeypatch.setattr("src.ui.board_dialogs._sync_session_schedule_from_db", sync_spy)
 
+    # Pass 1: Manager clicks Confirm -> BoardConflictError persisted, reload button rendered (not clicked yet)
+    captured_p1 = _patch_basic_streamlit_ui(
+        monkeypatch,
+        button_clicks={"test_conflict_live_confirm_btn": True},
+    )
     _render_live_edit_review_body(
         res,
         edits,
@@ -414,11 +412,112 @@ def test_live_edit_review_surfaces_conflict_and_allows_reload(
         expected_version_token="stale-token",
         key_prefix="test_conflict",
     )
+    assert any("conflict" in msg.lower() for msg in captured_p1["error"])
+    sync_spy.assert_not_called()
+    assert captured_p1["rerun"] == []
 
-    assert any("conflict" in msg.lower() for msg in captured["error"])
+    # Pass 2: Manager clicks Reload Latest Schedule (Confirm is False on this rerun)
+    captured_p2 = _patch_basic_streamlit_ui(
+        monkeypatch,
+        button_clicks={"test_conflict_live_reload_btn": True},
+    )
+    _render_live_edit_review_body(
+        res,
+        edits,
+        block_id=res.cycle_dates.week1_start.isoformat(),
+        expected_version_token="stale-token",
+        key_prefix="test_conflict",
+    )
     sync_spy.assert_called_once()
     assert PENDING_LIVE_EDIT_KEY not in isolated_session_state
-    assert captured["rerun"] == ["rerun"]
+    assert captured_p2["rerun"] == ["rerun"]
+
+    # Pass 3: Subsequent open has cleared conflict banner
+    captured_p3 = _patch_basic_streamlit_ui(monkeypatch)
+    _render_live_edit_review_body(
+        res,
+        edits,
+        block_id=res.cycle_dates.week1_start.isoformat(),
+        expected_version_token="fresh-token",
+        key_prefix="test_conflict",
+    )
+    assert not captured_p3["error"]
+
+
+@pytest.mark.parametrize(
+    "exc_cls",
+    [
+        BoardConflictError,
+        pytest.param("SwapConflictError", id="swap_conflict"),
+    ],
+)
+def test_pickup_dialog_surfaces_conflict_and_reloads_on_second_rerun(
+    exc_cls: Any,
+    isolated_session_state: _AttrDict,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Task 16 (High #1 / High #4): Driver pickup conflict persists across reruns so clicking Reload on pass 2 syncs DB."""
+    from src.swap_routes import SwapConflictError
+
+    err_type = SwapConflictError if exc_cls == "SwapConflictError" else exc_cls
+    res = _make_schedule()
+    isolated_session_state[SESSION_PASSCODE_VERIFIED_KEY] = True
+    isolated_session_state[SESSION_PASSCODE_VERSION_KEY] = 1
+    isolated_session_state[SESSION_DRIVER_NAME_KEY] = "Alice"
+    isolated_session_state[SESSION_DRIVER_PIN_VERSION_KEY] = 1
+    isolated_session_state[PENDING_PICKUP_EVENT_KEY] = {"slot": "1|101|Morning"}
+
+    async def _raise_conflict(*args: Any, **kwargs: Any) -> Any:
+        raise err_type("Shift is no longer open.")
+
+    sync_spy = MagicMock()
+    monkeypatch.setattr(
+        "src.ui.board_dialogs.submit_open_shift_pickup_db", _raise_conflict
+    )
+    monkeypatch.setattr("src.ui.board_dialogs._sync_session_schedule_from_db", sync_spy)
+    monkeypatch.setattr(
+        "src.ui.board_dialogs._check_swap_submission_rate_limit",
+        lambda **kw: (True, ""),
+    )
+
+    slot = BoardSlotRef(day_idx=1, vehicle_id="101", shift_key="Morning")
+
+    # Pass 1: Driver clicks Submit -> conflict persisted, Reload button rendered (not clicked yet)
+    captured_p1 = _patch_basic_streamlit_ui(
+        monkeypatch,
+        button_clicks={"test_pconflict_pickup_submit_btn": True},
+    )
+    _render_open_shift_pickup_body(
+        res,
+        slot,
+        key_prefix="test_pconflict",
+    )
+    assert any("no longer open" in msg.lower() for msg in captured_p1["error"])
+    sync_spy.assert_not_called()
+    assert captured_p1["rerun"] == []
+
+    # Pass 2: Driver clicks Reload Latest Schedule (Submit is False on this rerun)
+    captured_p2 = _patch_basic_streamlit_ui(
+        monkeypatch,
+        button_clicks={"test_pconflict_pickup_reload_conflict_btn": True},
+    )
+    _render_open_shift_pickup_body(
+        res,
+        slot,
+        key_prefix="test_pconflict",
+    )
+    sync_spy.assert_called_once()
+    assert PENDING_PICKUP_EVENT_KEY not in isolated_session_state
+    assert captured_p2["rerun"] == ["rerun"]
+
+    # Pass 3: Conflict banner is cleared after reload
+    captured_p3 = _patch_basic_streamlit_ui(monkeypatch)
+    _render_open_shift_pickup_body(
+        res,
+        slot,
+        key_prefix="test_pconflict",
+    )
+    assert not captured_p3["error"]
 
 
 def test_notify_affected_drivers_enforces_manager_rbac_and_sends_emails(
