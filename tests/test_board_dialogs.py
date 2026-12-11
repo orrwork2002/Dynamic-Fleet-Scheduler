@@ -53,6 +53,7 @@ from src.ui.board_dialogs import (
     _render_live_edit_review_body,
     _render_open_shift_pickup_body,
     _resolve_active_roster_names,
+    board_flash_notice_key,
     live_edit_review_dialog,
     open_shift_pickup_dialog,
 )
@@ -720,7 +721,8 @@ def test_live_edit_review_commits_real_db_and_sends_optional_email(
         email_spy.assert_called_once()
         sync_spy.assert_called_once()
         assert PENDING_LIVE_EDIT_KEY not in isolated_session_state
-        assert BOARD_FLASH_NOTICE_KEY in isolated_session_state
+        assert board_flash_notice_key("test_ok") in isolated_session_state
+        assert BOARD_FLASH_NOTICE_KEY not in isolated_session_state
         assert captured["rerun"] == ["rerun"]
     finally:
         loop.run_until_complete(engine.dispose())
@@ -839,7 +841,8 @@ def test_pickup_dialog_verified_driver_submits_pending_request_and_notifies_mana
         notify_spy.assert_called_once()
         assert len(isolated_session_state.get(SWAP_SUBMIT_RATE_LIMIT_KEY, [])) == 1
         assert PENDING_PICKUP_EVENT_KEY not in isolated_session_state
-        assert BOARD_FLASH_NOTICE_KEY in isolated_session_state
+        assert board_flash_notice_key("test_drv_ok") in isolated_session_state
+        assert BOARD_FLASH_NOTICE_KEY not in isolated_session_state
         assert captured["rerun"] == ["rerun"]
     finally:
         loop.run_until_complete(engine.dispose())

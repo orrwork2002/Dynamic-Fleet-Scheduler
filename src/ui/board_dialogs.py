@@ -66,6 +66,16 @@ def _live_edit_conflict_key(key_prefix: str) -> str:
     return f"{LIVE_EDIT_CONFLICT_KEY_PREFIX}::{key_prefix}"
 
 
+def board_flash_notice_key(key_prefix: str) -> str:
+    """Returns a session-state flash-notice key scoped to a specific board `key_prefix`."""
+    clean_prefix = key_prefix.strip()
+    return (
+        f"{BOARD_FLASH_NOTICE_KEY}::{clean_prefix}"
+        if clean_prefix
+        else BOARD_FLASH_NOTICE_KEY
+    )
+
+
 def _resolve_active_roster_names(
     result: ScheduleResult,
     session_drivers: Sequence[DriverProfile] | None = None,
@@ -139,6 +149,7 @@ def _render_open_shift_pickup_body(
     *,
     published_blocks: list[tuple[str, str, ScheduleResult, bool]] | None = None,
     key_prefix: str = "iboard",
+    flash_notice_target: str | None = None,
 ) -> None:
     """
     Renders the Driver PIN–gated open-shift pickup confirmation workflow (`D-009`).
@@ -353,7 +364,9 @@ def _render_open_shift_pickup_body(
 
             st.session_state.pop(conflict_key, None)
             st.session_state.pop(PENDING_PICKUP_EVENT_KEY, None)
-            st.session_state[BOARD_FLASH_NOTICE_KEY] = (
+            st.session_state[
+                board_flash_notice_key(flash_notice_target or key_prefix)
+            ] = (
                 f"Submitted Pending pickup request **{mutation.request.id}** for **{selected_driver}** "
                 f"({preview.day_label}, Van {preview.vehicle_id} {preview.shift_key}). "
                 "Dispatch Managers have been notified."
@@ -384,6 +397,7 @@ def _render_live_edit_review_body(
     expected_version_token: str | None,
     published_blocks: list[tuple[str, str, ScheduleResult, bool]] | None = None,
     key_prefix: str = "iboard",
+    flash_notice_target: str | None = None,
 ) -> None:
     """
     Renders the Manager live-edit diff review & commit workflow (`D-010`).
@@ -539,7 +553,9 @@ def _render_live_edit_review_body(
             _sync_session_schedule_from_db(auth_context=auth_ctx)
             st.session_state.pop(conflict_key, None)
             st.session_state.pop(PENDING_LIVE_EDIT_KEY, None)
-            st.session_state[BOARD_FLASH_NOTICE_KEY] = (
+            st.session_state[
+                board_flash_notice_key(flash_notice_target or key_prefix)
+            ] = (
                 f"Applied **{len(commit_res.diff_report.changed_slots)}** live schedule change(s) to "
                 f"**{commit_res.updated_result.cycle_dates.window_summary}**.{email_note}"
             )
@@ -568,6 +584,7 @@ def open_shift_pickup_dialog(
     *,
     published_blocks: list[tuple[str, str, ScheduleResult, bool]] | None = None,
     key_prefix: str = "iboard",
+    flash_notice_target: str | None = None,
 ) -> None:
     """Modal dialog for Driver PIN–gated open-shift pickup confirmation."""
     _render_open_shift_pickup_body(
@@ -575,6 +592,7 @@ def open_shift_pickup_dialog(
         slot,
         published_blocks=published_blocks,
         key_prefix=key_prefix,
+        flash_notice_target=flash_notice_target,
     )
 
 
@@ -587,6 +605,7 @@ def live_edit_review_dialog(
     expected_version_token: str | None,
     published_blocks: list[tuple[str, str, ScheduleResult, bool]] | None = None,
     key_prefix: str = "iboard",
+    flash_notice_target: str | None = None,
 ) -> None:
     """Modal dialog for Manager live-edit diff review and optional driver email dispatch."""
     _render_live_edit_review_body(
@@ -596,6 +615,7 @@ def live_edit_review_dialog(
         expected_version_token=expected_version_token,
         published_blocks=published_blocks,
         key_prefix=key_prefix,
+        flash_notice_target=flash_notice_target,
     )
 
 
@@ -611,6 +631,7 @@ __all__ = [
     "_render_live_edit_review_body",
     "_render_open_shift_pickup_body",
     "_resolve_active_roster_names",
+    "board_flash_notice_key",
     "live_edit_review_dialog",
     "open_shift_pickup_dialog",
 ]

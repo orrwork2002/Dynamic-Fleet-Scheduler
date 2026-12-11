@@ -29,9 +29,9 @@ from src.models import (
     VehicleSpec,
 )
 from src.ui.board_dialogs import (
-    BOARD_FLASH_NOTICE_KEY,
     PENDING_LIVE_EDIT_KEY,
     PENDING_PICKUP_EVENT_KEY,
+    board_flash_notice_key,
 )
 from src.ui.interactive_board import (
     InteractiveBoardPickupEvent,
@@ -240,7 +240,9 @@ def test_driver_pickup_mode_renders_redacted_payload_and_opens_pickup_dialog(
     isolated_session_state[SESSION_PASSCODE_VERSION_KEY] = 1
     isolated_session_state[SESSION_DRIVER_NAME_KEY] = "Alice"
     isolated_session_state[SESSION_DRIVER_PIN_VERSION_KEY] = 1
-    isolated_session_state[BOARD_FLASH_NOTICE_KEY] = "Submitted Pending pickup!"
+    isolated_session_state[board_flash_notice_key("drv_live")] = (
+        "Submitted Pending pickup!"
+    )
 
     captured = _patch_master_board_st(monkeypatch)
     res = _make_schedule()
@@ -873,3 +875,134 @@ def test_live_edit_concurrent_db_change_after_toggle_on_raises_real_db_conflict(
     finally:
         loop.run_until_complete(engine.dispose())
         loop.close()
+
+
+def test_draft_sandbox_never_steals_live_master_board_flash_notice(
+    isolated_session_state: _AttrDict,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Task 17 (High #2): Rendering Draft Sandbox (`key_prefix="draft_sandbox"`) before Live
+    Master Board (`key_prefix="mgr_master"`) must never steal Live Master Board confirmation
+    banners, and dialogs opened from `mgr_master` must target `mgr_master` (not `mgr_master_dlg_0`).
+    """
+    from datetime import UTC, datetime
+
+    from src.board_actions import BoardCommitResult, apply_board_edits
+    from src.ui.board_dialogs import _render_live_edit_review_body
+
+    monkeypatch.setenv("DESIGNATED_MANAGER_EMAILS", "manager@example.com")
+    monkeypatch.setenv("MANAGER_PIN", "1234")
+    isolated_session_state[SESSION_PASSCODE_VERIFIED_KEY] = True
+    isolated_session_state[SESSION_PASSCODE_VERSION_KEY] = 1
+    isolated_session_state[SESSION_MANAGER_EMAIL_KEY] = "manager@example.com"
+    isolated_session_state["_published_schedule_sync_token"] = "ver-token-1"
+
+    res = _make_schedule()
+    edit = BoardEditAction(
+        kind="move",
+        source=BoardSlotRef(day_idx=0, vehicle_id="101", shift_key="Morning"),
+        target=BoardSlotRef(day_idx=1, vehicle_id="101", shift_key="Morning"),
+    )
+
+    # 1. Verify _render_master_schedule_section triggers live_edit_review_dialog, then execute the
+    #    real dialog body with the exact kwargs forwarded by master_board.py.
+    captured_dialog_kwargs: list[dict[str, Any]] = []
+    save_event = InteractiveBoardSaveEvent(
+        event_id=55,
+        block_id=res.cycle_dates.week1_start.isoformat(),
+        version_token="ver-token-1",
+        edits=(edit,),
+    )
+
+    _patch_master_board_st(monkeypatch, toggle_value=True)
+    monkeypatch.setattr(
+        "src.ui.master_board.render_interactive_board", lambda *_a, **_kw: save_event
+    )
+
+    async def _fake_ver_tok(*_a: Any, **_kw: Any) -> str:
+        return "ver-token-1"
+
+    monkeypatch.setattr(
+        "src.ui.master_board.get_live_schedule_version_token", _fake_ver_tok
+    )
+    monkeypatch.setattr(
+        "src.ui.master_board.run_async",
+        lambda coro: (coro.close(), "ver-token-1")[1],
+    )
+    monkeypatch.setattr(
+        "src.ui.master_board.live_edit_review_dialog",
+        lambda *_a, **kw: captured_dialog_kwargs.append(kw),
+    )
+
+    _render_master_schedule_section(
+        res,
+        key_prefix="mgr_master",
+        board_mode="manager_live_edit",
+    )
+    assert len(captured_dialog_kwargs) == 1
+    dlg_kwargs = captured_dialog_kwargs[0]
+    assert dlg_kwargs["key_prefix"] == "mgr_master_dlg_0"
+    assert dlg_kwargs["flash_notice_target"] == "mgr_master"
+
+    # 2. Confirm the live edit inside the real dialog body (writes the flash notice).
+    applied = apply_board_edits(res, [edit])
+    fake_commit_result = BoardCommitResult(
+        updated_result=applied.updated_result,
+        diff_report=applied.diff_report,
+        affected_drivers=applied.affected_drivers,
+        warnings=applied.warnings,
+        saved_at=datetime(2026, 7, 5, 12, 0, tzinfo=UTC),
+        version_token="ver-token-2",
+    )
+
+    async def _fake_commit(*_a: Any, **_kw: Any) -> BoardCommitResult:
+        return fake_commit_result
+
+    monkeypatch.setattr("src.ui.board_dialogs.commit_live_board_edits_db", _fake_commit)
+    monkeypatch.setattr(
+        "src.ui.board_dialogs.run_async",
+        lambda coro: (coro.close(), fake_commit_result)[1],
+    )
+    monkeypatch.setattr(
+        "src.ui.board_dialogs._sync_session_schedule_from_db", lambda **_kw: None
+    )
+    monkeypatch.setattr(st, "dataframe", lambda *_a, **_kw: None)
+    monkeypatch.setattr(st, "checkbox", lambda *_a, **_kw: False)
+    monkeypatch.setattr(
+        st,
+        "button",
+        lambda _lbl, **kw: (
+            kw.get("key") == f"{dlg_kwargs['key_prefix']}_live_confirm_btn"
+        ),
+    )
+    monkeypatch.setattr(st, "rerun", lambda: None)
+
+    _render_live_edit_review_body(
+        res,
+        (edit,),
+        **dlg_kwargs,
+    )
+
+    # 3. Simulate Streamlit rerun executing tab_draft BEFORE tab_master (app.py tab order)
+    monkeypatch.setattr(
+        "src.ui.master_board.render_interactive_board", lambda *_a, **_kw: None
+    )
+    captured_draft = _patch_master_board_st(monkeypatch, toggle_value=False)
+    _render_master_schedule_section(
+        res,
+        key_prefix="draft_sandbox",
+        board_mode="manager_draft_edit",
+        version_token="2026-07-05T10:00:00+00:00",
+    )
+
+    captured_live = _patch_master_board_st(monkeypatch, toggle_value=False)
+    _render_master_schedule_section(
+        res,
+        key_prefix="mgr_master",
+        board_mode="manager_live_edit",
+    )
+
+    assert captured_draft["success"] == []
+    assert len(captured_live["success"]) == 1
+    assert "live schedule change" in str(captured_live["success"][0]).lower()

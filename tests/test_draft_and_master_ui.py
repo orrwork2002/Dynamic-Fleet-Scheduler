@@ -1233,7 +1233,7 @@ def test_draft_board_save_event_commits_real_db_clears_xlsx_cache_and_reruns(
     )
     from src.serialization import _serialize_schedule_result
     from src.state_persistence import _decode_meta_payload, _save_draft_bundle_to_db
-    from src.ui.board_dialogs import BOARD_FLASH_NOTICE_KEY
+    from src.ui.board_dialogs import BOARD_FLASH_NOTICE_KEY, board_flash_notice_key
     from src.ui.draft_sandbox_tab import _handle_draft_board_save_event
     from src.ui.interactive_board import InteractiveBoardSaveEvent
 
@@ -1325,7 +1325,8 @@ def test_draft_board_save_event_commits_real_db_clears_xlsx_cache_and_reruns(
         clear_spy.assert_called_once()
         refresh_spy.assert_called_once()
         rerun_spy.assert_called_once()
-        assert BOARD_FLASH_NOTICE_KEY in isolated_session_state
+        assert board_flash_notice_key("draft_sandbox") in isolated_session_state
+        assert BOARD_FLASH_NOTICE_KEY not in isolated_session_state
 
         async def _check_db() -> dict[str, Any]:
             async with session_factory() as s:

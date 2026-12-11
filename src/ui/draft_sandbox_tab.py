@@ -78,7 +78,7 @@ from src.serialization import (
 )
 from src.solver import FleetScheduleSolver
 from src.state_persistence import _save_draft_bundle_to_db
-from src.ui.board_dialogs import BOARD_FLASH_NOTICE_KEY
+from src.ui.board_dialogs import board_flash_notice_key
 from src.ui.components import (
     _render_published_blocks_manager_card,
 )
@@ -825,6 +825,7 @@ def _handle_draft_board_save_event(
     auth_context: AuthContext,
     expected_saved_at: datetime | None,
     published_blocks: list[tuple[str, str, ScheduleResult, bool]] | None = None,
+    flash_notice_target: str = "draft_sandbox",
 ) -> bool:
     """
     Atomically commits a batch of Manager drag-and-drop edits to Draft Sandbox (`id=2`),
@@ -918,7 +919,7 @@ def _handle_draft_board_save_event(
     st.session_state.pop(DRAFT_BOARD_CONFLICT_KEY, None)
     _clear_staged_draft_pto(st.session_state)
     _refresh_session_cache_from_db()
-    st.session_state[BOARD_FLASH_NOTICE_KEY] = (
+    st.session_state[board_flash_notice_key(flash_notice_target)] = (
         f"Saved **{len(commit_res.diff_report.changed_slots)}** drag-and-drop "
         f"change(s) to Draft Sandbox ({commit_res.updated_result.cycle_dates.window_summary})."
     )

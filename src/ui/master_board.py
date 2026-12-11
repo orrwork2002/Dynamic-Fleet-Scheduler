@@ -32,9 +32,9 @@ from src.models import (
 from src.schedule_manager import _refresh_session_cache_from_db
 from src.serialization import _collect_grid_driver_shift_votes
 from src.ui.board_dialogs import (
-    BOARD_FLASH_NOTICE_KEY,
     PENDING_LIVE_EDIT_KEY,
     PENDING_PICKUP_EVENT_KEY,
+    board_flash_notice_key,
     live_edit_review_dialog,
     open_shift_pickup_dialog,
 )
@@ -532,6 +532,7 @@ def _render_visual_board_for_block(
     version_token: str | None,
     component_key: str,
     dialog_key_prefix: str,
+    flash_notice_target: str,
     on_draft_save_event: Callable[[InteractiveBoardSaveEvent], None] | None,
 ) -> None:
     """Renders either the static HTML board or the bidirectional interactive board component."""
@@ -586,12 +587,14 @@ def _render_visual_board_for_block(
         st.session_state[PENDING_PICKUP_EVENT_KEY] = {
             "block_id": block_id,
             "slot": event.slot,
+            "flash_notice_target": flash_notice_target,
         }
         open_shift_pickup_dialog(
             block_res,
             event.slot,
             published_blocks=all_blocks,
             key_prefix=dialog_key_prefix,
+            flash_notice_target=flash_notice_target,
         )
         return
 
@@ -601,6 +604,7 @@ def _render_visual_board_for_block(
                 "block_id": block_id,
                 "edits": event.edits,
                 "version_token": event.version_token or version_token,
+                "flash_notice_target": flash_notice_target,
             }
             live_edit_review_dialog(
                 block_res,
@@ -609,6 +613,7 @@ def _render_visual_board_for_block(
                 expected_version_token=event.version_token or version_token,
                 published_blocks=all_blocks,
                 key_prefix=dialog_key_prefix,
+                flash_notice_target=flash_notice_target,
             )
             return
         if (
@@ -632,6 +637,9 @@ def _render_visual_board_for_block(
                 pending_pickup["slot"],
                 published_blocks=all_blocks,
                 key_prefix=dialog_key_prefix,
+                flash_notice_target=str(
+                    pending_pickup.get("flash_notice_target") or flash_notice_target
+                ),
             )
     elif master_mode == "manager_live_edit" and is_manager:
         pending_live = st.session_state.get(PENDING_LIVE_EDIT_KEY)
@@ -648,6 +656,9 @@ def _render_visual_board_for_block(
                 or version_token,
                 published_blocks=all_blocks,
                 key_prefix=dialog_key_prefix,
+                flash_notice_target=str(
+                    pending_live.get("flash_notice_target") or flash_notice_target
+                ),
             )
 
 
@@ -673,7 +684,7 @@ def _render_master_schedule_section(
         )
         return
 
-    flash_notice = st.session_state.pop(BOARD_FLASH_NOTICE_KEY, None)
+    flash_notice = st.session_state.pop(board_flash_notice_key(key_prefix), None)
     if isinstance(flash_notice, str) and flash_notice.strip():
         st.success(flash_notice)
 
@@ -909,6 +920,7 @@ def _render_master_schedule_section(
                 version_token=active_version_token,
                 component_key=f"{key_prefix}_iboard_0_{b_id}",
                 dialog_key_prefix=f"{key_prefix}_dlg_0",
+                flash_notice_target=key_prefix,
                 on_draft_save_event=on_draft_save_event,
             )
         else:
@@ -975,6 +987,7 @@ def _render_master_schedule_section(
                     version_token=active_version_token,
                     component_key=f"{key_prefix}_iboard_{idx}_{b_id}",
                     dialog_key_prefix=f"{key_prefix}_dlg_{idx}",
+                    flash_notice_target=key_prefix,
                     on_draft_save_event=on_draft_save_event,
                 )
         else:
