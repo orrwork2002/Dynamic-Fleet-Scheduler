@@ -178,7 +178,7 @@ def render_sidebar(
         st.subheader("🔐 Role & Access Control")
         if is_manager:
             st.success(f"Unlocked as Manager:\n**{st.session_state.authenticated_manager_email}**")
-            if st.button("🔒 Lock Manager Mode (Switch to Driver View)", use_container_width=True):
+            if st.button("🔒 Lock Manager Mode (Switch to Driver View)", width="stretch"):
                 logout_manager()
                 st.rerun()
         else:
@@ -202,7 +202,7 @@ def render_sidebar(
                     if st.form_submit_button(
                         "🔓 Unlock Manager Mode",
                         type="primary",
-                        use_container_width=True,
+                        width="stretch",
                     ):
                         ok, msg = authenticate_manager(login_email, login_pin)
                         if not ok:
@@ -248,7 +248,7 @@ def render_sidebar(
                     )
                     if st.form_submit_button(
                         "🔄 Rotate Shared App Passcode",
-                        use_container_width=True,
+                        width="stretch",
                         disabled=db_degraded,
                     ):
                         if not new_passcode.strip():
@@ -291,7 +291,7 @@ def render_sidebar(
                     )
                     if st.button(
                         "🔑 Clear Selected Driver PIN",
-                        use_container_width=True,
+                        width="stretch",
                         disabled=db_degraded,
                         key="sidebar_btn_reset_driver_pin",
                     ):
@@ -433,7 +433,7 @@ def render_sidebar(
                 if st.button(
                     "🚀 Solve Schedule",
                     type="primary",
-                    use_container_width=True,
+                    width="stretch",
                     disabled=db_degraded,
                 ):
                     updated_cfg = SolverConfig(
@@ -536,7 +536,7 @@ def render_sidebar(
             with col2:
                 if st.button(
                     "🔄 Factory Reset",
-                    use_container_width=True,
+                    width="stretch",
                     disabled=(not confirm_factory_reset) or db_degraded,
                 ):
                     try:
@@ -586,7 +586,7 @@ def render_sidebar(
             if uploaded_xlsx is not None and st.button(
                 "✅ Apply Imported Excel Schedule",
                 type="primary",
-                use_container_width=True,
+                width="stretch",
                 disabled=db_degraded,
             ):
                 try:
@@ -660,7 +660,7 @@ def render_sidebar(
             )
             if st.button(
                 "📌 Save Current Schedule to History",
-                use_container_width=True,
+                width="stretch",
                 disabled=db_degraded,
             ):
                 try:
@@ -702,7 +702,7 @@ def render_sidebar(
             if auth_ctx.has_app_access:
                 if st.button(
                     "🔄 Refresh Schedule",
-                    use_container_width=True,
+                    width="stretch",
                     key="sidebar_driver_refresh_schedule",
                 ):
                     try:
@@ -763,6 +763,6 @@ def render_sidebar(
                 file_name=dl_fname,
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 type="primary",
-                use_container_width=True,
+                width="stretch",
             )
     return bool(anchor_ref)

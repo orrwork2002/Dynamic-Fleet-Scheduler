@@ -699,7 +699,7 @@ def _render_draft_comparison_section(
 
             st.dataframe(
                 diff_df.style.apply(_style_diff_row, axis=1),
-                use_container_width=True,
+                width="stretch",
                 hide_index=True,
                 height=520,
             )
@@ -709,7 +709,7 @@ def _render_draft_comparison_section(
         delta_df = _build_driver_delta_dataframe(report)
         st.dataframe(
             delta_df,
-            use_container_width=True,
+            width="stretch",
             hide_index=True,
             height=520,
         )
@@ -765,7 +765,7 @@ def _render_draft_comparison_section(
 
         st.dataframe(
             drv_df.style.apply(_style_driver_cmp_row, axis=1),
-            use_container_width=True,
+            width="stretch",
             hide_index=True,
         )
     else:
@@ -998,7 +998,7 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
             if st.button(
                 "✨ Create New 2-Week Draft",
                 type="primary",
-                use_container_width=True,
+                width="stretch",
                 disabled=db_degraded,
                 key="btn_create_new_draft",
             ):
@@ -1038,7 +1038,7 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
             st.write("")
             if st.button(
                 "📋 Clone Current Live Schedule into Draft",
-                use_container_width=True,
+                width="stretch",
                 disabled=db_degraded,
                 key="btn_clone_active_to_draft",
             ):
@@ -1160,7 +1160,7 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
             if st.button(
                 "🟢 Publish as Primary Active Schedule (Replace Current)",
                 type="primary",
-                use_container_width=True,
+                width="stretch",
                 disabled=db_degraded,
                 key="btn_publish_draft_replace",
             ):
@@ -1201,7 +1201,7 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
             if st.button(
                 "➕ Publish & Stack on Top of Current Schedule (Multi-Week Live)",
                 type="primary",
-                use_container_width=True,
+                width="stretch",
                 disabled=db_degraded,
                 key="btn_publish_draft_stack",
             ):
@@ -1259,14 +1259,14 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
                 data=draft_xlsx_bytes,
                 file_name=f"Draft_Fleet_Hub_Schedule_{draft_cd.week1_start.isoformat()}.xlsx",
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                use_container_width=True,
+                width="stretch",
                 key="btn_download_draft_xlsx",
             )
         with p_col4:
             st.write("")
             if st.button(
                 "🗑️ Discard Draft",
-                use_container_width=True,
+                width="stretch",
                 disabled=db_degraded,
                 key="btn_discard_draft",
             ):
@@ -1493,7 +1493,7 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
                         if is_selected_day_frozen
                         else "✅ Apply Slot Change to Draft",
                         type="primary",
-                        use_container_width=True,
+                        width="stretch",
                         disabled=is_selected_day_frozen or db_degraded,
                         key="btn_apply_draft_cell",
                     ):
@@ -1602,7 +1602,7 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
                         if st.button(
                             "⇄ Swap Slot A & Slot B in Draft",
                             type="primary",
-                            use_container_width=True,
+                            width="stretch",
                             disabled=db_degraded,
                             key="btn_swap_draft_slots",
                         ):
@@ -1703,7 +1703,7 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
                 st.write("")
                 if st.button(
                     "📅 Cutoff = Today",
-                    use_container_width=True,
+                    width="stretch",
                     disabled=db_degraded,
                     key="btn_draft_cutoff_today",
                 ):
@@ -1802,7 +1802,7 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
                 )
             edited_draft_fleet = st.data_editor(
                 pd.DataFrame(draft_fleet_rows),
-                use_container_width=True,
+                width="stretch",
                 hide_index=True,
                 disabled=["Vehicle ID", "2-Week Demand"],
                 column_config={
@@ -1910,7 +1910,7 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
             )
         edited_draft_drivers = st.data_editor(
             pd.DataFrame(draft_drv_rows),
-            use_container_width=True,
+            width="stretch",
             hide_index=True,
             height=520,
             disabled=[
@@ -1973,7 +1973,7 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
         with db_btn1:
             save_draft_only = st.button(
                 "💾 Save Draft Parameters & Sync Frozen Days (Without Re-Solving)",
-                use_container_width=True,
+                width="stretch",
                 disabled=db_degraded,
                 key="btn_save_draft_params_only",
             )
@@ -1981,7 +1981,7 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
             solve_draft_now = st.button(
                 "🚀 Save Draft Parameters & Run CP-SAT Solver on Draft",
                 type="primary",
-                use_container_width=True,
+                width="stretch",
                 disabled=db_degraded,
                 key="btn_solve_draft_cp_sat",
             )
@@ -2329,7 +2329,7 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
             )
         st.dataframe(
             pd.DataFrame(score_rows),
-            use_container_width=True,
+            width="stretch",
             hide_index=True,
             height=620,
         )

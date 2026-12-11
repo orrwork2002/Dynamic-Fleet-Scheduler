@@ -103,7 +103,7 @@ def _render_control_panel_tab(
         ]
         edited_cp_fleet = st.data_editor(
             pd.DataFrame(cp_fleet_rows),
-            use_container_width=True,
+            width="stretch",
             hide_index=True,
             disabled=["Vehicle ID", "Grounded From", "2-Week Demand (Auto)"],
             column_config={
@@ -209,7 +209,7 @@ def _render_control_panel_tab(
 
     edited_cp_drivers = st.data_editor(
         pd.DataFrame(cp_driver_rows),
-        use_container_width=True,
+        width="stretch",
         hide_index=True,
         height=640,
         disabled=[
@@ -251,27 +251,27 @@ def _render_control_panel_tab(
     with btn_cp1:
         save_cp_only = st.button(
             "💾 Save Control Panel Changes",
-            use_container_width=True,
+            width="stretch",
             disabled=db_degraded,
         )
     with btn_cp2:
         save_cp_and_solve = st.button(
             "⚡ Save & Re-Solve Primary Schedule",
             type="primary",
-            use_container_width=True,
+            width="stretch",
             disabled=db_degraded,
         )
     with btn_cp3:
         solve_cp_and_stack = st.button(
             "➕ Solve & Stack on Top of Current Schedule",
             type="primary",
-            use_container_width=True,
+            width="stretch",
             disabled=db_degraded,
         )
     with btn_cp4:
         solve_cp_to_draft = st.button(
             "🧪 Solve into Draft Sandbox (Private)",
-            use_container_width=True,
+            width="stretch",
             disabled=db_degraded,
         )
 

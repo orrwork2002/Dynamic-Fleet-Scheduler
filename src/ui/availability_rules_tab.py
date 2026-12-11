@@ -114,7 +114,7 @@ def _render_availability_rules_tab(
 
     edited_rules_df = st.data_editor(
         pd.DataFrame(rule_rows),
-        use_container_width=True,
+        width="stretch",
         hide_index=True,
         height=650,
         disabled=["Driver Name"],
@@ -180,7 +180,7 @@ def _render_availability_rules_tab(
                     for v in st.session_state.fleet
                 ]
             ),
-            use_container_width=True,
+            width="stretch",
             hide_index=True,
             disabled=["Vehicle ID", "2-Week Demand (Auto)"],
             column_config={
@@ -198,14 +198,14 @@ def _render_availability_rules_tab(
     with r_btn1:
         save_rules_only = st.button(
             "💾 Save Availability & Rules (Persist to Database)",
-            use_container_width=True,
+            width="stretch",
             disabled=db_degraded,
         )
     with r_btn2:
         save_rules_and_solve = st.button(
             "⚡ Save Availability & Rules + Re-Solve Schedule",
             type="primary",
-            use_container_width=True,
+            width="stretch",
             disabled=db_degraded,
         )
 

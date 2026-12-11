@@ -482,7 +482,7 @@ def _render_ai_swap_assistant_box(
             st.write("")
             parse_btn = st.button(
                 "✨ Parse Request",
-                use_container_width=True,
+                width="stretch",
                 key=f"ai_swap_parse_btn_{selected_d1}",
             )
 
@@ -664,14 +664,14 @@ def _render_ai_swap_assistant_box(
             confirm_btn = st.button(
                 "✅ Confirm & Submit Request",
                 type="primary",
-                use_container_width=True,
+                width="stretch",
                 disabled=(not can_submit) or db_degraded,
                 key=f"ai_swap_confirm_btn_{selected_d1}",
             )
         with btn_c2:
             clear_btn = st.button(
                 "✖️ Clear",
-                use_container_width=True,
+                width="stretch",
                 key=f"ai_swap_clear_btn_{selected_d1}",
             )
 
@@ -1173,7 +1173,7 @@ def _render_shift_swap_portal_tab(
                 submit_pto_btn = st.button(
                     "📨 Submit Time-Off Request",
                     type="primary",
-                    use_container_width=True,
+                    width="stretch",
                     disabled=(not can_submit_as_d1) or db_degraded,
                     key="btn_submit_pto_request",
                 )
@@ -1542,7 +1542,7 @@ def _render_shift_swap_portal_tab(
                 submit_swap_btn = st.button(
                     submit_btn_label,
                     type="primary",
-                    use_container_width=True,
+                    width="stretch",
                     disabled=(not can_submit_as_d1) or db_degraded or has_same_day_conflict,
                     key="btn_submit_swap_request",
                 )
@@ -1722,7 +1722,7 @@ def _render_shift_swap_portal_tab(
                     st.button(
                         "🚨 Record Shift as CALLED OUT",
                         type="primary",
-                        use_container_width=True,
+                        width="stretch",
                         disabled=(chosen_co_slot is None) or db_degraded,
                         key="btn_mgr_record_callout",
                     )
@@ -1832,7 +1832,7 @@ def _render_shift_swap_portal_tab(
                 st.write("")
                 if st.button(
                     "📌 Mark Slot as OPEN & Email Eligible Drivers",
-                    use_container_width=True,
+                    width="stretch",
                     disabled=db_degraded or open_vid == "—",
                     key="btn_mgr_mark_open",
                 ):
@@ -2000,7 +2000,7 @@ def _render_shift_swap_portal_tab(
                             for item in logs
                         ]
                     )
-                    st.dataframe(log_df, use_container_width=True, hide_index=True)
+                    st.dataframe(log_df, width="stretch", hide_index=True)
                     with st.expander("🔍 Inspect Latest Email Message Body", expanded=False):
                         st.code(latest_item["body"], language="text")
 
@@ -2043,13 +2043,13 @@ def _render_shift_swap_portal_tab(
                         save_smtp_clicked = st.form_submit_button(
                             "💾 Save SMTP Settings to PostgreSQL",
                             type="primary",
-                            use_container_width=True,
+                            width="stretch",
                             disabled=db_degraded,
                         )
                     with btn_s2:
                         test_smtp_clicked = st.form_submit_button(
                             "🧪 Save & Send Test Email Now",
-                            use_container_width=True,
+                            width="stretch",
                             disabled=db_degraded,
                         )
 
@@ -2159,7 +2159,7 @@ def _render_shift_swap_portal_tab(
     with q_col4:
         st.write("")
         st.write("")
-        if st.button("🔄 Refresh Queue", use_container_width=True, disabled=db_degraded, key="btn_refresh_swap_queue"):
+        if st.button("🔄 Refresh Queue", width="stretch", disabled=db_degraded, key="btn_refresh_swap_queue"):
             try:
                 _sync_session_schedule_from_db(auth_context=auth_ctx)
                 st.rerun()
@@ -2245,7 +2245,7 @@ def _render_shift_swap_portal_tab(
     queue_df = pd.DataFrame(queue_rows)
     st.dataframe(
         _style_swap_queue_dataframe(queue_df),
-        use_container_width=True,
+        width="stretch",
         hide_index=True,
     )
 
@@ -2284,7 +2284,7 @@ def _render_shift_swap_portal_tab(
             approve_clicked = st.button(
                 "✅ Approve & Apply",
                 type="primary",
-                use_container_width=True,
+                width="stretch",
                 disabled=db_degraded,
                 key="btn_approve_swap_req",
             )
@@ -2293,7 +2293,7 @@ def _render_shift_swap_portal_tab(
             st.write("")
             decline_clicked = st.button(
                 "❌ Decline",
-                use_container_width=True,
+                width="stretch",
                 disabled=db_degraded,
                 key="btn_decline_swap_req",
             )
@@ -2302,7 +2302,7 @@ def _render_shift_swap_portal_tab(
             st.write("")
             pending_clicked = st.button(
                 "⏳ Reset Pending",
-                use_container_width=True,
+                width="stretch",
                 disabled=db_degraded or (not can_reset_pending),
                 key="btn_pending_swap_req",
             )

@@ -149,7 +149,7 @@ def _render_past_schedules_tab(
                 data=past_xlsx_bytes,
                 file_name=f"Archived_Schedule_{past_cd.week1_start.isoformat()}.xlsx",
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                use_container_width=True,
+                width="stretch",
                 key=f"btn_dl_past_{sel_rec.record_id}",
             )
 
@@ -167,7 +167,7 @@ def _render_past_schedules_tab(
                 if st.button(
                     "🟢 Make This the Primary Active Schedule",
                     type="primary",
-                    use_container_width=True,
+                    width="stretch",
                     disabled=db_degraded,
                     key=f"btn_activate_past_{sel_rec.record_id}",
                 ):
@@ -194,7 +194,7 @@ def _render_past_schedules_tab(
                 st.caption("Keep current schedule active and add this 2-week block alongside it:")
                 if st.button(
                     "➕ Stack on Top of Current Active Schedule",
-                    use_container_width=True,
+                    width="stretch",
                     disabled=db_degraded,
                     key=f"btn_stack_past_{sel_rec.record_id}",
                 ):
@@ -220,7 +220,7 @@ def _render_past_schedules_tab(
                 st.caption("Load into the private Draft Sandbox to edit dates, vans, or shifts first:")
                 if st.button(
                     "🧪 Load into Draft Sandbox to Tinker",
-                    use_container_width=True,
+                    width="stretch",
                     disabled=db_degraded,
                     key=f"btn_draft_past_{sel_rec.record_id}",
                 ):
@@ -337,7 +337,7 @@ def _render_past_schedules_tab(
 
             edited_hist_df = st.data_editor(
                 pd.DataFrame(hist_rows),
-                use_container_width=True,
+                width="stretch",
                 hide_index=True,
                 disabled=[
                     "Driver Name",
@@ -364,7 +364,7 @@ def _render_past_schedules_tab(
             with col_b0:
                 if st.button(
                     "💾 Save Edited Past Counts/Targets",
-                    use_container_width=True,
+                    width="stretch",
                     disabled=db_degraded,
                     key=f"btn_save_hist_counts_{sel_rec.record_id}",
                 ):
@@ -398,7 +398,7 @@ def _render_past_schedules_tab(
                 if st.button(
                     "⚡ Auto-Check 'Priority Boost ⭐' & Sync 30-Day Shifts from Archive",
                     type="primary",
-                    use_container_width=True,
+                    width="stretch",
                     disabled=db_degraded,
                     key=f"btn_auto_boost_{sel_rec.record_id}",
                 ):
@@ -427,7 +427,7 @@ def _render_past_schedules_tab(
             with col_b2:
                 if st.button(
                     "🧹 Clear All Priority Boost Checkboxes",
-                    use_container_width=True,
+                    width="stretch",
                     disabled=db_degraded,
                     key=f"btn_clear_boost_{sel_rec.record_id}",
                 ):
@@ -493,14 +493,14 @@ def _render_past_schedules_tab(
                         "New Variance vs Target": new_cnt - d.target_2wk,
                     }
                 )
-            st.dataframe(pd.DataFrame(diff_rows), use_container_width=True, hide_index=True)
+            st.dataframe(pd.DataFrame(diff_rows), width="stretch", hide_index=True)
 
             imp_col1, imp_col2, imp_col3 = st.columns(3)
             with imp_col1:
                 if st.button(
                     "✅ Apply to Live Schedule & Update Archive + 30-Day Counts",
                     type="primary",
-                    use_container_width=True,
+                    width="stretch",
                     disabled=db_degraded,
                     key="btn_apply_hist_xlsx_all",
                 ):
@@ -516,7 +516,7 @@ def _render_past_schedules_tab(
             with imp_col2:
                 if st.button(
                     "➕ Stack Imported Excel on Top of Current Schedule",
-                    use_container_width=True,
+                    width="stretch",
                     disabled=db_degraded,
                     key="btn_stack_hist_xlsx",
                 ):
@@ -537,7 +537,7 @@ def _render_past_schedules_tab(
             with imp_col3:
                 if st.button(
                     "🧪 Load Imported Excel into Draft Sandbox",
-                    use_container_width=True,
+                    width="stretch",
                     disabled=db_degraded,
                     key="btn_draft_hist_xlsx",
                 ):

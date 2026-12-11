@@ -271,7 +271,7 @@ def _render_driver_roster_add_remove_email_manager(key_suffix: str) -> None:
                     "🗑️ Remove Driver from Roster",
                     type="primary",
                     disabled=(not confirm_rem) or db_degraded,
-                    use_container_width=True,
+                    width="stretch",
                     key=f"btn_rem_drv_{key_suffix}",
                 ):
                     if len(cur_driver_names) <= 1:
@@ -313,7 +313,7 @@ def _render_driver_roster_add_remove_email_manager(key_suffix: str) -> None:
             ]
             edited_email_df = st.data_editor(
                 pd.DataFrame(email_rows),
-                use_container_width=True,
+                width="stretch",
                 hide_index=True,
                 disabled=["Driver Name", "Shift Type", "Status"],
                 key=f"drv_email_dir_editor_{key_suffix}",
@@ -374,7 +374,7 @@ def _render_published_blocks_manager_card(key_suffix: str) -> None:
                     "Status": b_res.status,
                 }
             )
-        st.dataframe(pd.DataFrame(b_rows), use_container_width=True, hide_index=True)
+        st.dataframe(pd.DataFrame(b_rows), width="stretch", hide_index=True)
 
         latest_blk_res = published[-1][2]
         next_blk_start = latest_blk_res.cycle_dates.week1_start + timedelta(days=14)
@@ -390,7 +390,7 @@ def _render_published_blocks_manager_card(key_suffix: str) -> None:
             if st.button(
                 f"➕ Generate & Stack Next 2-Week Block ({next_blk_start.strftime('%b %d')} – {next_blk_end.strftime('%b %d')})",
                 type="primary",
-                use_container_width=True,
+                width="stretch",
                 disabled=db_degraded,
                 key=f"btn_quick_stack_next_{key_suffix}",
             ):
@@ -436,7 +436,7 @@ def _render_published_blocks_manager_card(key_suffix: str) -> None:
                 if st.button(
                     "⬆️ Make Primary Active (Archive Old Primary)",
                     type="primary",
-                    use_container_width=True,
+                    width="stretch",
                     disabled=db_degraded,
                     key=f"btn_promote_stk_{key_suffix}",
                 ):
@@ -464,7 +464,7 @@ def _render_published_blocks_manager_card(key_suffix: str) -> None:
                 st.write("")
                 if st.button(
                     "🧪 Copy into Draft Sandbox",
-                    use_container_width=True,
+                    width="stretch",
                     disabled=db_degraded,
                     key=f"btn_copy_stk_draft_{key_suffix}",
                 ):
@@ -496,7 +496,7 @@ def _render_published_blocks_manager_card(key_suffix: str) -> None:
                 st.write("")
                 if st.button(
                     "🗑️ Unpublish Stacked Block",
-                    use_container_width=True,
+                    width="stretch",
                     disabled=db_degraded,
                     key=f"btn_remove_stk_{key_suffix}",
                 ):

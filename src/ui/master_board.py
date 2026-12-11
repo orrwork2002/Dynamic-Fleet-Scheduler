@@ -987,7 +987,7 @@ def _render_master_schedule_section(
                 _style_master_dataframe(
                     master_df, highlight_driver=hl_driver, today=active_today
                 ),
-                use_container_width=True,
+                width="stretch",
                 hide_index=True,
                 height=600,
             )
@@ -1076,7 +1076,7 @@ def _render_master_schedule_section(
                 _style_master_dataframe(
                     combined_df, highlight_driver=hl_driver, today=active_today
                 ),
-                use_container_width=True,
+                width="stretch",
                 hide_index=True,
                 height=650,
             )

@@ -267,7 +267,7 @@ def _render_callout_stats_tab() -> None:
             st.button(
                 btn_label,
                 type="primary",
-                use_container_width=True,
+                width="stretch",
                 disabled=db_degraded or is_unmatched_callout,
                 key="btn_stats_submit_incident",
             )
@@ -443,7 +443,7 @@ def _render_callout_stats_tab() -> None:
     driver_df = pd.DataFrame(driver_rows)
     st.dataframe(
         _style_driver_callout_dataframe(driver_df),
-        use_container_width=True,
+        width="stretch",
         hide_index=True,
         height=680,
     )
@@ -487,7 +487,7 @@ def _render_callout_stats_tab() -> None:
                 for ev in combined_events
             ]
         )
-        st.dataframe(event_df, use_container_width=True, hide_index=True)
+        st.dataframe(event_df, width="stretch", hide_index=True)
 
         with st.expander("🛠️ Remove a Tardiness Record or Revert a Call-Out", expanded=False):
             rev_c1, rev_c2, rev_c3 = st.columns([2.1, 1.1, 0.9])
@@ -518,7 +518,7 @@ def _render_callout_stats_tab() -> None:
                 st.write("")
                 if st.button(
                     "↩️ Remove Incident",
-                    use_container_width=True,
+                    width="stretch",
                     disabled=db_degraded,
                     key="btn_revert_callout_record",
                 ):

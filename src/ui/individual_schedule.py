@@ -716,7 +716,7 @@ def _render_individual_driver_schedule_view(
             if st.button(
                 "🔒 Lock Driver PIN",
                 key=f"{key_prefix}_btn_lock_drv_pin_{driver_name}",
-                use_container_width=True,
+                width="stretch",
             ):
                 clear_driver_pin_session()
                 st.rerun()
@@ -851,7 +851,7 @@ def _render_individual_driver_schedule_view(
             data=ics_content.encode("utf-8"),
             file_name=f"Fleet_Hub_{driver_name.replace(' ', '_')}_Shifts_{first_wk_iso}.ics",
             mime="text/calendar",
-            use_container_width=True,
+            width="stretch",
             key=f"{key_prefix}_btn_dl_ics_{driver_name}_{first_wk_iso}_{len(blocks_to_render)}",
         )
     with (
@@ -922,7 +922,7 @@ def _render_individual_driver_schedule_view(
     with st.expander(f"📋 View Detailed {len(blocks_to_render) * 14}-Day Table View (Color-Coded)", expanded=False):
         st.dataframe(
             _style_individual_dataframe(combined_indiv_df, today=active_today),
-            use_container_width=True,
+            width="stretch",
             hide_index=True,
             height=530,
         )

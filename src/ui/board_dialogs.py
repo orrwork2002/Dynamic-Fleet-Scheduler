@@ -298,14 +298,14 @@ def _render_open_shift_pickup_body(
         submit_clicked = st.button(
             "✅ Submit Pickup Request",
             type="primary",
-            use_container_width=True,
+            width="stretch",
             disabled=db_degraded or not preview.is_eligible,
             key=f"{key_prefix}_pickup_submit_btn",
         )
     with btn_col2:
         cancel_clicked = st.button(
             "Cancel",
-            use_container_width=True,
+            width="stretch",
             key=f"{key_prefix}_pickup_cancel_btn",
         )
 
@@ -463,7 +463,7 @@ def _render_live_edit_review_body(
             }
             for s in changed
         ]
-        st.dataframe(pd.DataFrame(diff_rows), use_container_width=True, hide_index=True)
+        st.dataframe(pd.DataFrame(diff_rows), width="stretch", hide_index=True)
 
     for warning in preview.warnings:
         st.warning(warning)
@@ -480,14 +480,14 @@ def _render_live_edit_review_body(
         confirm_clicked = st.button(
             "✅ Confirm & Apply Live Changes",
             type="primary",
-            use_container_width=True,
+            width="stretch",
             disabled=db_degraded or not changed,
             key=f"{key_prefix}_live_confirm_btn",
         )
     with btn_col2:
         cancel_clicked = st.button(
             "Cancel",
-            use_container_width=True,
+            width="stretch",
             key=f"{key_prefix}_live_cancel_btn",
         )
 
