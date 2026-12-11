@@ -1628,7 +1628,7 @@ async def submit_swap_request_db(
         payload.status if ctx.is_manager else "Pending"
     )
 
-    await init_db()
+    # Caller supplies an already-initialized AsyncSession; do not touch the global engine here.
     await _enforce_db_version_rechecks(
         ctx,
         session,

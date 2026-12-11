@@ -1319,8 +1319,19 @@ def test_preview_open_shift_pickup_enforces_driver_pin_ownership_and_streak_fall
 @pytest.mark.asyncio
 async def test_submit_open_shift_pickup_rbac_pending_submission_and_conflicts(
     async_db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Tap-pickup enforces PIN/passcode RBAC + DB versions, submits Pending SwapRequest, and rejects conflicts."""
+    from src.database import DatabaseConfigurationError
+
+    async def _fail_if_global_init_db_called(*_a: object, **_kw: object) -> None:
+        raise DatabaseConfigurationError(
+            "Global init_db must not run for caller-supplied session."
+        )
+
+    monkeypatch.setattr("src.swap_routes.init_db", _fail_if_global_init_db_called)
+    monkeypatch.setattr("src.board_actions.init_db", _fail_if_global_init_db_called)
+
     res = _make_board_fixture()
     await _seed_primary_schedule_in_db(async_db_session, res)
     await ensure_app_passcode_seeded("fleet-pass-1", session=async_db_session)
