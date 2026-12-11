@@ -3,7 +3,7 @@
 - **Milestone:** Option 2 — Interactive Schedule Board (Driver Tap-to-Pick-Up + Manager Draft & Live Drag-and-Drop)
 - **Active Branch:** `feat/interactive-schedule-board` (cut from `main` `26fdde0`)
 - **Prior Waves Archive:** Waves 1–3 (`Tasks 1–12`, `36e3c3f..47c77ac`) archived in [HANDOFF-interactive-board-waves-1-3.md](file:///c:/Dynamic-Fleet-Scheduler-local/Dynamic-Fleet-Scheduler-local/docs/archive/HANDOFF-interactive-board-waves-1-3.md).
-- **Status:** Wave 5 Chat 5A (`Tasks 14–15`) completed (`eef6746..f1787e1`), closing Blocking #1–#2 and High #4 real-DB conflict gaps under dual-stack Stage 2 + `_evidence.py check`; ready for Chat 5B (`Tasks 16–19`).
+- **Status:** Wave 5 Chat 5B (`Tasks 16–19`) completed (`54eafa2..3e61b4d`), closing High #1–#4 and Medium #1 under dual-stack Stage 2 + `_evidence.py check`; ready for Chat 5C (`Tasks 20–21`).
 
 ---
 *(Append ~100–150 word delta per completed chat below, including actual model used, changed files, per-commit `+ins/-del` stats, commit SHA, checks run, and any open follow-ups.)*
@@ -27,3 +27,13 @@
   - `f1787e1` (`+548/-18`, 2 files, **Task 15**): bound hydrated `_published_schedule_sync_token` for live `manager_edit` in `master_board.py`, auto-synced stale Manager sessions with refresh notice on `"✏️ Edit Live Schedule"` toggle-ON, and added real-DB stale-toggle + concurrent live conflict tests.
 - **Checks run on `f1787e1`:** Red proofs recorded for `tests/{test_auth,test_draft_and_master_ui,test_state_persistence,test_interactive_master_board}.py`; Python Stage 2 (`run_checks.py --full-suite --security --format-check`, 16 targets: `528 passed / 14 skipped`, test count `486 -> 542`); TS Stage 2 (`run_ts_checks.py --full-suite --security`, 11 targets: `14 passed / 0 skipped`); `_evidence.py check` (`PASS`, Python + TS); `_receipt.py check --scoped` (`PASS`, 28 branch changes).
 - **Open follow-ups:** Chat 5B (`Tasks 16–19`) for session-backed conflict Reload buttons (High #1), `key_prefix`-scoped flash notices (High #2), email `log_entry.delivery_status` parsing (Medium #1), and `@st.dialog` dismissal/stacked-block guard (High #3).
+
+### Wave 5 / Chat 5B — Conflict Reloads, Notice Isolation, Email Status & Dialog Lifecycle (`Tasks 16–19`, `54eafa2..3e61b4d`)
+- **Model used:** `Gemini 4 Neon (High)`
+- **Commits:**
+  - `54eafa2` (`+574/-195`, 4 files, **Task 16**): persisted `BoardConflictError`/`SwapConflictError` banners in namespaced session keys across pickup, live-edit, and Draft Sandbox with top-level `"🔄 Reload Latest ..."` recovery buttons and two-pass rerun tests (including real `render_interactive_board` `event_id` deduplication).
+  - `c130e5e` (`+184/-12`, 6 files, **Task 17**): scoped `BOARD_FLASH_NOTICE_KEY` via `board_flash_notice_key(key_prefix)` and forwarded `flash_notice_target` from `master_board.py` so `draft_sandbox` never steals `mgr_master` confirmation notices.
+  - `ab46378` (`+168/-7`, 2 files, **Task 18**): parsed `(email_res.get("log_entry") or {}).get("delivery_status") or email_res.get("mode", "prepared")`, surfaced sanitized `error` details on SMTP failure, and aligned test doubles to `_send_hub_email_notification`'s real return dict.
+  - `3e61b4d` (`+431/-88`, 4 files, **Task 19**): collected fresh block events across all stacked blocks before pending modals, enforced one `@st.dialog` per rerun, and consumed `PENDING_*` state on open except during an unverified Driver PIN gate so `×`/Escape dismissal never reopens or crashes.
+- **Checks run on `3e61b4d`:** Red proofs recorded for Tasks 16–19; Python Stage 2 (`run_checks.py --full-suite --security --format-check`, 16 targets: `537 passed / 14 skipped`, test count `486 -> 551`); TS Stage 2 (`run_ts_checks.py --full-suite --security`, 11 targets: `14 passed / 0 skipped`); `_evidence.py check` (`PASS`, Python + TS); `_receipt.py check --scoped` (`PASS`, 28 branch changes).
+- **Open follow-ups:** Chat 5C (`Tasks 20–21`) for week-filtered roster shift-count delta (Medium #2), explicit `editTarget` (`"live"` vs `"draft"`) save label (Nit #1), and committed `frontend/build/` rebuild.
