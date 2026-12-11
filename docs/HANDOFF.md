@@ -42,3 +42,13 @@
   - Fresh Stage 2 `run_checks.py --full-suite --security --format-check src/board_actions.py tests/test_board_actions.py` — `[PASS]` (byte-compile, import smoke, Ruff lint/format/security, Mypy, Pytest 493 passed / 14 skipped; 21 tests in `tests/test_board_actions.py`, 0 skipped).
   - `_evidence.py check` — `[PASS]` (`HEAD 429ff9a4b888`).
 - **Open follow-ups:** Ready for Wave 1 adversarial delta re-check before starting Wave 2 / Chat 2A.
+
+
+### Chat 2A — Frontend Toolchain & Package Scaffold (Wave 2 / Task 5)
+- **Branch:** `feat/interactive-schedule-board`
+- **Changed files & commits:**
+  - `33fd44c` — `src/ui/interactive_board/frontend/{package.json,package-lock.json,tsconfig.json,vite.config.ts,biome.json,index.html,src/main.tsx,src/main.test.tsx,build/}` (`+3716/-0`): scaffolded Vite 6 + React 18 + strict TypeScript 5 + `@dnd-kit/core` + `streamlit-component-lib` + Biome 2.6 + Vitest 5 (jsdom) toolchain with committed `package-lock.json` and relative-path bundle output in `build/` (`D-011`).
+- **Checks run:**
+  - `run_ts_checks.py --security --build --audit src/main.tsx src/main.test.tsx` (from `frontend/`) — `[PASS]` (TypeScript typecheck, Biome lint, commercial security scan, Vite build, 170-package license audit, `npm audit` 0 vulnerabilities, Vitest 2 passed / 0 skipped). Note: `run_ts_checks.py --format-check` fails on Biome because Biome CLI rejects `--check` on `biome format`; `npm run format:check` (`biome format src vite.config.ts`) and `biome format .` both passed with exit 0.
+  - `npm run typecheck` (`tsc --noEmit`) — `[PASS]`.
+- **Open follow-ups:** Ready for Wave 2 / Chat 2B (`Tasks 6–8` — runtime types/guardrails/undo, React DnD board & roster rail, Python component wrapper, and dual-stack Stage 2).
