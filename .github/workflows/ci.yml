@@ -47,3 +47,44 @@ jobs:
 
       - name: Pytest suite
         run: pytest -v
+
+  verify-frontend:
+    name: Frontend Lint, Typecheck, Test & Build Parity
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: src/ui/interactive_board/frontend
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node 22 LTS
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: src/ui/interactive_board/frontend/package-lock.json
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Biome lint
+        run: npm run lint
+
+      - name: Biome format check
+        run: npm run format:check
+
+      - name: TypeScript typecheck
+        run: npm run typecheck
+
+      - name: Vitest suite
+        run: npm test
+
+      - name: Vite build
+        run: npm run build
+
+      - name: Verify committed bundle parity
+        working-directory: .
+        run: git diff --exit-code src/ui/interactive_board/frontend/build/
