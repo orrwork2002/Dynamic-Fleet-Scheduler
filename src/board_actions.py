@@ -8,10 +8,15 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Sequence
-from datetime import date
+from copy import deepcopy
+from dataclasses import dataclass
+from datetime import UTC, date, datetime
 from typing import Any, Literal
 
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
+from sqlalchemy.orm.attributes import flag_modified
 
 from src.auth import (
     AuthContext,
@@ -21,18 +26,63 @@ from src.auth import (
     verify_session_driver_pin_current,
     verify_session_passcode_current,
 )
+from src.database import (
+    DRAFT_SANDBOX_META_ID,
+    EMAIL_SETTINGS_META_ID,
+    PRIMARY_ACTIVE_META_ID,
+    STACKED_BLOCKS_META_ID,
+    ActiveScheduleMetadataORM,
+    AssignmentRecordORM,
+    CycleDateConfigORM,
+    DriverProfileORM,
+    SolverConfigORM,
+    SystemConstraintParamsORM,
+    VehicleSpecORM,
+    get_db_session,
+    init_db,
+)
+from src.guardrails import _evaluate_driver_consecutive_streak
 from src.mid_cycle_freeze import calendar_weekday_idx
 from src.models import (
     MAX_CONSECUTIVE_DAYS_LIMIT,
+    OPEN_SHIFT_LABEL,
     SEAT_2_SUFFIX,
+    CycleDateConfig,
+    DriverProfile,
     ScheduleResult,
+    SolverConfig,
+    SystemConstraintParams,
+    VehicleSpec,
     _extract_called_out_driver,
     _get_vehicle_crew_size,
     _is_called_out_cell,
     _is_open_or_unassigned_cell,
+    _normalize_crew_size,
     get_hub_today,
+    is_synthetic_slot_status,
     is_worked_driver_lookup_entry,
     normalize_driver_name,
+    normalize_raw_shift,
+)
+from src.schedule_diff import (
+    ScheduleDiffReport,
+    _normalize_cell_value,
+    compute_schedule_diff,
+)
+from src.serialization import (
+    _deserialize_schedule_result,
+    _ensure_schedule_driver_profiles,
+    _rebuild_assignments_and_lookups_from_grid,
+    _serialize_schedule_result,
+)
+from src.state_persistence import (
+    _decode_meta_payload,
+    _format_published_version_token,
+    _normalize_utc_dt,
+    _parse_driver_serialized_to_tuples,
+    _parse_grid_serialized_to_tuples,
+    _save_json_meta_row,
+    get_published_schedule_version_token,
 )
 
 logger = logging.getLogger(__name__)
@@ -40,6 +90,57 @@ logger = logging.getLogger(__name__)
 BoardMode = Literal["read_only", "driver_pickup", "manager_edit"]
 
 BOARD_MODES: tuple[BoardMode, ...] = ("read_only", "driver_pickup", "manager_edit")
+
+BoardEditKind = Literal["move", "swap", "assign", "open"]
+
+
+class BoardEditValidationError(ValueError):
+    """Raised when a staged board edit violates hard schedule or guardrail rules."""
+
+
+class BoardConflictError(ValueError):
+    """Raised when a draft or live board commit fails optimistic concurrency checks."""
+
+
+@dataclass(slots=True, frozen=True)
+class BoardSlotRef:
+    """Identifies one seat slot on a schedule board."""
+
+    day_idx: int
+    vehicle_id: str
+    shift_key: str
+
+
+@dataclass(slots=True, frozen=True)
+class BoardEditAction:
+    """Single manager board edit action (`move`, `swap`, `assign`, or `open`)."""
+
+    kind: BoardEditKind
+    target: BoardSlotRef
+    source: BoardSlotRef | None = None
+    driver: str | None = None
+
+
+@dataclass(slots=True, frozen=True)
+class BoardBatchApplyResult:
+    """Validated in-memory result of applying a batch of board edits."""
+
+    updated_result: ScheduleResult
+    diff_report: ScheduleDiffReport
+    affected_drivers: list[str]
+    warnings: list[str]
+
+
+@dataclass(slots=True, frozen=True)
+class BoardCommitResult:
+    """Result of committing a validated batch of board edits to PostgreSQL."""
+
+    updated_result: ScheduleResult
+    diff_report: ScheduleDiffReport
+    affected_drivers: list[str]
+    warnings: list[str]
+    saved_at: datetime
+    version_token: str | None
 
 
 def _require_explicit_auth_context(auth_context: AuthContext | None) -> AuthContext:
@@ -466,3 +567,775 @@ async def build_board_payload_verified(
         db_read_error=db_read_error,
         version_token=version_token,
     )
+
+
+def _validate_slot_ref(
+    result: ScheduleResult,
+    slot: BoardSlotRef,
+    fleet_by_id: dict[str, VehicleSpec],
+    crew_sizes: dict[str, int],
+    grid: dict[tuple[int, str, str], str],
+    *,
+    label: str,
+) -> tuple[int, str, str]:
+    """Validates day bounds, freeze cutoff, grounding status, and shift/seat key for one slot."""
+    num_days = int(result.cycle_dates.cycle_length_days)
+    freeze_cutoff = max(0, int(result.config.freeze_before_day_idx))
+
+    if not (0 <= int(slot.day_idx) < num_days):
+        raise BoardEditValidationError(
+            f"Invalid {label} day index {slot.day_idx}; must be in 0..{num_days - 1}."
+        )
+    if int(slot.day_idx) < freeze_cutoff:
+        raise BoardEditValidationError(
+            f"Cannot edit frozen day {slot.day_idx} (freeze cutoff is day {freeze_cutoff})."
+        )
+
+    v_id = str(slot.vehicle_id or "").strip()
+    v_spec = fleet_by_id.get(v_id)
+    if v_spec is None:
+        raise BoardEditValidationError(f"Unknown {label} vehicle '{v_id}'.")
+
+    c_size = crew_sizes.get(v_id, 1)
+    valid_keys = (
+        ("Morning", f"Morning{SEAT_2_SUFFIX}", "Afternoon", f"Afternoon{SEAT_2_SUFFIX}")
+        if c_size == 2
+        else ("Morning", "Afternoon")
+    )
+    s_key = str(slot.shift_key or "").strip()
+    if s_key not in valid_keys:
+        raise BoardEditValidationError(
+            f"Invalid {label} shift key '{s_key}' for Van {v_id} (crew_size={c_size})."
+        )
+
+    key = (int(slot.day_idx), v_id, s_key)
+    raw_val = str(grid.get(key, OPEN_SHIFT_LABEL)).strip()
+    if not v_spec.is_active_on_day(int(slot.day_idx)) or raw_val.upper() == "GROUNDED":
+        raise BoardEditValidationError(
+            f"Cannot edit grounded slot Van {v_id} on day {slot.day_idx}."
+        )
+    return key
+
+
+def apply_board_edits(
+    result: ScheduleResult,
+    edits: Sequence[BoardEditAction],
+    *,
+    all_blocks: Sequence[tuple[str, str, ScheduleResult, bool]] | None = None,
+) -> BoardBatchApplyResult:
+    """
+    Validates and applies a sequence of manager board edits (`move`, `swap`, `assign`, `open`)
+    to a cloned `ScheduleResult`, enforcing hard constraints and collecting soft guardrail warnings.
+
+    Hard blocks (`BoardEditValidationError`):
+    - Frozen days (`day_idx < freeze_before_day_idx`) or grounded vehicles/cells
+    - Using a `CALLED OUT` cell as a draggable source or swap endpoint (`D-010`)
+    - Same-day double-booking for any driver
+
+    Preserves original drivers' `CALLED OUT` entries in `driver_lookup` when backfilling (`D-010`).
+    """
+    fleet_by_id = {v.vehicle_id: v for v in result.fleet}
+    crew_sizes = {
+        v.vehicle_id: _get_vehicle_crew_size(v, result=result) for v in result.fleet
+    }
+    grid = dict(result.grid_lookup)
+
+    for edit in edits:
+        target_key = _validate_slot_ref(
+            result, edit.target, fleet_by_id, crew_sizes, grid, label="target"
+        )
+        target_raw = str(grid.get(target_key, OPEN_SHIFT_LABEL)).strip()
+
+        if edit.kind == "move":
+            if edit.source is None:
+                raise BoardEditValidationError(
+                    "A source slot is required for move edits."
+                )
+            src_key = _validate_slot_ref(
+                result, edit.source, fleet_by_id, crew_sizes, grid, label="source"
+            )
+            if src_key == target_key:
+                continue
+            src_raw = str(grid.get(src_key, OPEN_SHIFT_LABEL)).strip()
+            if _is_called_out_cell(src_raw):
+                raise BoardEditValidationError(
+                    "CALLED OUT cells cannot be moved as a source; drop a replacement driver onto them to backfill."
+                )
+            if _is_open_or_unassigned_cell(src_raw) or is_synthetic_slot_status(
+                src_raw
+            ):
+                raise BoardEditValidationError(
+                    "Source slot has no assigned driver to move."
+                )
+            if (
+                not _is_open_or_unassigned_cell(target_raw)
+                and not _is_called_out_cell(target_raw)
+                and not is_synthetic_slot_status(target_raw)
+            ):
+                raise BoardEditValidationError(
+                    "Target slot is already occupied; use swap to exchange two drivers."
+                )
+            grid[target_key] = normalize_driver_name(src_raw)
+            grid[src_key] = OPEN_SHIFT_LABEL
+
+        elif edit.kind == "swap":
+            if edit.source is None:
+                raise BoardEditValidationError(
+                    "A source slot is required for swap edits."
+                )
+            src_key = _validate_slot_ref(
+                result, edit.source, fleet_by_id, crew_sizes, grid, label="source"
+            )
+            if src_key == target_key:
+                continue
+            src_raw = str(grid.get(src_key, OPEN_SHIFT_LABEL)).strip()
+            if _is_called_out_cell(src_raw) or _is_called_out_cell(target_raw):
+                raise BoardEditValidationError(
+                    "CALLED OUT cells cannot be swapped; drop a replacement driver onto them to backfill."
+                )
+            src_is_drv = not (
+                _is_open_or_unassigned_cell(src_raw)
+                or is_synthetic_slot_status(src_raw)
+            )
+            tgt_is_drv = not (
+                _is_open_or_unassigned_cell(target_raw)
+                or is_synthetic_slot_status(target_raw)
+            )
+            if not src_is_drv and not tgt_is_drv:
+                raise BoardEditValidationError(
+                    "At least one slot in a swap must have an assigned driver."
+                )
+            grid[src_key] = (
+                normalize_driver_name(target_raw) if tgt_is_drv else OPEN_SHIFT_LABEL
+            )
+            grid[target_key] = (
+                normalize_driver_name(src_raw) if src_is_drv else OPEN_SHIFT_LABEL
+            )
+
+        elif edit.kind == "assign":
+            drv_name = normalize_driver_name(edit.driver or "")
+            if not drv_name or is_synthetic_slot_status(drv_name):
+                raise BoardEditValidationError(
+                    "A valid driver name is required for assign edits."
+                )
+            grid[target_key] = drv_name
+
+        elif edit.kind == "open":
+            grid[target_key] = OPEN_SHIFT_LABEL
+
+        else:
+            raise BoardEditValidationError(
+                f"Unsupported board edit kind: {edit.kind!r}"
+            )
+
+    # Hard check: zero same-day double-bookings across the resulting grid
+    seen_driver_days: dict[tuple[int, str], tuple[str, str]] = {}
+    for (day_idx, v_id, s_key), raw_val in grid.items():
+        cleaned = str(raw_val or "").strip()
+        if (
+            not cleaned
+            or _is_open_or_unassigned_cell(cleaned)
+            or _is_called_out_cell(cleaned)
+            or is_synthetic_slot_status(cleaned)
+        ):
+            continue
+        norm_d = normalize_driver_name(cleaned)
+        day_key = (day_idx, norm_d.lower())
+        if day_key in seen_driver_days:
+            prev_v, prev_s = seen_driver_days[day_key]
+            raise BoardEditValidationError(
+                f"Driver '{norm_d}' is already scheduled on day {day_idx} "
+                f"(Van {prev_v} {prev_s}); same-day double-booking is not allowed."
+            )
+        seen_driver_days[day_key] = (v_id, s_key)
+
+    fleet_copy = deepcopy(result.fleet)
+    drivers_copy = deepcopy(result.driver_profiles)
+    cycle_copy = deepcopy(result.cycle_dates)
+    assignments, clean_grid, driver_lookup = _rebuild_assignments_and_lookups_from_grid(
+        grid,
+        fleet_copy,
+        drivers_copy,
+        cycle_copy,
+        existing_driver_lookup=result.driver_lookup,
+    )
+    updated_result = ScheduleResult(
+        status=result.status,
+        objective_value=result.objective_value,
+        solve_time_seconds=result.solve_time_seconds,
+        fleet=fleet_copy,
+        system_params=deepcopy(result.system_params),
+        cycle_dates=cycle_copy,
+        driver_profiles=drivers_copy,
+        assignments=assignments,
+        grid_lookup=clean_grid,
+        driver_lookup=driver_lookup,
+        config=deepcopy(result.config),
+    )
+
+    diff_report = compute_schedule_diff(updated_result, result)
+    affected_set: set[str] = set()
+    for sd in diff_report.changed_slots:
+        ref_cat, ref_disp = _normalize_cell_value(sd.reference_value)
+        draft_cat, draft_disp = _normalize_cell_value(sd.draft_value)
+        if ref_cat == "driver":
+            affected_set.add(ref_disp)
+        if draft_cat == "driver":
+            affected_set.add(draft_disp)
+
+    warnings: list[str] = []
+    profiles_by_lower = {
+        normalize_driver_name(d.name).lower(): d for d in updated_result.driver_profiles
+    }
+    block_id = updated_result.cycle_dates.week1_start.isoformat()
+    streak_blocks: list[tuple[str, str, ScheduleResult, bool]] = []
+    if all_blocks:
+        replaced = False
+        for b_id, b_lbl, b_res, b_prim in all_blocks:
+            if b_id == block_id:
+                streak_blocks.append((b_id, b_lbl, updated_result, b_prim))
+                replaced = True
+            else:
+                streak_blocks.append((b_id, b_lbl, b_res, b_prim))
+        if not replaced:
+            streak_blocks.append(
+                (block_id, f"Cycle: {cycle_copy.window_summary}", updated_result, True)
+            )
+    else:
+        streak_blocks.append(
+            (block_id, f"Cycle: {cycle_copy.window_summary}", updated_result, True)
+        )
+
+    streak_checked: set[str] = set()
+    for sd in diff_report.changed_slots:
+        if sd.kind not in ("added", "reassigned"):
+            continue
+        draft_cat, drv_name = _normalize_cell_value(sd.draft_value)
+        if draft_cat != "driver":
+            continue
+        d_prof = profiles_by_lower.get(drv_name.lower())
+        if d_prof is not None:
+            if (
+                crew_sizes.get(sd.vehicle_id, 1) == 2
+                and not d_prof.two_person_qualified
+            ):
+                warnings.append(
+                    f"2-Crew Warning: {drv_name} is not 2-Person Qualified for Van {sd.vehicle_id} on {sd.day_label}."
+                )
+            if sd.day_idx in d_prof.unavailable_days:
+                warnings.append(
+                    f"PTO Warning: {drv_name} is marked unavailable on {sd.day_label}."
+                )
+            wkday = calendar_weekday_idx(cycle_copy.week1_start, sd.day_idx)
+            if wkday not in d_prof.available_weekdays:
+                warnings.append(
+                    f"Availability Warning: {drv_name} is normally unavailable on {sd.day_label}."
+                )
+            base_shift = normalize_raw_shift(sd.shift_key)
+            if d_prof.shift_type != base_shift:
+                warnings.append(
+                    f"Shift Mismatch: {drv_name} ({d_prof.shift_type}) assigned to {base_shift} on {sd.day_label}."
+                )
+        if drv_name.lower() not in streak_checked:
+            streak_checked.add(drv_name.lower())
+            max_streak, _ = _evaluate_driver_consecutive_streak(drv_name, streak_blocks)
+            if max_streak > MAX_CONSECUTIVE_DAYS_LIMIT:
+                warnings.append(
+                    f"Streak Warning: {drv_name} would work {max_streak} consecutive days (limit {MAX_CONSECUTIVE_DAYS_LIMIT})."
+                )
+
+    return BoardBatchApplyResult(
+        updated_result=updated_result,
+        diff_report=diff_report,
+        affected_drivers=sorted(affected_set),
+        warnings=warnings,
+    )
+
+
+async def get_draft_schedule_version(
+    *,
+    auth_context: AuthContext | None,
+    session: AsyncSession | None = None,
+) -> datetime | None:
+    """Returns the UTC `saved_at` timestamp of the Manager's Draft Sandbox (`id=2`)."""
+    require_manager(_require_explicit_auth_context(auth_context))
+
+    async def _probe(read_session: AsyncSession) -> datetime | None:
+        saved_at = (
+            await read_session.execute(
+                select(ActiveScheduleMetadataORM.saved_at).where(
+                    ActiveScheduleMetadataORM.id == DRAFT_SANDBOX_META_ID
+                )
+            )
+        ).scalar_one_or_none()
+        return _normalize_utc_dt(saved_at)
+
+    if session is not None:
+        return await _probe(session)
+
+    await init_db()
+    async with get_db_session() as own_session:
+        return await _probe(own_session)
+
+
+async def get_live_schedule_version_token(
+    *,
+    auth_context: AuthContext | None,
+    session: AsyncSession | None = None,
+) -> str | None:
+    """
+    Returns the optimistic concurrency version token for published schedules (`id=1` + `id=3`).
+    Re-validates non-manager `passcode_version` against PostgreSQL.
+    """
+    explicit_ctx = _require_explicit_auth_context(auth_context)
+    verified_ctx = await verify_session_passcode_current(explicit_ctx, session=session)
+    return await get_published_schedule_version_token(
+        auth_context=verified_ctx, session=session
+    )
+
+
+async def _load_primary_schedule_in_session(
+    tx_session: AsyncSession,
+    primary_meta: ActiveScheduleMetadataORM,
+) -> ScheduleResult:
+    """Reconstructs the primary `ScheduleResult` inside an active DB transaction without reading `st.session_state`."""
+    cd_orm = await tx_session.get(CycleDateConfigORM, 1)
+    cycle_dates = (
+        CycleDateConfig(
+            week1_start=cd_orm.week1_start,
+            cycle_length_days=int(cd_orm.cycle_length_days),
+        )
+        if cd_orm is not None
+        else CycleDateConfig()
+    )
+
+    sp_orm = await tx_session.get(SystemConstraintParamsORM, 1)
+    system_params = (
+        SystemConstraintParams(
+            max_shifts_per_driver_day=int(sp_orm.max_shifts_per_driver_day),
+            high_availability_threshold_days=int(
+                sp_orm.high_availability_threshold_days
+            ),
+            target_band_min=int(sp_orm.target_band_min),
+            target_band_max=int(sp_orm.target_band_max),
+            fair_share_target_avg=int(sp_orm.fair_share_target_avg),
+            total_driver_headcount=int(sp_orm.total_driver_headcount),
+            morning_drivers_headcount=int(sp_orm.morning_drivers_headcount),
+            afternoon_drivers_headcount=int(sp_orm.afternoon_drivers_headcount),
+        )
+        if sp_orm is not None
+        else SystemConstraintParams()
+    )
+
+    cfg_orm = await tx_session.get(SolverConfigORM, 1)
+    config = (
+        SolverConfig(
+            time_limit_seconds=float(cfg_orm.time_limit_seconds),
+            num_search_workers=int(cfg_orm.num_search_workers),
+            enforce_exact_weekly_targets=bool(cfg_orm.enforce_exact_weekly_targets),
+            strict_shift_type=bool(cfg_orm.strict_shift_type),
+            freeze_before_day_idx=int(cfg_orm.freeze_before_day_idx),
+            preserve_existing_schedule=bool(cfg_orm.preserve_existing_schedule),
+        )
+        if cfg_orm is not None
+        else SolverConfig()
+    )
+
+    email_meta_row = await tx_session.get(
+        ActiveScheduleMetadataORM, EMAIL_SETTINGS_META_ID
+    )
+    email_payload = _decode_meta_payload(email_meta_row) or {}
+    crew_map: dict[str, int] = {
+        str(k): _normalize_crew_size(v)
+        for k, v in (email_payload.get("vehicle_crew_sizes") or {}).items()
+    }
+    qual_map: dict[str, bool] = {
+        str(k).strip().lower(): bool(v)
+        for k, v in (email_payload.get("driver_two_person_qualified") or {}).items()
+    }
+    fill_in_map: dict[str, bool] = {
+        str(k).strip().lower(): bool(v)
+        for k, v in (email_payload.get("driver_fill_in") or {}).items()
+    }
+
+    parsed_grid = _parse_grid_serialized_to_tuples(
+        dict(primary_meta.grid_lookup_serialized or {})
+    )
+    inferred_two_crew = {
+        v_id for (_, v_id, s_key) in parsed_grid if str(s_key).endswith(SEAT_2_SUFFIX)
+    }
+
+    veh_rows = (
+        (
+            await tx_session.execute(
+                select(VehicleSpecORM)
+                .options(selectinload(VehicleSpecORM.grounding_record))
+                .order_by(VehicleSpecORM.display_order, VehicleSpecORM.vehicle_id)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    fleet: list[VehicleSpec] = []
+    for v_orm in veh_rows:
+        g_idx = (
+            int(v_orm.grounding_record.grounded_from_day_idx)
+            if v_orm.grounding_record is not None
+            else None
+        )
+        c_size = crew_map.get(
+            v_orm.vehicle_id, 2 if v_orm.vehicle_id in inferred_two_crew else 1
+        )
+        fleet.append(
+            VehicleSpec(
+                vehicle_id=v_orm.vehicle_id,
+                status=v_orm.status,
+                shifts_per_day=int(v_orm.shifts_per_day),
+                grounded_from_day_idx=g_idx,
+                crew_size=c_size,
+            )
+        )
+
+    drv_rows = (
+        (
+            await tx_session.execute(
+                select(DriverProfileORM)
+                .options(
+                    selectinload(DriverProfileORM.available_weekday_rows),
+                    selectinload(DriverProfileORM.unavailable_day_rows),
+                    selectinload(DriverProfileORM.preferred_vehicle_rows),
+                )
+                .order_by(DriverProfileORM.roster_order, DriverProfileORM.name)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    drivers: list[DriverProfile] = []
+    for d_orm in drv_rows:
+        avail_wk = sorted(int(r.weekday_idx) for r in d_orm.available_weekday_rows)
+        unavail = sorted(int(r.day_idx) for r in d_orm.unavailable_day_rows)
+        prefs = [
+            r.vehicle_id
+            for r in sorted(
+                d_orm.preferred_vehicle_rows, key=lambda x: x.preference_rank
+            )
+        ]
+        low_name = d_orm.name.strip().lower()
+        drivers.append(
+            DriverProfile(
+                name=d_orm.name,
+                shift_type=d_orm.shift_type,
+                status=d_orm.status,
+                avail_days_per_wk=len(avail_wk)
+                if avail_wk
+                else int(d_orm.avail_days_per_wk),
+                min_wkly=int(d_orm.min_wkly),
+                max_wkly=int(d_orm.max_wkly),
+                target_2wk=int(d_orm.target_2wk),
+                target_w1=int(d_orm.target_w1),
+                target_w2=int(d_orm.target_w2),
+                preferred_vehicles=prefs,
+                available_weekdays=avail_wk or [0, 1, 2, 3, 4, 5, 6],
+                unavailable_days=unavail,
+                require_consecutive_days=bool(d_orm.require_consecutive_days),
+                min_weekend_days_off=int(d_orm.min_weekend_days_off),
+                max_consecutive_days=int(d_orm.max_consecutive_days),
+                priority_boost=bool(d_orm.priority_boost),
+                previous_cycle_shifts=int(d_orm.previous_cycle_shifts),
+                last_30_days_shifts=int(d_orm.last_30_days_shifts),
+                custom_notes=d_orm.custom_notes or "",
+                two_person_qualified=qual_map.get(low_name, False),
+                is_fill_in=fill_in_map.get(low_name, False),
+            )
+        )
+
+    drivers = _ensure_schedule_driver_profiles(drivers, parsed_grid)
+    existing_drv_lookup = _parse_driver_serialized_to_tuples(
+        dict(primary_meta.driver_lookup_serialized or {})
+    )
+    assignments, clean_grid, driver_lookup = _rebuild_assignments_and_lookups_from_grid(
+        parsed_grid,
+        fleet,
+        drivers,
+        cycle_dates,
+        existing_driver_lookup=existing_drv_lookup or None,
+    )
+    return ScheduleResult(
+        status=primary_meta.status or "OPTIMAL",
+        objective_value=float(primary_meta.objective_value or 0.0),
+        solve_time_seconds=float(primary_meta.solve_time_seconds or 0.0),
+        fleet=fleet,
+        system_params=system_params,
+        cycle_dates=cycle_dates,
+        driver_profiles=drivers,
+        assignments=assignments,
+        grid_lookup=clean_grid,
+        driver_lookup=driver_lookup,
+        config=config,
+    )
+
+
+async def commit_draft_board_edits_db(
+    edits: Sequence[BoardEditAction],
+    *,
+    auth_context: AuthContext | None,
+    expected_saved_at: datetime | None = None,
+    all_blocks: Sequence[tuple[str, str, ScheduleResult, bool]] | None = None,
+    session: AsyncSession | None = None,
+) -> BoardCommitResult:
+    """
+    Atomically validates and persists a batch of Manager drag-and-drop edits to the
+    Draft Sandbox (`ActiveScheduleMetadataORM(id=2)`) under `SELECT ... FOR UPDATE`.
+
+    Raises `AuthorizationError` for non-managers, `BoardEditValidationError` for invalid
+    edits, and `BoardConflictError` if the draft was modified concurrently or is missing.
+    """
+    require_manager(_require_explicit_auth_context(auth_context))
+
+    async def _run_in_tx(tx_session: AsyncSession) -> BoardCommitResult:
+        draft_row = (
+            (
+                await tx_session.execute(
+                    select(ActiveScheduleMetadataORM)
+                    .where(ActiveScheduleMetadataORM.id == DRAFT_SANDBOX_META_ID)
+                    .with_for_update()
+                )
+            )
+            .scalars()
+            .first()
+        )
+        if draft_row is None:
+            raise BoardConflictError(
+                "Draft schedule not found or has been cleared; reload before saving."
+            )
+        if expected_saved_at is not None and _normalize_utc_dt(
+            draft_row.saved_at
+        ) != _normalize_utc_dt(expected_saved_at):
+            raise BoardConflictError(
+                "Draft schedule was modified in another session; reload before saving."
+            )
+
+        draft_payload = _decode_meta_payload(draft_row)
+        if not isinstance(draft_payload, dict):
+            raise BoardConflictError("Draft schedule payload is corrupted or empty.")
+
+        draft_res = _deserialize_schedule_result(
+            draft_payload, include_grid_former_drivers=True
+        )
+        applied = apply_board_edits(draft_res, edits, all_blocks=all_blocks)
+        block_label = str(draft_payload.get("block_label", "") or "")
+        notes = str(draft_payload.get("notes", "") or "")
+        updated_payload = _serialize_schedule_result(
+            applied.updated_result,
+            block_label=block_label,
+            notes=notes,
+        )
+        new_saved_at = await _save_json_meta_row(
+            tx_session,
+            DRAFT_SANDBOX_META_ID,
+            status_label=f"DRAFT: {updated_payload.get('block_label', 'Sandbox')}",
+            payload=updated_payload,
+            existing_row=draft_row,
+        )
+        return BoardCommitResult(
+            updated_result=applied.updated_result,
+            diff_report=applied.diff_report,
+            affected_drivers=applied.affected_drivers,
+            warnings=applied.warnings,
+            saved_at=new_saved_at,
+            version_token=new_saved_at.isoformat(),
+        )
+
+    if session is not None:
+        res = await _run_in_tx(session)
+        await session.flush()
+        return res
+
+    await init_db()
+    async with get_db_session() as own_session:
+        res = await _run_in_tx(own_session)
+        await own_session.commit()
+        return res
+
+
+async def commit_live_board_edits_db(
+    edits: Sequence[BoardEditAction],
+    *,
+    block_id: str | None = None,
+    auth_context: AuthContext | None,
+    expected_version_token: str | None = None,
+    all_blocks: Sequence[tuple[str, str, ScheduleResult, bool]] | None = None,
+    session: AsyncSession | None = None,
+) -> BoardCommitResult:
+    """
+    Atomically validates and persists a batch of Manager live-schedule edits across either
+    the primary active schedule (`id=1` + `AssignmentRecordORM`) or a stacked block (`id=3`).
+
+    Follows `D-008` canonical lock ordering:
+    `SystemConstraintParamsORM(1)` -> `ActiveScheduleMetadataORM(1)` -> `ActiveScheduleMetadataORM(3)`.
+    Never deletes or alters `CallOutRecordORM` rows when backfilling `CALLED OUT` cells (`D-010`).
+    Raises `BoardConflictError` with zero partial writes if `expected_version_token` is stale.
+    """
+    require_manager(_require_explicit_auth_context(auth_context))
+
+    async def _run_in_tx(tx_session: AsyncSession) -> BoardCommitResult:
+        # D-008 canonical lock order: SystemConstraintParamsORM(1) -> meta(1) -> meta(3)
+        await tx_session.execute(
+            select(SystemConstraintParamsORM)
+            .where(SystemConstraintParamsORM.id == 1)
+            .with_for_update()
+        )
+        primary_meta = (
+            (
+                await tx_session.execute(
+                    select(ActiveScheduleMetadataORM)
+                    .where(ActiveScheduleMetadataORM.id == PRIMARY_ACTIVE_META_ID)
+                    .with_for_update()
+                )
+            )
+            .scalars()
+            .first()
+        )
+        stacked_meta = (
+            (
+                await tx_session.execute(
+                    select(ActiveScheduleMetadataORM)
+                    .where(ActiveScheduleMetadataORM.id == STACKED_BLOCKS_META_ID)
+                    .with_for_update()
+                )
+            )
+            .scalars()
+            .first()
+        )
+
+        current_token = _format_published_version_token(
+            primary_meta.saved_at if primary_meta is not None else None,
+            stacked_meta.saved_at if stacked_meta is not None else None,
+        )
+        if (
+            expected_version_token is not None
+            and current_token != expected_version_token
+        ):
+            raise BoardConflictError(
+                "Live schedule changed concurrently (e.g. a swap or pickup was applied). "
+                "Reload before applying edits."
+            )
+
+        if primary_meta is None:
+            raise BoardConflictError(
+                f"Primary active schedule metadata (id={PRIMARY_ACTIVE_META_ID}) is missing."
+            )
+
+        primary_res = await _load_primary_schedule_in_session(tx_session, primary_meta)
+        primary_block_id = primary_res.cycle_dates.week1_start.isoformat()
+        clean_block_id = (block_id or "").strip()
+        is_primary_target = (not clean_block_id) or (clean_block_id == primary_block_id)
+
+        if is_primary_target:
+            applied = apply_board_edits(primary_res, edits, all_blocks=all_blocks)
+            valid_vehicle_ids = {v.vehicle_id for v in applied.updated_result.fleet}
+
+            await tx_session.execute(delete(AssignmentRecordORM))
+            await tx_session.flush()
+
+            seen_slots: set[tuple[int, str, str]] = set()
+            for a_rec in applied.updated_result.assignments:
+                slot_key = (int(a_rec.day_idx), a_rec.vehicle, a_rec.shift)
+                drv_clean = str(a_rec.driver or "").strip()
+                if (
+                    a_rec.vehicle in valid_vehicle_ids
+                    and drv_clean
+                    and not is_synthetic_slot_status(drv_clean)
+                    and slot_key not in seen_slots
+                ):
+                    seen_slots.add(slot_key)
+                    tx_session.add(AssignmentRecordORM.from_domain(a_rec))
+
+            now_utc = datetime.now(UTC)
+            primary_meta.grid_lookup_serialized = {
+                f"{k[0]}|{k[1]}|{k[2]}": v
+                for k, v in applied.updated_result.grid_lookup.items()
+            }
+            primary_meta.driver_lookup_serialized = {
+                f"{k[0]}|{k[1]}": [v[0], v[1]]
+                for k, v in applied.updated_result.driver_lookup.items()
+            }
+            primary_meta.saved_at = now_utc
+            flag_modified(primary_meta, "grid_lookup_serialized")
+            flag_modified(primary_meta, "driver_lookup_serialized")
+
+            new_token = _format_published_version_token(
+                now_utc,
+                stacked_meta.saved_at if stacked_meta is not None else None,
+            )
+            return BoardCommitResult(
+                updated_result=applied.updated_result,
+                diff_report=applied.diff_report,
+                affected_drivers=applied.affected_drivers,
+                warnings=applied.warnings,
+                saved_at=now_utc,
+                version_token=new_token,
+            )
+
+        # Stacked block target (id=3)
+        stacked_wrapper = _decode_meta_payload(stacked_meta)
+        raw_blocks = (
+            list(stacked_wrapper.get("blocks", []))
+            if isinstance(stacked_wrapper, dict)
+            and isinstance(stacked_wrapper.get("blocks"), list)
+            else []
+        )
+        target_idx: int | None = None
+        for idx, blk in enumerate(raw_blocks):
+            if (
+                isinstance(blk, dict)
+                and str(blk.get("block_id", "")).strip() == clean_block_id
+            ):
+                target_idx = idx
+                break
+        if target_idx is None:
+            raise BoardConflictError(
+                f"Stacked schedule block '{clean_block_id}' not found; reload before saving."
+            )
+
+        target_block_dict = raw_blocks[target_idx]
+        stacked_res = _deserialize_schedule_result(
+            target_block_dict, include_grid_former_drivers=True
+        )
+        applied = apply_board_edits(stacked_res, edits, all_blocks=all_blocks)
+        raw_blocks[target_idx] = _serialize_schedule_result(
+            applied.updated_result,
+            block_label=str(target_block_dict.get("block_label", "") or ""),
+            notes=str(target_block_dict.get("notes", "") or ""),
+        )
+        new_stacked_saved_at = await _save_json_meta_row(
+            tx_session,
+            STACKED_BLOCKS_META_ID,
+            status_label=f"STACKED_BLOCKS ({len(raw_blocks)})",
+            payload={"blocks": raw_blocks},
+            existing_row=stacked_meta,
+        )
+        new_token = _format_published_version_token(
+            primary_meta.saved_at,
+            new_stacked_saved_at,
+        )
+        return BoardCommitResult(
+            updated_result=applied.updated_result,
+            diff_report=applied.diff_report,
+            affected_drivers=applied.affected_drivers,
+            warnings=applied.warnings,
+            saved_at=new_stacked_saved_at,
+            version_token=new_token,
+        )
+
+    if session is not None:
+        res = await _run_in_tx(session)
+        await session.flush()
+        return res
+
+    await init_db()
+    async with get_db_session() as own_session:
+        res = await _run_in_tx(own_session)
+        await own_session.commit()
+        return res

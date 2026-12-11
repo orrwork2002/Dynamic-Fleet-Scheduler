@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import ast
 import json
-from datetime import date
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.auth import AuthContext, AuthorizationError
@@ -19,10 +20,31 @@ from src.auth_store import (
 )
 from src.board_actions import (
     BOARD_MODES,
+    BoardConflictError,
+    BoardEditAction,
+    BoardEditValidationError,
+    BoardSlotRef,
+    apply_board_edits,
     build_board_payload,
     build_board_payload_verified,
+    commit_draft_board_edits_db,
+    commit_live_board_edits_db,
+    get_draft_schedule_version,
+    get_live_schedule_version_token,
 )
-from src.database import DriverProfileORM
+from src.database import (
+    DRAFT_SANDBOX_META_ID,
+    PRIMARY_ACTIVE_META_ID,
+    STACKED_BLOCKS_META_ID,
+    ActiveScheduleMetadataORM,
+    AssignmentRecordORM,
+    CallOutRecordORM,
+    CycleDateConfigORM,
+    DriverProfileORM,
+    SolverConfigORM,
+    SystemConstraintParamsORM,
+    VehicleSpecORM,
+)
 from src.default_data import (
     build_control_panel_baseline_result,
     get_default_drivers,
@@ -37,8 +59,17 @@ from src.models import (
     SolverConfig,
     SystemConstraintParams,
     _format_called_out_cell,
+    _is_called_out_label,
 )
-from src.serialization import _rebuild_assignments_and_lookups_from_grid
+from src.serialization import (
+    _rebuild_assignments_and_lookups_from_grid,
+    _serialize_schedule_result,
+)
+from src.state_persistence import (
+    _decode_meta_payload,
+    _save_draft_bundle_to_db,
+    _save_stacked_blocks_to_db,
+)
 
 _UNAUTH_CTX = AuthContext.unauthenticated()
 _DRV_UNVERIFIED_CTX = AuthContext.driver(passcode_version=1)
@@ -108,6 +139,10 @@ def _make_board_fixture(
     )
 
     grid = dict(res.grid_lookup)
+    # Clear any baseline Day 3 assignment for Alex so Alex is genuinely called out on Day 3
+    for k_slot, occ_val in list(grid.items()):
+        if k_slot[0] == 3 and str(occ_val).strip().lower() == "alex":
+            grid[k_slot] = OPEN_SHIFT_LABEL
     # Day 3 Van 104 Morning -> CALLED OUT: Alex
     grid[(3, "104", "Morning")] = _format_called_out_cell("Alex")
     # Day 3 Van 103 Morning -> OPEN
@@ -424,3 +459,438 @@ async def test_build_board_payload_verified_enforces_db_passcode_and_pin_version
         session=async_db_session,
     )
     assert mgr_payload["boardMode"] == "manager_edit"
+
+
+# ==============================================================================
+# TASK 3: BATCH EDIT VALIDATOR & ATOMIC DRAFT/LIVE DB COMMITS
+# ==============================================================================
+
+
+async def _seed_primary_schedule_in_db(
+    session: AsyncSession,
+    res: ScheduleResult,
+) -> datetime:
+    """Seeds normalized primary schedule tables (`id=1` metadata + `AssignmentRecordORM`) in SQLite."""
+    now_utc = datetime.now(UTC)
+    session.add(
+        SystemConstraintParamsORM(
+            id=1,
+            max_shifts_per_driver_day=res.system_params.max_shifts_per_driver_day,
+            high_availability_threshold_days=res.system_params.high_availability_threshold_days,
+            target_band_min=res.system_params.target_band_min,
+            target_band_max=res.system_params.target_band_max,
+            fair_share_target_avg=res.system_params.fair_share_target_avg,
+            total_driver_headcount=len(res.driver_profiles),
+            morning_drivers_headcount=sum(
+                1 for d in res.driver_profiles if d.shift_type == "Morning"
+            ),
+            afternoon_drivers_headcount=sum(
+                1 for d in res.driver_profiles if d.shift_type == "Afternoon"
+            ),
+            updated_at=now_utc,
+        )
+    )
+    session.add(
+        CycleDateConfigORM(
+            id=1,
+            week1_start=res.cycle_dates.week1_start,
+            cycle_length_days=res.cycle_dates.cycle_length_days,
+            updated_at=now_utc,
+        )
+    )
+    session.add(
+        SolverConfigORM(
+            id=1,
+            time_limit_seconds=res.config.time_limit_seconds,
+            num_search_workers=res.config.num_search_workers,
+            enforce_exact_weekly_targets=res.config.enforce_exact_weekly_targets,
+            strict_shift_type=res.config.strict_shift_type,
+            freeze_before_day_idx=res.config.freeze_before_day_idx,
+            preserve_existing_schedule=res.config.preserve_existing_schedule,
+            updated_at=now_utc,
+        )
+    )
+    for idx, v in enumerate(res.fleet):
+        session.add(
+            VehicleSpecORM(
+                vehicle_id=v.vehicle_id,
+                status=v.status,
+                shifts_per_day=v.shifts_per_day,
+                display_order=idx,
+            )
+        )
+    for idx, d in enumerate(res.driver_profiles):
+        if d.status.strip().lower() != "active":
+            continue
+        session.add(
+            DriverProfileORM(
+                name=d.name,
+                shift_type=d.shift_type,
+                status=d.status,
+                avail_days_per_wk=d.avail_days_per_wk,
+                min_wkly=d.min_wkly,
+                max_wkly=d.max_wkly,
+                target_2wk=d.target_2wk,
+                target_w1=d.target_w1,
+                target_w2=d.target_w2,
+                roster_order=idx,
+            )
+        )
+    await session.flush()
+
+    for a_rec in res.assignments:
+        session.add(AssignmentRecordORM.from_domain(a_rec))
+
+    grid_ser = {f"{k[0]}|{k[1]}|{k[2]}": v for k, v in res.grid_lookup.items()}
+    drv_ser = {f"{k[0]}|{k[1]}": [v[0], v[1]] for k, v in res.driver_lookup.items()}
+    session.add(
+        ActiveScheduleMetadataORM(
+            id=PRIMARY_ACTIVE_META_ID,
+            status=res.status,
+            objective_value=float(res.objective_value),
+            solve_time_seconds=float(res.solve_time_seconds),
+            grid_lookup_serialized=grid_ser,
+            driver_lookup_serialized=drv_ser,
+            saved_at=now_utc,
+        )
+    )
+    await session.flush()
+    return now_utc
+
+
+def test_apply_board_edits_validates_frozen_grounded_callout_source_and_double_booking() -> (
+    None
+):
+    """Hard blocks reject frozen days, grounded vans, CALLED OUT sources, and same-day double-booking."""
+    res = _make_board_fixture()
+
+    # 1. Frozen day edit is rejected
+    with pytest.raises(BoardEditValidationError, match="frozen"):
+        apply_board_edits(
+            res,
+            [
+                BoardEditAction(
+                    kind="assign",
+                    target=BoardSlotRef(
+                        day_idx=1, vehicle_id="103", shift_key="Morning"
+                    ),
+                    driver="Alex",
+                )
+            ],
+        )
+
+    # 2. Grounded vehicle cell is rejected
+    with pytest.raises(BoardEditValidationError, match="grounded"):
+        apply_board_edits(
+            res,
+            [
+                BoardEditAction(
+                    kind="assign",
+                    target=BoardSlotRef(
+                        day_idx=5, vehicle_id="106", shift_key="Morning"
+                    ),
+                    driver="Alex",
+                )
+            ],
+        )
+
+    # 3. D-010: CALLED OUT cell cannot be dragged as a source
+    with pytest.raises(BoardEditValidationError, match="CALLED OUT"):
+        apply_board_edits(
+            res,
+            [
+                BoardEditAction(
+                    kind="move",
+                    source=BoardSlotRef(
+                        day_idx=3, vehicle_id="104", shift_key="Morning"
+                    ),
+                    target=BoardSlotRef(
+                        day_idx=3, vehicle_id="103", shift_key="Morning"
+                    ),
+                )
+            ],
+        )
+
+    # 4. Same-day double-booking is rejected (Taylor is already on Day 3 Van 102 Morning Seat 1)
+    with pytest.raises(BoardEditValidationError, match="already scheduled"):
+        apply_board_edits(
+            res,
+            [
+                BoardEditAction(
+                    kind="assign",
+                    target=BoardSlotRef(
+                        day_idx=3, vehicle_id="103", shift_key="Morning"
+                    ),
+                    driver="Taylor",
+                )
+            ],
+        )
+
+
+def test_apply_board_edits_backfills_callout_preserving_driver_lookup_and_supports_swap() -> (
+    None
+):
+    """D-010: Moving a driver onto a CALLED OUT cell backfills it, vacates source to OPEN, and preserves Alex's call-out."""
+    res = _make_board_fixture()
+
+    # Move Taylor from Day 3 Van 102 Morning Seat 1 onto Day 3 Van 104 Morning (CALLED OUT: Alex)
+    applied = apply_board_edits(
+        res,
+        [
+            BoardEditAction(
+                kind="move",
+                source=BoardSlotRef(day_idx=3, vehicle_id="102", shift_key="Morning"),
+                target=BoardSlotRef(day_idx=3, vehicle_id="104", shift_key="Morning"),
+            )
+        ],
+    )
+
+    assert applied.updated_result.grid_lookup[(3, "104", "Morning")] == "Taylor"
+    assert applied.updated_result.grid_lookup[(3, "102", "Morning")] == OPEN_SHIFT_LABEL
+    # Original driver's CALLED OUT lookup entry stays intact!
+    alex_entry = applied.updated_result.driver_lookup.get(("Alex", 3))
+    assert alex_entry is not None
+    assert _is_called_out_label(alex_entry[0])
+    assert "Taylor" in applied.affected_drivers
+    assert len(applied.diff_report.changed_slots) == 2
+
+
+@pytest.mark.asyncio
+async def test_commit_draft_board_edits_rbac_atomic_save_and_conflict(
+    async_db_session: AsyncSession,
+) -> None:
+    """Draft commit enforces Manager RBAC, persists atomically to id=2, and raises BoardConflictError on stale saved_at."""
+    res = _make_board_fixture()
+    draft_payload = _serialize_schedule_result(res, block_label="Draft Sandbox Cycle")
+    await _save_draft_bundle_to_db(
+        draft_payload, session=async_db_session, auth_context=_MGR_CTX
+    )
+
+    # RBAC: Unauthenticated and Driver denied for draft version & commit
+    for denied_ctx in (_UNAUTH_CTX, _DRV_ALEX_CTX):
+        with pytest.raises(AuthorizationError):
+            await get_draft_schedule_version(
+                auth_context=denied_ctx, session=async_db_session
+            )
+        with pytest.raises(AuthorizationError):
+            await commit_draft_board_edits_db(
+                [
+                    BoardEditAction(
+                        kind="open",
+                        target=BoardSlotRef(
+                            day_idx=3, vehicle_id="102", shift_key="Morning"
+                        ),
+                    )
+                ],
+                auth_context=denied_ctx,
+                session=async_db_session,
+            )
+
+    draft_ver = await get_draft_schedule_version(
+        auth_context=_MGR_CTX, session=async_db_session
+    )
+    assert draft_ver is not None
+
+    # Stale saved_at fails closed with BoardConflictError and zero writes
+    stale_ver = draft_ver - timedelta(seconds=60)
+    with pytest.raises(BoardConflictError):
+        await commit_draft_board_edits_db(
+            [
+                BoardEditAction(
+                    kind="open",
+                    target=BoardSlotRef(
+                        day_idx=3, vehicle_id="102", shift_key="Morning"
+                    ),
+                )
+            ],
+            auth_context=_MGR_CTX,
+            expected_saved_at=stale_ver,
+            session=async_db_session,
+        )
+
+    # Confirm draft row was NOT mutated
+    meta_row = await async_db_session.get(
+        ActiveScheduleMetadataORM, DRAFT_SANDBOX_META_ID
+    )
+    decoded_before = _decode_meta_payload(meta_row)
+    assert decoded_before is not None
+    assert decoded_before["grid_lookup_serialized"]["3|102|Morning"] == "Taylor"
+
+    # Matching version succeeds and updates id=2
+    commit_res = await commit_draft_board_edits_db(
+        [
+            BoardEditAction(
+                kind="move",
+                source=BoardSlotRef(day_idx=3, vehicle_id="102", shift_key="Morning"),
+                target=BoardSlotRef(day_idx=3, vehicle_id="103", shift_key="Morning"),
+            )
+        ],
+        auth_context=_MGR_CTX,
+        expected_saved_at=draft_ver,
+        session=async_db_session,
+    )
+    assert commit_res.updated_result.grid_lookup[(3, "103", "Morning")] == "Taylor"
+    assert (
+        commit_res.updated_result.grid_lookup[(3, "102", "Morning")] == OPEN_SHIFT_LABEL
+    )
+
+    meta_after = await async_db_session.get(
+        ActiveScheduleMetadataORM, DRAFT_SANDBOX_META_ID
+    )
+    decoded_after = _decode_meta_payload(meta_after)
+    assert decoded_after is not None
+    assert decoded_after["grid_lookup_serialized"]["3|103|Morning"] == "Taylor"
+    assert decoded_after["grid_lookup_serialized"]["3|102|Morning"] == OPEN_SHIFT_LABEL
+
+
+@pytest.mark.asyncio
+async def test_commit_live_board_edits_primary_syncs_assignments_preserves_callout_orm_and_handles_conflict(
+    async_db_session: AsyncSession,
+) -> None:
+    """Live primary commit syncs AssignmentRecordORM + id=1, preserves CallOutRecordORM, and rejects stale tokens."""
+    res = _make_board_fixture()
+    await _seed_primary_schedule_in_db(async_db_session, res)
+    # Seed a CallOutRecordORM for Alex on day 3 to prove backfill preserves the 60-day ledger (D-010)
+    co_row = CallOutRecordORM(
+        week_of=res.cycle_dates.week1_start.isoformat(),
+        day_idx=3,
+        day_label="Wed 28th",
+        calendar_date="2026-10-28",
+        vehicle="104",
+        shift="Morning",
+        driver="Alex",
+        vacated_to_open=False,
+        notes="Sick",
+    )
+    async_db_session.add(co_row)
+    await async_db_session.flush()
+    co_id = int(co_row.id)
+
+    # RBAC: Unauthenticated & Driver denied for live commit
+    for denied_ctx in (_UNAUTH_CTX, _DRV_ALEX_CTX):
+        with pytest.raises(AuthorizationError):
+            await commit_live_board_edits_db(
+                [
+                    BoardEditAction(
+                        kind="open",
+                        target=BoardSlotRef(
+                            day_idx=3, vehicle_id="102", shift_key="Morning"
+                        ),
+                    )
+                ],
+                auth_context=denied_ctx,
+                session=async_db_session,
+            )
+
+    token = await get_live_schedule_version_token(
+        auth_context=_MGR_CTX, session=async_db_session
+    )
+    assert token is not None
+
+    # Stale token fails closed with BoardConflictError and zero partial writes
+    with pytest.raises(BoardConflictError):
+        await commit_live_board_edits_db(
+            [
+                BoardEditAction(
+                    kind="move",
+                    source=BoardSlotRef(
+                        day_idx=3, vehicle_id="102", shift_key="Morning"
+                    ),
+                    target=BoardSlotRef(
+                        day_idx=3, vehicle_id="104", shift_key="Morning"
+                    ),
+                )
+            ],
+            auth_context=_MGR_CTX,
+            expected_version_token="2020-01-01T00:00:00+00:00|",
+            session=async_db_session,
+        )
+
+    # Valid commit backfills CALLED OUT: Alex with Taylor
+    commit_res = await commit_live_board_edits_db(
+        [
+            BoardEditAction(
+                kind="move",
+                source=BoardSlotRef(day_idx=3, vehicle_id="102", shift_key="Morning"),
+                target=BoardSlotRef(day_idx=3, vehicle_id="104", shift_key="Morning"),
+            )
+        ],
+        auth_context=_MGR_CTX,
+        expected_version_token=token,
+        session=async_db_session,
+    )
+    assert commit_res.updated_result.grid_lookup[(3, "104", "Morning")] == "Taylor"
+    assert commit_res.version_token != token
+
+    # Verify AssignmentRecordORM and ActiveScheduleMetadataORM(id=1) are strictly synchronized
+    assign_rows = (
+        (
+            await async_db_session.execute(
+                select(AssignmentRecordORM).where(
+                    AssignmentRecordORM.day_idx == 3,
+                    AssignmentRecordORM.shift == "Morning",
+                    AssignmentRecordORM.vehicle.in_(("102", "104")),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    by_veh = {row.vehicle: row.driver for row in assign_rows}
+    assert by_veh.get("104") == "Taylor"
+    assert "102" not in by_veh
+
+    primary_meta = await async_db_session.get(
+        ActiveScheduleMetadataORM, PRIMARY_ACTIVE_META_ID
+    )
+    assert primary_meta is not None
+    assert primary_meta.grid_lookup_serialized["3|104|Morning"] == "Taylor"
+    assert primary_meta.grid_lookup_serialized["3|102|Morning"] == OPEN_SHIFT_LABEL
+
+    # CallOutRecordORM row must still exist untouched
+    co_after = await async_db_session.get(CallOutRecordORM, co_id)
+    assert co_after is not None
+    assert co_after.driver == "Alex"
+
+
+@pytest.mark.asyncio
+async def test_commit_live_board_edits_stacked_block_updates_id3_atomically(
+    async_db_session: AsyncSession,
+) -> None:
+    """Live commit targeting a stacked block updates id=3 cleanly without mutating id=1."""
+    primary_res = _make_board_fixture(week1_start=date(2026, 10, 25))
+    stacked_res = _make_board_fixture(week1_start=date(2026, 11, 8))
+    await _seed_primary_schedule_in_db(async_db_session, primary_res)
+    await _save_stacked_blocks_to_db(
+        [_serialize_schedule_result(stacked_res, block_label="Cycle 2")],
+        session=async_db_session,
+        auth_context=_MGR_CTX,
+    )
+
+    token = await get_live_schedule_version_token(
+        auth_context=_MGR_CTX, session=async_db_session
+    )
+    assert token is not None
+
+    stacked_id = stacked_res.cycle_dates.week1_start.isoformat()
+    commit_res = await commit_live_board_edits_db(
+        [
+            BoardEditAction(
+                kind="move",
+                source=BoardSlotRef(day_idx=3, vehicle_id="102", shift_key="Morning"),
+                target=BoardSlotRef(day_idx=3, vehicle_id="103", shift_key="Morning"),
+            )
+        ],
+        block_id=stacked_id,
+        auth_context=_MGR_CTX,
+        expected_version_token=token,
+        session=async_db_session,
+    )
+    assert commit_res.updated_result.grid_lookup[(3, "103", "Morning")] == "Taylor"
+
+    stacked_meta = await async_db_session.get(
+        ActiveScheduleMetadataORM, STACKED_BLOCKS_META_ID
+    )
+    decoded = _decode_meta_payload(stacked_meta)
+    assert decoded is not None
+    assert decoded["blocks"][0]["grid_lookup_serialized"]["3|103|Morning"] == "Taylor"
