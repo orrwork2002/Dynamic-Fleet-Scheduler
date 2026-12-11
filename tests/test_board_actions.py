@@ -1204,6 +1204,72 @@ def test_preview_open_shift_pickup_rejects_callout_assigned_frozen_and_computes_
     assert any("2-Person" in w for w in preview_blocked.warnings)
 
 
+def test_preview_open_shift_pickup_enforces_driver_pin_ownership_and_streak_fallback() -> (
+    None
+):
+    """Blocking #1 & Medium #10: Preview denies unverified, cross-driver PTO queries, and stale pin_version; simulates streaks even when all_blocks omits result."""
+    res = _make_board_fixture()
+    # Make Day 5 Van 103 Morning OPEN (Alex has PTO on Day 5: unavailable_days=[5])
+    res.grid_lookup[(5, "103", "Morning")] = OPEN_SHIFT_LABEL
+    pto_open_slot = BoardSlotRef(day_idx=5, vehicle_id="103", shift_key="Morning")
+
+    # 1. Unverified passcode-only driver cannot read Alex's PTO / availability
+    with pytest.raises(AuthorizationError):
+        preview_open_shift_pickup(
+            res,
+            pto_open_slot,
+            driver_name="Alex",
+            auth_context=_DRV_UNVERIFIED_CTX,
+        )
+
+    # 2. Cross-driver query (PIN-verified Taylor asking about Alex's PTO day) denied
+    with pytest.raises(AuthorizationError):
+        preview_open_shift_pickup(
+            res,
+            pto_open_slot,
+            driver_name="Alex",
+            auth_context=_DRV_TAYLOR_CTX,
+        )
+
+    # 3. Stale pin_version denied
+    with pytest.raises(AuthorizationError):
+        preview_open_shift_pickup(
+            res,
+            pto_open_slot,
+            driver_name="Alex",
+            auth_context=_DRV_ALEX_CTX,
+            current_pin_version=2,
+        )
+
+    # 4. Manager allowed (allow_manager=True) and PIN-verified Alex allowed for own preview
+    mgr_prev = preview_open_shift_pickup(
+        res,
+        pto_open_slot,
+        driver_name="Alex",
+        auth_context=_MGR_CTX,
+    )
+    assert mgr_prev.is_available_day is False
+    assert any("PTO" in w for w in mgr_prev.warnings)
+
+    # 5. Medium #10: Streak simulation still includes `result` when `all_blocks` omits its block_id
+    other_block = _make_board_fixture(week1_start=date(2026, 11, 8))
+    prev_with_other = preview_open_shift_pickup(
+        res,
+        BoardSlotRef(day_idx=3, vehicle_id="103", shift_key="Morning"),
+        driver_name="Alex",
+        auth_context=_DRV_ALEX_CTX,
+        all_blocks=[
+            (
+                other_block.cycle_dates.week1_start.isoformat(),
+                "Next Cycle",
+                other_block,
+                False,
+            )
+        ],
+    )
+    assert prev_with_other.projected_streak_days >= 1
+
+
 @pytest.mark.asyncio
 async def test_submit_open_shift_pickup_rbac_pending_submission_and_conflicts(
     async_db_session: AsyncSession,
@@ -1296,3 +1362,160 @@ async def test_submit_open_shift_pickup_rbac_pending_submission_and_conflicts(
     )
     assert mgr_submit.success is True
     assert mgr_submit.status == "Pending"
+
+
+@pytest.mark.asyncio
+async def test_submit_open_shift_pickup_checks_db_revocation_before_slot_validation(
+    async_db_session: AsyncSession,
+) -> None:
+    """Blocking #2: Revoked passcode_version or pin_version fails with AuthorizationError even on CALLED OUT or ineligible slots."""
+    res = _make_board_fixture()
+    await _seed_primary_schedule_in_db(async_db_session, res)
+    await ensure_app_passcode_seeded("fleet-pass-1", session=async_db_session)
+    await set_driver_pin_if_unset("Alex", "4829", session=async_db_session)
+    await set_driver_pin_if_unset("Taylor", "7391", session=async_db_session)
+
+    callout_slot = BoardSlotRef(day_idx=3, vehicle_id="104", shift_key="Morning")
+    open_slot = BoardSlotRef(day_idx=3, vehicle_id="103", shift_key="Morning")
+
+    # 1. Reset Taylor's PIN (Taylor is already working Day 3 -> ineligible on open_slot, and callout_slot is CALLED OUT)
+    await reset_driver_pin(
+        "Taylor", reset_by="mgr@example.com", new_pin="8123", session=async_db_session
+    )
+    with pytest.raises(AuthorizationError):
+        await submit_open_shift_pickup_db(
+            res,
+            callout_slot,
+            driver_name="Taylor",
+            auth_context=_DRV_TAYLOR_CTX,
+            session=async_db_session,
+        )
+    with pytest.raises(AuthorizationError):
+        await submit_open_shift_pickup_db(
+            res,
+            open_slot,
+            driver_name="Taylor",
+            auth_context=_DRV_TAYLOR_CTX,
+            session=async_db_session,
+        )
+
+    # 2. Rotate shared app passcode -> Alex's passcode_version=1 fails with AuthorizationError even on CALLED OUT slot
+    await rotate_app_passcode(
+        "fleet-pass-2", updated_by="mgr@example.com", session=async_db_session
+    )
+    with pytest.raises(AuthorizationError):
+        await submit_open_shift_pickup_db(
+            res,
+            callout_slot,
+            driver_name="Alex",
+            auth_context=_DRV_ALEX_CTX,
+            session=async_db_session,
+        )
+
+
+@pytest.mark.asyncio
+async def test_submit_open_shift_pickup_rejects_stale_db_toctou_and_duplicate_pending(
+    async_db_session: AsyncSession,
+) -> None:
+    """High #3: Pickup validates against live DB primary/stacked state (preventing TOCTOU) and rejects duplicate Pending pickups."""
+    primary_res = _make_board_fixture(week1_start=date(2026, 10, 25))
+    stacked_res = _make_board_fixture(week1_start=date(2026, 11, 8))
+    await _seed_primary_schedule_in_db(async_db_session, primary_res)
+    await _save_stacked_blocks_to_db(
+        [_serialize_schedule_result(stacked_res, block_label="Cycle 2")],
+        session=async_db_session,
+        auth_context=_MGR_CTX,
+    )
+    await ensure_app_passcode_seeded("fleet-pass-1", session=async_db_session)
+    await set_driver_pin_if_unset("Alex", "4829", session=async_db_session)
+
+    open_slot = BoardSlotRef(day_idx=3, vehicle_id="103", shift_key="Morning")
+    seat2_slot = BoardSlotRef(
+        day_idx=3, vehicle_id="102", shift_key=f"Morning{SEAT_2_SUFFIX}"
+    )
+
+    # 1. First pickup succeeds; duplicate Pending pickup for the same (weekOf, driver, day, vehicle, shift) fails with SwapConflictError
+    first = await submit_open_shift_pickup_db(
+        primary_res,
+        open_slot,
+        driver_name="Alex",
+        auth_context=_DRV_ALEX_CTX,
+        session=async_db_session,
+    )
+    assert first.success is True
+    with pytest.raises(SwapConflictError, match="pending pickup"):
+        await submit_open_shift_pickup_db(
+            primary_res,
+            open_slot,
+            driver_name="Alex",
+            auth_context=_DRV_ALEX_CTX,
+            session=async_db_session,
+        )
+
+    # 2. Stale-DB primary TOCTOU: Manager assigns Alex onto Day 3 Van 103 Morning in live DB while Driver holds stale `primary_res`
+    token = await get_live_schedule_version_token(
+        auth_context=_MGR_CTX, session=async_db_session
+    )
+    await commit_live_board_edits_db(
+        [BoardEditAction(kind="assign", target=open_slot, driver="Alex")],
+        auth_context=_MGR_CTX,
+        expected_version_token=token,
+        session=async_db_session,
+    )
+    # Stale tap on now-filled slot fails with BoardEditValidationError
+    with pytest.raises(BoardEditValidationError, match="no longer open"):
+        await submit_open_shift_pickup_db(
+            primary_res,
+            open_slot,
+            driver_name="Alex",
+            auth_context=_DRV_ALEX_CTX,
+            session=async_db_session,
+        )
+    # Stale tap on another open slot same day fails with SwapConflictError because Alex is now double-booked in live DB
+    with pytest.raises(SwapConflictError, match="already scheduled"):
+        await submit_open_shift_pickup_db(
+            primary_res,
+            seat2_slot,
+            driver_name="Alex",
+            auth_context=_DRV_ALEX_CTX,
+            session=async_db_session,
+        )
+
+    # Stale tap on a slot marked CALLED OUT in live DB fails with BoardEditValidationError (D-009)
+    primary_meta = await async_db_session.get(
+        ActiveScheduleMetadataORM, PRIMARY_ACTIVE_META_ID
+    )
+    assert primary_meta is not None
+    mut_grid = dict(primary_meta.grid_lookup_serialized)
+    mut_grid[f"3|102|Morning{SEAT_2_SUFFIX}"] = _format_called_out_cell("Morgan")
+    primary_meta.grid_lookup_serialized = mut_grid
+    await async_db_session.flush()
+    with pytest.raises(BoardEditValidationError, match="CALLED OUT"):
+        await submit_open_shift_pickup_db(
+            primary_res,
+            seat2_slot,
+            driver_name="Alex",
+            auth_context=_DRV_ALEX_CTX,
+            session=async_db_session,
+        )
+
+    # 3. Stale-DB stacked block TOCTOU: Manager fills stacked block slot in id=3 while Driver holds stale `stacked_res`
+    token2 = await get_live_schedule_version_token(
+        auth_context=_MGR_CTX, session=async_db_session
+    )
+    stacked_id = stacked_res.cycle_dates.week1_start.isoformat()
+    await commit_live_board_edits_db(
+        [BoardEditAction(kind="assign", target=open_slot, driver="Alex")],
+        block_id=stacked_id,
+        auth_context=_MGR_CTX,
+        expected_version_token=token2,
+        session=async_db_session,
+    )
+    with pytest.raises(BoardEditValidationError, match="no longer open"):
+        await submit_open_shift_pickup_db(
+            stacked_res,
+            open_slot,
+            driver_name="Alex",
+            auth_context=_DRV_ALEX_CTX,
+            session=async_db_session,
+        )
