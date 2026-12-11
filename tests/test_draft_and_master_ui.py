@@ -89,13 +89,29 @@ def _make_sample_schedule(
 ) -> ScheduleResult:
     cd = CycleDateConfig(week1_start=week1_start, cycle_length_days=14)
     fleet = [
-        VehicleSpec(vehicle_id="101", status="Active", shifts_per_day=2, crew_size=crew_730),
-        VehicleSpec(vehicle_id="102", status="Active", shifts_per_day=2, crew_size=crew_731),
+        VehicleSpec(
+            vehicle_id="101", status="Active", shifts_per_day=2, crew_size=crew_730
+        ),
+        VehicleSpec(
+            vehicle_id="102", status="Active", shifts_per_day=2, crew_size=crew_731
+        ),
     ]
     drivers = [
-        _make_driver("Al", shift_type="Morning", unavailable_days=[1], two_person_qualified=True),
-        _make_driver("Alex", shift_type="Morning", unavailable_days=[3], two_person_qualified=True),
-        _make_driver("Bob", shift_type="Afternoon", unavailable_days=[], two_person_qualified=True),
+        _make_driver(
+            "Al", shift_type="Morning", unavailable_days=[1], two_person_qualified=True
+        ),
+        _make_driver(
+            "Alex",
+            shift_type="Morning",
+            unavailable_days=[3],
+            two_person_qualified=True,
+        ),
+        _make_driver(
+            "Bob",
+            shift_type="Afternoon",
+            unavailable_days=[],
+            two_person_qualified=True,
+        ),
     ]
     grid_lookup: dict[tuple[int, str, str], str] = {
         (0, "101", "Morning"): "CALLED OUT: Al",
@@ -179,9 +195,15 @@ def test_staged_draft_pto_preserves_edits_across_driver_switches() -> None:
 
     # Saving resolves every driver's staged edits (not just the currently selected driver)
     valid_days = set(range(14))
-    assert _resolve_driver_unavailable_days_for_save("Alice", [1], staged_after_switch, valid_days) == [2, 5]
-    assert _resolve_driver_unavailable_days_for_save("Bob", [4], staged_after_switch, valid_days) == [7, 8]
-    assert _resolve_driver_unavailable_days_for_save("Cara", [9], staged_after_switch, valid_days) == [9]
+    assert _resolve_driver_unavailable_days_for_save(
+        "Alice", [1], staged_after_switch, valid_days
+    ) == [2, 5]
+    assert _resolve_driver_unavailable_days_for_save(
+        "Bob", [4], staged_after_switch, valid_days
+    ) == [7, 8]
+    assert _resolve_driver_unavailable_days_for_save(
+        "Cara", [9], staged_after_switch, valid_days
+    ) == [9]
 
     # Loading a new draft context resets the staged map to the new draft's persisted PTO
     new_token = "2026-06-21|2026-06-08T00:00:00+00:00"
@@ -203,7 +225,9 @@ def test_entity_scoped_widget_keys_are_distinct() -> None:
     assert s_730 != s_731
 
     occ_s1 = _get_single_slot_occupant_key("2026-06-07", 2, "102", "Morning")
-    occ_s2 = _get_single_slot_occupant_key("2026-06-07", 2, "102", f"Morning{SEAT_2_SUFFIX}")
+    occ_s2 = _get_single_slot_occupant_key(
+        "2026-06-07", 2, "102", f"Morning{SEAT_2_SUFFIX}"
+    )
     occ_d3 = _get_single_slot_occupant_key("2026-06-07", 3, "102", "Morning")
     assert len({occ_s1, occ_s2, occ_d3}) == 3
 
@@ -238,13 +262,27 @@ def test_full_cycle_day0_grounding_option_replaces_hardcoded_label() -> None:
         vehicle_id="107", status="Grounded", shifts_per_day=2, grounded_from_day_idx=5
     )
     v_no_idx = VehicleSpec(
-        vehicle_id="103", status="Grounded", shifts_per_day=2, grounded_from_day_idx=None
+        vehicle_id="103",
+        status="Grounded",
+        shifts_per_day=2,
+        grounded_from_day_idx=None,
     )
 
-    assert _default_grounding_day_label(v_active, cd, freeze_cutoff=0) == AUTO_GROUNDING_OPTION
-    assert _default_grounding_day_label(v_full_grounded, cd, freeze_cutoff=3) == FULL_CYCLE_GROUNDING_OPTION
-    assert _default_grounding_day_label(v_mid_grounded, cd, freeze_cutoff=3).startswith("Day 5 (")
-    assert _default_grounding_day_label(v_no_idx, cd, freeze_cutoff=0) == FULL_CYCLE_GROUNDING_OPTION
+    assert (
+        _default_grounding_day_label(v_active, cd, freeze_cutoff=0)
+        == AUTO_GROUNDING_OPTION
+    )
+    assert (
+        _default_grounding_day_label(v_full_grounded, cd, freeze_cutoff=3)
+        == FULL_CYCLE_GROUNDING_OPTION
+    )
+    assert _default_grounding_day_label(v_mid_grounded, cd, freeze_cutoff=3).startswith(
+        "Day 5 ("
+    )
+    assert (
+        _default_grounding_day_label(v_no_idx, cd, freeze_cutoff=0)
+        == FULL_CYCLE_GROUNDING_OPTION
+    )
 
     # Selecting "Full Cycle (Day 0)" overrides a prior mid-week grounding cleanly
     edited_df = pd.DataFrame(
@@ -286,26 +324,50 @@ def test_quick_two_slot_swap_blocks_same_day_double_booking() -> None:
         (2, "101", "Morning"): OPEN_SHIFT_LABEL,
     }
     # Same slot rejected
-    assert _validate_draft_two_slot_swap(grid, (0, "101", "Morning"), (0, "101", "Morning")) is not None
+    assert (
+        _validate_draft_two_slot_swap(
+            grid, (0, "101", "Morning"), (0, "101", "Morning")
+        )
+        is not None
+    )
 
     # Swapping Day 0 (Alice) with Day 1 (Cara) is valid (neither works the other's day)
-    assert _validate_draft_two_slot_swap(grid, (0, "101", "Morning"), (1, "102", "Afternoon")) is None
+    assert (
+        _validate_draft_two_slot_swap(
+            grid, (0, "101", "Morning"), (1, "102", "Afternoon")
+        )
+        is None
+    )
 
     # Swapping Day 0 (Alice) with Day 1 (Bob) would put Bob on Day 0 twice -> BLOCKED
-    err_bob = _validate_draft_two_slot_swap(grid, (0, "101", "Morning"), (1, "101", "Morning"))
+    err_bob = _validate_draft_two_slot_swap(
+        grid, (0, "101", "Morning"), (1, "101", "Morning")
+    )
     assert err_bob is not None
     assert "double-booking" in err_bob.lower()
 
     # Swapping Day 0 (Bob) with Day 1 (Cara) would put Bob on Day 1 twice -> BLOCKED
-    err_bob_dest = _validate_draft_two_slot_swap(grid, (0, "102", "Morning"), (1, "102", "Afternoon"))
+    err_bob_dest = _validate_draft_two_slot_swap(
+        grid, (0, "102", "Morning"), (1, "102", "Afternoon")
+    )
     assert err_bob_dest is not None
     assert "double-booking" in err_bob_dest.lower()
 
     # Swapping Day 0 (Alice) with Day 2 (OPEN) is valid
-    assert _validate_draft_two_slot_swap(grid, (0, "101", "Morning"), (2, "101", "Morning")) is None
+    assert (
+        _validate_draft_two_slot_swap(
+            grid, (0, "101", "Morning"), (2, "101", "Morning")
+        )
+        is None
+    )
 
     # Same-day swap between Alice and Bob is valid (no double-booking)
-    assert _validate_draft_two_slot_swap(grid, (0, "101", "Morning"), (0, "102", "Morning")) is None
+    assert (
+        _validate_draft_two_slot_swap(
+            grid, (0, "101", "Morning"), (0, "102", "Morning")
+        )
+        is None
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -326,7 +388,13 @@ def test_master_board_cell_matches_driver_uses_exact_equality() -> None:
 
 
 @pytest.mark.parametrize(
-    ("role_label", "is_manager", "verified_driver", "expect_al_visible", "expect_bob_visible"),
+    (
+        "role_label",
+        "is_manager",
+        "verified_driver",
+        "expect_al_visible",
+        "expect_bob_visible",
+    ),
     [
         ("unauthenticated", False, None, False, False),
         ("driver_no_pin", False, None, False, False),
@@ -352,7 +420,9 @@ def test_master_board_callout_redaction_by_role(
         is_manager=is_manager,
         verified_driver_name=verified_driver,
     )
-    day0_am = df[(df["Date"] == "2026-06-07") & (df["Shift Window"].str.contains("Morning"))].iloc[0]
+    day0_am = df[
+        (df["Date"] == "2026-06-07") & (df["Shift Window"].str.contains("Morning"))
+    ].iloc[0]
     solo_cell = str(day0_am["Van 101"])
     crew2_cell = str(day0_am["👥 Van 102 (2-Crew)"])
 
@@ -415,7 +485,9 @@ def test_draft_sandbox_denies_unauthenticated_and_driver_roles(
     assert "Manager" in errors[0]
 
     with pytest.raises(AuthorizationError):
-        _initialize_new_draft_result("clone_active", auth_context=AuthContext.unauthenticated())
+        _initialize_new_draft_result(
+            "clone_active", auth_context=AuthContext.unauthenticated()
+        )
 
     # 2. Passcode + PIN verified Driver role -> still denied
     isolated_session_state[SESSION_PASSCODE_VERIFIED_KEY] = True
@@ -453,7 +525,9 @@ def test_draft_sandbox_allows_authenticated_manager(
     isolated_session_state["stacked_blocks_raw"] = []
 
     mgr_ctx = AuthContext.manager("mgr@example.com")
-    cloned, lbl, notes = _initialize_new_draft_result("clone_active", auth_context=mgr_ctx)
+    cloned, lbl, notes = _initialize_new_draft_result(
+        "clone_active", auth_context=mgr_ctx
+    )
     assert cloned.cycle_dates.week1_start == res.cycle_dates.week1_start
     assert "DRAFT" in cloned.status
     assert lbl.startswith("Draft:")
@@ -475,8 +549,12 @@ def test_draft_sandbox_xlsx_export_uses_bounded_cache_and_invalidates_on_metadat
     res1 = _make_sample_schedule()
     tok1 = _compute_schedule_revision_token(res1)
 
-    out1 = draft_mod._cached_export_draft_schedule_excel(tok1, res1, auth_context=mgr_ctx)
-    out2 = draft_mod._cached_export_draft_schedule_excel(tok1, res1, auth_context=mgr_ctx)
+    out1 = draft_mod._cached_export_draft_schedule_excel(
+        tok1, res1, auth_context=mgr_ctx
+    )
+    out2 = draft_mod._cached_export_draft_schedule_excel(
+        tok1, res1, auth_context=mgr_ctx
+    )
     assert out1 == b"draft-v1"
     assert out2 == b"draft-v1"
     assert export_mock.call_count == 1
@@ -492,7 +570,9 @@ def test_draft_sandbox_xlsx_export_uses_bounded_cache_and_invalidates_on_metadat
     res2.driver_profiles[0].priority_boost = True
     tok2 = _compute_schedule_revision_token(res2)
     assert tok2 != tok1
-    out3 = draft_mod._cached_export_draft_schedule_excel(tok2, res2, auth_context=mgr_ctx)
+    out3 = draft_mod._cached_export_draft_schedule_excel(
+        tok2, res2, auth_context=mgr_ctx
+    )
     assert out3 == b"draft-v2"
     assert export_mock.call_count == 2
 
@@ -510,11 +590,22 @@ def _install_draft_fake_widgets(
     *,
     button_clicks: dict[str, bool] | None = None,
 ) -> dict[str, list[Any]]:
-    recorded: dict[str, list[Any]] = {"warnings": [], "errors": [], "buttons": [], "infos": []}
+    recorded: dict[str, list[Any]] = {
+        "warnings": [],
+        "errors": [],
+        "buttons": [],
+        "infos": [],
+    }
     clicks = button_clicks or {}
 
     monkeypatch.setattr(st, "container", lambda **_kw: _DummyDraftCtx())
-    monkeypatch.setattr(st, "columns", lambda spec: [_DummyDraftCtx() for _ in (range(spec) if isinstance(spec, int) else spec)])
+    monkeypatch.setattr(
+        st,
+        "columns",
+        lambda spec: [
+            _DummyDraftCtx() for _ in (range(spec) if isinstance(spec, int) else spec)
+        ],
+    )
     monkeypatch.setattr(st, "tabs", lambda labels: [_DummyDraftCtx() for _ in labels])
     monkeypatch.setattr(st, "markdown", lambda *_a, **_kw: None)
     monkeypatch.setattr(st, "caption", lambda *_a, **_kw: None)
@@ -523,13 +614,25 @@ def _install_draft_fake_widgets(
     monkeypatch.setattr(st, "download_button", lambda *_a, **_kw: False)
     monkeypatch.setattr(st, "date_input", lambda _l, value=None, **_kw: value)
     monkeypatch.setattr(st, "checkbox", lambda _l, value=False, **_kw: value)
-    monkeypatch.setattr(st, "slider", lambda _l, _mn, _mx, value=15.0, *_a, **_kw: value)
-    monkeypatch.setattr(st, "selectbox", lambda _l, options, index=0, **_kw: options[index])
-    monkeypatch.setattr(st, "multiselect", lambda _l, options, default=None, **_kw: list(default or []))
+    monkeypatch.setattr(
+        st, "slider", lambda _l, _mn, _mx, value=15.0, *_a, **_kw: value
+    )
+    monkeypatch.setattr(
+        st, "selectbox", lambda _l, options, index=0, **_kw: options[index]
+    )
+    monkeypatch.setattr(
+        st, "multiselect", lambda _l, options, default=None, **_kw: list(default or [])
+    )
     monkeypatch.setattr(st, "data_editor", lambda df, **_kw: df)
-    monkeypatch.setattr(st, "warning", lambda msg, **_kw: recorded["warnings"].append(str(msg)))
-    monkeypatch.setattr(st, "error", lambda msg, **_kw: recorded["errors"].append(str(msg)))
-    monkeypatch.setattr(st, "info", lambda msg, **_kw: recorded["infos"].append(str(msg)))
+    monkeypatch.setattr(
+        st, "warning", lambda msg, **_kw: recorded["warnings"].append(str(msg))
+    )
+    monkeypatch.setattr(
+        st, "error", lambda msg, **_kw: recorded["errors"].append(str(msg))
+    )
+    monkeypatch.setattr(
+        st, "info", lambda msg, **_kw: recorded["infos"].append(str(msg))
+    )
     monkeypatch.setattr(st, "success", lambda *_a, **_kw: None)
     monkeypatch.setattr(st, "rerun", lambda: None)
 
@@ -559,15 +662,27 @@ def test_draft_sandbox_disables_all_write_buttons_when_db_degraded(
     isolated_session_state["fleet"] = res.fleet
     isolated_session_state["drivers"] = res.driver_profiles
     isolated_session_state["stacked_blocks_raw"] = []
-    isolated_session_state["draft_payload"] = _serialize_schedule_result(res, block_label="Draft")
+    isolated_session_state["draft_payload"] = _serialize_schedule_result(
+        res, block_label="Draft"
+    )
     isolated_session_state["db_read_error"] = True
 
     recorded = _install_draft_fake_widgets(monkeypatch)
-    monkeypatch.setattr(draft_mod, "_render_published_blocks_manager_card", lambda **_kw: None)
-    monkeypatch.setattr(draft_mod, "_render_draft_comparison_section", lambda *_a, **_kw: None)
-    monkeypatch.setattr(draft_mod, "_render_master_schedule_section", lambda *_a, **_kw: None)
-    monkeypatch.setattr(draft_mod, "_render_individual_driver_schedule_view", lambda *_a, **_kw: None)
-    monkeypatch.setattr(draft_mod, "_cached_export_draft_schedule_excel", lambda *_a, **_kw: b"xlsx")
+    monkeypatch.setattr(
+        draft_mod, "_render_published_blocks_manager_card", lambda **_kw: None
+    )
+    monkeypatch.setattr(
+        draft_mod, "_render_draft_comparison_section", lambda *_a, **_kw: None
+    )
+    monkeypatch.setattr(
+        draft_mod, "_render_master_schedule_section", lambda *_a, **_kw: None
+    )
+    monkeypatch.setattr(
+        draft_mod, "_render_individual_driver_schedule_view", lambda *_a, **_kw: None
+    )
+    monkeypatch.setattr(
+        draft_mod, "_cached_export_draft_schedule_excel", lambda *_a, **_kw: b"xlsx"
+    )
 
     _render_draft_sandbox_tab(is_manager=True)
 
@@ -586,7 +701,9 @@ def test_draft_sandbox_disables_all_write_buttons_when_db_degraded(
     }
     btn_by_key = {b["key"]: b["disabled"] for b in recorded["buttons"]}
     for key in expected_write_keys:
-        assert btn_by_key.get(key) is True, f"Expected {key} to be disabled when db_degraded=True"
+        assert btn_by_key.get(key) is True, (
+            f"Expected {key} to be disabled when db_degraded=True"
+        )
 
 
 def test_draft_sandbox_catches_db_write_exceptions_with_sanitized_banner(
@@ -605,16 +722,28 @@ def test_draft_sandbox_catches_db_write_exceptions_with_sanitized_banner(
     isolated_session_state["fleet"] = res.fleet
     isolated_session_state["drivers"] = res.driver_profiles
     isolated_session_state["stacked_blocks_raw"] = []
-    isolated_session_state["draft_payload"] = _serialize_schedule_result(res, block_label="Draft")
+    isolated_session_state["draft_payload"] = _serialize_schedule_result(
+        res, block_label="Draft"
+    )
 
     recorded = _install_draft_fake_widgets(
         monkeypatch, button_clicks={"btn_discard_draft": True}
     )
-    monkeypatch.setattr(draft_mod, "_render_published_blocks_manager_card", lambda **_kw: None)
-    monkeypatch.setattr(draft_mod, "_render_draft_comparison_section", lambda *_a, **_kw: None)
-    monkeypatch.setattr(draft_mod, "_render_master_schedule_section", lambda *_a, **_kw: None)
-    monkeypatch.setattr(draft_mod, "_render_individual_driver_schedule_view", lambda *_a, **_kw: None)
-    monkeypatch.setattr(draft_mod, "_cached_export_draft_schedule_excel", lambda *_a, **_kw: b"xlsx")
+    monkeypatch.setattr(
+        draft_mod, "_render_published_blocks_manager_card", lambda **_kw: None
+    )
+    monkeypatch.setattr(
+        draft_mod, "_render_draft_comparison_section", lambda *_a, **_kw: None
+    )
+    monkeypatch.setattr(
+        draft_mod, "_render_master_schedule_section", lambda *_a, **_kw: None
+    )
+    monkeypatch.setattr(
+        draft_mod, "_render_individual_driver_schedule_view", lambda *_a, **_kw: None
+    )
+    monkeypatch.setattr(
+        draft_mod, "_cached_export_draft_schedule_excel", lambda *_a, **_kw: b"xlsx"
+    )
 
     async def _boom(*_a: Any, **_kw: Any) -> None:
         raise RuntimeError("secret-db-dsn-details")
@@ -684,7 +813,9 @@ def test_draft_sandbox_fill_in_column_save_scorecard_and_publish_stack_sync(
     isolated_session_state["fleet"] = primary_res.fleet
     isolated_session_state["drivers"] = primary_res.driver_profiles
     isolated_session_state["stacked_blocks_raw"] = []
-    isolated_session_state["driver_fill_in"] = {d.name: False for d in primary_res.driver_profiles}
+    isolated_session_state["driver_fill_in"] = {
+        d.name: False for d in primary_res.driver_profiles
+    }
     isolated_session_state["draft_payload"] = _serialize_schedule_result(
         draft_res, block_label="Draft Fill-In"
     )
@@ -701,16 +832,36 @@ def test_draft_sandbox_fill_in_column_save_scorecard_and_publish_stack_sync(
         captured_editors[key] = df.copy()
         out = df.copy()
         if key == "draft_drivers_editor":
-            out.loc[out["Driver Name"] == draft_res.driver_profiles[1].name, "Fill-In 🔄"] = True
+            out.loc[
+                out["Driver Name"] == draft_res.driver_profiles[1].name, "Fill-In 🔄"
+            ] = True
         return out
 
     monkeypatch.setattr(st, "data_editor", _fake_data_editor)
-    monkeypatch.setattr(st, "dataframe", lambda df, **_kw: captured_dataframes.append(df.copy()) if isinstance(df, pd.DataFrame) else None)
-    monkeypatch.setattr(draft_mod, "_render_published_blocks_manager_card", lambda **_kw: None)
-    monkeypatch.setattr(draft_mod, "_render_draft_comparison_section", lambda *_a, **_kw: None)
-    monkeypatch.setattr(draft_mod, "_render_master_schedule_section", lambda *_a, **_kw: None)
-    monkeypatch.setattr(draft_mod, "_render_individual_driver_schedule_view", lambda *_a, **_kw: None)
-    monkeypatch.setattr(draft_mod, "_cached_export_draft_schedule_excel", lambda *_a, **_kw: b"xlsx")
+    monkeypatch.setattr(
+        st,
+        "dataframe",
+        lambda df, **_kw: (
+            captured_dataframes.append(df.copy())
+            if isinstance(df, pd.DataFrame)
+            else None
+        ),
+    )
+    monkeypatch.setattr(
+        draft_mod, "_render_published_blocks_manager_card", lambda **_kw: None
+    )
+    monkeypatch.setattr(
+        draft_mod, "_render_draft_comparison_section", lambda *_a, **_kw: None
+    )
+    monkeypatch.setattr(
+        draft_mod, "_render_master_schedule_section", lambda *_a, **_kw: None
+    )
+    monkeypatch.setattr(
+        draft_mod, "_render_individual_driver_schedule_view", lambda *_a, **_kw: None
+    )
+    monkeypatch.setattr(
+        draft_mod, "_cached_export_draft_schedule_excel", lambda *_a, **_kw: b"xlsx"
+    )
     monkeypatch.setattr(draft_mod, "_refresh_session_cache_from_db", lambda **_kw: None)
     monkeypatch.setattr(draft_mod, "run_async", lambda coro: asyncio.run(coro))
 
@@ -729,8 +880,14 @@ def test_draft_sandbox_fill_in_column_save_scorecard_and_publish_stack_sync(
     assert scorecard_dfs
     assert "🔄 Yes" in set(scorecard_dfs[-1]["Fill-In"])
     assert saved_draft_payloads
-    assert saved_draft_payloads[0]["driver_fill_in"][draft_res.driver_profiles[0].name] is True
-    assert saved_draft_payloads[0]["driver_fill_in"][draft_res.driver_profiles[1].name] is True
+    assert (
+        saved_draft_payloads[0]["driver_fill_in"][draft_res.driver_profiles[0].name]
+        is True
+    )
+    assert (
+        saved_draft_payloads[0]["driver_fill_in"][draft_res.driver_profiles[1].name]
+        is True
+    )
 
     # 2. Publish & Stack passes `driver_fill_in` atomically into `_add_or_update_stacked_schedule_block`
     _install_draft_fake_widgets(
@@ -742,7 +899,9 @@ def test_draft_sandbox_fill_in_column_save_scorecard_and_publish_stack_sync(
         captured_stack_kwargs.append(kw)
         return res
 
-    monkeypatch.setattr(draft_mod, "_add_or_update_stacked_schedule_block", _fake_stack_block)
+    monkeypatch.setattr(
+        draft_mod, "_add_or_update_stacked_schedule_block", _fake_stack_block
+    )
 
     _render_draft_sandbox_tab(is_manager=True)
 
@@ -797,7 +956,9 @@ def test_publish_and_stack_persists_driver_fill_in_atomically_and_refreshes_sess
     next_cd = CycleDateConfig(week1_start=date(2026, 6, 21), cycle_length_days=14)
     overlap_cd = CycleDateConfig(week1_start=date(2026, 6, 14), cycle_length_days=14)
     cfg = SolverConfig()
-    primary_res = build_control_panel_baseline_result(fleet, drivers, sys_params, primary_cd, cfg)
+    primary_res = build_control_panel_baseline_result(
+        fleet, drivers, sys_params, primary_cd, cfg
+    )
     next_draft_res = build_control_panel_baseline_result(
         deepcopy(fleet), deepcopy(drivers), sys_params, next_cd, cfg
     )
@@ -808,7 +969,9 @@ def test_publish_and_stack_persists_driver_fill_in_atomically_and_refreshes_sess
     overlap_draft_res.driver_profiles[1].is_fill_in = True
 
     bg_engine = hs_mod.run_async(_create_fk_sqlite_engine())
-    bg_factory = async_sessionmaker(bind=bg_engine, class_=AsyncSession, expire_on_commit=False)
+    bg_factory = async_sessionmaker(
+        bind=bg_engine, class_=AsyncSession, expire_on_commit=False
+    )
 
     @asynccontextmanager
     async def _bg_tracked_db_ctx():
@@ -817,14 +980,19 @@ def test_publish_and_stack_persists_driver_fill_in_atomically_and_refreshes_sess
             orig_execute = sess.execute
             orig_commit = sess.commit
 
-            async def _wrapped_execute(statement: Any, *args: Any, **kwargs: Any) -> Any:
+            async def _wrapped_execute(
+                statement: Any, *args: Any, **kwargs: Any
+            ) -> Any:
                 if getattr(statement, "_for_update_arg", None) is not None:
                     compiled_upper = str(
                         statement.compile(compile_kwargs={"literal_binds": True})
                     ).upper()
                     if "ACTIVE_SCHEDULE_METADATA" in compiled_upper:
                         for candidate in (1, 2, 3, 4, 5):
-                            if f".ID = {candidate}" in compiled_upper or f"ID = {candidate}" in compiled_upper:
+                            if (
+                                f".ID = {candidate}" in compiled_upper
+                                or f"ID = {candidate}" in compiled_upper
+                            ):
                                 lock_events.append(candidate)
                                 break
                 return await orig_execute(statement, *args, **kwargs)
@@ -865,7 +1033,12 @@ def test_publish_and_stack_persists_driver_fill_in_atomically_and_refreshes_sess
             )
         )
         sm_mod._refresh_session_cache_from_db(auth_context=mgr_ctx)
-        assert next(d for d in isolated_session_state.drivers if d.name == target_name).is_fill_in is False
+        assert (
+            next(
+                d for d in isolated_session_state.drivers if d.name == target_name
+            ).is_fill_in
+            is False
+        )
 
         # 1. Valid Publish & Stack: 1 commit, canonical id=3 -> id=5 lock order, immediate session driver refresh
         lock_events.clear()
@@ -882,7 +1055,12 @@ def test_publish_and_stack_persists_driver_fill_in_atomically_and_refreshes_sess
         assert lock_events[0] == 3 and lock_events[-1] == 5
         assert set(lock_events) == {3, 5}
         # `st.session_state.drivers` and `schedule_result.driver_profiles` immediately reflect `is_fill_in=True`
-        assert next(d for d in isolated_session_state.drivers if d.name == target_name).is_fill_in is True
+        assert (
+            next(
+                d for d in isolated_session_state.drivers if d.name == target_name
+            ).is_fill_in
+            is True
+        )
         assert (
             next(
                 d
@@ -912,8 +1090,12 @@ def test_publish_and_stack_persists_driver_fill_in_atomically_and_refreshes_sess
                 m3 = await s.get(ActiveScheduleMetadataORM, STACKED_BLOCKS_META_ID)
                 m5 = await s.get(ActiveScheduleMetadataORM, EMAIL_SETTINGS_META_ID)
                 assert m3 is not None and m5 is not None
-                blocks = json.loads(m3.grid_lookup_serialized[PAYLOAD_JSON_KEY])["blocks"]
-                fill_in_db = json.loads(m5.grid_lookup_serialized[PAYLOAD_JSON_KEY])["driver_fill_in"]
+                blocks = json.loads(m3.grid_lookup_serialized[PAYLOAD_JSON_KEY])[
+                    "blocks"
+                ]
+                fill_in_db = json.loads(m5.grid_lookup_serialized[PAYLOAD_JSON_KEY])[
+                    "driver_fill_in"
+                ]
                 return len(blocks), fill_in_db
 
         blk_count, db_fill = hs_mod.run_async(_verify_db_unchanged())
@@ -929,7 +1111,9 @@ def test_master_board_driver_redaction_preserved_on_today_row(
 ) -> None:
     """Ensures today's row highlight on Master Board never leaks other drivers' call-out names in Driver View."""
     res = _make_sample_schedule()
-    today_on_callout_day = date(2026, 6, 7)  # Day 0 where Al (solo) and Bob (2-crew) are called out
+    today_on_callout_day = date(
+        2026, 6, 7
+    )  # Day 0 where Al (solo) and Bob (2-crew) are called out
 
     # Unverified Driver View: today's row is highlighted, both call-outs masked
     df_drv = _build_master_dataframe(
@@ -939,14 +1123,19 @@ def test_master_board_driver_redaction_preserved_on_today_row(
         is_manager=False,
         verified_driver_name="",
     )
-    day0_am = df_drv[(df_drv["Date"] == "2026-06-07") & (df_drv["Shift Window"].str.contains("Morning"))].iloc[0]
+    day0_am = df_drv[
+        (df_drv["Date"] == "2026-06-07")
+        & (df_drv["Shift Window"].str.contains("Morning"))
+    ].iloc[0]
     assert str(day0_am["Day"]).startswith("🟢 TODAY •")
     assert str(day0_am["Van 101"]) == "🚨 CALLED OUT"
     assert "Al" not in str(day0_am["Van 101"])
     assert "Bob" not in str(day0_am["👥 Van 102 (2-Crew)"])
 
     captured_html: list[str] = []
-    monkeypatch.setattr(st, "markdown", lambda body, **_kw: captured_html.append(str(body)))
+    monkeypatch.setattr(
+        st, "markdown", lambda body, **_kw: captured_html.append(str(body))
+    )
     _render_visual_master_board_html(
         res,
         week_filter=1,
@@ -961,5 +1150,3 @@ def test_master_board_driver_redaction_preserved_on_today_row(
     # PIN-verified Al sees own call-out on today's row, while Bob remains masked
     assert "CALLED OUT: Al" in html_out
     assert "CALLED OUT (Bob)" not in html_out
-
-

@@ -108,10 +108,14 @@ def _cached_export_draft_schedule_excel(
 ) -> bytes:
     """Caches draft `.xlsx` export bytes keyed on the full schedule revision token."""
     ctx = require_manager(auth_context)
-    return _cached_export_draft_schedule_excel_bytes(revision_token, _res, _auth_context=ctx)
+    return _cached_export_draft_schedule_excel_bytes(
+        revision_token, _res, _auth_context=ctx
+    )
 
 
-_cached_export_draft_schedule_excel.clear = _cached_export_draft_schedule_excel_bytes.clear  # type: ignore[attr-defined]
+_cached_export_draft_schedule_excel.clear = (
+    _cached_export_draft_schedule_excel_bytes.clear
+)  # type: ignore[attr-defined]
 
 
 def _today_pacific() -> date:
@@ -134,7 +138,10 @@ def _infer_default_mid_cycle_cutoff(
 
 def _slugify_widget_token(value: str) -> str:
     """Converts a driver/vehicle/slot identifier into a safe deterministic widget key fragment."""
-    return re.sub(r"[^a-z0-9]+", "_", str(value or "").strip().lower()).strip("_") or "item"
+    return (
+        re.sub(r"[^a-z0-9]+", "_", str(value or "").strip().lower()).strip("_")
+        or "item"
+    )
 
 
 def _get_draft_pto_widget_key(cycle_start_iso: str, driver_name: str) -> str:
@@ -162,11 +169,17 @@ def _get_single_slot_occupant_key(
 
 def _clear_draft_pto_widget_keys(session_state: Any) -> None:
     """Removes stale Draft PTO multiselect widget keys so defaults reload from DB/draft."""
-    for key in [k for k in list(session_state.keys()) if str(k).startswith(DRAFT_PTO_WIDGET_PREFIX)]:
+    for key in [
+        k
+        for k in list(session_state.keys())
+        if str(k).startswith(DRAFT_PTO_WIDGET_PREFIX)
+    ]:
         session_state.pop(key, None)
 
 
-def _clamp_weekly_shift_bounds(raw_min: int, raw_max: int, avail_days: int) -> tuple[int, int]:
+def _clamp_weekly_shift_bounds(
+    raw_min: int, raw_max: int, avail_days: int
+) -> tuple[int, int]:
     """Clamps weekly shift bounds so `0 <= min_wkly <= max_wkly <= avail_days`."""
     safe_avail = max(0, int(avail_days))
     clamped_max = max(0, min(int(raw_max), safe_avail))
@@ -183,9 +196,8 @@ def _sync_staged_draft_pto(
     Ensures the per-driver staged Draft PTO map in `session_state` is initialized for
     `context_token` (resetting only when a different draft snapshot is loaded).
     """
-    if (
-        session_state.get(DRAFT_PTO_CONTEXT_KEY) != context_token
-        or not isinstance(session_state.get(DRAFT_PTO_STAGE_KEY), dict)
+    if session_state.get(DRAFT_PTO_CONTEXT_KEY) != context_token or not isinstance(
+        session_state.get(DRAFT_PTO_STAGE_KEY), dict
     ):
         _clear_draft_pto_widget_keys(session_state)
         staged = {
@@ -275,13 +287,27 @@ def _build_draft_driver_editor_column_config() -> dict[str, Any]:
             required=True,
         ),
         "Fill-In 🔄": st.column_config.CheckboxColumn("Fill-In 🔄", default=False),
-        "Last 30d Shifts": st.column_config.NumberColumn("Last 30d Shifts", min_value=0, step=1),
-        "Min Wknd Off": st.column_config.NumberColumn("Min Wknd Off", min_value=0, max_value=2, step=1),
-        "Min Wkly": st.column_config.NumberColumn("Min Wkly", min_value=0, max_value=7, step=1),
-        "Max Wkly": st.column_config.NumberColumn("Max Wkly", min_value=0, max_value=7, step=1),
-        "2-Wk Target": st.column_config.NumberColumn("2-Wk Target", min_value=0, max_value=14, step=1),
-        "W1 Target": st.column_config.NumberColumn("W1 Target", min_value=0, max_value=7, step=1),
-        "W2 Target": st.column_config.NumberColumn("W2 Target", min_value=0, max_value=7, step=1),
+        "Last 30d Shifts": st.column_config.NumberColumn(
+            "Last 30d Shifts", min_value=0, step=1
+        ),
+        "Min Wknd Off": st.column_config.NumberColumn(
+            "Min Wknd Off", min_value=0, max_value=2, step=1
+        ),
+        "Min Wkly": st.column_config.NumberColumn(
+            "Min Wkly", min_value=0, max_value=7, step=1
+        ),
+        "Max Wkly": st.column_config.NumberColumn(
+            "Max Wkly", min_value=0, max_value=7, step=1
+        ),
+        "2-Wk Target": st.column_config.NumberColumn(
+            "2-Wk Target", min_value=0, max_value=14, step=1
+        ),
+        "W1 Target": st.column_config.NumberColumn(
+            "W1 Target", min_value=0, max_value=7, step=1
+        ),
+        "W2 Target": st.column_config.NumberColumn(
+            "W2 Target", min_value=0, max_value=7, step=1
+        ),
     }
 
 
@@ -384,16 +410,22 @@ def _initialize_new_draft_result(
             cloned.system_params.afternoon_drivers_headcount = sum(
                 1 for d in cloned.driver_profiles if d.shift_type == "Afternoon"
             )
-        inferred_cutoff = int(cloned.config.freeze_before_day_idx) or _infer_default_mid_cycle_cutoff(
-            cloned.cycle_dates
-        )
+        inferred_cutoff = int(
+            cloned.config.freeze_before_day_idx
+        ) or _infer_default_mid_cycle_cutoff(cloned.cycle_dates)
         cloned.config.freeze_before_day_idx = inferred_cutoff
         cloned.config.preserve_existing_schedule = True
         cloned.status = f"DRAFT (Cloned from {primary_res.cycle_dates.window_summary})"
         lbl = f"Draft: {cloned.cycle_dates.window_summary}"
-        return cloned, lbl, "Cloned from live active schedule for private fine-tuning / mid-cycle re-solve"
+        return (
+            cloned,
+            lbl,
+            "Cloned from live active schedule for private fine-tuning / mid-cycle re-solve",
+        )
 
-    next_start = custom_start_date or (latest_res.cycle_dates.week1_start + timedelta(days=14))
+    next_start = custom_start_date or (
+        latest_res.cycle_dates.week1_start + timedelta(days=14)
+    )
     draft_res = build_next_block_schedule_for_stack(
         latest_res,
         next_start,
@@ -408,7 +440,11 @@ def _initialize_new_draft_result(
         draft_res.status = "DRAFT (Baseline — Click Solve to Optimize)"
 
     lbl = f"Upcoming Cycle Draft: {draft_res.cycle_dates.window_summary}"
-    return draft_res, lbl, "Created in Draft Sandbox (Hidden from Drivers until Published)"
+    return (
+        draft_res,
+        lbl,
+        "Created in Draft Sandbox (Hidden from Drivers until Published)",
+    )
 
 
 def _build_diff_table_dataframe(
@@ -503,7 +539,11 @@ def _render_driver_comparison_cards_html(
     for one driver, escaping all dynamic fields.
     """
     kind_styles: dict[str, tuple[str, str, str]] = {
-        "unchanged": ("rgba(148, 163, 184, 0.25)", "rgba(30, 41, 59, 0.55)", "Unchanged"),
+        "unchanged": (
+            "rgba(148, 163, 184, 0.25)",
+            "rgba(30, 41, 59, 0.55)",
+            "Unchanged",
+        ),
         "added": ("#10b981", "rgba(16, 185, 129, 0.16)", "Added"),
         "removed": ("#f43f5e", "rgba(244, 63, 94, 0.16)", "Removed"),
         "changed_vehicle_or_shift": ("#f59e0b", "rgba(245, 158, 11, 0.16)", "Changed"),
@@ -535,10 +575,15 @@ def _render_driver_comparison_cards_html(
         )
         for day in wk_days:
             border_c, bg_c, badge_txt = kind_styles.get(
-                day.kind, ("rgba(148, 163, 184, 0.25)", "rgba(30, 41, 59, 0.55)", "Updated")
+                day.kind,
+                ("rgba(148, 163, 184, 0.25)", "rgba(30, 41, 59, 0.55)", "Updated"),
             )
-            prev_disp = html.escape(_format_driver_day_slot(day.reference_shift, day.reference_vehicle))
-            draft_disp = html.escape(_format_driver_day_slot(day.draft_shift, day.draft_vehicle))
+            prev_disp = html.escape(
+                _format_driver_day_slot(day.reference_shift, day.reference_vehicle)
+            )
+            draft_disp = html.escape(
+                _format_driver_day_slot(day.draft_shift, day.draft_vehicle)
+            )
             blocks_html.append(
                 f"<div style='border:1px solid {border_c}; background:{bg_c}; "
                 "border-radius:8px; padding:0.45rem 0.5rem; font-size:0.78rem;'>"
@@ -576,10 +621,14 @@ def _render_draft_comparison_section(
         return None
 
     if not reference_options:
-        st.info("No Previous or Published reference schedule is available for comparison yet.")
+        st.info(
+            "No Previous or Published reference schedule is available for comparison yet."
+        )
         return None
 
-    st.markdown("##### 🔍 Side-by-Side Comparison: Draft vs. Previous / Published Schedule")
+    st.markdown(
+        "##### 🔍 Side-by-Side Comparison: Draft vs. Previous / Published Schedule"
+    )
     ref_labels = [lbl for lbl, _ in reference_options]
     ref_map = dict(reference_options)
 
@@ -620,8 +669,11 @@ def _render_draft_comparison_section(
         st.markdown("###### 📋 Slot-by-Slot Changes (Previous / Published → Draft)")
         diff_df = _build_diff_table_dataframe(report, changed_only=bool(changed_only))
         if diff_df.empty:
-            st.success("✅ Draft matches the selected reference schedule on all compared slots.")
+            st.success(
+                "✅ Draft matches the selected reference schedule on all compared slots."
+            )
         else:
+
             def _style_diff_row(row: pd.Series) -> list[str]:
                 chg = str(row.get("Change", "")).lower()
                 if chg == "reassigned":
@@ -655,9 +707,12 @@ def _render_draft_comparison_section(
             height=520,
         )
 
-    st.markdown("###### 🔎 Individual Driver Side-by-Side Comparison (Previous / Published vs. Draft)")
+    st.markdown(
+        "###### 🔎 Individual Driver Side-by-Side Comparison (Previous / Published vs. Draft)"
+    )
     driver_options = ["— Select a Driver to Compare —"] + [
-        d.driver_name for d in sorted(report.driver_deltas, key=lambda x: x.driver_name.lower())
+        d.driver_name
+        for d in sorted(report.driver_deltas, key=lambda x: x.driver_name.lower())
     ]
     selected_cmp_driver = st.selectbox(
         "Inspect Individual Driver Schedule Comparison:",
@@ -759,7 +814,9 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
     with st.container(border=True):
         st.markdown("#### 1️⃣ Initialize or Load a Draft Schedule")
         latest_pub_res = published[-1][2] if published else primary_res
-        suggested_next_start = latest_pub_res.cycle_dates.week1_start + timedelta(days=14)
+        suggested_next_start = latest_pub_res.cycle_dates.week1_start + timedelta(
+            days=14
+        )
 
         init_c1, init_c2, init_c3, init_c4 = st.columns([1.15, 1.3, 1.15, 1.1])
         with init_c1:
@@ -796,17 +853,29 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
                         solve_immediately=solve_on_init_chk,
                         auth_context=auth_ctx,
                     )
-                    payload = _serialize_schedule_result(new_draft_res, block_label=lbl, notes=notes)
+                    payload = _serialize_schedule_result(
+                        new_draft_res, block_label=lbl, notes=notes
+                    )
                     run_async(_save_draft_bundle_to_db(payload, auth_context=auth_ctx))
                     _clear_staged_draft_pto(st.session_state)
                     _refresh_session_cache_from_db()
                 except (AuthorizationError, ValueError) as exc:
                     st.error(f"Could not create new draft: {exc}")
-                except (SQLAlchemyError, DatabaseConfigurationError, OSError, TimeoutError, RuntimeError):
+                except (
+                    SQLAlchemyError,
+                    DatabaseConfigurationError,
+                    OSError,
+                    TimeoutError,
+                    RuntimeError,
+                ):
                     logger.exception("Failed to create and save new draft schedule.")
-                    st.error("Unable to save the new draft schedule right now. Please try again.")
+                    st.error(
+                        "Unable to save the new draft schedule right now. Please try again."
+                    )
                 else:
-                    st.success(f"Created new Draft schedule for **{new_draft_res.cycle_dates.window_summary}**!")
+                    st.success(
+                        f"Created new Draft schedule for **{new_draft_res.cycle_dates.window_summary}**!"
+                    )
                     st.rerun()
         with init_c4:
             st.write("")
@@ -821,15 +890,27 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
                         mode="clone_active",
                         auth_context=auth_ctx,
                     )
-                    payload = _serialize_schedule_result(cloned_res, block_label=lbl, notes=notes)
+                    payload = _serialize_schedule_result(
+                        cloned_res, block_label=lbl, notes=notes
+                    )
                     run_async(_save_draft_bundle_to_db(payload, auth_context=auth_ctx))
                     _clear_staged_draft_pto(st.session_state)
                     _refresh_session_cache_from_db()
                 except (AuthorizationError, ValueError) as exc:
                     st.error(f"Could not clone active schedule into draft: {exc}")
-                except (SQLAlchemyError, DatabaseConfigurationError, OSError, TimeoutError, RuntimeError):
-                    logger.exception("Failed to clone active schedule into Draft Sandbox.")
-                    st.error("Unable to clone the active schedule right now. Please try again.")
+                except (
+                    SQLAlchemyError,
+                    DatabaseConfigurationError,
+                    OSError,
+                    TimeoutError,
+                    RuntimeError,
+                ):
+                    logger.exception(
+                        "Failed to clone active schedule into Draft Sandbox."
+                    )
+                    st.error(
+                        "Unable to clone the active schedule right now. Please try again."
+                    )
                 else:
                     st.success(
                         f"Cloned active schedule (**{cloned_res.cycle_dates.window_summary}**) into Draft Sandbox!"
@@ -867,10 +948,15 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
             for d_i in range(int(draft_res.cycle_dates.cycle_length_days)):
                 draft_res.driver_lookup.setdefault((d_act.name, d_i), ("OFF", "—"))
     draft_cd = draft_res.cycle_dates
-    draft_label = str(draft_payload.get("block_label") or f"Draft: {draft_cd.window_summary}")
+    draft_label = str(
+        draft_payload.get("block_label") or f"Draft: {draft_cd.window_summary}"
+    )
     draft_notes = str(draft_payload.get("notes") or "")
     active_freeze_cutoff = max(
-        0, min(int(draft_res.config.freeze_before_day_idx), int(draft_cd.cycle_length_days))
+        0,
+        min(
+            int(draft_res.config.freeze_before_day_idx), int(draft_cd.cycle_length_days)
+        ),
     )
 
     # Resolve authoritative published schedule for mid-cycle lock enforcement
@@ -880,7 +966,9 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
         primary_result=primary_res,
         fallback_result=draft_res,
     )
-    preceding_pub_block = find_immediately_preceding_published_block(draft_cd, published)
+    preceding_pub_block = find_immediately_preceding_published_block(
+        draft_cd, published
+    )
     locked_state = extract_locked_cycle_state(
         lock_source=lock_source_res,
         fleet=draft_res.fleet,
@@ -920,7 +1008,9 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
                 key="btn_publish_draft_replace",
             ):
                 try:
-                    draft_res.status = draft_res.status.replace("DRAFT — ", "").replace("DRAFT ", "")
+                    draft_res.status = draft_res.status.replace("DRAFT — ", "").replace(
+                        "DRAFT ", ""
+                    )
                     _activate_schedule_result_as_primary(
                         draft_res,
                         archive_outgoing=archive_before_replace,
@@ -929,9 +1019,19 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
                     )
                 except (AuthorizationError, ValueError) as exc:
                     st.error(f"Could not publish draft schedule: {exc}")
-                except (SQLAlchemyError, DatabaseConfigurationError, OSError, TimeoutError, RuntimeError):
-                    logger.exception("Failed to publish draft schedule as Primary Active.")
-                    st.error("Unable to publish the draft schedule right now. Please try again.")
+                except (
+                    SQLAlchemyError,
+                    DatabaseConfigurationError,
+                    OSError,
+                    TimeoutError,
+                    RuntimeError,
+                ):
+                    logger.exception(
+                        "Failed to publish draft schedule as Primary Active."
+                    )
+                    st.error(
+                        "Unable to publish the draft schedule right now. Please try again."
+                    )
                 else:
                     st.success(
                         f"Published **{draft_cd.window_summary}** as the new Primary Active Schedule!"
@@ -949,29 +1049,43 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
                 key="btn_publish_draft_stack",
             ):
                 clean_res = deepcopy(draft_res)
-                clean_res.status = clean_res.status.replace("DRAFT — ", "").replace("DRAFT ", "")
+                clean_res.status = clean_res.status.replace("DRAFT — ", "").replace(
+                    "DRAFT ", ""
+                )
                 active_roster_drivers = list(st.session_state.get("drivers", []))
                 draft_fill_in_map = {
-                    d.name: _is_driver_fill_in(d)
-                    for d in active_roster_drivers
+                    d.name: _is_driver_fill_in(d) for d in active_roster_drivers
                 }
                 active_names = set(draft_fill_in_map.keys())
                 for d in clean_res.driver_profiles:
                     if not active_names or d.name in active_names:
-                        draft_fill_in_map[d.name] = _is_driver_fill_in(d, result=clean_res)
+                        draft_fill_in_map[d.name] = _is_driver_fill_in(
+                            d, result=clean_res
+                        )
                 try:
                     stacked_out = _add_or_update_stacked_schedule_block(
                         clean_res,
                         block_label=f"Cycle: {clean_res.cycle_dates.window_summary}",
-                        notes=draft_notes or "Published as stacked 2-week block from Draft Sandbox",
+                        notes=draft_notes
+                        or "Published as stacked 2-week block from Draft Sandbox",
                         driver_fill_in=draft_fill_in_map,
                         auth_context=auth_ctx,
                     )
                 except (AuthorizationError, ValueError) as exc:
                     st.error(str(exc))
-                except (SQLAlchemyError, DatabaseConfigurationError, OSError, TimeoutError, RuntimeError):
-                    logger.exception("Failed to publish and stack draft schedule block.")
-                    st.error("Unable to stack the draft schedule right now. Please try again.")
+                except (
+                    SQLAlchemyError,
+                    DatabaseConfigurationError,
+                    OSError,
+                    TimeoutError,
+                    RuntimeError,
+                ):
+                    logger.exception(
+                        "Failed to publish and stack draft schedule block."
+                    )
+                    st.error(
+                        "Unable to stack the draft schedule right now. Please try again."
+                    )
                 else:
                     st.success(
                         f"Stacked **{stacked_out.cycle_dates.window_summary}** on top of the active schedule! Drivers can now view and request swaps across all {len(_get_published_schedule_blocks()) * 2} published weeks."
@@ -1005,7 +1119,13 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
                     _refresh_session_cache_from_db()
                 except (AuthorizationError, ValueError) as exc:
                     st.error(f"Could not discard draft: {exc}")
-                except (SQLAlchemyError, DatabaseConfigurationError, OSError, TimeoutError, RuntimeError):
+                except (
+                    SQLAlchemyError,
+                    DatabaseConfigurationError,
+                    OSError,
+                    TimeoutError,
+                    RuntimeError,
+                ):
                     logger.exception("Failed to discard draft schedule.")
                     st.error("Unable to discard the draft right now. Please try again.")
                 else:
@@ -1015,7 +1135,14 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
     # --------------------------------------------------------------------------
     # Step 3: Draft Configuration, Solver & Manual Shift Fine-Tuner Sub-Tabs
     # --------------------------------------------------------------------------
-    d_sub_tinker, d_sub_solver, d_sub_compare, d_sub_master, d_sub_indiv, d_sub_scorecard = st.tabs(
+    (
+        d_sub_tinker,
+        d_sub_solver,
+        d_sub_compare,
+        d_sub_master,
+        d_sub_indiv,
+        d_sub_scorecard,
+    ) = st.tabs(
         [
             "🎯 Manual Shift Fine-Tuner (Edit Cells & Swap Slots)",
             "⚙️ Draft Fleet, PTO & CP-SAT Solver",
@@ -1027,7 +1154,9 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
     )
 
     with d_sub_tinker:
-        st.markdown("##### 🎯 Fine-Tune Individual Shift Assignments in Draft (No Re-Solve Required)")
+        st.markdown(
+            "##### 🎯 Fine-Tune Individual Shift Assignments in Draft (No Re-Solve Required)"
+        )
         if active_freeze_cutoff > 0:
             st.warning(
                 f"🔒 **Read-Only Past Days:** Days `0–{active_freeze_cutoff - 1}` are frozen by the mid-cycle cutoff (`freeze_before_day_idx = {active_freeze_cutoff}`). "
@@ -1075,7 +1204,12 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
                 draft_cycle_iso = draft_cd.week1_start.isoformat()
                 with c_shf:
                     draft_shift_opts = (
-                        ["Morning", f"Morning{SEAT_2_SUFFIX}", "Afternoon", f"Afternoon{SEAT_2_SUFFIX}"]
+                        [
+                            "Morning",
+                            f"Morning{SEAT_2_SUFFIX}",
+                            "Afternoon",
+                            f"Afternoon{SEAT_2_SUFFIX}",
+                        ]
                         if _get_vehicle_crew_size(sel_edit_veh, result=draft_res) == 2
                         else ["Morning", "Afternoon"]
                     )
@@ -1084,10 +1218,15 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
                         options=draft_shift_opts,
                         format_func=lambda s: (
                             f"{s} (Seat 1)"
-                            if (s in ("Morning", "Afternoon") and len(draft_shift_opts) == 4)
+                            if (
+                                s in ("Morning", "Afternoon")
+                                and len(draft_shift_opts) == 4
+                            )
                             else s
                         ),
-                        key=_get_single_slot_shift_key(draft_cycle_iso, str(sel_edit_veh)),
+                        key=_get_single_slot_shift_key(
+                            draft_cycle_iso, str(sel_edit_veh)
+                        ),
                     )
 
                 cur_occ = draft_res.grid_lookup.get(
@@ -1100,26 +1239,41 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
                 occupant_options = [OPEN_SHIFT_LABEL, "GROUNDED"] + [
                     d.name for d in draft_res.driver_profiles
                 ]
-                draft_blk_tuple = [(draft_cd.week1_start.isoformat(), draft_label, draft_res, False)]
+                draft_blk_tuple = [
+                    (draft_cd.week1_start.isoformat(), draft_label, draft_res, False)
+                ]
 
                 def _format_draft_occ(opt: str) -> str:
                     if opt == OPEN_SHIFT_LABEL:
                         return "★ OPEN (Unfilled Shift Slot)"
                     if opt == "GROUNDED":
                         return "— GROUNDED (Vehicle Offline)"
-                    d_prof = next((d for d in draft_res.driver_profiles if d.name == opt), None)
-                    cur_shf, cur_v = draft_res.driver_lookup.get((opt, sel_edit_day), ("OFF", "—"))
+                    d_prof = next(
+                        (d for d in draft_res.driver_profiles if d.name == opt), None
+                    )
+                    cur_shf, cur_v = draft_res.driver_lookup.get(
+                        (opt, sel_edit_day), ("OFF", "—")
+                    )
                     avail_ok = (
                         d_prof is not None
-                        and (calendar_weekday_idx(draft_cd.week1_start, sel_edit_day) in d_prof.available_weekdays)
+                        and (
+                            calendar_weekday_idx(draft_cd.week1_start, sel_edit_day)
+                            in d_prof.available_weekdays
+                        )
                         and (sel_edit_day not in d_prof.unavailable_days)
                     )
                     qual_badge = (
                         " • 👥 2-Crew Qualified"
-                        if (d_prof and _is_driver_two_person_qualified(d_prof, result=draft_res))
+                        if (
+                            d_prof
+                            and _is_driver_two_person_qualified(
+                                d_prof, result=draft_res
+                            )
+                        )
                         else (
                             " • 🚫 Not 2-Crew Qualified"
-                            if _get_vehicle_crew_size(sel_edit_veh, result=draft_res) == 2
+                            if _get_vehicle_crew_size(sel_edit_veh, result=draft_res)
+                            == 2
                             else ""
                         )
                     )
@@ -1139,10 +1293,14 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
                         return f"👤 {opt} ({shf_tag}) — ⚠️ Working {cur_shf} Van {cur_v} today{streak_warn}"
                     if not avail_ok:
                         return f"👤 {opt} ({shf_tag}) — 🚫 Marked Unavailable/PTO today{streak_warn}"
-                    return f"👤 {opt} ({shf_tag}) — 🟢 Off & Available today{streak_warn}"
+                    return (
+                        f"👤 {opt} ({shf_tag}) — 🟢 Off & Available today{streak_warn}"
+                    )
 
                 default_occ_idx = (
-                    occupant_options.index(cur_occ) if cur_occ in occupant_options else 0
+                    occupant_options.index(cur_occ)
+                    if cur_occ in occupant_options
+                    else 0
                 )
                 new_occ_val = st.selectbox(
                     "4. New Driver / Status for This Slot:",
@@ -1177,9 +1335,16 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
                                     and (v_k != sel_edit_veh or s_k != sel_edit_shift)
                                 ):
                                     grid_mut[(t_k, v_k, s_k)] = OPEN_SHIFT_LABEL
-                        grid_mut[(sel_edit_day, sel_edit_veh, sel_edit_shift)] = new_occ_val
-                        assignments, clean_grid, driver_lookup = _rebuild_assignments_and_lookups_from_grid(
-                            grid_mut, draft_res.fleet, draft_res.driver_profiles, draft_cd
+                        grid_mut[(sel_edit_day, sel_edit_veh, sel_edit_shift)] = (
+                            new_occ_val
+                        )
+                        assignments, clean_grid, driver_lookup = (
+                            _rebuild_assignments_and_lookups_from_grid(
+                                grid_mut,
+                                draft_res.fleet,
+                                draft_res.driver_profiles,
+                                draft_cd,
+                            )
                         )
                         draft_res.assignments = assignments
                         draft_res.grid_lookup = clean_grid
@@ -1188,13 +1353,25 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
                         updated_payload = _serialize_schedule_result(
                             draft_res, block_label=draft_label, notes=draft_notes
                         )
-                        run_async(_save_draft_bundle_to_db(updated_payload, auth_context=auth_ctx))
+                        run_async(
+                            _save_draft_bundle_to_db(
+                                updated_payload, auth_context=auth_ctx
+                            )
+                        )
                         _refresh_session_cache_from_db()
                     except (AuthorizationError, ValueError) as exc:
                         st.error(f"Could not save slot change: {exc}")
-                    except (SQLAlchemyError, DatabaseConfigurationError, OSError, TimeoutError, RuntimeError):
+                    except (
+                        SQLAlchemyError,
+                        DatabaseConfigurationError,
+                        OSError,
+                        TimeoutError,
+                        RuntimeError,
+                    ):
                         logger.exception("Failed to save manual draft slot change.")
-                        st.error("Unable to save the slot change right now. Please try again.")
+                        st.error(
+                            "Unable to save the slot change right now. Please try again."
+                        )
                     else:
                         st.success(
                             f"Updated **{day_choices[sel_edit_day]} • {sel_edit_shift} • Van {sel_edit_veh}** → **{new_occ_val}** in Draft!"
@@ -1213,7 +1390,9 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
                             if not v_spec.is_active_on_day(day_idx):
                                 continue
                             c_size = _get_vehicle_crew_size(v_spec, result=draft_res)
-                            s_keys = [shf, f"{shf}{SEAT_2_SUFFIX}"] if c_size == 2 else [shf]
+                            s_keys = (
+                                [shf, f"{shf}{SEAT_2_SUFFIX}"] if c_size == 2 else [shf]
+                            )
                             for s_k in s_keys:
                                 occ = draft_res.grid_lookup.get(
                                     (day_idx, v_spec.vehicle_id, s_k), OPEN_SHIFT_LABEL
@@ -1264,7 +1443,10 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
                                 grid_mut[(db_idx, vb, sb)] = occ_a
                                 assignments, clean_grid, driver_lookup = (
                                     _rebuild_assignments_and_lookups_from_grid(
-                                        grid_mut, draft_res.fleet, draft_res.driver_profiles, draft_cd
+                                        grid_mut,
+                                        draft_res.fleet,
+                                        draft_res.driver_profiles,
+                                        draft_cd,
                                     )
                                 )
                                 draft_res.assignments = assignments
@@ -1272,22 +1454,40 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
                                 draft_res.driver_lookup = driver_lookup
                                 draft_res.status = "DRAFT (Manually Fine-Tuned)"
                                 updated_payload = _serialize_schedule_result(
-                                    draft_res, block_label=draft_label, notes=draft_notes
+                                    draft_res,
+                                    block_label=draft_label,
+                                    notes=draft_notes,
                                 )
-                                run_async(_save_draft_bundle_to_db(updated_payload, auth_context=auth_ctx))
+                                run_async(
+                                    _save_draft_bundle_to_db(
+                                        updated_payload, auth_context=auth_ctx
+                                    )
+                                )
                                 _refresh_session_cache_from_db()
                             except (AuthorizationError, ValueError) as exc:
                                 st.error(f"Could not swap draft slots: {exc}")
-                            except (SQLAlchemyError, DatabaseConfigurationError, OSError, TimeoutError, RuntimeError):
-                                logger.exception("Failed to save 2-slot swap in Draft Sandbox.")
-                                st.error("Unable to save the slot swap right now. Please try again.")
+                            except (
+                                SQLAlchemyError,
+                                DatabaseConfigurationError,
+                                OSError,
+                                TimeoutError,
+                                RuntimeError,
+                            ):
+                                logger.exception(
+                                    "Failed to save 2-slot swap in Draft Sandbox."
+                                )
+                                st.error(
+                                    "Unable to save the slot swap right now. Please try again."
+                                )
                             else:
                                 st.success(
                                     f"Swapped **{occ_a}** (Van {va}) ⇄ **{occ_b}** (Van {vb}) in Draft!"
                                 )
                                 st.rerun()
                 else:
-                    st.info("All days in this cycle are currently frozen. Lower the freeze cutoff to swap slots.")
+                    st.info(
+                        "All days in this cycle are currently frozen. Lower the freeze cutoff to swap slots."
+                    )
 
     with d_sub_solver:
         st.markdown(
@@ -1300,7 +1500,9 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
                 value=draft_cd.week1_start,
                 key="draft_edit_week1_start",
             )
-            preview_draft_cd = CycleDateConfig(week1_start=new_draft_start, cycle_length_days=14)
+            preview_draft_cd = CycleDateConfig(
+                week1_start=new_draft_start, cycle_length_days=14
+            )
 
             freeze_options: dict[int, str] = {
                 0: "0 — No Freeze (Optimize Full 14-Day Cycle)"
@@ -1341,9 +1543,19 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
                         _refresh_session_cache_from_db()
                     except (AuthorizationError, ValueError) as exc:
                         st.error(f"Could not update freeze cutoff: {exc}")
-                    except (SQLAlchemyError, DatabaseConfigurationError, OSError, TimeoutError, RuntimeError):
-                        logger.exception("Failed to persist mid-cycle cutoff in Draft Sandbox.")
-                        st.error("Unable to update the freeze cutoff right now. Please try again.")
+                    except (
+                        SQLAlchemyError,
+                        DatabaseConfigurationError,
+                        OSError,
+                        TimeoutError,
+                        RuntimeError,
+                    ):
+                        logger.exception(
+                            "Failed to persist mid-cycle cutoff in Draft Sandbox."
+                        )
+                        st.error(
+                            "Unable to update the freeze cutoff right now. Please try again."
+                        )
                     else:
                         st.rerun()
 
@@ -1351,7 +1563,7 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
                 sel_freeze_cutoff = st.selectbox(
                     "🔒 Mid-Cycle Re-Optimization Cutoff (`freeze_before_day_idx`):",
                     options=list(freeze_options.keys()),
-                    index= list(freeze_options.keys()).index(active_freeze_cutoff)
+                    index=list(freeze_options.keys()).index(active_freeze_cutoff)
                     if active_freeze_cutoff in freeze_options
                     else 0,
                     format_func=lambda k: freeze_options[k],
@@ -1379,7 +1591,8 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
             )
             draft_preserve = st.checkbox(
                 "Minimize Changes to Unlocked Draft Assignments (d >= Cutoff)",
-                value=bool(draft_res.config.preserve_existing_schedule) or (sel_freeze_cutoff > 0),
+                value=bool(draft_res.config.preserve_existing_schedule)
+                or (sel_freeze_cutoff > 0),
                 key="draft_preserve_chk",
             )
 
@@ -1397,7 +1610,9 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
                         "Vehicle ID": v.vehicle_id,
                         "Status": v.status,
                         "Grounded From Day": g_from_str,
-                        "Crew Size (1 or 2)": _get_vehicle_crew_size(v, result=draft_res),
+                        "Crew Size (1 or 2)": _get_vehicle_crew_size(
+                            v, result=draft_res
+                        ),
                         "Shifts/Day": int(v.shifts_per_day),
                         "2-Week Demand": v.two_week_shift_demand,
                     }
@@ -1484,7 +1699,9 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
                 {
                     "Driver Name": d.name,
                     "Shift": d.shift_type,
-                    "2-Person Qualified 👥": _is_driver_two_person_qualified(d, result=draft_res),
+                    "2-Person Qualified 👥": _is_driver_two_person_qualified(
+                        d, result=draft_res
+                    ),
                     "Fill-In 🔄": _is_driver_fill_in(d, result=draft_res),
                     "Priority Boost ⭐": bool(d.priority_boost),
                     "Last 30d Shifts": int(d.last_30_days_shifts),
@@ -1513,7 +1730,12 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
             use_container_width=True,
             hide_index=True,
             height=520,
-            disabled=["Driver Name", "Scaled 2-Wk Target", "Locked (< Cutoff)", "Draft Actual"],
+            disabled=[
+                "Driver Name",
+                "Scaled 2-Wk Target",
+                "Locked (< Cutoff)",
+                "Draft Actual",
+            ],
             column_config=_build_draft_driver_editor_column_config(),
             key="draft_drivers_editor",
         )
@@ -1534,12 +1756,16 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
                 options=[d.name for d in draft_res.driver_profiles],
                 key="draft_pto_drv_select",
             )
-        draft_pto_prof = next(d for d in draft_res.driver_profiles if d.name == draft_pto_drv)
+        draft_pto_prof = next(
+            d for d in draft_res.driver_profiles if d.name == draft_pto_drv
+        )
         draft_day_opts = {
             f"{lbl} ({iso}) [Day {idx}]": idx
             for idx, _, lbl, iso in preview_draft_cd.day_labels
         }
-        staged_for_drv = staged_pto_map.get(draft_pto_drv, draft_pto_prof.unavailable_days)
+        staged_for_drv = staged_pto_map.get(
+            draft_pto_drv, draft_pto_prof.unavailable_days
+        )
         default_draft_pto = [
             f"{lbl} ({iso}) [Day {idx}]"
             for idx, _, lbl, iso in preview_draft_cd.day_labels
@@ -1550,7 +1776,9 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
                 f"Dates {draft_pto_drv} Cannot Work in Draft ({preview_draft_cd.window_summary}):",
                 options=list(draft_day_opts.keys()),
                 default=default_draft_pto,
-                key=_get_draft_pto_widget_key(preview_draft_cd.week1_start.isoformat(), str(draft_pto_drv)),
+                key=_get_draft_pto_widget_key(
+                    preview_draft_cd.week1_start.isoformat(), str(draft_pto_drv)
+                ),
             )
         _record_staged_draft_pto(
             st.session_state,
@@ -1579,7 +1807,11 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
             chosen_cutoff = int(sel_freeze_cutoff)
             effective_lock_src = (
                 lock_source_res
-                if (chosen_cutoff > 0 and pull_locked_from_published and lock_source_res is not None)
+                if (
+                    chosen_cutoff > 0
+                    and pull_locked_from_published
+                    and lock_source_res is not None
+                )
                 else draft_res
             )
 
@@ -1599,7 +1831,9 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
                 old_d = old_d_map[d_name]
                 avail_wkdays = [
                     idx
-                    for idx, col in enumerate(["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"])
+                    for idx, col in enumerate(
+                        ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+                    )
                     if bool(r[col])
                 ]
                 pref_vehs = [
@@ -1668,18 +1902,27 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
                     cycle_dates=preview_draft_cd,
                     config=new_d_cfg,
                     previous_result=(
-                        base_ref_schedule if (chosen_cutoff > 0 or draft_preserve) else None
+                        base_ref_schedule
+                        if (chosen_cutoff > 0 or draft_preserve)
+                        else None
                     ),
                 )
-                solver.preceding_published_block = find_immediately_preceding_published_block(
-                    preview_draft_cd, published
+                solver.preceding_published_block = (
+                    find_immediately_preceding_published_block(
+                        preview_draft_cd, published
+                    )
                 )
                 solved_draft = solver.solve(anchor_to_reference=False)
                 solved_draft.status = f"DRAFT — {solved_draft.status}"
                 target_to_save = solved_draft
             else:
-                assignments, clean_grid, driver_lookup = _rebuild_assignments_and_lookups_from_grid(
-                    base_ref_schedule.grid_lookup, new_d_fleet, new_d_drivers, preview_draft_cd
+                assignments, clean_grid, driver_lookup = (
+                    _rebuild_assignments_and_lookups_from_grid(
+                        base_ref_schedule.grid_lookup,
+                        new_d_fleet,
+                        new_d_drivers,
+                        preview_draft_cd,
+                    )
                 )
                 target_to_save = ScheduleResult(
                     status=draft_res.status,
@@ -1699,7 +1942,9 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
             try:
                 run_async(
                     _save_draft_bundle_to_db(
-                        _serialize_schedule_result(target_to_save, block_label=new_lbl, notes=draft_notes),
+                        _serialize_schedule_result(
+                            target_to_save, block_label=new_lbl, notes=draft_notes
+                        ),
                         auth_context=auth_ctx,
                     )
                 )
@@ -1707,9 +1952,17 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
                 _refresh_session_cache_from_db()
             except (AuthorizationError, ValueError) as exc:
                 st.error(f"Could not save draft schedule: {exc}")
-            except (SQLAlchemyError, DatabaseConfigurationError, OSError, TimeoutError, RuntimeError):
+            except (
+                SQLAlchemyError,
+                DatabaseConfigurationError,
+                OSError,
+                TimeoutError,
+                RuntimeError,
+            ):
                 logger.exception("Failed to persist Draft Sandbox parameters/solve.")
-                st.error("Unable to save the draft schedule right now. Please try again.")
+                st.error(
+                    "Unable to save the draft schedule right now. Please try again."
+                )
             else:
                 st.success(
                     f"{'Solved and saved' if solve_draft_now else 'Saved'} Draft Schedule ({preview_draft_cd.window_summary}) in Sandbox!"
@@ -1722,14 +1975,20 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
         if lock_source_res is not None and lock_source_res is not draft_res:
             lk_key = lock_source_res.cycle_dates.week1_start.isoformat()
             compare_refs.append(
-                (f"Published Matching Cycle ({lock_source_res.cycle_dates.window_summary})", lock_source_res)
+                (
+                    f"Published Matching Cycle ({lock_source_res.cycle_dates.window_summary})",
+                    lock_source_res,
+                )
             )
             seen_ref_keys.add(lk_key)
         if primary_res is not None:
             p_key = primary_res.cycle_dates.week1_start.isoformat()
             if p_key not in seen_ref_keys:
                 compare_refs.append(
-                    (f"Primary Active Schedule ({primary_res.cycle_dates.window_summary})", primary_res)
+                    (
+                        f"Primary Active Schedule ({primary_res.cycle_dates.window_summary})",
+                        primary_res,
+                    )
                 )
                 seen_ref_keys.add(p_key)
         for b_id, b_lbl, b_res, _ in published:
@@ -1758,7 +2017,9 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
         )
 
     with d_sub_indiv:
-        d_names = [d.name for d in sorted(draft_res.driver_profiles, key=lambda x: x.name)]
+        d_names = [
+            d.name for d in sorted(draft_res.driver_profiles, key=lambda x: x.name)
+        ]
         sel_d_col, _ = st.columns([1.2, 2.0])
         with sel_d_col:
             sel_draft_drv = st.selectbox(
@@ -1776,7 +2037,8 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
     with d_sub_scorecard:
         draft_cycle_len = int(draft_cd.cycle_length_days)
         crew_map_sc = {
-            v.vehicle_id: _get_vehicle_crew_size(v, result=draft_res) for v in draft_res.fleet
+            v.vehicle_id: _get_vehicle_crew_size(v, result=draft_res)
+            for v in draft_res.fleet
         }
         if (
             preview_locked_state is locked_state
@@ -1833,7 +2095,9 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
                 {
                     "Driver Name": d.name,
                     "Shift Type": d.shift_type,
-                    "Fill-In": "🔄 Yes" if _is_driver_fill_in(d, result=draft_res) else "No",
+                    "Fill-In": "🔄 Yes"
+                    if _is_driver_fill_in(d, result=draft_res)
+                    else "No",
                     "Priority Boost ⭐": "⭐ Yes" if d.priority_boost else "No",
                     "Last 30d Shifts": d.last_30_days_shifts,
                     "Locked (< Cutoff)": locked_s,
