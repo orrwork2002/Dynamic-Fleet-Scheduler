@@ -12,8 +12,8 @@
 
 ## 1. Directory Ownership Map
 - `app.py` — Streamlit application entrypoint, session bootstrap, and role-based tab routing.
-- `src/` — Core domain models (`models.py`, `default_data.py`), CP-SAT optimization (`solver.py`, `mid_cycle_freeze.py`), compliance guardrails (`guardrails.py`), SQLAlchemy 2.0 Async ORM persistence (`database.py`, `history_store.py`, `state_persistence.py`), transactional swap/attendance/export/AI services (`swap_routes.py`, `attendance_service.py`, `auth.py`, `serialization.py`, `email_service.py`, `calendar_export.py`, `excel_exporter.py`, `excel_importer.py`, `gemini_swap_assistant.py`). Layer rules: `src/GEMINI.md`.
-- `src/ui/` — Modular Streamlit presentation tabs, sidebar controls, shared UI components, and CSS styles. Layer rules: `src/ui/GEMINI.md`.
+- `src/` — Core domain models (`models.py`, `default_data.py`), CP-SAT optimization (`solver.py`, `mid_cycle_freeze.py`), compliance guardrails (`guardrails.py`), SQLAlchemy 2.0 Async ORM persistence (`database.py`, `history_store.py`, `state_persistence.py`), transactional swap/attendance/board/export/AI services (`swap_routes.py`, `attendance_service.py`, `board_actions.py`, `auth.py`, `serialization.py`, `email_service.py`, `calendar_export.py`, `excel_exporter.py`, `excel_importer.py`, `gemini_swap_assistant.py`). Layer rules: `src/GEMINI.md`.
+- `src/ui/` — Modular Streamlit presentation tabs, sidebar controls, shared UI components, dialogs (`board_dialogs.py`), CSS styles, and the custom React/TypeScript interactive board component (`interactive_board/` with Vite bundle in `interactive_board/frontend/build/`). Layer rules: `src/ui/GEMINI.md`.
 - `tests/` — Pytest unit and async integration suites (`test_auth.py`, `test_solver.py`, `test_guardrails.py`, `test_persistence.py`, `test_swap_routes.py`, `test_gemini_swap_assistant.py`). Layer rules: `tests/GEMINI.md`.
 - `.streamlit/` — Streamlit secrets template (`secrets.toml.example`).
 - `history/` — Legacy/local JSON snapshot folder (`history/*.json` git-ignored; runtime persistence lives in Neon PostgreSQL).
@@ -29,19 +29,20 @@
 - **Boundary contracts:** Pass typed domain dataclasses (`DriverProfile`, `VehicleSpec`, `CycleDateConfig`, `SolverConfig`, `ScheduleResult`) or Pydantic v2 schemas across layers rather than raw ORM rows or untyped dictionaries.
 
 ## 3. Repo-Native Verification & CI Parity
-No `.github/workflows/` pipeline is committed yet; run the local Python verification gate before declaring any task done (pair with the `python-standards` and `verify-python-build` skills):
+CI runs in `.github/workflows/ci.yml` (`verify` for Python 3.12 + `verify-frontend` for Node 22 LTS); run the local Python and Frontend verification gates before declaring any task done (pair with `python-standards`, `verify-python-build`, `typescript-standards`, and `verify-ts-build` skills):
 - **Syntax & import check:** `python -m py_compile <modified_files>`
 - **Scoped lint:** `ruff check <modified_files>`
 - **Scoped typecheck:** `mypy <modified_files>`
 - **Scoped tests:** `pytest <test_files>` (requires dev extras from `pyproject.toml`: `pytest`, `pytest-asyncio`, `aiosqlite`)
 - **Full local test suite:** `pytest` (runs all tests under `tests/` with `asyncio_mode = "strict"`)
+- **Frontend verification (from `src/ui/interactive_board/frontend/`):** `npm run lint`, `npm run format:check`, `npm run typecheck`, `npm test`, `npm run build`, followed by `git diff --exit-code src/ui/interactive_board/frontend/build/` from repo root
 - **App launch smoke check:** `streamlit run app.py`
 
 ## 4. Environment, Lockfile & Ignored-Dirs Topology
 - **Toolchain & runtime:** Python `>=3.11` (`.devcontainer/devcontainer.json` pins `python:1-3.11-bookworm`). Create an isolated virtual environment via `uv venv .venv` or `python -m venv .venv`, then install runtime + test dependencies (`uv pip install -e ".[dev]"` or `pip install -e ".[dev]"`).
 - **Dependencies & lockfile hygiene:** Production deps are declared in `pyproject.toml` and `requirements.txt` (no lockfile is committed yet; if `uv.lock` is added, update it only via `uv` and never hand-edit). Keep `pyproject.toml` and `requirements.txt` in sync when adding dependencies.
 - **Environment config:** Copy `.env.example` to `.env` and `.streamlit/secrets.toml.example` to `.streamlit/secrets.toml` for local development. Point local development at `LOCAL_DEV_DATABASE_URL` (a Neon dev/preview branch or local PostgreSQL container)—never production.
-- **Ignored / generated directories (do not edit or lint):** `.venv/`, `venv/`, `env/`, `__pycache__/`, `.pytest_cache/`, `*.egg-info/`, `dist/`, `build/`, `history/*.json`, `.env`, `.streamlit/secrets.toml`.
+- **Ignored / generated directories (do not edit or lint):** `.venv/`, `venv/`, `env/`, `__pycache__/`, `.pytest_cache/`, `*.egg-info/`, `dist/`, `build/`, `src/ui/interactive_board/frontend/node_modules/`, `history/*.json`, `.env`, `.streamlit/secrets.toml`. Note: `src/ui/interactive_board/frontend/build/` is intentionally tracked via anchored `/build/` in `.gitignore` so Streamlit ships compiled component assets without a Node runtime.
 
 ## 5. Known Legacy Debt Zones
 Write characterization tests locking current behavior before any structural split, and never mix refactoring with behavioral changes in the same diff:

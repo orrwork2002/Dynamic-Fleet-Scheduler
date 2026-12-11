@@ -8,7 +8,8 @@
 - **Bounded UI caches & export privacy:** Every `@st.cache_data` decorator (especially binary `.xlsx` exports) must set `max_entries` (and/or `ttl`); keep full `.xlsx` downloads Manager-only (or redacted) so call-out attribution and driver notes never bypass Driver View masking.
 - **Session state & persistence:** Initialize and refresh `st.session_state` through `src/schedule_manager.py` and `src/state_persistence.py`; run async service calls via `src.history_store.run_async` rather than creating ad-hoc event loops.
 - **Widget key hygiene:** Always namespace Streamlit widget keys (e.g., `key_prefix="driver_master"` vs. `key_prefix="mgr_master"`) so shared views (`master_board.py`, `individual_schedule.py`, `swap_portal_tab.py`, `components.py`) never collide across reruns.
-- **Presentation-only responsibility:** Keep CP-SAT formulation, compliance streak checks (`src/guardrails.py`), swap state transitions (`src/swap_routes.py`), and ORM persistence inside `src/`; UI tabs should validate inputs, invoke services, and render status/errors cleanly.
+- **Presentation-only responsibility:** Keep CP-SAT formulation, compliance streak checks (`src/guardrails.py`), swap state transitions (`src/swap_routes.py`), board payload/commit orchestration (`src/board_actions.py`), and ORM persistence inside `src/`; UI tabs should validate inputs, invoke services, and render status/errors cleanly.
+- **Custom interactive board component (`interactive_board/` & `board_dialogs.py`):** Declare the Streamlit component against `interactive_board/frontend/build/` (or `INTERACTIVE_BOARD_DEV_URL`), deduplicate returned events by monotonic `event_id` across reruns, fall back to static HTML when built assets are absent, keep `Past Schedules` strictly `read_only`, and disable all interactive pickup/edit controls while `db_read_error` is active. Keep React/TypeScript sources under `src/ui/interactive_board/frontend/` and commit updated `frontend/build/` assets whenever frontend code changes.
 
 ## Forbidden Patterns
 - Never construct SQLAlchemy `AsyncSession` instances, run raw SQL/DDL, or import `src.database.engine` directly inside `src/ui/`.
@@ -17,6 +18,6 @@
 - Do not refactor oversized tabs (`swap_portal_tab.py`, `draft_sandbox_tab.py`) without first adding characterization tests covering the affected flows.
 
 ## Layer Verification
-- `python -m py_compile app.py src/ui/<modified>.py`
-- `ruff check app.py src/ui/<modified>.py`
-- `streamlit run app.py` (smoke-verify both passcode-gated Driver view and Manager view)
+- **Python:** `python -m py_compile app.py src/ui/<modified>.py` and `ruff check app.py src/ui/<modified>.py`
+- **Frontend (`src/ui/interactive_board/frontend/`):** `npm ci`, `npm run lint`, `npm run format:check`, `npm run typecheck`, `npm test`, `npm run build` (then `git diff --exit-code src/ui/interactive_board/frontend/build/` from repo root)
+- **App smoke check:** `streamlit run app.py` (verify passcode-gated Driver view, Manager view, and interactive board fallback)
