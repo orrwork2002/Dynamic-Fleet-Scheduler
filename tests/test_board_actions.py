@@ -31,6 +31,8 @@ from src.board_actions import (
     commit_live_board_edits_db,
     get_draft_schedule_version,
     get_live_schedule_version_token,
+    preview_open_shift_pickup,
+    submit_open_shift_pickup_db,
 )
 from src.database import (
     DRAFT_SANDBOX_META_ID,
@@ -70,6 +72,7 @@ from src.state_persistence import (
     _save_draft_bundle_to_db,
     _save_stacked_blocks_to_db,
 )
+from src.swap_routes import SwapConflictError
 
 _UNAUTH_CTX = AuthContext.unauthenticated()
 _DRV_UNVERIFIED_CTX = AuthContext.driver(passcode_version=1)
@@ -894,3 +897,170 @@ async def test_commit_live_board_edits_stacked_block_updates_id3_atomically(
     decoded = _decode_meta_payload(stacked_meta)
     assert decoded is not None
     assert decoded["blocks"][0]["grid_lookup_serialized"]["3|103|Morning"] == "Taylor"
+
+
+# ==============================================================================
+# TASK 4: DRIVER TAP-TO-PICK-UP PREVIEW & SUBMISSION ORCHESTRATION
+# ==============================================================================
+
+
+def test_preview_open_shift_pickup_rejects_callout_assigned_frozen_and_computes_guardrails() -> (
+    None
+):
+    """D-009: Preview rejects CALLED OUT, assigned, and frozen slots; computes 2-crew/streak/availability badges."""
+    res = _make_board_fixture()
+
+    # Unauthenticated denied
+    with pytest.raises(AuthorizationError):
+        preview_open_shift_pickup(
+            res,
+            BoardSlotRef(day_idx=3, vehicle_id="103", shift_key="Morning"),
+            driver_name="Alex",
+            auth_context=_UNAUTH_CTX,
+        )
+
+    # CALLED OUT cell rejected (D-009)
+    with pytest.raises(BoardEditValidationError, match="CALLED OUT"):
+        preview_open_shift_pickup(
+            res,
+            BoardSlotRef(day_idx=3, vehicle_id="104", shift_key="Morning"),
+            driver_name="Alex",
+            auth_context=_DRV_ALEX_CTX,
+        )
+
+    # Frozen OPEN cell rejected
+    with pytest.raises(BoardEditValidationError, match="frozen"):
+        preview_open_shift_pickup(
+            res,
+            BoardSlotRef(day_idx=1, vehicle_id="103", shift_key="Morning"),
+            driver_name="Alex",
+            auth_context=_DRV_ALEX_CTX,
+        )
+
+    # Already assigned cell rejected
+    with pytest.raises(BoardEditValidationError, match="no longer open"):
+        preview_open_shift_pickup(
+            res,
+            BoardSlotRef(day_idx=3, vehicle_id="102", shift_key="Morning"),
+            driver_name="Alex",
+            auth_context=_DRV_ALEX_CTX,
+        )
+
+    # Valid OPEN slot for Alex (not working Day 3 because Alex called out)
+    preview_ok = preview_open_shift_pickup(
+        res,
+        BoardSlotRef(day_idx=3, vehicle_id="103", shift_key="Morning"),
+        driver_name="Alex",
+        auth_context=_DRV_ALEX_CTX,
+    )
+    assert preview_ok.is_eligible is True
+    assert preview_ok.blockers == []
+    assert preview_ok.vehicle_id == "103"
+    assert preview_ok.shift_key == "Morning"
+    assert preview_ok.two_person_qualified is True
+
+    # Taylor is already working Day 3 (Van 102 Morning Seat 1) -> hard blocker + 2-crew warning on Seat 2
+    preview_blocked = preview_open_shift_pickup(
+        res,
+        BoardSlotRef(day_idx=3, vehicle_id="102", shift_key=f"Morning{SEAT_2_SUFFIX}"),
+        driver_name="Taylor",
+        auth_context=_DRV_TAYLOR_CTX,
+    )
+    assert preview_blocked.is_eligible is False
+    assert any("already scheduled" in b for b in preview_blocked.blockers)
+    assert preview_blocked.two_person_qualified is False
+    assert any("2-Person" in w for w in preview_blocked.warnings)
+
+
+@pytest.mark.asyncio
+async def test_submit_open_shift_pickup_rbac_pending_submission_and_conflicts(
+    async_db_session: AsyncSession,
+) -> None:
+    """Tap-pickup enforces PIN/passcode RBAC + DB versions, submits Pending SwapRequest, and rejects conflicts."""
+    res = _make_board_fixture()
+    await _seed_primary_schedule_in_db(async_db_session, res)
+    await ensure_app_passcode_seeded("fleet-pass-1", session=async_db_session)
+    await set_driver_pin_if_unset("Alex", "4829", session=async_db_session)
+    await set_driver_pin_if_unset("Taylor", "7391", session=async_db_session)
+
+    open_slot = BoardSlotRef(day_idx=3, vehicle_id="103", shift_key="Morning")
+
+    # 1. Unauthenticated denied
+    with pytest.raises(AuthorizationError):
+        await submit_open_shift_pickup_db(
+            res,
+            open_slot,
+            driver_name="Alex",
+            auth_context=_UNAUTH_CTX,
+            session=async_db_session,
+        )
+
+    # 2. Driver without personal PIN denied
+    with pytest.raises(AuthorizationError):
+        await submit_open_shift_pickup_db(
+            res,
+            open_slot,
+            driver_name="Alex",
+            auth_context=_DRV_UNVERIFIED_CTX,
+            session=async_db_session,
+        )
+
+    # 3. Driver trying to submit as a different driver denied
+    with pytest.raises(AuthorizationError):
+        await submit_open_shift_pickup_db(
+            res,
+            open_slot,
+            driver_name="Alex",
+            auth_context=_DRV_TAYLOR_CTX,
+            session=async_db_session,
+        )
+
+    # 4. Taylor already working Day 3 -> SwapConflictError
+    with pytest.raises(SwapConflictError, match="already scheduled"):
+        await submit_open_shift_pickup_db(
+            res,
+            open_slot,
+            driver_name="Taylor",
+            auth_context=_DRV_TAYLOR_CTX,
+            session=async_db_session,
+        )
+
+    # 5. PIN-verified Alex succeeds and creates a Pending pickup SwapRequest
+    submit_res = await submit_open_shift_pickup_db(
+        res,
+        open_slot,
+        driver_name="Alex",
+        notes="Happy to cover!",
+        auth_context=_DRV_ALEX_CTX,
+        session=async_db_session,
+    )
+    assert submit_res.success is True
+    assert submit_res.status == "Pending"
+    assert submit_res.request.driver1 == "Alex"
+    assert submit_res.request.openShiftRequestMode == "pickup"
+    assert submit_res.request.driver2Vehicle == "103"
+    assert submit_res.request.driver2DayIdx == 3
+
+    # 6. Stale pin_version rejected (fail-closed)
+    await reset_driver_pin(
+        "Alex", reset_by="mgr@example.com", new_pin="9164", session=async_db_session
+    )
+    with pytest.raises(AuthorizationError):
+        await submit_open_shift_pickup_db(
+            res,
+            open_slot,
+            driver_name="Alex",
+            auth_context=_DRV_ALEX_CTX,
+            session=async_db_session,
+        )
+
+    # 7. Dispatch Manager can also submit a Pending pickup on behalf of an eligible driver
+    mgr_submit = await submit_open_shift_pickup_db(
+        res,
+        BoardSlotRef(day_idx=3, vehicle_id="102", shift_key=f"Morning{SEAT_2_SUFFIX}"),
+        driver_name="Alex",
+        auth_context=_MGR_CTX,
+        session=async_db_session,
+    )
+    assert mgr_submit.success is True
+    assert mgr_submit.status == "Pending"

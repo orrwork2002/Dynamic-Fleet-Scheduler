@@ -21,6 +21,7 @@ from sqlalchemy.orm.attributes import flag_modified
 from src.auth import (
     AuthContext,
     AuthorizationError,
+    require_driver_pin,
     require_manager,
     require_passcode,
     verify_session_driver_pin_current,
@@ -46,6 +47,7 @@ from src.mid_cycle_freeze import calendar_weekday_idx
 from src.models import (
     MAX_CONSECUTIVE_DAYS_LIMIT,
     OPEN_SHIFT_LABEL,
+    OPEN_SHIFTS_KEY,
     SEAT_2_SUFFIX,
     CycleDateConfig,
     DriverProfile,
@@ -83,6 +85,13 @@ from src.state_persistence import (
     _parse_grid_serialized_to_tuples,
     _save_json_meta_row,
     get_published_schedule_version_token,
+)
+from src.swap_routes import (
+    SwapConflictError,
+    SwapMutationResult,
+    SwapRequestCreatePayload,
+    _execute_swap_submit,
+    submit_swap_request_db,
 )
 
 logger = logging.getLogger(__name__)
@@ -1339,3 +1348,206 @@ async def commit_live_board_edits_db(
         res = await _run_in_tx(own_session)
         await own_session.commit()
         return res
+
+
+@dataclass(slots=True, frozen=True)
+class OpenShiftPickupPreview:
+    """Live eligibility and guardrail preview for a tapped open shift slot."""
+
+    driver_name: str
+    block_id: str
+    day_idx: int
+    week_num: int
+    day_label: str
+    iso_date: str
+    vehicle_id: str
+    shift_key: str
+    base_shift: str
+    crew_size: int
+    is_eligible: bool
+    blockers: list[str]
+    warnings: list[str]
+    projected_streak_days: int
+    two_person_qualified: bool
+    is_available_day: bool
+
+
+def preview_open_shift_pickup(
+    result: ScheduleResult,
+    slot: BoardSlotRef,
+    *,
+    driver_name: str,
+    auth_context: AuthContext | None,
+    all_blocks: Sequence[tuple[str, str, ScheduleResult, bool]] | None = None,
+    current_passcode_version: int | None = None,
+) -> OpenShiftPickupPreview:
+    """
+    Computes live eligibility, 2-crew qualification, availability, and consecutive-day streak
+    preview for a tapped `OPEN` shift slot.
+
+    Enforces `require_passcode` and rejects frozen, grounded, `CALLED OUT` (`D-009`), or
+    already-assigned cells with `BoardEditValidationError`.
+    """
+    explicit_ctx = _require_explicit_auth_context(auth_context)
+    require_passcode(explicit_ctx, current_passcode_version=current_passcode_version)
+
+    fleet_by_id = {v.vehicle_id: v for v in result.fleet}
+    crew_sizes = {
+        v.vehicle_id: _get_vehicle_crew_size(v, result=result) for v in result.fleet
+    }
+    slot_key = _validate_slot_ref(
+        result, slot, fleet_by_id, crew_sizes, result.grid_lookup, label="pickup"
+    )
+    raw_val = str(result.grid_lookup.get(slot_key, OPEN_SHIFT_LABEL)).strip()
+    if _is_called_out_cell(raw_val):
+        raise BoardEditValidationError(
+            "CALLED OUT shifts cannot be tapped for pickup; a Dispatch Manager must open the shift first."
+        )
+    if not _is_open_or_unassigned_cell(raw_val):
+        raise BoardEditValidationError(
+            f"Van {slot.vehicle_id} ({slot.shift_key}) on day {slot.day_idx} is no longer open."
+        )
+
+    norm_driver = normalize_driver_name(driver_name)
+    if not norm_driver or is_synthetic_slot_status(norm_driver):
+        raise BoardEditValidationError(
+            "A valid driver name is required for shift pickup."
+        )
+
+    day_idx, week_num, day_label, iso_date = result.cycle_dates.day_labels[slot.day_idx]
+    block_id = result.cycle_dates.week1_start.isoformat()
+    base_shift = normalize_raw_shift(slot.shift_key)
+    c_size = crew_sizes.get(slot.vehicle_id, 1)
+
+    d_prof = next(
+        (
+            d
+            for d in result.driver_profiles
+            if normalize_driver_name(d.name).lower() == norm_driver.lower()
+        ),
+        None,
+    )
+
+    blockers: list[str] = []
+    warnings: list[str] = []
+    two_person_qualified = (
+        bool(d_prof.two_person_qualified) if d_prof is not None else False
+    )
+    is_available_day = True
+
+    if d_prof is None or d_prof.status.strip().lower() != "active":
+        blockers.append(f"{norm_driver} is not on the active driver roster.")
+    else:
+        norm_driver = normalize_driver_name(d_prof.name)
+        wkday = calendar_weekday_idx(result.cycle_dates.week1_start, day_idx)
+        if day_idx in d_prof.unavailable_days:
+            is_available_day = False
+            warnings.append(
+                f"PTO / Unavailable: {norm_driver} has {day_label} marked off."
+            )
+        elif wkday not in d_prof.available_weekdays:
+            is_available_day = False
+            warnings.append(
+                f"Availability: {norm_driver} is normally unavailable on {day_label}."
+            )
+        if c_size == 2 and not two_person_qualified:
+            warnings.append(
+                f"2-Person Qualification: {norm_driver} is not flagged as 2-Person Qualified for Van {slot.vehicle_id}."
+            )
+        if d_prof.shift_type != base_shift:
+            warnings.append(
+                f"Shift Window: {norm_driver} is a {d_prof.shift_type} driver picking up a {base_shift} shift."
+            )
+
+    existing_entry = result.driver_lookup.get((norm_driver, day_idx), ("OFF", "—"))
+    if is_worked_driver_lookup_entry(existing_entry):
+        blockers.append(
+            f"{norm_driver} is already scheduled on {day_label} (Van {existing_entry[1]} {existing_entry[0]})."
+        )
+
+    blocks_for_streak: list[tuple[str, str, ScheduleResult, bool]] = (
+        list(all_blocks)
+        if all_blocks
+        else [(block_id, f"Cycle: {result.cycle_dates.window_summary}", result, True)]
+    )
+    projected_streak, _ = _evaluate_driver_consecutive_streak(
+        norm_driver,
+        blocks_for_streak,
+        target_block_week_of=block_id,
+        extra_work_days_in_target=[day_idx],
+    )
+    if projected_streak > MAX_CONSECUTIVE_DAYS_LIMIT:
+        warnings.append(
+            f"Consecutive Streak: picking up this shift creates a {projected_streak}-day streak "
+            f"(limit {MAX_CONSECUTIVE_DAYS_LIMIT})."
+        )
+
+    return OpenShiftPickupPreview(
+        driver_name=norm_driver,
+        block_id=block_id,
+        day_idx=day_idx,
+        week_num=week_num,
+        day_label=day_label,
+        iso_date=iso_date,
+        vehicle_id=slot.vehicle_id,
+        shift_key=slot.shift_key,
+        base_shift=base_shift,
+        crew_size=c_size,
+        is_eligible=len(blockers) == 0,
+        blockers=blockers,
+        warnings=warnings,
+        projected_streak_days=projected_streak,
+        two_person_qualified=two_person_qualified,
+        is_available_day=is_available_day,
+    )
+
+
+async def submit_open_shift_pickup_db(
+    result: ScheduleResult,
+    slot: BoardSlotRef,
+    *,
+    driver_name: str,
+    notes: str = "",
+    auth_context: AuthContext | None,
+    all_blocks: Sequence[tuple[str, str, ScheduleResult, bool]] | None = None,
+    session: AsyncSession | None = None,
+) -> SwapMutationResult:
+    """
+    Validates a Driver tap-to-pick-up request on an `OPEN` shift and submits a `Pending`
+    Swap Portal request via `submit_swap_request_db` / `_execute_swap_submit`.
+
+    Enforces `require_driver_pin(..., allow_manager=True)` and fail-closed DB
+    `passcode_version` + `pin_version` re-checks. Raises `SwapConflictError` if the driver
+    already works that day or has hard blockers.
+    """
+    explicit_ctx = _require_explicit_auth_context(auth_context)
+    ctx = require_driver_pin(driver_name, explicit_ctx, allow_manager=True)
+
+    preview = preview_open_shift_pickup(
+        result,
+        slot,
+        driver_name=driver_name,
+        auth_context=ctx,
+        all_blocks=all_blocks,
+    )
+    if not preview.is_eligible:
+        raise SwapConflictError(" ".join(preview.blockers))
+
+    payload = SwapRequestCreatePayload(
+        weekOf=preview.block_id,
+        driver1=preview.driver_name,
+        driver2=OPEN_SHIFTS_KEY,
+        driver2DayIdx=preview.day_idx,
+        driver2Day=f"{preview.day_label} (W{preview.week_num})",
+        driver2Shift=preview.shift_key,
+        driver2Vehicle=preview.vehicle_id,
+        openShiftRequestMode="pickup",
+        requestKind="pickup",
+        notes=str(notes or "").strip(),
+        status="Pending",
+    )
+
+    if session is not None:
+        return await submit_swap_request_db(payload, session, auth_context=ctx)
+
+    return await _execute_swap_submit(payload, auth_context=ctx)
