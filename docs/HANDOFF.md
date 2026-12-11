@@ -3,7 +3,7 @@
 - **Milestone:** Option 2 — Interactive Schedule Board (Driver Tap-to-Pick-Up + Manager Draft & Live Drag-and-Drop)
 - **Active Branch:** `feat/interactive-schedule-board` (cut from `main` `26fdde0`)
 - **Prior Waves Archive:** Waves 1–3 (`Tasks 1–12`, `36e3c3f..47c77ac`) archived in [HANDOFF-interactive-board-waves-1-3.md](file:///c:/Dynamic-Fleet-Scheduler-local/Dynamic-Fleet-Scheduler-local/docs/archive/HANDOFF-interactive-board-waves-1-3.md).
-- **Status:** Wave 4 final adversarial review (`47c77acbd2f3`) returned **Block**; Wave 5 remediation (`Tasks 14–21`) and Wave 6 delta re-check (`Task 22`) are planned in `docs/ROADMAP.md` and ready for Chat 5A.
+- **Status:** Wave 5 Chat 5A (`Tasks 14–15`) completed (`eef6746..f1787e1`), closing Blocking #1–#2 and High #4 real-DB conflict gaps under dual-stack Stage 2 + `_evidence.py check`; ready for Chat 5B (`Tasks 16–19`).
 
 ---
 *(Append ~100–150 word delta per completed chat below, including actual model used, changed files, per-commit `+ins/-del` stats, commit SHA, checks run, and any open follow-ups.)*
@@ -18,3 +18,12 @@
   - **Medium #2 & Nit #1** → Chat 5C (`Tasks 20–21`): week-filtered roster shift-count delta, explicit `editTarget` (`"live"` vs `"draft"`) save label, and committed `frontend/build/` rebuild.
   - **External tooling note:** `run_ts_checks.py --format-check` passes `--check` rejected by Biome v2; run `npm run format:check` alongside `run_ts_checks.py`.
   - **Owner walkthrough:** `A1`–`A8` live browser/Neon verification pending Wave 6 `Ship` verdict.
+
+### Wave 5 / Chat 5A — Optimistic Concurrency Token Binding (`Tasks 14–15`, `6eacb7e..f1787e1`)
+- **Model used:** `Gemini 4 Neon (High)`
+- **Commits:**
+  - `eef6746` (`+783/-285`, 5 files): mechanical `ruff format` prep on `src/{state_persistence,schedule_manager,auth}.py` and `tests/{test_state_persistence,test_auth}.py`.
+  - `75b4806` (`+490/-17`, 7 files, **Task 14**): emitted manager-only `__draft_schedule_saved_at__` from `_load_extended_state_from_db`, hydrated/purged `_draft_schedule_saved_at` in `schedule_manager.py` and `auth.py`, bound snapshot token in `draft_sandbox_tab.py`, preferred `event.version_token` fail-closed, and added real-DB concurrent draft conflict + RBAC/logout tests.
+  - `f1787e1` (`+548/-18`, 2 files, **Task 15**): bound hydrated `_published_schedule_sync_token` for live `manager_edit` in `master_board.py`, auto-synced stale Manager sessions with refresh notice on `"✏️ Edit Live Schedule"` toggle-ON, and added real-DB stale-toggle + concurrent live conflict tests.
+- **Checks run on `f1787e1`:** Red proofs recorded for `tests/{test_auth,test_draft_and_master_ui,test_state_persistence,test_interactive_master_board}.py`; Python Stage 2 (`run_checks.py --full-suite --security --format-check`, 16 targets: `528 passed / 14 skipped`, test count `486 -> 542`); TS Stage 2 (`run_ts_checks.py --full-suite --security`, 11 targets: `14 passed / 0 skipped`); `_evidence.py check` (`PASS`, Python + TS); `_receipt.py check --scoped` (`PASS`, 28 branch changes).
+- **Open follow-ups:** Chat 5B (`Tasks 16–19`) for session-backed conflict Reload buttons (High #1), `key_prefix`-scoped flash notices (High #2), email `log_entry.delivery_status` parsing (Medium #1), and `@st.dialog` dismissal/stacked-block guard (High #3).
