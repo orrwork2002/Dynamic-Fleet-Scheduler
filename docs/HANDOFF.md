@@ -30,3 +30,15 @@
   - Stage 2 `run_checks.py --full-suite --security --format-check src/board_actions.py tests/test_board_actions.py` — `[PASS]` (byte-compile, import smoke, Ruff lint/format/security, Mypy, Pytest 487 passed / 14 skipped; 15 new board action tests).
   - `_evidence.py check` & `_receipt.py check --scoped` — `[PASS]`.
 - **Open follow-ups:** Ready for Wave 2 / Chat 2A (`Task 5` — Vite + React + TypeScript + Biome frontend scaffold).
+
+
+### Wave 1 Adversarial Review Remediation (`feat/interactive-schedule-board`, `6f01af6..429ff9a`)
+- **Model used:** `Gemini 4 Neon (High)`
+- **Changed files & commits:**
+  - `2936fb6` — `src/board_actions.py`, `tests/test_board_actions.py` (`+411/-176`): remediated High #4–#6 + Medium #8–#9 / Nit #11 (fail-closed `None` concurrency tokens on draft/live commits, canonical `.to_domain()` hydration preserving all 16 `SolverConfig` weights and `available_weekdays=[]`, `PAYLOAD_JSON_KEY` unwrapping + `FOR UPDATE` `AssignmentRecordORM` reconciliation, active DB roster merge on draft/stacked commits with `cycle_dates.week1_start` lookup fallback, sibling-seat half-day grounded check, `assign` delimiter/active-roster validation, and `kind="swap"` + hydration tests).
+  - `429ff9a` — `src/board_actions.py`, `tests/test_board_actions.py` (`+395/-40`): remediated Blocking #1–#2, High #3, High #7, and Medium #10 (`require_driver_pin(..., allow_manager=True)` with optional `current_pin_version` in `preview_open_shift_pickup`, fail-closed DB `passcode_version`/`pin_version` re-checks at transaction start before slot validation in `submit_open_shift_pickup_db`, live primary `id=1` / stacked `id=3` TOCTOU re-validation, duplicate `Pending` pickup rejection, and replace-or-append streak simulation).
+- **Checks run:**
+  - Red proofs recorded for both commits via `run_checks.py --expect-red tests/test_board_actions.py` (`5 failed` for Commit 1; `3 failed` for Commit 2).
+  - Fresh Stage 2 `run_checks.py --full-suite --security --format-check src/board_actions.py tests/test_board_actions.py` — `[PASS]` (byte-compile, import smoke, Ruff lint/format/security, Mypy, Pytest 493 passed / 14 skipped; 21 tests in `tests/test_board_actions.py`, 0 skipped).
+  - `_evidence.py check` — `[PASS]` (`HEAD 429ff9a4b888`).
+- **Open follow-ups:** Ready for Wave 1 adversarial delta re-check before starting Wave 2 / Chat 2A.
