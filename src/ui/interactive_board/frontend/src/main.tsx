@@ -1,25 +1,18 @@
-import { type ReactElement, StrictMode } from "react";
+import { type ComponentType, StrictMode } from "react";
 import { createRoot, type Root } from "react-dom/client";
+import { withStreamlitConnection } from "streamlit-component-lib";
+import { App } from "./App";
+
+export const ConnectedBoardApp: ComponentType = withStreamlitConnection(App);
 
 /**
- * Minimal bootstrap shell rendered until the interactive board UI mounts in Wave 2.
- */
-export function BoardBootstrap(): ReactElement {
-  return (
-    <main data-testid="interactive-board-root" aria-label="Interactive Schedule Board">
-      <p>Interactive Schedule Board loading…</p>
-    </main>
-  );
-}
-
-/**
- * Mounts the interactive schedule board React tree into the provided container element.
+ * Mounts the Streamlit-connected Interactive Schedule Board React tree into the container.
  */
 export function mountInteractiveBoard(container: HTMLElement): Root {
   const root = createRoot(container);
   root.render(
     <StrictMode>
-      <BoardBootstrap />
+      <ConnectedBoardApp />
     </StrictMode>,
   );
   return root;
