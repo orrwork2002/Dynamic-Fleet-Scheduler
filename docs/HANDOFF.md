@@ -67,3 +67,20 @@
   - Python Stage 2 `run_checks.py --full-suite --security --format-check src/board_actions.py src/ui/interactive_board/__init__.py tests/test_board_actions.py tests/test_interactive_board_component.py` — `[PASS]` (byte-compile, 2 import smoke checks, Ruff lint/format/security, Mypy, Pytest 500 passed / 14 skipped).
   - `_evidence.py check` & `_receipt.py check --scoped` — `[PASS]` (Python 4 targets + TypeScript 11 targets verified; 15 branch changes verified, clean working tree).
 - **Open follow-ups:** Ready for Wave 3 / Chat 3A (`Tasks 9–11` — `@st.dialog` pickup/review modals, Live Master Board wiring, and Draft Sandbox drag-and-drop wiring).
+
+
+### Chat 3A — Modal Flows, Live Master Board & Draft Sandbox Integration (Wave 3 / Tasks 9–11)
+- **Branch:** `feat/interactive-schedule-board`
+- **Changed files & commits:**
+  - `abe7142` — `src/ui/board_dialogs.py`, `tests/test_board_dialogs.py` (`+1317/-0`): added `@st.dialog` open-shift pickup modal (active-roster selector + `_render_driver_pin_gate`, live availability/2-crew/streak badges, per-session rate limiting, `submit_open_shift_pickup_db`, and Dispatch Manager alerts per `D-009`) and Manager live-edit diff review modal (optional affected-driver email notification and `BoardConflictError` reload recovery per `D-010`).
+  - `e802c8e` — `app.py`, `src/ui/master_board.py` (`+179/-61`): mechanical `ruff format` prep commit stripping UTF-8 BOM from `app.py` (`AGENTS.md` §5.2).
+  - `140da2b` — `app.py`, `src/ui/master_board.py`, `tests/test_interactive_master_board.py` (`+677/-8`): defaulted `_render_master_schedule_section` to `read_only` (keeping Past Schedules strictly read-only), passed explicit `driver_pickup` and `manager_live_edit` modes from `app.py`, added `"✏️ Edit Live Schedule"` toggle across primary/stacked blocks, and enforced `db_read_error` lockouts.
+  - `784749d` — `src/ui/draft_sandbox_tab.py`, `tests/test_draft_and_master_ui.py` (`+632/-181`): mechanical `ruff format` prep commit (`AGENTS.md` §5.2).
+  - `4456ffd` — `src/ui/draft_sandbox_tab.py`, `tests/test_draft_and_master_ui.py` (`+739/-300`): wired `manager_draft_edit` drag-and-drop batch saves via `commit_draft_board_edits_db`, cleared cached `.xlsx` exports on save, surfaced stale-draft `BoardConflictError` with reload recovery, and moved the legacy manual form into an expander.
+  - `eee5857` — `tests/test_interactive_master_board.py` (`+6/-1`): added runtime `import app` coverage check for `app.py`.
+- **Checks run:**
+  - Red proofs recorded for Task 9 (`tests/test_board_dialogs.py`) and Task 10 (`tests/test_interactive_master_board.py`) via `run_checks.py --expect-red`.
+  - Python Stage 2 `run_checks.py --full-suite --security --format-check` (11 targets) — `[PASS]` (byte-compile, 6 import smoke checks, Ruff lint/format/security, Mypy, Pytest 521 passed / 14 skipped).
+  - TypeScript Stage 2 `run_ts_checks.py --full-suite --security --build --audit` (11 targets from `frontend/`) — `[PASS]` (TypeScript typecheck, Biome lint, commercial security scan, Vite build, 170-package license audit, `npm audit`, Vitest 14 passed / 0 skipped).
+  - `_evidence.py check` & `_receipt.py check --scoped` — `[PASS]` (Python 11 targets + TypeScript 11 targets verified; 22 branch changes verified, clean working tree).
+- **Open follow-ups:** Ready for Wave 3 / Chat 3B (`Task 12` — sync `pyproject.toml`/`requirements.txt`, add Node 22 LTS frontend CI job in `.github/workflows/ci.yml`, and update `GEMINI.md` / `src/ui/GEMINI.md`).
