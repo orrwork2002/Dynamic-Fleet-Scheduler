@@ -536,8 +536,18 @@ def _render_live_edit_review_body(
                         commit_res.affected_drivers,
                         auth_context=auth_ctx,
                     )
-                    status_str = str(email_res.get("delivery_status", "prepared"))
-                    email_note = f" Email notification status: `{status_str}`."
+                    log_entry = email_res.get("log_entry")
+                    raw_status = (
+                        log_entry.get("delivery_status")
+                        if isinstance(log_entry, dict)
+                        else None
+                    ) or email_res.get("mode", "prepared")
+                    status_str = str(raw_status)
+                    err_detail = str(email_res.get("error") or "").strip()
+                    if status_str == "error" and err_detail:
+                        email_note = f" Email notification status: `{status_str}` ({err_detail})."
+                    else:
+                        email_note = f" Email notification status: `{status_str}`."
                 except (
                     OSError,
                     TimeoutError,

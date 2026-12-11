@@ -572,7 +572,19 @@ def test_notify_affected_drivers_enforces_manager_rbac_and_sends_emails(
                 "category": category,
             }
         )
-        return {"delivery_status": "sent", "recipients": recipients}
+        return {
+            "sent": True,
+            "mode": "smtp",
+            "recipients": recipients,
+            "error": None,
+            "gmail_url": "https://mail.google.com/mail/?view=cm",
+            "mailto_url": "mailto:alice@example.com",
+            "log_entry": {
+                "delivery_status": "sent",
+                "error_summary": None,
+                "recipients": recipients,
+            },
+        }
 
     monkeypatch.setattr("src.ui.board_dialogs._send_hub_email_notification", _fake_send)
     monkeypatch.setattr(
@@ -586,7 +598,9 @@ def test_notify_affected_drivers_enforces_manager_rbac_and_sends_emails(
         applied.affected_drivers,
         auth_context=mgr_ctx,
     )
-    assert outcome["delivery_status"] == "sent"
+    assert outcome["sent"] is True
+    assert outcome["mode"] == "smtp"
+    assert outcome["log_entry"]["delivery_status"] == "sent"
     assert len(sent_calls) == 1
     assert sent_calls[0]["recipients"] == ["alice@example.com"]
     assert "Van 101" in sent_calls[0]["body"]
@@ -685,8 +699,18 @@ def test_live_edit_review_commits_real_db_and_sends_optional_email(
         )
         email_spy = MagicMock(
             return_value={
-                "delivery_status": "sent",
+                "sent": True,
+                "mode": "smtp",
                 "recipients": ["alice@example.com"],
+                "error": None,
+                "gmail_url": "https://mail.google.com/mail/?view=cm",
+                "mailto_url": "mailto:alice@example.com",
+                "log_entry": {
+                    "delivery_status": "sent",
+                    "error_summary": None,
+                    "recipients": ["alice@example.com"],
+                },
+                "notified_drivers": ["Alice"],
             }
         )
         sync_spy = MagicMock()
@@ -721,7 +745,9 @@ def test_live_edit_review_commits_real_db_and_sends_optional_email(
         email_spy.assert_called_once()
         sync_spy.assert_called_once()
         assert PENDING_LIVE_EDIT_KEY not in isolated_session_state
-        assert board_flash_notice_key("test_ok") in isolated_session_state
+        flash_key = board_flash_notice_key("test_ok")
+        assert flash_key in isolated_session_state
+        assert "`sent`" in isolated_session_state[flash_key]
         assert BOARD_FLASH_NOTICE_KEY not in isolated_session_state
         assert captured["rerun"] == ["rerun"]
     finally:
@@ -822,7 +848,15 @@ def test_pickup_dialog_verified_driver_submits_pending_request_and_notifies_mana
             button_clicks={"test_drv_ok_pickup_submit_btn": True},
             text_input_value="Happy to cover!",
         )
-        notify_spy = MagicMock(return_value={"delivery_status": "sent"})
+        notify_spy = MagicMock(
+            return_value={
+                "sent": True,
+                "mode": "smtp",
+                "recipients": ["manager@example.com"],
+                "error": None,
+                "log_entry": {"delivery_status": "sent", "error_summary": None},
+            }
+        )
         monkeypatch.setattr(
             "src.ui.board_dialogs.submit_open_shift_pickup_db", _submit_in_mem
         )
@@ -847,3 +881,120 @@ def test_pickup_dialog_verified_driver_submits_pending_request_and_notifies_mana
     finally:
         loop.run_until_complete(engine.dispose())
         loop.close()
+
+
+@pytest.mark.parametrize(
+    ("email_outcome", "expected_status", "expected_error_snippet"),
+    [
+        (
+            {
+                "sent": True,
+                "mode": "smtp",
+                "recipients": ["alice@example.com"],
+                "error": None,
+                "log_entry": {"delivery_status": "sent", "error_summary": None},
+            },
+            "`sent`",
+            None,
+        ),
+        (
+            {
+                "sent": False,
+                "mode": "prepared",
+                "recipients": ["alice@example.com"],
+                "error": "SMTP credentials not configured",
+                "log_entry": {
+                    "delivery_status": "prepared",
+                    "error_summary": "SMTP credentials not configured",
+                },
+            },
+            "`prepared`",
+            None,
+        ),
+        (
+            {
+                "sent": False,
+                "mode": "error",
+                "recipients": ["alice@example.com"],
+                "error": "SMTP authentication failed",
+                "log_entry": {
+                    "delivery_status": "error",
+                    "error_summary": "SMTP authentication failed",
+                },
+            },
+            "`error`",
+            "SMTP authentication failed",
+        ),
+    ],
+    ids=["smtp_sent", "prepared", "smtp_error"],
+)
+def test_live_edit_review_parses_real_email_delivery_status(
+    email_outcome: dict[str, Any],
+    expected_status: str,
+    expected_error_snippet: str | None,
+    isolated_session_state: _AttrDict,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Task 18 (Medium #1 / High #4): Reads `log_entry.delivery_status`/`mode` and surfaces `error` on failure."""
+    from src.board_actions import BoardCommitResult, apply_board_edits
+
+    monkeypatch.setenv("DESIGNATED_MANAGER_EMAILS", "manager@example.com")
+    monkeypatch.setenv("MANAGER_PIN", "1234")
+    isolated_session_state[SESSION_PASSCODE_VERIFIED_KEY] = True
+    isolated_session_state[SESSION_PASSCODE_VERSION_KEY] = 1
+    isolated_session_state[SESSION_MANAGER_EMAIL_KEY] = "manager@example.com"
+
+    res = _make_schedule()
+    edit = BoardEditAction(
+        kind="move",
+        source=BoardSlotRef(day_idx=0, vehicle_id="101", shift_key="Morning"),
+        target=BoardSlotRef(day_idx=1, vehicle_id="101", shift_key="Morning"),
+    )
+    applied = apply_board_edits(res, [edit])
+    commit_out = BoardCommitResult(
+        updated_result=applied.updated_result,
+        diff_report=applied.diff_report,
+        affected_drivers=applied.affected_drivers,
+        warnings=applied.warnings,
+        saved_at=datetime(2026, 7, 5, 12, 0, tzinfo=UTC),
+        version_token="tok-2",
+    )
+
+    async def _fake_commit(*_a: Any, **_kw: Any) -> BoardCommitResult:
+        return commit_out
+
+    _patch_basic_streamlit_ui(
+        monkeypatch,
+        button_clicks={"test_email_live_confirm_btn": True},
+        checkbox_value=True,
+    )
+    monkeypatch.setattr("src.ui.board_dialogs.commit_live_board_edits_db", _fake_commit)
+    monkeypatch.setattr(
+        "src.ui.board_dialogs.run_async",
+        lambda coro: (coro.close(), commit_out)[1],
+    )
+    monkeypatch.setattr(
+        "src.ui.board_dialogs._send_hub_email_notification",
+        lambda **_kw: dict(email_outcome),
+    )
+    monkeypatch.setattr(
+        "src.ui.board_dialogs._get_driver_email_map",
+        lambda **_kw: {"Alice": "alice@example.com"},
+    )
+    monkeypatch.setattr(
+        "src.ui.board_dialogs._sync_session_schedule_from_db", lambda **_kw: None
+    )
+
+    _render_live_edit_review_body(
+        res,
+        (edit,),
+        block_id=res.cycle_dates.week1_start.isoformat(),
+        expected_version_token="tok-1",
+        key_prefix="test_email",
+        flash_notice_target="mgr_master",
+    )
+
+    notice = isolated_session_state[board_flash_notice_key("mgr_master")]
+    assert expected_status in notice
+    if expected_error_snippet is not None:
+        assert expected_error_snippet in notice
