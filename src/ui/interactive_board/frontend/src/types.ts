@@ -2,6 +2,10 @@ export const BOARD_MODES = ["read_only", "driver_pickup", "manager_edit"] as con
 
 export type BoardMode = (typeof BOARD_MODES)[number];
 
+export const EDIT_TARGETS = ["live", "draft"] as const;
+
+export type EditTarget = (typeof EDIT_TARGETS)[number];
+
 export const SEAT_STATUSES = ["assigned", "open", "called_out", "grounded"] as const;
 
 export type SeatStatus = (typeof SEAT_STATUSES)[number];
@@ -72,6 +76,7 @@ export interface BoardDriver {
 
 export interface BoardPayload {
   boardMode: BoardMode;
+  editTarget?: EditTarget | null | undefined;
   blockId: string;
   blockLabel: string;
   isPrimary: boolean;
@@ -264,6 +269,13 @@ export function isBoardDriver(value: unknown): value is BoardDriver {
  */
 export function isBoardPayload(value: unknown): value is BoardPayload {
   if (!isRecord(value)) {
+    return false;
+  }
+  if (
+    value.editTarget !== undefined &&
+    value.editTarget !== null &&
+    !isOneOf(value.editTarget, EDIT_TARGETS)
+  ) {
     return false;
   }
   return (

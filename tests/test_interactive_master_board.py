@@ -348,9 +348,11 @@ def test_manager_live_edit_supports_stacked_blocks_and_opens_review_dialog(
     )
 
     seen_block_ids: list[str] = []
+    seen_edit_targets: list[str | None] = []
 
     def _fake_render(payload: dict[str, Any], **kw: Any) -> Any:
         seen_block_ids.append(str(payload["blockId"]))
+        seen_edit_targets.append(payload.get("editTarget"))
         if payload["blockId"] == res_stacked.cycle_dates.week1_start.isoformat():
             return save_event
         return None
@@ -384,6 +386,7 @@ def test_manager_live_edit_supports_stacked_blocks_and_opens_review_dialog(
         res_primary.cycle_dates.week1_start.isoformat(),
         res_stacked.cycle_dates.week1_start.isoformat(),
     ]
+    assert seen_edit_targets == ["live", "live"]
     dialog_spy.assert_called_once()
     assert (
         dialog_spy.call_args.kwargs["block_id"]
@@ -1276,3 +1279,55 @@ def test_stacked_blocks_enforce_single_dialog_and_prefer_fresh_block2_event(
     assert pickup_dialog_spy.call_count == 1
     assert pickup_dialog_spy.call_args.args[1] == b2_slot
     assert PENDING_PICKUP_EVENT_KEY not in isolated_session_state
+
+
+def test_master_board_emits_explicit_edit_target_for_draft_and_live(
+    isolated_session_state: _AttrDict,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Task 21: master_board passes editTarget='draft' for Draft Sandbox and 'live' for Live Edit."""
+    monkeypatch.setenv("DESIGNATED_MANAGER_EMAILS", "manager@example.com")
+    monkeypatch.setenv("MANAGER_PIN", "1234")
+    isolated_session_state[SESSION_PASSCODE_VERIFIED_KEY] = True
+    isolated_session_state[SESSION_PASSCODE_VERSION_KEY] = 1
+    isolated_session_state[SESSION_MANAGER_EMAIL_KEY] = "manager@example.com"
+    isolated_session_state["_published_schedule_sync_token"] = "ver-token-1"
+
+    res = _make_schedule(date(2026, 7, 5))
+    _patch_master_board_st(monkeypatch, toggle_value=True)
+    monkeypatch.setattr(
+        "src.ui.master_board.run_async",
+        lambda coro: (coro.close(), "ver-token-1")[1],
+    )
+
+    captured_targets: list[tuple[str, str | None, bool]] = []
+
+    def _capture_render(payload: dict[str, Any], **kw: Any) -> None:
+        captured_targets.append(
+            (
+                str(payload.get("boardMode")),
+                payload.get("editTarget"),
+                bool(payload.get("isPrimary")),
+            )
+        )
+
+    monkeypatch.setattr("src.ui.master_board.render_interactive_board", _capture_render)
+
+    _render_master_schedule_section(
+        res,
+        key_prefix="draft_target_check",
+        is_manager=True,
+        board_mode="manager_draft_edit",
+        version_token="draft-tok-1",
+    )
+    _render_master_schedule_section(
+        res,
+        key_prefix="live_target_check",
+        is_manager=True,
+        board_mode="manager_live_edit",
+    )
+
+    assert captured_targets == [
+        ("manager_edit", "draft", True),
+        ("manager_edit", "live", True),
+    ]

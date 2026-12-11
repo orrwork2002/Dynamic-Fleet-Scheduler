@@ -19,6 +19,7 @@ from src.auth_store import (
     set_driver_pin_if_unset,
 )
 from src.board_actions import (
+    BOARD_EDIT_TARGETS,
     BOARD_MODES,
     BoardConflictError,
     BoardEditAction,
@@ -248,6 +249,7 @@ def test_build_board_payload_driver_redacts_callouts_inactive_roster_and_notes()
     )
 
     assert payload["boardMode"] == "driver_pickup"
+    assert payload["editTarget"] is None
     assert set(BOARD_MODES) == {"read_only", "driver_pickup", "manager_edit"}
 
     # Check JSON serialization safety and leak-freeness
@@ -326,6 +328,7 @@ def test_build_board_payload_manager_edit_includes_guardrail_hints_and_callout_b
     )
 
     assert payload["boardMode"] == "manager_edit"
+    assert payload["editTarget"] == "live"
     assert payload["versionToken"] == "2026-10-25T00:00:00+00:00|"
     assert payload["freezeBeforeDayIdx"] == 2
     assert payload["maxConsecutiveDaysLimit"] == 6
@@ -460,9 +463,52 @@ async def test_build_board_payload_verified_enforces_db_passcode_and_pin_version
         res,
         auth_context=_MGR_CTX,
         board_mode="manager_edit",
+        edit_target="draft",
         session=async_db_session,
     )
     assert mgr_payload["boardMode"] == "manager_edit"
+    assert mgr_payload["editTarget"] == "draft"
+
+
+def test_build_board_payload_edit_target_contract_and_non_manager_redaction() -> None:
+    """Task 21: editTarget emits 'live' vs 'draft' for manager_edit, None otherwise, and validates values."""
+    res = _make_board_fixture()
+    assert set(BOARD_EDIT_TARGETS) == {"live", "draft"}
+
+    draft_primary = build_board_payload(
+        res,
+        auth_context=_MGR_CTX,
+        board_mode="manager_edit",
+        edit_target="draft",
+        is_primary=True,
+    )
+    assert draft_primary["editTarget"] == "draft"
+
+    live_stacked = build_board_payload(
+        res,
+        auth_context=_MGR_CTX,
+        board_mode="manager_edit",
+        edit_target="live",
+        is_primary=False,
+    )
+    assert live_stacked["editTarget"] == "live"
+
+    # Non-manager_edit payloads never expose an editTarget even if passed defensively
+    ro_payload = build_board_payload(
+        res,
+        auth_context=_DRV_TAYLOR_CTX,
+        board_mode="driver_pickup",
+        edit_target="draft",
+    )
+    assert ro_payload["editTarget"] is None
+
+    with pytest.raises(ValueError, match="Unsupported edit_target"):
+        build_board_payload(
+            res,
+            auth_context=_MGR_CTX,
+            board_mode="manager_edit",
+            edit_target="bogus",  # type: ignore[arg-type]
+        )
 
 
 # ==============================================================================

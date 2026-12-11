@@ -157,7 +157,7 @@ export function App({
   });
 
   const payloadResetKey = payload
-    ? `${payload.blockId}|${payload.versionToken ?? "none"}|${payload.boardMode}`
+    ? `${payload.blockId}|${payload.versionToken ?? "none"}|${payload.boardMode}|${payload.editTarget ?? "none"}`
     : "empty";
 
   useEffect(() => {
@@ -401,9 +401,10 @@ export function App({
   };
 
   const activeBanner: StatusNotice | null = hoverFeedback ?? actionNotice;
-  const saveButtonLabel = payload.isPrimary
-    ? `Review & Apply Changes (${staging.edits.length})`
-    : `Save Staged Changes (${staging.edits.length})`;
+  const saveButtonLabel =
+    payload.editTarget === "draft"
+      ? `Save Staged Changes (${staging.edits.length})`
+      : `Review & Apply Changes (${staging.edits.length})`;
 
   return (
     <div className="iboard-root" data-testid="interactive-board-app">

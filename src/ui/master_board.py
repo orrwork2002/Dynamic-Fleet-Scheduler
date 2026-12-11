@@ -14,6 +14,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from src.auth import AuthContext, AuthorizationError, get_current_auth_context
 from src.board_actions import (
+    BoardEditTarget,
     BoardMode,
     build_board_payload,
     get_live_schedule_version_token,
@@ -531,6 +532,7 @@ def _render_visual_board_for_block(
     *,
     auth_ctx: AuthContext,
     component_mode: BoardMode | None,
+    edit_target: BoardEditTarget | None = None,
     block_label: str,
     is_primary: bool,
     week_filter: int,
@@ -570,6 +572,7 @@ def _render_visual_board_for_block(
         block_res,
         auth_context=auth_ctx,
         board_mode=component_mode,
+        edit_target=edit_target,
         week_filter=week_filter,
         week_offset=week_offset,
         highlight_driver=highlight_driver,
@@ -815,6 +818,7 @@ def _render_master_schedule_section(
         )
 
     component_mode: BoardMode | None = None
+    active_edit_target: BoardEditTarget | None = None
     active_version_token = version_token
 
     if eff_board_mode == "driver_pickup":
@@ -918,12 +922,14 @@ def _render_master_schedule_section(
             if live_edit_enabled:
                 st.session_state[prev_toggle_key] = True
                 component_mode = "manager_edit"
+                active_edit_target = "live"
                 st.caption(
                     "Drag drivers between slots or from the roster rail (or tap source → target on mobile). "
                     "Drop onto a `CALLED OUT` cell to backfill while preserving the 60-day call-out ledger."
                 )
     elif eff_board_mode == "manager_draft_edit" and eff_is_manager:
         component_mode = "read_only" if db_degraded else "manager_edit"
+        active_edit_target = "draft" if component_mode == "manager_edit" else None
         if db_degraded:
             st.caption(
                 "⚠️ Draft drag-and-drop editing is disabled while PostgreSQL is in read-only mode."
@@ -937,6 +943,7 @@ def _render_master_schedule_section(
                 b_res,
                 auth_ctx=auth_ctx,
                 component_mode=component_mode,
+                edit_target=active_edit_target,
                 block_label=b_lbl,
                 is_primary=is_prim,
                 week_filter=wf,
@@ -1018,6 +1025,7 @@ def _render_master_schedule_section(
                     b_res,
                     auth_ctx=auth_ctx,
                     component_mode=component_mode,
+                    edit_target=active_edit_target,
                     block_label=b_lbl,
                     is_primary=is_prim,
                     week_filter=0,

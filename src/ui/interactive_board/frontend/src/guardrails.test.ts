@@ -9,7 +9,7 @@ import {
   evaluateDropTarget,
   INITIAL_STAGING_STATE,
 } from "./guardrails";
-import { BOARD_MODES, type BoardPayload, isBoardPayload } from "./types";
+import { BOARD_MODES, type BoardPayload, EDIT_TARGETS, isBoardPayload } from "./types";
 
 function makeSamplePayload(overrides?: Partial<BoardPayload>): BoardPayload {
   const base: BoardPayload = {
@@ -352,11 +352,14 @@ function makeSamplePayload(overrides?: Partial<BoardPayload>): BoardPayload {
 }
 
 describe("types contract guards", () => {
-  it("exports BOARD_MODES and accepts valid manager and redacted driver payloads", () => {
+  it("exports BOARD_MODES and EDIT_TARGETS and accepts valid manager and redacted driver payloads", () => {
     expect(BOARD_MODES).toEqual(["read_only", "driver_pickup", "manager_edit"]);
+    expect(EDIT_TARGETS).toEqual(["live", "draft"]);
 
-    const mgrPayload = makeSamplePayload();
+    const mgrPayload = makeSamplePayload({ editTarget: "live" });
     expect(isBoardPayload(mgrPayload)).toBe(true);
+    expect(isBoardPayload(makeSamplePayload({ editTarget: "draft" }))).toBe(true);
+    expect(isBoardPayload(makeSamplePayload({ editTarget: null }))).toBe(true);
 
     const driverPayload = makeSamplePayload({
       boardMode: "driver_pickup",
@@ -376,6 +379,12 @@ describe("types contract guards", () => {
   it("rejects malformed or missing-field payloads", () => {
     expect(isBoardPayload(null)).toBe(false);
     expect(isBoardPayload({ boardMode: "invalid" })).toBe(false);
+    expect(
+      isBoardPayload({
+        ...makeSamplePayload(),
+        editTarget: "bogus",
+      }),
+    ).toBe(false);
     const badRowPayload = makeSamplePayload();
     // Corrupt one seat status at runtime to ensure deep validation rejects it
     const badSeat = badRowPayload.rows[0]?.cells[0]?.seats[0];

@@ -103,6 +103,10 @@ BoardMode = Literal["read_only", "driver_pickup", "manager_edit"]
 
 BOARD_MODES: tuple[BoardMode, ...] = ("read_only", "driver_pickup", "manager_edit")
 
+BoardEditTarget = Literal["live", "draft"]
+
+BOARD_EDIT_TARGETS: tuple[BoardEditTarget, ...] = ("live", "draft")
+
 BoardEditKind = Literal["move", "swap", "assign", "open"]
 
 
@@ -305,6 +309,7 @@ def build_board_payload(
     *,
     auth_context: AuthContext | None,
     board_mode: BoardMode = "read_only",
+    edit_target: BoardEditTarget | None = None,
     week_filter: int = 0,
     week_offset: int = 0,
     highlight_driver: str = "ALL",
@@ -334,6 +339,8 @@ def build_board_payload(
 
     if board_mode not in BOARD_MODES:
         raise ValueError(f"Unsupported board_mode: {board_mode!r}")
+    if edit_target is not None and edit_target not in BOARD_EDIT_TARGETS:
+        raise ValueError(f"Unsupported edit_target: {edit_target!r}")
     if board_mode == "manager_edit":
         require_manager(ctx)
 
@@ -519,8 +526,15 @@ def build_board_payload(
                 }
             )
 
+    resolved_edit_target: BoardEditTarget | None = (
+        (edit_target if edit_target is not None else "live")
+        if board_mode == "manager_edit"
+        else None
+    )
+
     return {
         "boardMode": board_mode,
+        "editTarget": resolved_edit_target,
         "blockId": resolved_block_id,
         "blockLabel": resolved_block_label,
         "isPrimary": bool(is_primary),
@@ -543,6 +557,7 @@ async def build_board_payload_verified(
     *,
     auth_context: AuthContext | None,
     board_mode: BoardMode = "read_only",
+    edit_target: BoardEditTarget | None = None,
     week_filter: int = 0,
     week_offset: int = 0,
     highlight_driver: str = "ALL",
@@ -569,6 +584,7 @@ async def build_board_payload_verified(
         result,
         auth_context=verified_ctx,
         board_mode=board_mode,
+        edit_target=edit_target,
         week_filter=week_filter,
         week_offset=week_offset,
         highlight_driver=highlight_driver,

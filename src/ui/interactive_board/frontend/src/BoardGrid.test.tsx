@@ -531,4 +531,23 @@ describe("Interactive Board UI components", () => {
     fireEvent.click(screen.getByRole("button", { name: /Open slot for Taylor on Van 102/i }));
     expect(taylorChip.textContent).toContain("3/8");
   });
+
+  it("derives save button label from explicit editTarget regardless of isPrimary (Nit #1)", () => {
+    // Draft Sandbox is isPrimary=true but editTarget="draft" -> "Save Staged Changes (N)"
+    const draftPayload = makeManagerPayload({ isPrimary: true, editTarget: "draft" });
+    render(<App payloadOverride={draftPayload} />);
+    expect(screen.getByRole("button", { name: /^Save Staged Changes \(0\)$/i })).toBeTruthy();
+
+    cleanup();
+    // Stacked live block is isPrimary=false but editTarget="live" -> "Review & Apply Changes (N)"
+    const stackedLivePayload = makeManagerPayload({ isPrimary: false, editTarget: "live" });
+    render(<App payloadOverride={stackedLivePayload} />);
+    expect(screen.getByRole("button", { name: /^Review & Apply Changes \(0\)$/i })).toBeTruthy();
+
+    cleanup();
+    // Primary live block is isPrimary=true and editTarget="live" -> "Review & Apply Changes (N)"
+    const primaryLivePayload = makeManagerPayload({ isPrimary: true, editTarget: "live" });
+    render(<App payloadOverride={primaryLivePayload} />);
+    expect(screen.getByRole("button", { name: /^Review & Apply Changes \(0\)$/i })).toBeTruthy();
+  });
 });
