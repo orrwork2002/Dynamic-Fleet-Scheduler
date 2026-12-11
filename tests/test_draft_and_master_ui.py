@@ -1440,3 +1440,310 @@ def test_draft_sandbox_tab_wires_manager_draft_edit_and_legacy_expander() -> Non
 
     assert found_draft_mode is True
     assert found_legacy_expander is True
+
+
+def test_draft_board_save_event_prefers_event_version_token_and_fails_closed(
+    isolated_session_state: _AttrDict,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Task 14: `_handle_draft_board_save_event` prefers `event.version_token` over `expected_saved_at` and fails closed on missing/malformed tokens."""
+    from datetime import UTC, datetime
+
+    from src.board_actions import BoardEditAction, BoardSlotRef
+    from src.ui.draft_sandbox_tab import _handle_draft_board_save_event
+    from src.ui.interactive_board import InteractiveBoardSaveEvent
+
+    t1 = datetime(2026, 7, 5, 10, 0, 0, tzinfo=UTC)
+    t2 = datetime(2026, 7, 5, 11, 0, 0, tzinfo=UTC)
+    mgr_ctx = AuthContext.manager("manager@example.com", passcode_version=1)
+    edit = BoardEditAction(
+        kind="open",
+        target=BoardSlotRef(day_idx=1, vehicle_id="101", shift_key="Morning"),
+    )
+
+    seen_expected: list[datetime | None] = []
+    errors: list[str] = []
+
+    async def _capture_commit(*args: Any, **kwargs: Any) -> Any:
+        seen_expected.append(kwargs.get("expected_saved_at"))
+        from src.board_actions import BoardConflictError
+
+        raise BoardConflictError("Draft schedule was modified in another session.")
+
+    def _run_coro(coro: Any) -> Any:
+        import asyncio
+
+        return asyncio.run(coro)
+
+    monkeypatch.setattr(
+        "src.ui.draft_sandbox_tab.commit_draft_board_edits_db", _capture_commit
+    )
+    monkeypatch.setattr("src.ui.draft_sandbox_tab.run_async", _run_coro)
+    monkeypatch.setattr(st, "error", lambda msg, **kw: errors.append(str(msg)))
+    monkeypatch.setattr(st, "button", lambda *a, **kw: False)
+
+    # 1. Prefers event.version_token (T1) even when expected_saved_at is newer (T2)
+    ev_stale = InteractiveBoardSaveEvent(
+        event_id=11,
+        block_id="2026-06-07",
+        version_token=t1.isoformat(),
+        edits=(edit,),
+    )
+    assert (
+        _handle_draft_board_save_event(
+            ev_stale, auth_context=mgr_ctx, expected_saved_at=t2
+        )
+        is False
+    )
+    assert seen_expected == [t1]
+
+    # 2. Malformed event.version_token fails closed without invoking commit
+    seen_expected.clear()
+    errors.clear()
+    ev_bad = InteractiveBoardSaveEvent(
+        event_id=12,
+        block_id="2026-06-07",
+        version_token="not-an-iso-timestamp",
+        edits=(edit,),
+    )
+    assert (
+        _handle_draft_board_save_event(
+            ev_bad, auth_context=mgr_ctx, expected_saved_at=t2
+        )
+        is False
+    )
+    assert seen_expected == []
+    assert any("conflict" in msg.lower() or "token" in msg.lower() for msg in errors)
+
+    # 3. Missing both event.version_token and expected_saved_at fails closed without invoking commit
+    seen_expected.clear()
+    errors.clear()
+    ev_missing = InteractiveBoardSaveEvent(
+        event_id=13,
+        block_id="2026-06-07",
+        version_token=None,
+        edits=(edit,),
+    )
+    assert (
+        _handle_draft_board_save_event(
+            ev_missing, auth_context=mgr_ctx, expected_saved_at=None
+        )
+        is False
+    )
+    assert seen_expected == []
+    assert any("conflict" in msg.lower() or "token" in msg.lower() for msg in errors)
+
+
+def test_draft_sandbox_tab_rejects_concurrent_draft_write_with_real_db_conflict(
+    isolated_session_state: _AttrDict,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Task 14 (Blocking #1 / High #4): Full tab-to-DB real-seam test verifying that when
+    Manager B concurrently saves Draft `id=2` (`T1 -> T2`), Manager A's stale `T1` tab
+    still binds `versionToken=T1` and fails closed with `BoardConflictError` and zero writes.
+    """
+    import asyncio
+    from datetime import timedelta
+
+    from sqlalchemy.ext.asyncio import (
+        AsyncSession,
+        async_sessionmaker,
+        create_async_engine,
+    )
+
+    from src.board_actions import (
+        BoardEditAction,
+        BoardSlotRef,
+        get_draft_schedule_version,
+    )
+    from src.board_actions import commit_draft_board_edits_db as _real_commit_draft
+    from src.database import (
+        DRAFT_SANDBOX_META_ID,
+        ActiveScheduleMetadataORM,
+        Base,
+        DriverProfileORM,
+        VehicleSpecORM,
+    )
+    from src.serialization import _serialize_schedule_result
+    from src.state_persistence import (
+        _decode_meta_payload,
+        _load_extended_state_from_db,
+        _save_draft_bundle_to_db,
+    )
+    from src.ui import draft_sandbox_tab as draft_mod
+    from src.ui.interactive_board import InteractiveBoardSaveEvent
+
+    monkeypatch.setenv("DESIGNATED_MANAGER_EMAILS", "mgr@example.com")
+    monkeypatch.setenv("MANAGER_PIN", "654321")
+
+    res = _make_sample_schedule()
+    mgr_ctx = AuthContext.manager("mgr@example.com", passcode_version=1)
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    session_factory = async_sessionmaker(
+        engine, expire_on_commit=False, class_=AsyncSession
+    )
+
+    async def _seed_and_concurrent_update() -> tuple[
+        dict[str, Any], str | None, Any, Any
+    ]:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        async with session_factory() as db_sess:
+            valid_vids = {v.vehicle_id for v in res.fleet}
+            for idx, v in enumerate(res.fleet):
+                db_sess.add(VehicleSpecORM.from_domain(v, display_order=idx))
+            for idx, d in enumerate(res.driver_profiles):
+                db_sess.add(
+                    DriverProfileORM.from_domain(
+                        d, roster_order=idx, valid_vehicle_ids=valid_vids
+                    )
+                )
+            await db_sess.flush()
+            payload = _serialize_schedule_result(res, block_label="Draft Cycle")
+            await _save_draft_bundle_to_db(
+                payload, auth_context=mgr_ctx, session=db_sess
+            )
+            await db_sess.commit()
+
+        # Manager A hydrates snapshot T1 from DB
+        async with session_factory() as sess_a:
+            t1_draft, _, _, t1_bundle = await _load_extended_state_from_db(
+                auth_context=mgr_ctx, session=sess_a
+            )
+            t1_ver = await get_draft_schedule_version(
+                auth_context=mgr_ctx, session=sess_a
+            )
+            assert t1_draft is not None
+            assert t1_ver is not None
+
+        # Manager B concurrently modifies Draft id=2 -> T2 (moves Alex day 1 -> day 2)
+        async with session_factory() as sess_b:
+            await _real_commit_draft(
+                [
+                    BoardEditAction(
+                        kind="move",
+                        source=BoardSlotRef(
+                            day_idx=1, vehicle_id="101", shift_key="Morning"
+                        ),
+                        target=BoardSlotRef(
+                            day_idx=2, vehicle_id="101", shift_key="Morning"
+                        ),
+                    )
+                ],
+                auth_context=mgr_ctx,
+                expected_saved_at=t1_ver,
+                session=sess_b,
+            )
+            row = await sess_b.get(ActiveScheduleMetadataORM, DRAFT_SANDBOX_META_ID)
+            assert row is not None
+            row.saved_at = t1_ver + timedelta(seconds=30)
+            await sess_b.commit()
+            t2_ver = await get_draft_schedule_version(
+                auth_context=mgr_ctx, session=sess_b
+            )
+            assert t2_ver is not None and t2_ver != t1_ver
+
+        return t1_draft, t1_bundle.get("__draft_schedule_saved_at__"), t1_ver, t2_ver
+
+    loop = asyncio.new_event_loop()
+    try:
+        t1_draft, t1_hydrated_token, t1_ver, t2_ver = loop.run_until_complete(
+            _seed_and_concurrent_update()
+        )
+        assert t1_hydrated_token == t1_ver.isoformat()
+
+        isolated_session_state[SESSION_MANAGER_EMAIL_KEY] = "mgr@example.com"
+        isolated_session_state["schedule_result"] = res
+        isolated_session_state["fleet"] = res.fleet
+        isolated_session_state["drivers"] = res.driver_profiles
+        isolated_session_state["stacked_blocks_raw"] = []
+        isolated_session_state["draft_payload"] = t1_draft
+        isolated_session_state["_draft_schedule_saved_at"] = t1_hydrated_token
+        isolated_session_state["db_read_error"] = False
+
+        recorded = _install_draft_fake_widgets(monkeypatch)
+        monkeypatch.setattr(st, "expander", lambda *_a, **_kw: _DummyDraftCtx())
+        monkeypatch.setattr(st, "radio", lambda _l, options, **_kw: options[0])
+        monkeypatch.setattr(
+            draft_mod, "_render_published_blocks_manager_card", lambda **_kw: None
+        )
+        monkeypatch.setattr(
+            draft_mod, "_render_draft_comparison_section", lambda *_a, **_kw: None
+        )
+        monkeypatch.setattr(
+            draft_mod,
+            "_render_individual_driver_schedule_view",
+            lambda *_a, **_kw: None,
+        )
+        monkeypatch.setattr(
+            draft_mod, "_cached_export_draft_schedule_excel", lambda *_a, **_kw: b"xlsx"
+        )
+
+        async def _commit_in_mem(*args: Any, **kwargs: Any) -> Any:
+            async with session_factory() as tx_sess:
+                out = await _real_commit_draft(*args, session=tx_sess, **kwargs)
+                await tx_sess.commit()
+                return out
+
+        async def _probe_in_mem(*args: Any, **kwargs: Any) -> Any:
+            async with session_factory() as read_sess:
+                return await get_draft_schedule_version(
+                    *args, session=read_sess, **kwargs
+                )
+
+        monkeypatch.setattr(draft_mod, "commit_draft_board_edits_db", _commit_in_mem)
+        if hasattr(draft_mod, "get_draft_schedule_version"):
+            monkeypatch.setattr(draft_mod, "get_draft_schedule_version", _probe_in_mem)
+        monkeypatch.setattr(draft_mod, "run_async", loop.run_until_complete)
+
+        captured_payloads: list[dict[str, Any]] = []
+
+        def _fake_render_board(payload: dict[str, Any], **_kw: Any) -> Any:
+            captured_payloads.append(payload)
+            return InteractiveBoardSaveEvent(
+                event_id=99,
+                block_id=str(payload["blockId"]),
+                version_token=payload.get("versionToken"),
+                edits=(
+                    BoardEditAction(
+                        kind="open",
+                        target=BoardSlotRef(
+                            day_idx=1, vehicle_id="101", shift_key="Morning"
+                        ),
+                    ),
+                ),
+            )
+
+        monkeypatch.setattr(
+            "src.ui.master_board.render_interactive_board", _fake_render_board
+        )
+
+        _render_draft_sandbox_tab(is_manager=True)
+
+        assert len(captured_payloads) == 1
+        assert captured_payloads[0]["versionToken"] == t1_ver.isoformat()
+        assert any("conflict" in msg.lower() for msg in recorded["errors"])
+
+        # Verify Manager B's T2 write is completely untouched in PostgreSQL (zero partial writes)
+        async def _verify_db_untouched() -> tuple[dict[str, Any], Any]:
+            async with session_factory() as verify_sess:
+                row = await verify_sess.get(
+                    ActiveScheduleMetadataORM, DRAFT_SANDBOX_META_ID
+                )
+                decoded = _decode_meta_payload(row)
+                ver = await get_draft_schedule_version(
+                    auth_context=mgr_ctx, session=verify_sess
+                )
+                assert decoded is not None
+                return decoded, ver
+
+        decoded_after, ver_after = loop.run_until_complete(_verify_db_untouched())
+        assert ver_after == t2_ver
+        assert decoded_after["grid_lookup_serialized"]["2|101|Morning"] == "Alex"
+        assert (
+            decoded_after["grid_lookup_serialized"]["1|101|Morning"] == OPEN_SHIFT_LABEL
+        )
+    finally:
+        loop.run_until_complete(engine.dispose())
+        loop.close()

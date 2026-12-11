@@ -453,9 +453,21 @@ async def _load_extended_state_from_db(
         dict[str, Any],
     ]:
         draft_data: dict[str, Any] | None = None
+        draft_saved_at_iso: str | None = None
         archive_wrapper: dict[str, Any] | None = None
         if ctx.is_manager:
             draft_data = await _load_json_meta_row(read_session, DRAFT_SANDBOX_META_ID)
+            if draft_data is not None:
+                draft_meta = await read_session.get(
+                    ActiveScheduleMetadataORM, DRAFT_SANDBOX_META_ID
+                )
+                draft_saved_dt = (
+                    _normalize_utc_dt(draft_meta.saved_at)
+                    if draft_meta is not None
+                    else None
+                )
+                if draft_saved_dt is not None:
+                    draft_saved_at_iso = draft_saved_dt.isoformat()
             archive_wrapper = await _load_json_meta_row(
                 read_session, ARCHIVE_SNAPSHOTS_META_ID
             )
@@ -558,6 +570,8 @@ async def _load_extended_state_from_db(
         )
         if pub_version_token is not None:
             email_bundle["__published_schedule_version_token__"] = pub_version_token
+        if ctx.is_manager and draft_saved_at_iso is not None:
+            email_bundle["__draft_schedule_saved_at__"] = draft_saved_at_iso
         return draft_data, stacked_list, archive_map, email_bundle
 
     if session is not None:

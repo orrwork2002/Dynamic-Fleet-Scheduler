@@ -179,6 +179,7 @@ def _clear_manager_only_session_state() -> None:
     st.session_state.draft_payload = None
     st.session_state.archive_snapshots_map = {}
     st.session_state.history_records = []
+    st.session_state.pop("_draft_schedule_saved_at", None)
     st.session_state.pop("custom_driver_emails", None)
     st.session_state.pop("persisted_smtp_config", None)
     st.session_state.pop("email_dispatch_log", None)
@@ -263,6 +264,15 @@ def _refresh_session_cache_from_db(
 
     if is_manager:
         st.session_state.draft_payload = draft_data
+        draft_saved_at_token = email_bundle.get("__draft_schedule_saved_at__")
+        if (
+            draft_data is not None
+            and isinstance(draft_saved_at_token, str)
+            and draft_saved_at_token.strip()
+        ):
+            st.session_state._draft_schedule_saved_at = draft_saved_at_token.strip()
+        else:
+            st.session_state.pop("_draft_schedule_saved_at", None)
         st.session_state.archive_snapshots_map = archive_map
         if isinstance(email_bundle.get("custom_driver_emails"), dict):
             st.session_state.custom_driver_emails = dict(

@@ -1773,3 +1773,118 @@ async def test_driver_fill_in_id5_persistence_hydration_and_rbac(
         )
         assert "Morgan" not in bundle_after_rem["driver_fill_in"]
         assert bundle_after_rem["driver_fill_in"]["Taylor"] is True
+
+
+@pytest.mark.asyncio
+async def test_load_extended_state_and_refresh_hydrate_manager_only_draft_saved_at(
+    async_db_session: AsyncSession,
+    fake_session_state: AttrDict,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Task 14: `_load_extended_state_from_db` emits manager-only `__draft_schedule_saved_at__`
+    and `_refresh_session_cache_from_db` / `_clear_manager_only_session_state` keep
+    `st.session_state._draft_schedule_saved_at` synced and isolated from Drivers.
+    """
+    draft_ts = datetime(2026, 7, 5, 14, 30, 0, tzinfo=UTC)
+    primary_ts = datetime(2026, 7, 5, 12, 0, 0, tzinfo=UTC)
+    async_db_session.add_all(
+        [
+            ActiveScheduleMetadataORM(
+                id=PRIMARY_ACTIVE_META_ID,
+                status="OPTIMAL",
+                grid_lookup_serialized={"0|102|Morning": "Alex"},
+                driver_lookup_serialized={"Alex|0": ["Morning", "102"]},
+                saved_at=primary_ts,
+            ),
+            ActiveScheduleMetadataORM(
+                id=DRAFT_SANDBOX_META_ID,
+                status="DRAFT",
+                grid_lookup_serialized={
+                    PAYLOAD_JSON_KEY: json.dumps({"block_label": "Private Draft"})
+                },
+                driver_lookup_serialized={},
+                saved_at=draft_ts,
+            ),
+        ]
+    )
+    await async_db_session.commit()
+
+    # Unauthenticated is denied
+    with pytest.raises(AuthorizationError):
+        await sp_mod._load_extended_state_from_db(
+            auth_context=_UNAUTH_CTX,
+            session=async_db_session,
+        )
+
+    # Driver never receives draft payload or draft timestamp token
+    drv_draft, _, _, drv_bundle = await sp_mod._load_extended_state_from_db(
+        auth_context=_DRV_CTX,
+        session=async_db_session,
+    )
+    assert drv_draft is None
+    assert "__draft_schedule_saved_at__" not in drv_bundle
+
+    # Manager receives draft payload paired with UTC ISO `__draft_schedule_saved_at__`
+    mgr_draft, _, _, mgr_bundle = await sp_mod._load_extended_state_from_db(
+        auth_context=_MGR_CTX,
+        session=async_db_session,
+    )
+    assert mgr_draft == {"block_label": "Private Draft"}
+    assert mgr_bundle.get("__draft_schedule_saved_at__") == draft_ts.isoformat()
+
+
+def test_refresh_session_cache_hydrates_and_clears_draft_saved_at(
+    fake_session_state: AttrDict,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Task 14: `_refresh_session_cache_from_db` and `_clear_manager_only_session_state` manage `_draft_schedule_saved_at`."""
+    draft_ts = datetime(2026, 7, 5, 14, 30, 0, tzinfo=UTC)
+    primary_ts = datetime(2026, 7, 5, 12, 0, 0, tzinfo=UTC)
+    monkeypatch.setattr(st, "session_state", fake_session_state)
+
+    async def _fake_load_ext(*, auth_context: AuthContext | None = None):
+        return (
+            {"block_label": "Private Draft"},
+            [],
+            {},
+            {
+                "__draft_schedule_saved_at__": draft_ts.isoformat(),
+                "__published_schedule_version_token__": f"{primary_ts.isoformat()}|",
+            },
+        )
+
+    async def _fake_email_logs(*_args, **_kwargs):
+        return []
+
+    async def _fake_list_swaps(*_args, **_kwargs):
+        return []
+
+    monkeypatch.setattr(sm_mod, "_load_extended_state_from_db", _fake_load_ext)
+    monkeypatch.setattr(sm_mod, "load_recent_email_dispatch_logs", _fake_email_logs)
+    monkeypatch.setattr(sm_mod, "load_persistent_app_state_sync", lambda **_kw: None)
+    monkeypatch.setattr(sm_mod, "load_schedule_history_sync", lambda **_kw: [])
+    monkeypatch.setattr(sm_mod, "_execute_list_swaps", _fake_list_swaps)
+    monkeypatch.setattr(sm_mod, "run_async", asyncio.run)
+
+    sm_mod._refresh_session_cache_from_db(auth_context=_MGR_CTX)
+    assert fake_session_state.get("_draft_schedule_saved_at") == draft_ts.isoformat()
+
+    # Manager-only purge clears `_draft_schedule_saved_at`
+    sm_mod._clear_manager_only_session_state()
+    assert "_draft_schedule_saved_at" not in fake_session_state
+
+    # Hydrating when no draft exists in DB clears any stale `_draft_schedule_saved_at`
+    fake_session_state["_draft_schedule_saved_at"] = draft_ts.isoformat()
+
+    async def _fake_load_ext_no_draft(*, auth_context: AuthContext | None = None):
+        return (
+            None,
+            [],
+            {},
+            {"__published_schedule_version_token__": f"{primary_ts.isoformat()}|"},
+        )
+
+    monkeypatch.setattr(sm_mod, "_load_extended_state_from_db", _fake_load_ext_no_draft)
+    sm_mod._refresh_session_cache_from_db(auth_context=_MGR_CTX)
+    assert "_draft_schedule_saved_at" not in fake_session_state

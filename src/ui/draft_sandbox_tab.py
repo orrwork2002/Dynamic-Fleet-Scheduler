@@ -23,7 +23,6 @@ from src.board_actions import (
     BoardConflictError,
     BoardEditValidationError,
     commit_draft_board_edits_db,
-    get_draft_schedule_version,
 )
 from src.database import DatabaseConfigurationError
 from src.excel_exporter import _export_schedule_to_excel_crew_aware
@@ -803,12 +802,26 @@ def _handle_draft_board_save_event(
         )
         return False
 
-    resolved_saved_at = expected_saved_at
-    if resolved_saved_at is None and event.version_token:
+    # Prefer the snapshot token echoed by the board component; fail closed if malformed or missing.
+    resolved_saved_at: datetime | None = None
+    raw_event_token = (event.version_token or "").strip()
+    if raw_event_token:
         try:
-            resolved_saved_at = datetime.fromisoformat(event.version_token)
+            resolved_saved_at = datetime.fromisoformat(raw_event_token)
         except ValueError:
-            resolved_saved_at = None
+            st.error(
+                "⚠️ Draft Conflict: Draft version token is invalid. "
+                "No changes were written. Reload the latest draft before retrying."
+            )
+            return False
+    elif expected_saved_at is not None:
+        resolved_saved_at = expected_saved_at
+    else:
+        st.error(
+            "⚠️ Draft Conflict: Draft version token is missing. "
+            "No changes were written. Reload the latest draft before retrying."
+        )
+        return False
 
     try:
         commit_res = run_async(
@@ -2130,20 +2143,16 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
                 for idx, _, lbl, _ in draft_cd.day_labels[:active_freeze_cutoff]
             )
             st.caption(f"**Frozen Historical Horizon (Read-Only):** {frozen_pills}")
+        # Bind the hydrated snapshot token paired with `draft_payload` rather than re-querying DB.
+        raw_draft_saved_at = st.session_state.get("_draft_schedule_saved_at")
         draft_saved_at: datetime | None = None
-        if not db_degraded:
+        if isinstance(raw_draft_saved_at, datetime):
+            draft_saved_at = raw_draft_saved_at
+        elif isinstance(raw_draft_saved_at, str) and raw_draft_saved_at.strip():
             try:
-                draft_saved_at = run_async(
-                    get_draft_schedule_version(auth_context=auth_ctx)
-                )
-            except (
-                SQLAlchemyError,
-                DatabaseConfigurationError,
-                OSError,
-                TimeoutError,
-                RuntimeError,
-            ):
-                logger.exception("Failed to read Draft Sandbox version token.")
+                draft_saved_at = datetime.fromisoformat(raw_draft_saved_at.strip())
+            except ValueError:
+                draft_saved_at = None
 
         def _on_draft_save(ev: InteractiveBoardSaveEvent) -> None:
             _handle_draft_board_save_event(

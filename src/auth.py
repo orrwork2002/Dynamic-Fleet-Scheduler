@@ -626,6 +626,7 @@ def logout_manager(
         "swap_requests",
         "initialized_from_disk",
         "_hydrated_for_manager",
+        "_draft_schedule_saved_at",
         "_published_schedule_sync_token",
         "_schedule_auto_refreshed_notice",
     ):

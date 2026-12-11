@@ -1312,3 +1312,20 @@ async def test_driver_pin_active_roster_guard_blocks_removed_and_inactive_driver
     # 4. Read-only `get_driver_pin_status` still reports stored metadata without losing rows
     status = await get_driver_pin_status("InactiveDriver", session=async_db_session)
     assert status.has_pin is True and status.pin_version == 1
+
+
+def test_logout_manager_purges_draft_schedule_saved_at(
+    fake_session_state: AttrDict,
+) -> None:
+    """Task 14: `logout_manager()` purges `_draft_schedule_saved_at` alongside manager datasets."""
+    fake_session_state[SESSION_MANAGER_EMAIL_KEY] = "ops.lead@example.com"
+    fake_session_state["draft_payload"] = {"block_label": "Private Draft"}
+    fake_session_state["_draft_schedule_saved_at"] = "2026-07-05T14:30:00+00:00"
+    fake_session_state["_published_schedule_sync_token"] = "2026-07-05T12:00:00+00:00|"
+
+    logout_manager(session_state=fake_session_state)
+
+    assert fake_session_state[SESSION_MANAGER_EMAIL_KEY] is None
+    assert fake_session_state["draft_payload"] is None
+    assert "_draft_schedule_saved_at" not in fake_session_state
+    assert "_published_schedule_sync_token" not in fake_session_state
