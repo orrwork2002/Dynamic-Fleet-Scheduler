@@ -312,6 +312,7 @@ def test_manager_live_edit_supports_stacked_blocks_and_opens_review_dialog(
     isolated_session_state[SESSION_PASSCODE_VERIFIED_KEY] = True
     isolated_session_state[SESSION_PASSCODE_VERSION_KEY] = 1
     isolated_session_state[SESSION_MANAGER_EMAIL_KEY] = "manager@example.com"
+    isolated_session_state["_published_schedule_sync_token"] = "ver-token-99"
 
     captured = _patch_master_board_st(monkeypatch, toggle_value=True)
     res_primary = _make_schedule(date(2026, 7, 5))
@@ -412,3 +413,463 @@ def test_db_read_error_locks_out_live_edit_toggle_and_driver_pickup_dialog(
     assert len(captured["toggle_calls"]) == 1
     assert captured["toggle_calls"][0]["disabled"] is True
     render_spy.assert_not_called()
+
+
+def test_live_edit_toggle_on_auto_syncs_stale_session_with_notice_before_editing(
+    isolated_session_state: _AttrDict,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Task 15 (Blocking #2): Toggling Edit Live Schedule ON when PostgreSQL advanced past
+    `_published_schedule_sync_token` auto-syncs session state from DB with a refresh notice
+    before mounting `manager_edit` on the updated snapshot.
+    """
+    import asyncio
+    from datetime import UTC, datetime, timedelta
+
+    from sqlalchemy.ext.asyncio import (
+        AsyncSession,
+        async_sessionmaker,
+        create_async_engine,
+    )
+
+    from src.auth import AuthContext
+    from src.board_actions import (
+        BoardEditAction,
+        BoardSlotRef,
+        commit_live_board_edits_db,
+        get_live_schedule_version_token,
+    )
+    from src.database import (
+        PRIMARY_ACTIVE_META_ID,
+        ActiveScheduleMetadataORM,
+        AssignmentRecordORM,
+        Base,
+        CycleDateConfigORM,
+        DriverProfileORM,
+        SolverConfigORM,
+        SystemConstraintParamsORM,
+        VehicleSpecORM,
+    )
+    from src.models import AssignmentRecord
+
+    monkeypatch.setenv("DESIGNATED_MANAGER_EMAILS", "manager@example.com")
+    monkeypatch.setenv("MANAGER_PIN", "1234")
+    isolated_session_state[SESSION_PASSCODE_VERIFIED_KEY] = True
+    isolated_session_state[SESSION_PASSCODE_VERSION_KEY] = 1
+    isolated_session_state[SESSION_MANAGER_EMAIL_KEY] = "manager@example.com"
+
+    res_v1 = _make_schedule()
+    res_v1.assignments = [
+        AssignmentRecord(
+            day_idx=0,
+            week_num=1,
+            day_label=res_v1.cycle_dates.day_labels[0][2],
+            calendar_date=res_v1.cycle_dates.week1_start.isoformat(),
+            vehicle="101",
+            shift="Morning",
+            driver="Alice",
+        )
+    ]
+    mgr_ctx = AuthContext.manager("manager@example.com", passcode_version=1)
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    session_factory = async_sessionmaker(
+        engine, expire_on_commit=False, class_=AsyncSession
+    )
+
+    async def _seed_and_advance_live() -> tuple[str, str, ScheduleResult]:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        t1 = datetime(2026, 7, 5, 10, 0, 0, tzinfo=UTC)
+        async with session_factory() as db_sess:
+            valid_vids = {v.vehicle_id for v in res_v1.fleet}
+            db_sess.add(
+                SystemConstraintParamsORM.from_domain(res_v1.system_params, row_id=1)
+            )
+            db_sess.add(CycleDateConfigORM.from_domain(res_v1.cycle_dates, row_id=1))
+            db_sess.add(SolverConfigORM.from_domain(res_v1.config, row_id=1))
+            for idx, v in enumerate(res_v1.fleet):
+                db_sess.add(VehicleSpecORM.from_domain(v, display_order=idx))
+            for idx, d in enumerate(res_v1.driver_profiles):
+                db_sess.add(
+                    DriverProfileORM.from_domain(
+                        d, roster_order=idx, valid_vehicle_ids=valid_vids
+                    )
+                )
+            for a_rec in res_v1.assignments:
+                db_sess.add(AssignmentRecordORM.from_domain(a_rec))
+            db_sess.add(
+                ActiveScheduleMetadataORM(
+                    id=PRIMARY_ACTIVE_META_ID,
+                    status="OPTIMAL",
+                    objective_value=0.0,
+                    solve_time_seconds=0.1,
+                    grid_lookup_serialized={
+                        f"{k[0]}|{k[1]}|{k[2]}": v
+                        for k, v in res_v1.grid_lookup.items()
+                    },
+                    driver_lookup_serialized={
+                        f"{k[0]}|{k[1]}": [v[0], v[1]]
+                        for k, v in res_v1.driver_lookup.items()
+                    },
+                    saved_at=t1,
+                )
+            )
+            await db_sess.commit()
+            v1_tok = await get_live_schedule_version_token(
+                auth_context=mgr_ctx, session=db_sess
+            )
+            assert v1_tok is not None
+
+        # Manager B concurrently moves Alice day 0 -> day 1 in PostgreSQL (V1 -> V2)
+        async with session_factory() as sess_b:
+            commit_out = await commit_live_board_edits_db(
+                [
+                    BoardEditAction(
+                        kind="move",
+                        source=BoardSlotRef(
+                            day_idx=0, vehicle_id="101", shift_key="Morning"
+                        ),
+                        target=BoardSlotRef(
+                            day_idx=1, vehicle_id="101", shift_key="Morning"
+                        ),
+                    )
+                ],
+                auth_context=mgr_ctx,
+                expected_version_token=v1_tok,
+                session=sess_b,
+            )
+            row = await sess_b.get(ActiveScheduleMetadataORM, PRIMARY_ACTIVE_META_ID)
+            assert row is not None
+            row.saved_at = t1 + timedelta(seconds=45)
+            await sess_b.commit()
+            v2_tok = await get_live_schedule_version_token(
+                auth_context=mgr_ctx, session=sess_b
+            )
+            assert v2_tok is not None and v2_tok != v1_tok
+            return v1_tok, v2_tok, commit_out.updated_result
+
+    loop = asyncio.new_event_loop()
+    try:
+        v1_token, v2_token, res_v2 = loop.run_until_complete(_seed_and_advance_live())
+        isolated_session_state["schedule_result"] = res_v1
+        isolated_session_state["_published_schedule_sync_token"] = v1_token
+
+        captured = _patch_master_board_st(monkeypatch, toggle_value=True)
+        rerun_spy = MagicMock()
+        monkeypatch.setattr(st, "rerun", rerun_spy)
+
+        async def _probe_in_mem(*args: Any, **kwargs: Any) -> str | None:
+            async with session_factory() as read_sess:
+                return await get_live_schedule_version_token(
+                    *args, session=read_sess, **kwargs
+                )
+
+        refresh_calls: list[str | None] = []
+
+        def _sync_from_db(
+            *,
+            auth_context: Any = None,
+            published_version_token: str | None = None,
+            raise_on_primary_error: bool = False,
+        ) -> None:
+            _ = (auth_context, raise_on_primary_error)
+            refresh_calls.append(published_version_token)
+            isolated_session_state["schedule_result"] = res_v2
+            isolated_session_state["_published_schedule_sync_token"] = (
+                published_version_token or v2_token
+            )
+
+        seen_payloads: list[dict[str, Any]] = []
+
+        def _fake_render(payload: dict[str, Any], **_kw: Any) -> Any:
+            seen_payloads.append(payload)
+            return None
+
+        monkeypatch.setattr(
+            "src.ui.master_board.get_live_schedule_version_token", _probe_in_mem
+        )
+        monkeypatch.setattr("src.ui.master_board.run_async", loop.run_until_complete)
+        monkeypatch.setattr(
+            "src.ui.master_board.render_interactive_board", _fake_render
+        )
+        monkeypatch.setattr(
+            "src.ui.master_board._refresh_session_cache_from_db",
+            _sync_from_db,
+            raising=False,
+        )
+
+        # Pass 1: Toggle OFF -> ON while stale (V1 vs DB V2) triggers DB sync + rerun without mounting stale V1
+        _render_master_schedule_section(
+            res_v1,
+            key_prefix="mgr_stale_toggle",
+            board_mode="manager_live_edit",
+        )
+        assert refresh_calls == [v2_token]
+        assert seen_payloads == []
+        assert isolated_session_state["_published_schedule_sync_token"] == v2_token
+        rerun_spy.assert_called_once()
+
+        # Pass 2: Rerun mounts manager_edit on the synced V2 schedule with refresh notice
+        _render_master_schedule_section(
+            isolated_session_state["schedule_result"],
+            key_prefix="mgr_stale_toggle",
+            board_mode="manager_live_edit",
+        )
+        assert any(
+            "sync" in msg.lower() or "updated" in msg.lower()
+            for msg in captured["info"]
+        )
+        assert len(seen_payloads) == 1
+        assert seen_payloads[0]["boardMode"] == "manager_edit"
+        assert seen_payloads[0]["versionToken"] == v2_token
+    finally:
+        loop.run_until_complete(engine.dispose())
+        loop.close()
+
+
+def test_live_edit_concurrent_db_change_after_toggle_on_raises_real_db_conflict(
+    isolated_session_state: _AttrDict,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Task 15 (Blocking #2 / High #4): Once Edit Live Schedule is ON at snapshot V1, a
+    concurrent DB update (V1 -> V2) must NEVER stamp stale V1 with V2 on rerun; submitting
+    edits forwards expected_version_token=V1 and real `commit_live_board_edits_db` raises
+    `BoardConflictError` with zero partial writes.
+    """
+    import asyncio
+    from datetime import UTC, datetime, timedelta
+
+    from sqlalchemy import select
+    from sqlalchemy.ext.asyncio import (
+        AsyncSession,
+        async_sessionmaker,
+        create_async_engine,
+    )
+
+    from src.auth import AuthContext
+    from src.board_actions import (
+        BoardConflictError,
+        BoardEditAction,
+        BoardSlotRef,
+        commit_live_board_edits_db,
+        get_live_schedule_version_token,
+    )
+    from src.database import (
+        PRIMARY_ACTIVE_META_ID,
+        ActiveScheduleMetadataORM,
+        AssignmentRecordORM,
+        Base,
+        CycleDateConfigORM,
+        DriverProfileORM,
+        SolverConfigORM,
+        SystemConstraintParamsORM,
+        VehicleSpecORM,
+    )
+    from src.models import AssignmentRecord
+
+    monkeypatch.setenv("DESIGNATED_MANAGER_EMAILS", "manager@example.com")
+    monkeypatch.setenv("MANAGER_PIN", "1234")
+    isolated_session_state[SESSION_PASSCODE_VERIFIED_KEY] = True
+    isolated_session_state[SESSION_PASSCODE_VERSION_KEY] = 1
+    isolated_session_state[SESSION_MANAGER_EMAIL_KEY] = "manager@example.com"
+
+    res_v1 = _make_schedule()
+    res_v1.assignments = [
+        AssignmentRecord(
+            day_idx=0,
+            week_num=1,
+            day_label=res_v1.cycle_dates.day_labels[0][2],
+            calendar_date=res_v1.cycle_dates.week1_start.isoformat(),
+            vehicle="101",
+            shift="Morning",
+            driver="Alice",
+        )
+    ]
+    mgr_ctx = AuthContext.manager("manager@example.com", passcode_version=1)
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    session_factory = async_sessionmaker(
+        engine, expire_on_commit=False, class_=AsyncSession
+    )
+
+    async def _seed_live_v1() -> tuple[datetime, str]:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        t1 = datetime(2026, 7, 5, 10, 0, 0, tzinfo=UTC)
+        async with session_factory() as db_sess:
+            valid_vids = {v.vehicle_id for v in res_v1.fleet}
+            db_sess.add(
+                SystemConstraintParamsORM.from_domain(res_v1.system_params, row_id=1)
+            )
+            db_sess.add(CycleDateConfigORM.from_domain(res_v1.cycle_dates, row_id=1))
+            db_sess.add(SolverConfigORM.from_domain(res_v1.config, row_id=1))
+            for idx, v in enumerate(res_v1.fleet):
+                db_sess.add(VehicleSpecORM.from_domain(v, display_order=idx))
+            for idx, d in enumerate(res_v1.driver_profiles):
+                db_sess.add(
+                    DriverProfileORM.from_domain(
+                        d, roster_order=idx, valid_vehicle_ids=valid_vids
+                    )
+                )
+            for a_rec in res_v1.assignments:
+                db_sess.add(AssignmentRecordORM.from_domain(a_rec))
+            db_sess.add(
+                ActiveScheduleMetadataORM(
+                    id=PRIMARY_ACTIVE_META_ID,
+                    status="OPTIMAL",
+                    objective_value=0.0,
+                    solve_time_seconds=0.1,
+                    grid_lookup_serialized={
+                        f"{k[0]}|{k[1]}|{k[2]}": v
+                        for k, v in res_v1.grid_lookup.items()
+                    },
+                    driver_lookup_serialized={
+                        f"{k[0]}|{k[1]}": [v[0], v[1]]
+                        for k, v in res_v1.driver_lookup.items()
+                    },
+                    saved_at=t1,
+                )
+            )
+            await db_sess.commit()
+            v1_tok = await get_live_schedule_version_token(
+                auth_context=mgr_ctx, session=db_sess
+            )
+            assert v1_tok is not None
+            return t1, v1_tok
+
+    loop = asyncio.new_event_loop()
+    try:
+        t1, v1_token = loop.run_until_complete(_seed_live_v1())
+        isolated_session_state["schedule_result"] = res_v1
+        isolated_session_state["_published_schedule_sync_token"] = v1_token
+
+        _patch_master_board_st(monkeypatch, toggle_value=True)
+        rerun_spy = MagicMock()
+        monkeypatch.setattr(st, "rerun", rerun_spy)
+
+        async def _probe_in_mem(*args: Any, **kwargs: Any) -> str | None:
+            async with session_factory() as read_sess:
+                return await get_live_schedule_version_token(
+                    *args, session=read_sess, **kwargs
+                )
+
+        monkeypatch.setattr(
+            "src.ui.master_board.get_live_schedule_version_token", _probe_in_mem
+        )
+        monkeypatch.setattr("src.ui.master_board.run_async", loop.run_until_complete)
+
+        pass1_payloads: list[dict[str, Any]] = []
+        monkeypatch.setattr(
+            "src.ui.master_board.render_interactive_board",
+            lambda payload, **_kw: pass1_payloads.append(payload) or None,
+        )
+
+        # Pass 1: Manager A toggles Edit Live Schedule ON when fresh (DB == V1)
+        _render_master_schedule_section(
+            res_v1,
+            key_prefix="mgr_live_race",
+            board_mode="manager_live_edit",
+        )
+        assert len(pass1_payloads) == 1
+        assert pass1_payloads[0]["versionToken"] == v1_token
+        rerun_spy.assert_not_called()
+
+        # Concurrent DB update by Manager B advances DB from V1 -> V2
+        async def _concurrent_write() -> str:
+            async with session_factory() as sess_b:
+                await commit_live_board_edits_db(
+                    [
+                        BoardEditAction(
+                            kind="move",
+                            source=BoardSlotRef(
+                                day_idx=0, vehicle_id="101", shift_key="Morning"
+                            ),
+                            target=BoardSlotRef(
+                                day_idx=1, vehicle_id="101", shift_key="Morning"
+                            ),
+                        )
+                    ],
+                    auth_context=mgr_ctx,
+                    expected_version_token=v1_token,
+                    session=sess_b,
+                )
+                row = await sess_b.get(
+                    ActiveScheduleMetadataORM, PRIMARY_ACTIVE_META_ID
+                )
+                assert row is not None
+                row.saved_at = t1 + timedelta(seconds=60)
+                await sess_b.commit()
+                v2_tok = await get_live_schedule_version_token(
+                    auth_context=mgr_ctx, session=sess_b
+                )
+                assert v2_tok is not None and v2_tok != v1_token
+                return v2_tok
+
+        v2_token = loop.run_until_complete(_concurrent_write())
+
+        # Pass 2: Rerun while edit mode is already ON (e.g. saving staged edits from stale V1)
+        pass2_payloads: list[dict[str, Any]] = []
+        stale_edit = BoardEditAction(
+            kind="open",
+            target=BoardSlotRef(day_idx=0, vehicle_id="101", shift_key="Morning"),
+        )
+
+        def _emit_save(payload: dict[str, Any], **_kw: Any) -> Any:
+            pass2_payloads.append(payload)
+            return InteractiveBoardSaveEvent(
+                event_id=77,
+                block_id=str(payload["blockId"]),
+                version_token=payload.get("versionToken"),
+                edits=(stale_edit,),
+            )
+
+        dialog_calls: list[dict[str, Any]] = []
+
+        def _capture_dialog(*args: Any, **kwargs: Any) -> None:
+            dialog_calls.append({"args": args, "kwargs": kwargs})
+
+        monkeypatch.setattr("src.ui.master_board.render_interactive_board", _emit_save)
+        monkeypatch.setattr(
+            "src.ui.master_board.live_edit_review_dialog", _capture_dialog
+        )
+
+        _render_master_schedule_section(
+            res_v1,
+            key_prefix="mgr_live_race",
+            board_mode="manager_live_edit",
+        )
+
+        # Must preserve V1 snapshot token (never stamped with V2!)
+        assert len(pass2_payloads) == 1
+        assert pass2_payloads[0]["versionToken"] == v1_token
+        assert len(dialog_calls) == 1
+        forwarded_token = dialog_calls[0]["kwargs"]["expected_version_token"]
+        assert forwarded_token == v1_token
+        assert forwarded_token != v2_token
+
+        # Real DB commit with the forwarded token fails closed with BoardConflictError and zero writes
+        async def _attempt_stale_commit_and_verify() -> None:
+            async with session_factory() as tx_sess:
+                with pytest.raises(BoardConflictError):
+                    await commit_live_board_edits_db(
+                        [stale_edit],
+                        block_id=res_v1.cycle_dates.week1_start.isoformat(),
+                        auth_context=mgr_ctx,
+                        expected_version_token=forwarded_token,
+                        session=tx_sess,
+                    )
+            async with session_factory() as verify_sess:
+                a_rows = (
+                    (await verify_sess.execute(select(AssignmentRecordORM)))
+                    .scalars()
+                    .all()
+                )
+                assert [(a.day_idx, a.vehicle, a.shift, a.driver) for a in a_rows] == [
+                    (1, "101", "Morning", "Alice")
+                ]
+
+        loop.run_until_complete(_attempt_stale_commit_and_verify())
+    finally:
+        loop.run_until_complete(engine.dispose())
+        loop.close()

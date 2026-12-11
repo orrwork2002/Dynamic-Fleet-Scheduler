@@ -11,7 +11,7 @@ import streamlit as st
 from pandas.io.formats.style import Styler
 from sqlalchemy.exc import SQLAlchemyError
 
-from src.auth import AuthContext, get_current_auth_context
+from src.auth import AuthContext, AuthorizationError, get_current_auth_context
 from src.board_actions import (
     BoardMode,
     build_board_payload,
@@ -29,6 +29,7 @@ from src.models import (
     _is_open_or_unassigned_cell,
     get_hub_today,
 )
+from src.schedule_manager import _refresh_session_cache_from_db
 from src.serialization import _collect_grid_driver_shift_votes
 from src.ui.board_dialogs import (
     BOARD_FLASH_NOTICE_KEY,
@@ -780,31 +781,99 @@ def _render_master_schedule_section(
                 "⚠️ Open-shift tap-to-pick-up is disabled while PostgreSQL is in read-only mode."
             )
     elif eff_board_mode == "manager_live_edit" and eff_is_manager:
+        live_sync_notice_key = f"{key_prefix}_live_edit_sync_notice"
+        live_sync_notice = st.session_state.pop(live_sync_notice_key, None)
+        if isinstance(live_sync_notice, str) and live_sync_notice.strip():
+            st.info(live_sync_notice)
+
+        prev_toggle_key = f"{key_prefix}_live_edit_was_enabled"
+        was_live_edit_enabled = bool(st.session_state.get(prev_toggle_key, False))
         live_edit_enabled = st.toggle(
             "✏️ Edit Live Schedule",
             value=False,
             disabled=db_degraded,
             key=f"{key_prefix}_live_edit_toggle",
         )
-        if live_edit_enabled and not db_degraded:
+        if not live_edit_enabled or db_degraded:
+            st.session_state[prev_toggle_key] = False
+        else:
             if active_version_token is None:
-                try:
-                    active_version_token = run_async(
-                        get_live_schedule_version_token(auth_context=auth_ctx)
-                    )
-                except (
-                    SQLAlchemyError,
-                    DatabaseConfigurationError,
-                    OSError,
-                    TimeoutError,
-                    RuntimeError,
-                ):
-                    logger.exception("Failed to read live schedule version token.")
-                    st.warning(
-                        "Unable to verify live schedule revision right now; showing read-only board."
-                    )
-                    live_edit_enabled = False
+                raw_sync_token = st.session_state.get("_published_schedule_sync_token")
+                cached_token = (
+                    raw_sync_token.strip()
+                    if isinstance(raw_sync_token, str) and raw_sync_token.strip()
+                    else None
+                )
+                if not was_live_edit_enabled or cached_token is None:
+                    # On toggle-ON (or missing snapshot token), probe DB freshness once and
+                    # auto-sync stale sessions with a notice before enabling edits.
+                    try:
+                        latest_token = run_async(
+                            get_live_schedule_version_token(auth_context=auth_ctx)
+                        )
+                    except AuthorizationError:
+                        raise
+                    except (
+                        SQLAlchemyError,
+                        DatabaseConfigurationError,
+                        OSError,
+                        TimeoutError,
+                        RuntimeError,
+                    ):
+                        logger.exception("Failed to read live schedule version token.")
+                        st.warning(
+                            "Unable to verify live schedule revision right now; showing read-only board."
+                        )
+                        st.session_state[prev_toggle_key] = False
+                        live_edit_enabled = False
+                    else:
+                        if latest_token is None:
+                            st.warning(
+                                "Live schedule revision could not be confirmed; showing read-only board."
+                            )
+                            st.session_state[prev_toggle_key] = False
+                            live_edit_enabled = False
+                        elif latest_token != cached_token:
+                            try:
+                                _refresh_session_cache_from_db(
+                                    auth_context=auth_ctx,
+                                    published_version_token=latest_token,
+                                    raise_on_primary_error=True,
+                                )
+                            except AuthorizationError:
+                                raise
+                            except (
+                                SQLAlchemyError,
+                                DatabaseConfigurationError,
+                                OSError,
+                                TimeoutError,
+                                RuntimeError,
+                            ):
+                                logger.exception(
+                                    "Failed to auto-sync stale live schedule before enabling edit mode."
+                                )
+                                st.warning(
+                                    "Live schedule changed in another session and could not be reloaded right now; showing read-only board."
+                                )
+                                st.session_state[prev_toggle_key] = False
+                                live_edit_enabled = False
+                            else:
+                                st.session_state[prev_toggle_key] = True
+                                st.session_state[live_sync_notice_key] = (
+                                    "🔄 Live schedule was updated in another session and has been "
+                                    "synced to the latest published version before enabling edit mode."
+                                )
+                                st.rerun()
+                                return
+                        else:
+                            active_version_token = cached_token
+                else:
+                    # Already in live-edit mode: keep the hydrated snapshot token paired with `block_res`
+                    # so concurrent DB updates fail closed with `BoardConflictError`.
+                    active_version_token = cached_token
+
             if live_edit_enabled:
+                st.session_state[prev_toggle_key] = True
                 component_mode = "manager_edit"
                 st.caption(
                     "Drag drivers between slots or from the roster rail (or tap source → target on mobile). "
