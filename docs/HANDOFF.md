@@ -84,3 +84,16 @@
   - TypeScript Stage 2 `run_ts_checks.py --full-suite --security --build --audit` (11 targets from `frontend/`) — `[PASS]` (TypeScript typecheck, Biome lint, commercial security scan, Vite build, 170-package license audit, `npm audit`, Vitest 14 passed / 0 skipped).
   - `_evidence.py check` & `_receipt.py check --scoped` — `[PASS]` (Python 11 targets + TypeScript 11 targets verified; 22 branch changes verified, clean working tree).
 - **Open follow-ups:** Ready for Wave 3 / Chat 3B (`Task 12` — sync `pyproject.toml`/`requirements.txt`, add Node 22 LTS frontend CI job in `.github/workflows/ci.yml`, and update `GEMINI.md` / `src/ui/GEMINI.md`).
+
+
+### Chat 3B — Packaging Metadata, CI Parity & Docs Sync (Wave 3 / Task 12)
+- **Branch:** `feat/interactive-schedule-board`
+- **Changed files & commits:**
+  - `b122e87` — `pyproject.toml`, `requirements.txt` (`+6/-3`): bumped `streamlit>=1.37.0` (for `@st.dialog`) in both manifests and configured `[tool.setuptools.package-data]` to ship `src.ui.interactive_board` `frontend/build/*` and `frontend/build/**/*` assets.
+  - `e28ec56` — `.github/workflows/ci.yml` (`+41/-0`): added `verify-frontend` Node 22 LTS CI job running `npm ci`, Biome lint & format check, TypeScript typecheck, Vitest, Vite build, and `git diff --exit-code src/ui/interactive_board/frontend/build/` bundle parity.
+  - `48346fd` — `GEMINI.md`, `src/ui/GEMINI.md` (`+10/-8`): documented `src/board_actions.py`, `src/ui/interactive_board/`, `src/ui/board_dialogs.py`, CI parity in `.github/workflows/ci.yml`, `node_modules/`/`build/` ignore rules, and frontend verification commands.
+- **Checks run:**
+  - Python Stage 2 `run_checks.py --full-suite --security --format-check` (11 targets) — `[PASS]` (byte-compile, 6 import smoke checks, Ruff lint/format/security, Mypy, Pytest 521 passed / 14 skipped).
+  - TypeScript Stage 2 `run_ts_checks.py --full-suite --security --build --audit` (11 targets from `frontend/`) + `npm run format:check` (12 files) + `git diff --exit-code src/ui/interactive_board/frontend/build/` — `[PASS]` (TypeScript typecheck, Biome lint/format, commercial security scan, Vite build, 170-package license audit, `npm audit`, Vitest 14 passed / 0 skipped).
+  - `_evidence.py check` — `[PASS]` (Python 11 targets + TypeScript 11 targets verified).
+- **Open follow-ups:** Ready for Wave 4 / Chat 4A (`Task 13` — final read-only adversarial code review and full-suite Stage 2 gate on `26fdde0..HEAD`).
