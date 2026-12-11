@@ -6,7 +6,7 @@ import re
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from datetime import date, datetime, timedelta
-from typing import Any
+from typing import Any, cast
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -18,6 +18,12 @@ from src.auth import (
     AuthorizationError,
     get_current_auth_context,
     require_manager,
+)
+from src.board_actions import (
+    BoardConflictError,
+    BoardEditValidationError,
+    commit_draft_board_edits_db,
+    get_draft_schedule_version,
 )
 from src.database import DatabaseConfigurationError
 from src.excel_exporter import _export_schedule_to_excel_crew_aware
@@ -73,10 +79,12 @@ from src.serialization import (
 )
 from src.solver import FleetScheduleSolver
 from src.state_persistence import _save_draft_bundle_to_db
+from src.ui.board_dialogs import BOARD_FLASH_NOTICE_KEY
 from src.ui.components import (
     _render_published_blocks_manager_card,
 )
 from src.ui.individual_schedule import _render_individual_driver_schedule_view
+from src.ui.interactive_board import InteractiveBoardSaveEvent
 from src.ui.master_board import _render_master_schedule_section
 from src.ui.sidebar import _compute_schedule_revision_token
 
@@ -113,9 +121,9 @@ def _cached_export_draft_schedule_excel(
     )
 
 
-_cached_export_draft_schedule_excel.clear = (
-    _cached_export_draft_schedule_excel_bytes.clear
-)  # type: ignore[attr-defined]
+cast(
+    Any, _cached_export_draft_schedule_excel
+).clear = _cached_export_draft_schedule_excel_bytes.clear
 
 
 def _today_pacific() -> date:
@@ -770,6 +778,93 @@ def _render_draft_comparison_section(
     return report
 
 
+def _handle_draft_board_save_event(
+    event: InteractiveBoardSaveEvent,
+    *,
+    auth_context: AuthContext,
+    expected_saved_at: datetime | None,
+    published_blocks: list[tuple[str, str, ScheduleResult, bool]] | None = None,
+) -> bool:
+    """
+    Atomically commits a batch of Manager drag-and-drop edits to Draft Sandbox (`id=2`),
+    clears cached `.xlsx` exports, refreshes session cache, and surfaces stale-draft
+    conflicts without overwriting concurrent edits.
+    """
+    try:
+        require_manager(auth_context)
+    except AuthorizationError as exc:
+        st.error(str(exc))
+        return False
+
+    if bool(st.session_state.get("db_read_error", False)):
+        st.error(
+            "Database is currently in read-only degraded mode. "
+            "Draft edits are disabled until connectivity is restored."
+        )
+        return False
+
+    resolved_saved_at = expected_saved_at
+    if resolved_saved_at is None and event.version_token:
+        try:
+            resolved_saved_at = datetime.fromisoformat(event.version_token)
+        except ValueError:
+            resolved_saved_at = None
+
+    try:
+        commit_res = run_async(
+            commit_draft_board_edits_db(
+                event.edits,
+                auth_context=auth_context,
+                expected_saved_at=resolved_saved_at,
+                all_blocks=published_blocks,
+            )
+        )
+    except AuthorizationError as exc:
+        st.error(str(exc))
+        return False
+    except BoardConflictError as exc:
+        st.error(
+            f"⚠️ Draft Conflict: {exc} "
+            "No changes were written. Reload the latest draft before retrying."
+        )
+        if st.button(
+            "🔄 Reload Latest Draft",
+            type="primary",
+            key="draft_board_conflict_reload_btn",
+        ):
+            _refresh_session_cache_from_db()
+            st.rerun()
+        return False
+    except BoardEditValidationError as exc:
+        st.error(f"Could not apply draft board edits: {exc}")
+        return False
+    except (
+        SQLAlchemyError,
+        DatabaseConfigurationError,
+        OSError,
+        TimeoutError,
+        RuntimeError,
+    ):
+        logger.exception("Failed to commit drag-and-drop Draft Sandbox edits.")
+        st.error("Unable to save draft board changes right now. Please try again.")
+        return False
+
+    try:
+        clear_fn = getattr(_cached_export_draft_schedule_excel, "clear", None)
+        if callable(clear_fn):
+            clear_fn()
+    except (AttributeError, RuntimeError) as exc:
+        logger.debug("Skipped draft Excel cache clear after board commit: %s", exc)
+    _clear_staged_draft_pto(st.session_state)
+    _refresh_session_cache_from_db()
+    st.session_state[BOARD_FLASH_NOTICE_KEY] = (
+        f"Saved **{len(commit_res.diff_report.changed_slots)}** drag-and-drop "
+        f"change(s) to Draft Sandbox ({commit_res.updated_result.cycle_dates.window_summary})."
+    )
+    st.rerun()
+    return True
+
+
 def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
     """
     Renders the `🧪 Draft Schedule Sandbox (Create & Fine-Tune)` tab with Mid-Cycle Freeze Lock
@@ -1147,7 +1242,7 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
             "🎯 Manual Shift Fine-Tuner (Edit Cells & Swap Slots)",
             "⚙️ Draft Fleet, PTO & CP-SAT Solver",
             "🔍 Compare vs. Previous / Published",
-            "📅 Preview Draft Master Board",
+            "📅 Draft Master Board (Drag & Drop)",
             f"👤 Preview Draft Individual Schedules ({len(draft_res.driver_profiles)})",
             "📊 Draft Target & Variance Scorecard",
         ]
@@ -1166,328 +1261,354 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
             st.caption(
                 "Directly assign any driver (or `★ OPEN (Unfilled)` / `— GROUNDED`) to a specific vehicle and shift slot, or swap two slots inside the Draft before publishing."
             )
-        t_left, t_right = st.columns(2)
+        st.info(
+            "Tip: Use the **📅 Draft Master Board (Drag & Drop)** tab for visual drag-and-drop batch editing with Undo."
+        )
+        with st.expander(
+            "🛠️ Legacy Single-Slot & 2-Slot Form Editor (Optional)", expanded=False
+        ):
+            t_left, t_right = st.columns(2)
 
-        with t_left:  # noqa: SIM117
-            with st.container(border=True):
-                st.markdown("**✏️ Single-Slot Assignment Editor**")
-                day_choices = {
-                    day_idx: (
-                        f"🔒 Day {day_idx}: {day_lbl} (W{wk_num}, {iso_dt}) [FROZEN]"
-                        if day_idx < active_freeze_cutoff
-                        else f"Day {day_idx}: {day_lbl} (W{wk_num}, {iso_dt})"
-                    )
-                    for day_idx, wk_num, day_lbl, iso_dt in draft_cd.day_labels
-                }
-                default_edit_day_idx = min(active_freeze_cutoff, len(day_choices) - 1)
-                sel_edit_day = st.selectbox(
-                    "1. Select Day:",
-                    options=list(day_choices.keys()),
-                    index=default_edit_day_idx,
-                    format_func=lambda k: day_choices[k],
-                    key="draft_cell_day",
-                )
-                is_selected_day_frozen = sel_edit_day < active_freeze_cutoff
-
-                c_shf, c_veh = st.columns(2)
-                with c_veh:
-                    sel_edit_veh = st.selectbox(
-                        "2. Vehicle #:",
-                        options=[v.vehicle_id for v in draft_res.fleet],
-                        format_func=lambda vid: (
-                            f"👥 Van {vid} (2-Crew)"
-                            if _get_vehicle_crew_size(vid, result=draft_res) == 2
-                            else f"Van {vid}"
-                        ),
-                        key="draft_cell_veh",
-                    )
-                draft_cycle_iso = draft_cd.week1_start.isoformat()
-                with c_shf:
-                    draft_shift_opts = (
-                        [
-                            "Morning",
-                            f"Morning{SEAT_2_SUFFIX}",
-                            "Afternoon",
-                            f"Afternoon{SEAT_2_SUFFIX}",
-                        ]
-                        if _get_vehicle_crew_size(sel_edit_veh, result=draft_res) == 2
-                        else ["Morning", "Afternoon"]
-                    )
-                    sel_edit_shift = st.selectbox(
-                        "3. Shift Window / Seat:",
-                        options=draft_shift_opts,
-                        format_func=lambda s: (
-                            f"{s} (Seat 1)"
-                            if (
-                                s in ("Morning", "Afternoon")
-                                and len(draft_shift_opts) == 4
-                            )
-                            else s
-                        ),
-                        key=_get_single_slot_shift_key(
-                            draft_cycle_iso, str(sel_edit_veh)
-                        ),
-                    )
-
-                cur_occ = draft_res.grid_lookup.get(
-                    (sel_edit_day, sel_edit_veh, sel_edit_shift), OPEN_SHIFT_LABEL
-                )
-                st.info(
-                    f"**Current Slot Occupant:** `{cur_occ}` on **{day_choices[sel_edit_day]}** • **{sel_edit_shift}** • **Van {sel_edit_veh}**"
-                )
-
-                occupant_options = [OPEN_SHIFT_LABEL, "GROUNDED"] + [
-                    d.name for d in draft_res.driver_profiles
-                ]
-                draft_blk_tuple = [
-                    (draft_cd.week1_start.isoformat(), draft_label, draft_res, False)
-                ]
-
-                def _format_draft_occ(opt: str) -> str:
-                    if opt == OPEN_SHIFT_LABEL:
-                        return "★ OPEN (Unfilled Shift Slot)"
-                    if opt == "GROUNDED":
-                        return "— GROUNDED (Vehicle Offline)"
-                    d_prof = next(
-                        (d for d in draft_res.driver_profiles if d.name == opt), None
-                    )
-                    cur_shf, cur_v = draft_res.driver_lookup.get(
-                        (opt, sel_edit_day), ("OFF", "—")
-                    )
-                    avail_ok = (
-                        d_prof is not None
-                        and (
-                            calendar_weekday_idx(draft_cd.week1_start, sel_edit_day)
-                            in d_prof.available_weekdays
+            with t_left:  # noqa: SIM117
+                with st.container(border=True):
+                    st.markdown("**✏️ Single-Slot Assignment Editor**")
+                    day_choices = {
+                        day_idx: (
+                            f"🔒 Day {day_idx}: {day_lbl} (W{wk_num}, {iso_dt}) [FROZEN]"
+                            if day_idx < active_freeze_cutoff
+                            else f"Day {day_idx}: {day_lbl} (W{wk_num}, {iso_dt})"
                         )
-                        and (sel_edit_day not in d_prof.unavailable_days)
+                        for day_idx, wk_num, day_lbl, iso_dt in draft_cd.day_labels
+                    }
+                    default_edit_day_idx = min(
+                        active_freeze_cutoff, len(day_choices) - 1
                     )
-                    qual_badge = (
-                        " • 👥 2-Crew Qualified"
-                        if (
-                            d_prof
-                            and _is_driver_two_person_qualified(
-                                d_prof, result=draft_res
-                            )
+                    sel_edit_day = st.selectbox(
+                        "1. Select Day:",
+                        options=list(day_choices.keys()),
+                        index=default_edit_day_idx,
+                        format_func=lambda k: day_choices[k],
+                        key="draft_cell_day",
+                    )
+                    is_selected_day_frozen = sel_edit_day < active_freeze_cutoff
+
+                    c_shf, c_veh = st.columns(2)
+                    with c_veh:
+                        sel_edit_veh = st.selectbox(
+                            "2. Vehicle #:",
+                            options=[v.vehicle_id for v in draft_res.fleet],
+                            format_func=lambda vid: (
+                                f"👥 Van {vid} (2-Crew)"
+                                if _get_vehicle_crew_size(vid, result=draft_res) == 2
+                                else f"Van {vid}"
+                            ),
+                            key="draft_cell_veh",
                         )
-                        else (
-                            " • 🚫 Not 2-Crew Qualified"
+                    draft_cycle_iso = draft_cd.week1_start.isoformat()
+                    with c_shf:
+                        draft_shift_opts = (
+                            [
+                                "Morning",
+                                f"Morning{SEAT_2_SUFFIX}",
+                                "Afternoon",
+                                f"Afternoon{SEAT_2_SUFFIX}",
+                            ]
                             if _get_vehicle_crew_size(sel_edit_veh, result=draft_res)
                             == 2
+                            else ["Morning", "Afternoon"]
+                        )
+                        sel_edit_shift = st.selectbox(
+                            "3. Shift Window / Seat:",
+                            options=draft_shift_opts,
+                            format_func=lambda s: (
+                                f"{s} (Seat 1)"
+                                if (
+                                    s in ("Morning", "Afternoon")
+                                    and len(draft_shift_opts) == 4
+                                )
+                                else s
+                            ),
+                            key=_get_single_slot_shift_key(
+                                draft_cycle_iso, str(sel_edit_veh)
+                            ),
+                        )
+
+                    cur_occ = draft_res.grid_lookup.get(
+                        (sel_edit_day, sel_edit_veh, sel_edit_shift), OPEN_SHIFT_LABEL
+                    )
+                    st.info(
+                        f"**Current Slot Occupant:** `{cur_occ}` on **{day_choices[sel_edit_day]}** • **{sel_edit_shift}** • **Van {sel_edit_veh}**"
+                    )
+
+                    occupant_options = [OPEN_SHIFT_LABEL, "GROUNDED"] + [
+                        d.name for d in draft_res.driver_profiles
+                    ]
+                    draft_blk_tuple = [
+                        (
+                            draft_cd.week1_start.isoformat(),
+                            draft_label,
+                            draft_res,
+                            False,
+                        )
+                    ]
+
+                    def _format_draft_occ(opt: str) -> str:
+                        if opt == OPEN_SHIFT_LABEL:
+                            return "★ OPEN (Unfilled Shift Slot)"
+                        if opt == "GROUNDED":
+                            return "— GROUNDED (Vehicle Offline)"
+                        d_prof = next(
+                            (d for d in draft_res.driver_profiles if d.name == opt),
+                            None,
+                        )
+                        cur_shf, cur_v = draft_res.driver_lookup.get(
+                            (opt, sel_edit_day), ("OFF", "—")
+                        )
+                        avail_ok = (
+                            d_prof is not None
+                            and (
+                                calendar_weekday_idx(draft_cd.week1_start, sel_edit_day)
+                                in d_prof.available_weekdays
+                            )
+                            and (sel_edit_day not in d_prof.unavailable_days)
+                        )
+                        qual_badge = (
+                            " • 👥 2-Crew Qualified"
+                            if (
+                                d_prof
+                                and _is_driver_two_person_qualified(
+                                    d_prof, result=draft_res
+                                )
+                            )
+                            else (
+                                " • 🚫 Not 2-Crew Qualified"
+                                if _get_vehicle_crew_size(
+                                    sel_edit_veh, result=draft_res
+                                )
+                                == 2
+                                else ""
+                            )
+                        )
+                        shf_tag = f"{d_prof.shift_type}{qual_badge}" if d_prof else ""
+                        max_s, _ = _evaluate_driver_consecutive_streak(
+                            opt,
+                            draft_blk_tuple,
+                            target_block_week_of=draft_cd.week1_start.isoformat(),
+                            extra_work_days_in_target=[sel_edit_day],
+                        )
+                        streak_warn = (
+                            f" 🚨 [{max_s}d Consecutive Streak (>6d!)]"
+                            if max_s > MAX_CONSECUTIVE_DAYS_LIMIT
                             else ""
                         )
+                        if is_worked_driver_lookup_entry(cur_shf, cur_v):
+                            return f"👤 {opt} ({shf_tag}) — ⚠️ Working {cur_shf} Van {cur_v} today{streak_warn}"
+                        if not avail_ok:
+                            return f"👤 {opt} ({shf_tag}) — 🚫 Marked Unavailable/PTO today{streak_warn}"
+                        return f"👤 {opt} ({shf_tag}) — 🟢 Off & Available today{streak_warn}"
+
+                    default_occ_idx = (
+                        occupant_options.index(cur_occ)
+                        if cur_occ in occupant_options
+                        else 0
                     )
-                    shf_tag = f"{d_prof.shift_type}{qual_badge}" if d_prof else ""
-                    max_s, _ = _evaluate_driver_consecutive_streak(
-                        opt,
-                        draft_blk_tuple,
-                        target_block_week_of=draft_cd.week1_start.isoformat(),
-                        extra_work_days_in_target=[sel_edit_day],
-                    )
-                    streak_warn = (
-                        f" 🚨 [{max_s}d Consecutive Streak (>6d!)]"
-                        if max_s > MAX_CONSECUTIVE_DAYS_LIMIT
-                        else ""
-                    )
-                    if is_worked_driver_lookup_entry(cur_shf, cur_v):
-                        return f"👤 {opt} ({shf_tag}) — ⚠️ Working {cur_shf} Van {cur_v} today{streak_warn}"
-                    if not avail_ok:
-                        return f"👤 {opt} ({shf_tag}) — 🚫 Marked Unavailable/PTO today{streak_warn}"
-                    return (
-                        f"👤 {opt} ({shf_tag}) — 🟢 Off & Available today{streak_warn}"
+                    new_occ_val = st.selectbox(
+                        "4. New Driver / Status for This Slot:",
+                        options=occupant_options,
+                        index=default_occ_idx,
+                        format_func=_format_draft_occ,
+                        disabled=is_selected_day_frozen,
+                        key=_get_single_slot_occupant_key(
+                            draft_cycle_iso,
+                            int(sel_edit_day),
+                            str(sel_edit_veh),
+                            str(sel_edit_shift),
+                        ),
                     )
 
-                default_occ_idx = (
-                    occupant_options.index(cur_occ)
-                    if cur_occ in occupant_options
-                    else 0
-                )
-                new_occ_val = st.selectbox(
-                    "4. New Driver / Status for This Slot:",
-                    options=occupant_options,
-                    index=default_occ_idx,
-                    format_func=_format_draft_occ,
-                    disabled=is_selected_day_frozen,
-                    key=_get_single_slot_occupant_key(
-                        draft_cycle_iso,
-                        int(sel_edit_day),
-                        str(sel_edit_veh),
-                        str(sel_edit_shift),
-                    ),
-                )
-
-                if st.button(
-                    "🔒 Day Frozen by Mid-Cycle Cutoff"
-                    if is_selected_day_frozen
-                    else "✅ Apply Slot Change to Draft",
-                    type="primary",
-                    use_container_width=True,
-                    disabled=is_selected_day_frozen or db_degraded,
-                    key="btn_apply_draft_cell",
-                ):
-                    try:
-                        grid_mut = dict(draft_res.grid_lookup)
-                        if new_occ_val not in (OPEN_SHIFT_LABEL, "GROUNDED"):
-                            for (t_k, v_k, s_k), occ_k in list(grid_mut.items()):
-                                if (
-                                    t_k == sel_edit_day
-                                    and occ_k == new_occ_val
-                                    and (v_k != sel_edit_veh or s_k != sel_edit_shift)
-                                ):
-                                    grid_mut[(t_k, v_k, s_k)] = OPEN_SHIFT_LABEL
-                        grid_mut[(sel_edit_day, sel_edit_veh, sel_edit_shift)] = (
-                            new_occ_val
-                        )
-                        assignments, clean_grid, driver_lookup = (
-                            _rebuild_assignments_and_lookups_from_grid(
-                                grid_mut,
-                                draft_res.fleet,
-                                draft_res.driver_profiles,
-                                draft_cd,
-                            )
-                        )
-                        draft_res.assignments = assignments
-                        draft_res.grid_lookup = clean_grid
-                        draft_res.driver_lookup = driver_lookup
-                        draft_res.status = "DRAFT (Manually Fine-Tuned)"
-                        updated_payload = _serialize_schedule_result(
-                            draft_res, block_label=draft_label, notes=draft_notes
-                        )
-                        run_async(
-                            _save_draft_bundle_to_db(
-                                updated_payload, auth_context=auth_ctx
-                            )
-                        )
-                        _refresh_session_cache_from_db()
-                    except (AuthorizationError, ValueError) as exc:
-                        st.error(f"Could not save slot change: {exc}")
-                    except (
-                        SQLAlchemyError,
-                        DatabaseConfigurationError,
-                        OSError,
-                        TimeoutError,
-                        RuntimeError,
-                    ):
-                        logger.exception("Failed to save manual draft slot change.")
-                        st.error(
-                            "Unable to save the slot change right now. Please try again."
-                        )
-                    else:
-                        st.success(
-                            f"Updated **{day_choices[sel_edit_day]} • {sel_edit_shift} • Van {sel_edit_veh}** → **{new_occ_val}** in Draft!"
-                        )
-                        st.rerun()
-
-        with t_right:  # noqa: SIM117
-            with st.container(border=True):
-                st.markdown("**⇄ Quick 2-Slot Swap Inside Draft (Unlocked Days Only)**")
-                all_active_draft_slots: list[tuple[int, str, str, str]] = []
-                for day_idx, wk_num, day_lbl, iso_dt in draft_cd.day_labels:
-                    if day_idx < active_freeze_cutoff:
-                        continue
-                    for shf in ("Morning", "Afternoon"):
-                        for v_spec in draft_res.fleet:
-                            if not v_spec.is_active_on_day(day_idx):
-                                continue
-                            c_size = _get_vehicle_crew_size(v_spec, result=draft_res)
-                            s_keys = (
-                                [shf, f"{shf}{SEAT_2_SUFFIX}"] if c_size == 2 else [shf]
-                            )
-                            for s_k in s_keys:
-                                occ = draft_res.grid_lookup.get(
-                                    (day_idx, v_spec.vehicle_id, s_k), OPEN_SHIFT_LABEL
-                                )
-                                if occ != "GROUNDED":
-                                    disp = f"Day {day_idx} ({day_lbl}, {iso_dt}) • {s_k} • Van {v_spec.vehicle_id} — [{occ}]"
-                                    all_active_draft_slots.append(
-                                        (day_idx, v_spec.vehicle_id, s_k, disp)
-                                    )
-
-                if all_active_draft_slots:
-                    swap_scope = f"{_slugify_widget_token(draft_cd.week1_start.isoformat())}_f{active_freeze_cutoff}"
-                    slot_a_idx = st.selectbox(
-                        "Slot A:",
-                        options=list(range(len(all_active_draft_slots))),
-                        format_func=lambda i: all_active_draft_slots[i][3],
-                        key=f"draft_swap_slot_a_{swap_scope}",
-                    )
-                    slot_b_idx = st.selectbox(
-                        "Slot B:",
-                        options=list(range(len(all_active_draft_slots))),
-                        index=min(1, len(all_active_draft_slots) - 1),
-                        format_func=lambda i: all_active_draft_slots[i][3],
-                        key=f"draft_swap_slot_b_{swap_scope}",
-                    )
                     if st.button(
-                        "⇄ Swap Slot A & Slot B in Draft",
+                        "🔒 Day Frozen by Mid-Cycle Cutoff"
+                        if is_selected_day_frozen
+                        else "✅ Apply Slot Change to Draft",
                         type="primary",
                         use_container_width=True,
-                        disabled=db_degraded,
-                        key="btn_swap_draft_slots",
+                        disabled=is_selected_day_frozen or db_degraded,
+                        key="btn_apply_draft_cell",
                     ):
-                        da, va, sa, _ = all_active_draft_slots[slot_a_idx]
-                        db_idx, vb, sb, _ = all_active_draft_slots[slot_b_idx]
-                        swap_err = _validate_draft_two_slot_swap(
-                            draft_res.grid_lookup,
-                            (da, va, sa),
-                            (db_idx, vb, sb),
-                        )
-                        if swap_err:
-                            st.error(swap_err)
+                        try:
+                            grid_mut = dict(draft_res.grid_lookup)
+                            if new_occ_val not in (OPEN_SHIFT_LABEL, "GROUNDED"):
+                                for (t_k, v_k, s_k), occ_k in list(grid_mut.items()):
+                                    if (
+                                        t_k == sel_edit_day
+                                        and occ_k == new_occ_val
+                                        and (
+                                            v_k != sel_edit_veh or s_k != sel_edit_shift
+                                        )
+                                    ):
+                                        grid_mut[(t_k, v_k, s_k)] = OPEN_SHIFT_LABEL
+                            grid_mut[(sel_edit_day, sel_edit_veh, sel_edit_shift)] = (
+                                new_occ_val
+                            )
+                            assignments, clean_grid, driver_lookup = (
+                                _rebuild_assignments_and_lookups_from_grid(
+                                    grid_mut,
+                                    draft_res.fleet,
+                                    draft_res.driver_profiles,
+                                    draft_cd,
+                                )
+                            )
+                            draft_res.assignments = assignments
+                            draft_res.grid_lookup = clean_grid
+                            draft_res.driver_lookup = driver_lookup
+                            draft_res.status = "DRAFT (Manually Fine-Tuned)"
+                            updated_payload = _serialize_schedule_result(
+                                draft_res, block_label=draft_label, notes=draft_notes
+                            )
+                            run_async(
+                                _save_draft_bundle_to_db(
+                                    updated_payload, auth_context=auth_ctx
+                                )
+                            )
+                            _refresh_session_cache_from_db()
+                        except (AuthorizationError, ValueError) as exc:
+                            st.error(f"Could not save slot change: {exc}")
+                        except (
+                            SQLAlchemyError,
+                            DatabaseConfigurationError,
+                            OSError,
+                            TimeoutError,
+                            RuntimeError,
+                        ):
+                            logger.exception("Failed to save manual draft slot change.")
+                            st.error(
+                                "Unable to save the slot change right now. Please try again."
+                            )
                         else:
-                            try:
-                                grid_mut = dict(draft_res.grid_lookup)
-                                occ_a = grid_mut.get((da, va, sa), OPEN_SHIFT_LABEL)
-                                occ_b = grid_mut.get((db_idx, vb, sb), OPEN_SHIFT_LABEL)
-                                grid_mut[(da, va, sa)] = occ_b
-                                grid_mut[(db_idx, vb, sb)] = occ_a
-                                assignments, clean_grid, driver_lookup = (
-                                    _rebuild_assignments_and_lookups_from_grid(
-                                        grid_mut,
-                                        draft_res.fleet,
-                                        draft_res.driver_profiles,
-                                        draft_cd,
-                                    )
-                                )
-                                draft_res.assignments = assignments
-                                draft_res.grid_lookup = clean_grid
-                                draft_res.driver_lookup = driver_lookup
-                                draft_res.status = "DRAFT (Manually Fine-Tuned)"
-                                updated_payload = _serialize_schedule_result(
-                                    draft_res,
-                                    block_label=draft_label,
-                                    notes=draft_notes,
-                                )
-                                run_async(
-                                    _save_draft_bundle_to_db(
-                                        updated_payload, auth_context=auth_ctx
-                                    )
-                                )
-                                _refresh_session_cache_from_db()
-                            except (AuthorizationError, ValueError) as exc:
-                                st.error(f"Could not swap draft slots: {exc}")
-                            except (
-                                SQLAlchemyError,
-                                DatabaseConfigurationError,
-                                OSError,
-                                TimeoutError,
-                                RuntimeError,
-                            ):
-                                logger.exception(
-                                    "Failed to save 2-slot swap in Draft Sandbox."
-                                )
-                                st.error(
-                                    "Unable to save the slot swap right now. Please try again."
-                                )
-                            else:
-                                st.success(
-                                    f"Swapped **{occ_a}** (Van {va}) ⇄ **{occ_b}** (Van {vb}) in Draft!"
-                                )
-                                st.rerun()
-                else:
-                    st.info(
-                        "All days in this cycle are currently frozen. Lower the freeze cutoff to swap slots."
+                            st.success(
+                                f"Updated **{day_choices[sel_edit_day]} • {sel_edit_shift} • Van {sel_edit_veh}** → **{new_occ_val}** in Draft!"
+                            )
+                            st.rerun()
+
+            with t_right:  # noqa: SIM117
+                with st.container(border=True):
+                    st.markdown(
+                        "**⇄ Quick 2-Slot Swap Inside Draft (Unlocked Days Only)**"
                     )
+                    all_active_draft_slots: list[tuple[int, str, str, str]] = []
+                    for day_idx, wk_num, day_lbl, iso_dt in draft_cd.day_labels:
+                        if day_idx < active_freeze_cutoff:
+                            continue
+                        for shf in ("Morning", "Afternoon"):
+                            for v_spec in draft_res.fleet:
+                                if not v_spec.is_active_on_day(day_idx):
+                                    continue
+                                c_size = _get_vehicle_crew_size(
+                                    v_spec, result=draft_res
+                                )
+                                s_keys = (
+                                    [shf, f"{shf}{SEAT_2_SUFFIX}"]
+                                    if c_size == 2
+                                    else [shf]
+                                )
+                                for s_k in s_keys:
+                                    occ = draft_res.grid_lookup.get(
+                                        (day_idx, v_spec.vehicle_id, s_k),
+                                        OPEN_SHIFT_LABEL,
+                                    )
+                                    if occ != "GROUNDED":
+                                        disp = f"Day {day_idx} ({day_lbl}, {iso_dt}) • {s_k} • Van {v_spec.vehicle_id} — [{occ}]"
+                                        all_active_draft_slots.append(
+                                            (day_idx, v_spec.vehicle_id, s_k, disp)
+                                        )
+
+                    if all_active_draft_slots:
+                        swap_scope = f"{_slugify_widget_token(draft_cd.week1_start.isoformat())}_f{active_freeze_cutoff}"
+                        slot_a_idx = st.selectbox(
+                            "Slot A:",
+                            options=list(range(len(all_active_draft_slots))),
+                            format_func=lambda i: all_active_draft_slots[i][3],
+                            key=f"draft_swap_slot_a_{swap_scope}",
+                        )
+                        slot_b_idx = st.selectbox(
+                            "Slot B:",
+                            options=list(range(len(all_active_draft_slots))),
+                            index=min(1, len(all_active_draft_slots) - 1),
+                            format_func=lambda i: all_active_draft_slots[i][3],
+                            key=f"draft_swap_slot_b_{swap_scope}",
+                        )
+                        if st.button(
+                            "⇄ Swap Slot A & Slot B in Draft",
+                            type="primary",
+                            use_container_width=True,
+                            disabled=db_degraded,
+                            key="btn_swap_draft_slots",
+                        ):
+                            da, va, sa, _ = all_active_draft_slots[slot_a_idx]
+                            db_idx, vb, sb, _ = all_active_draft_slots[slot_b_idx]
+                            swap_err = _validate_draft_two_slot_swap(
+                                draft_res.grid_lookup,
+                                (da, va, sa),
+                                (db_idx, vb, sb),
+                            )
+                            if swap_err:
+                                st.error(swap_err)
+                            else:
+                                try:
+                                    grid_mut = dict(draft_res.grid_lookup)
+                                    occ_a = grid_mut.get((da, va, sa), OPEN_SHIFT_LABEL)
+                                    occ_b = grid_mut.get(
+                                        (db_idx, vb, sb), OPEN_SHIFT_LABEL
+                                    )
+                                    grid_mut[(da, va, sa)] = occ_b
+                                    grid_mut[(db_idx, vb, sb)] = occ_a
+                                    assignments, clean_grid, driver_lookup = (
+                                        _rebuild_assignments_and_lookups_from_grid(
+                                            grid_mut,
+                                            draft_res.fleet,
+                                            draft_res.driver_profiles,
+                                            draft_cd,
+                                        )
+                                    )
+                                    draft_res.assignments = assignments
+                                    draft_res.grid_lookup = clean_grid
+                                    draft_res.driver_lookup = driver_lookup
+                                    draft_res.status = "DRAFT (Manually Fine-Tuned)"
+                                    updated_payload = _serialize_schedule_result(
+                                        draft_res,
+                                        block_label=draft_label,
+                                        notes=draft_notes,
+                                    )
+                                    run_async(
+                                        _save_draft_bundle_to_db(
+                                            updated_payload, auth_context=auth_ctx
+                                        )
+                                    )
+                                    _refresh_session_cache_from_db()
+                                except (AuthorizationError, ValueError) as exc:
+                                    st.error(f"Could not swap draft slots: {exc}")
+                                except (
+                                    SQLAlchemyError,
+                                    DatabaseConfigurationError,
+                                    OSError,
+                                    TimeoutError,
+                                    RuntimeError,
+                                ):
+                                    logger.exception(
+                                        "Failed to save 2-slot swap in Draft Sandbox."
+                                    )
+                                    st.error(
+                                        "Unable to save the slot swap right now. Please try again."
+                                    )
+                                else:
+                                    st.success(
+                                        f"Swapped **{occ_a}** (Van {va}) ⇄ **{occ_b}** (Van {vb}) in Draft!"
+                                    )
+                                    st.rerun()
+                    else:
+                        st.info(
+                            "All days in this cycle are currently frozen. Lower the freeze cutoff to swap slots."
+                        )
 
     with d_sub_solver:
         st.markdown(
@@ -2009,11 +2130,39 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
                 for idx, _, lbl, _ in draft_cd.day_labels[:active_freeze_cutoff]
             )
             st.caption(f"**Frozen Historical Horizon (Read-Only):** {frozen_pills}")
+        draft_saved_at: datetime | None = None
+        if not db_degraded:
+            try:
+                draft_saved_at = run_async(
+                    get_draft_schedule_version(auth_context=auth_ctx)
+                )
+            except (
+                SQLAlchemyError,
+                DatabaseConfigurationError,
+                OSError,
+                TimeoutError,
+                RuntimeError,
+            ):
+                logger.exception("Failed to read Draft Sandbox version token.")
+
+        def _on_draft_save(ev: InteractiveBoardSaveEvent) -> None:
+            _handle_draft_board_save_event(
+                ev,
+                auth_context=auth_ctx,
+                expected_saved_at=draft_saved_at,
+                published_blocks=published,
+            )
+
         _render_master_schedule_section(
             draft_res,
             draft_cd,
             key_prefix="draft_sandbox",
             is_manager=True,
+            board_mode="manager_draft_edit",
+            version_token=(
+                draft_saved_at.isoformat() if draft_saved_at is not None else None
+            ),
+            on_draft_save_event=_on_draft_save,
         )
 
     with d_sub_indiv:
