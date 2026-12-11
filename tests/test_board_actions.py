@@ -36,6 +36,7 @@ from src.board_actions import (
 )
 from src.database import (
     DRAFT_SANDBOX_META_ID,
+    PAYLOAD_JSON_KEY,
     PRIMARY_ACTIVE_META_ID,
     STACKED_BLOCKS_META_ID,
     ActiveScheduleMetadataORM,
@@ -475,68 +476,34 @@ async def _seed_primary_schedule_in_db(
 ) -> datetime:
     """Seeds normalized primary schedule tables (`id=1` metadata + `AssignmentRecordORM`) in SQLite."""
     now_utc = datetime.now(UTC)
-    session.add(
-        SystemConstraintParamsORM(
-            id=1,
-            max_shifts_per_driver_day=res.system_params.max_shifts_per_driver_day,
-            high_availability_threshold_days=res.system_params.high_availability_threshold_days,
-            target_band_min=res.system_params.target_band_min,
-            target_band_max=res.system_params.target_band_max,
-            fair_share_target_avg=res.system_params.fair_share_target_avg,
-            total_driver_headcount=len(res.driver_profiles),
-            morning_drivers_headcount=sum(
-                1 for d in res.driver_profiles if d.shift_type == "Morning"
-            ),
-            afternoon_drivers_headcount=sum(
-                1 for d in res.driver_profiles if d.shift_type == "Afternoon"
-            ),
-            updated_at=now_utc,
-        )
+    sys_orm = SystemConstraintParamsORM.from_domain(res.system_params, row_id=1)
+    sys_orm.total_driver_headcount = len(res.driver_profiles)
+    sys_orm.morning_drivers_headcount = sum(
+        1 for d in res.driver_profiles if d.shift_type == "Morning"
     )
-    session.add(
-        CycleDateConfigORM(
-            id=1,
-            week1_start=res.cycle_dates.week1_start,
-            cycle_length_days=res.cycle_dates.cycle_length_days,
-            updated_at=now_utc,
-        )
+    sys_orm.afternoon_drivers_headcount = sum(
+        1 for d in res.driver_profiles if d.shift_type == "Afternoon"
     )
-    session.add(
-        SolverConfigORM(
-            id=1,
-            time_limit_seconds=res.config.time_limit_seconds,
-            num_search_workers=res.config.num_search_workers,
-            enforce_exact_weekly_targets=res.config.enforce_exact_weekly_targets,
-            strict_shift_type=res.config.strict_shift_type,
-            freeze_before_day_idx=res.config.freeze_before_day_idx,
-            preserve_existing_schedule=res.config.preserve_existing_schedule,
-            updated_at=now_utc,
-        )
-    )
+    sys_orm.updated_at = now_utc
+    session.add(sys_orm)
+
+    cd_orm = CycleDateConfigORM.from_domain(res.cycle_dates, row_id=1)
+    cd_orm.updated_at = now_utc
+    session.add(cd_orm)
+
+    cfg_orm = SolverConfigORM.from_domain(res.config, row_id=1)
+    cfg_orm.updated_at = now_utc
+    session.add(cfg_orm)
+
+    valid_vids = {v.vehicle_id for v in res.fleet}
     for idx, v in enumerate(res.fleet):
-        session.add(
-            VehicleSpecORM(
-                vehicle_id=v.vehicle_id,
-                status=v.status,
-                shifts_per_day=v.shifts_per_day,
-                display_order=idx,
-            )
-        )
+        session.add(VehicleSpecORM.from_domain(v, display_order=idx))
     for idx, d in enumerate(res.driver_profiles):
         if d.status.strip().lower() != "active":
             continue
         session.add(
-            DriverProfileORM(
-                name=d.name,
-                shift_type=d.shift_type,
-                status=d.status,
-                avail_days_per_wk=d.avail_days_per_wk,
-                min_wkly=d.min_wkly,
-                max_wkly=d.max_wkly,
-                target_2wk=d.target_2wk,
-                target_w1=d.target_w1,
-                target_w2=d.target_w2,
-                roster_order=idx,
+            DriverProfileORM.from_domain(
+                d, roster_order=idx, valid_vehicle_ids=valid_vids
             )
         )
     await session.flush()
@@ -657,6 +624,66 @@ def test_apply_board_edits_backfills_callout_preserving_driver_lookup_and_suppor
     assert "Taylor" in applied.affected_drivers
     assert len(applied.diff_report.changed_slots) == 2
 
+    # Valid kind="swap" exchanges two assigned drivers across active slots
+    slot_a = BoardSlotRef(day_idx=3, vehicle_id="102", shift_key="Morning")
+    slot_b = BoardSlotRef(day_idx=3, vehicle_id="107", shift_key="Morning")
+    other_drv = res.grid_lookup[(3, "107", "Morning")]
+    assert other_drv not in ("Taylor", OPEN_SHIFT_LABEL, "GROUNDED")
+    swapped = apply_board_edits(
+        res,
+        [BoardEditAction(kind="swap", source=slot_a, target=slot_b)],
+    )
+    assert swapped.updated_result.grid_lookup[(3, "102", "Morning")] == other_drv
+    assert swapped.updated_result.grid_lookup[(3, "107", "Morning")] == "Taylor"
+    assert {"Taylor", other_drv}.issubset(set(swapped.affected_drivers))
+
+    # kind="swap" rejects CALLED OUT on either source or target endpoint
+    co_slot = BoardSlotRef(day_idx=3, vehicle_id="104", shift_key="Morning")
+    with pytest.raises(BoardEditValidationError, match="CALLED OUT"):
+        apply_board_edits(
+            res,
+            [BoardEditAction(kind="swap", source=co_slot, target=slot_a)],
+        )
+    with pytest.raises(BoardEditValidationError, match="CALLED OUT"):
+        apply_board_edits(
+            res,
+            [BoardEditAction(kind="swap", source=slot_a, target=co_slot)],
+        )
+
+
+def test_apply_board_edits_rejects_sibling_grounded_seat_and_invalid_assign_drivers() -> (
+    None
+):
+    """Medium #8/#9: Half-day grounded 2-crew sibling seat and invalid/inactive assign drivers are rejected."""
+    res = _make_board_fixture()
+    # Ground only Seat 1 of 2-crew Van 102 on Day 4 Morning; Seat 2 stays OPEN
+    res.grid_lookup[(4, "102", "Morning")] = "GROUNDED"
+    res.grid_lookup[(4, "102", f"Morning{SEAT_2_SUFFIX}")] = OPEN_SHIFT_LABEL
+
+    with pytest.raises(BoardEditValidationError, match="grounded"):
+        apply_board_edits(
+            res,
+            [
+                BoardEditAction(
+                    kind="assign",
+                    target=BoardSlotRef(
+                        day_idx=4,
+                        vehicle_id="102",
+                        shift_key=f"Morning{SEAT_2_SUFFIX}",
+                    ),
+                    driver="Alex",
+                )
+            ],
+        )
+
+    open_slot = BoardSlotRef(day_idx=3, vehicle_id="103", shift_key="Morning")
+    for bad_name in ("Alex|Injected", "Alex + Taylor", "FormerPat", "GhostDriver"):
+        with pytest.raises(BoardEditValidationError):
+            apply_board_edits(
+                res,
+                [BoardEditAction(kind="assign", target=open_slot, driver=bad_name)],
+            )
+
 
 @pytest.mark.asyncio
 async def test_commit_draft_board_edits_rbac_atomic_save_and_conflict(
@@ -708,6 +735,22 @@ async def test_commit_draft_board_edits_rbac_atomic_save_and_conflict(
             ],
             auth_context=_MGR_CTX,
             expected_saved_at=stale_ver,
+            session=async_db_session,
+        )
+
+    # Omitting expected_saved_at (None) also fails closed when draft row has a saved_at timestamp
+    with pytest.raises(BoardConflictError):
+        await commit_draft_board_edits_db(
+            [
+                BoardEditAction(
+                    kind="open",
+                    target=BoardSlotRef(
+                        day_idx=3, vehicle_id="102", shift_key="Morning"
+                    ),
+                )
+            ],
+            auth_context=_MGR_CTX,
+            expected_saved_at=None,
             session=async_db_session,
         )
 
@@ -809,6 +852,25 @@ async def test_commit_live_board_edits_primary_syncs_assignments_preserves_callo
             session=async_db_session,
         )
 
+    # Omitting expected_version_token (None) fails closed when live rows have a version token
+    with pytest.raises(BoardConflictError):
+        await commit_live_board_edits_db(
+            [
+                BoardEditAction(
+                    kind="move",
+                    source=BoardSlotRef(
+                        day_idx=3, vehicle_id="102", shift_key="Morning"
+                    ),
+                    target=BoardSlotRef(
+                        day_idx=3, vehicle_id="104", shift_key="Morning"
+                    ),
+                )
+            ],
+            auth_context=_MGR_CTX,
+            expected_version_token=None,
+            session=async_db_session,
+        )
+
     # Valid commit backfills CALLED OUT: Alex with Taylor
     commit_res = await commit_live_board_edits_db(
         [
@@ -897,6 +959,176 @@ async def test_commit_live_board_edits_stacked_block_updates_id3_atomically(
     decoded = _decode_meta_payload(stacked_meta)
     assert decoded is not None
     assert decoded["blocks"][0]["grid_lookup_serialized"]["3|103|Morning"] == "Taylor"
+
+
+@pytest.mark.asyncio
+async def test_commit_live_primary_preserves_solver_weights_empty_weekdays_and_reconciles_assignments(
+    async_db_session: AsyncSession,
+) -> None:
+    """High #5: Live primary load preserves all 16 SolverConfig fields, empty available_weekdays=[], and AssignmentRecordORM rows."""
+    res = _make_board_fixture()
+    res.config.weight_2wk_variance = 9999
+    res.config.weight_preferred_vehicle = 54321
+    res.config.weight_unaffected_vehicle_change = 7777
+    for d in res.driver_profiles:
+        if d.name == "Alex":
+            d.available_weekdays = []
+
+    await _seed_primary_schedule_in_db(async_db_session, res)
+
+    # Simulate primary_meta stored via PAYLOAD_JSON_KEY and missing an AssignmentRecordORM row (Day 4 Van 103 Morning)
+    primary_meta = await async_db_session.get(
+        ActiveScheduleMetadataORM, PRIMARY_ACTIVE_META_ID
+    )
+    assert primary_meta is not None
+    raw_grid = dict(primary_meta.grid_lookup_serialized)
+    preserved_driver = raw_grid.get("4|103|Morning")
+    assert preserved_driver is not None and preserved_driver != OPEN_SHIFT_LABEL
+    raw_grid.pop("4|103|Morning", None)
+    primary_meta.grid_lookup_serialized = {PAYLOAD_JSON_KEY: json.dumps(raw_grid)}
+    await async_db_session.flush()
+
+    token = await get_live_schedule_version_token(
+        auth_context=_MGR_CTX, session=async_db_session
+    )
+    assert token is not None
+
+    commit_res = await commit_live_board_edits_db(
+        [
+            BoardEditAction(
+                kind="assign",
+                target=BoardSlotRef(day_idx=3, vehicle_id="103", shift_key="Morning"),
+                driver="Alex",
+            )
+        ],
+        auth_context=_MGR_CTX,
+        expected_version_token=token,
+        session=async_db_session,
+    )
+
+    # All 16 SolverConfig fields (including custom penalty weights) preserved
+    assert commit_res.updated_result.config.weight_2wk_variance == 9999
+    assert commit_res.updated_result.config.weight_preferred_vehicle == 54321
+    assert commit_res.updated_result.config.weight_unaffected_vehicle_change == 7777
+
+    # Empty available_weekdays=[] is preserved (not coerced to 0..6) and triggers Availability Warning
+    alex_prof = next(
+        d for d in commit_res.updated_result.driver_profiles if d.name == "Alex"
+    )
+    assert alex_prof.available_weekdays == []
+    assert any("Availability Warning" in w for w in commit_res.warnings)
+
+    # Reconciled AssignmentRecordORM row (Day 4 Van 103 Morning) survived the commit!
+    assert (
+        commit_res.updated_result.grid_lookup[(4, "103", "Morning")] == preserved_driver
+    )
+    db_row = (
+        (
+            await async_db_session.execute(
+                select(AssignmentRecordORM).where(
+                    AssignmentRecordORM.day_idx == 4,
+                    AssignmentRecordORM.vehicle == "103",
+                    AssignmentRecordORM.shift == "Morning",
+                )
+            )
+        )
+        .scalars()
+        .first()
+    )
+    assert db_row is not None
+    assert db_row.driver == preserved_driver
+
+
+@pytest.mark.asyncio
+async def test_commit_draft_and_stacked_merge_newly_added_roster_driver_and_fallback_week1_start(
+    async_db_session: AsyncSession,
+) -> None:
+    """High #6: Draft and stacked commits merge newly added active DB roster drivers and match legacy stacked blocks via cycle_dates.week1_start."""
+    primary_res = _make_board_fixture(week1_start=date(2026, 10, 25))
+    stacked_res = _make_board_fixture(week1_start=date(2026, 11, 8))
+    await _seed_primary_schedule_in_db(async_db_session, primary_res)
+
+    # Save draft and legacy stacked block (without top-level block_id) BEFORE adding NewDriver to DB
+    draft_payload = _serialize_schedule_result(primary_res, block_label="Draft")
+    await _save_draft_bundle_to_db(
+        draft_payload, session=async_db_session, auth_context=_MGR_CTX
+    )
+    legacy_stacked_dict = _serialize_schedule_result(stacked_res, block_label="Cycle 2")
+    legacy_stacked_dict.pop("block_id", None)
+    await _save_stacked_blocks_to_db(
+        [legacy_stacked_dict], session=async_db_session, auth_context=_MGR_CTX
+    )
+
+    # Add a brand-new active Afternoon driver with PTO on day 3 to PostgreSQL
+    new_driver = DriverProfile(
+        name="NewHire",
+        shift_type="Afternoon",
+        status="Active",
+        avail_days_per_wk=5,
+        min_wkly=3,
+        max_wkly=5,
+        target_2wk=8,
+        target_w1=4,
+        target_w2=4,
+        available_weekdays=[0, 1, 2, 3, 4],
+        unavailable_days=[3],
+    )
+    async_db_session.add(
+        DriverProfileORM.from_domain(
+            new_driver,
+            roster_order=99,
+            valid_vehicle_ids={v.vehicle_id for v in primary_res.fleet},
+        )
+    )
+    await async_db_session.flush()
+
+    # 1. Assign NewHire on draft commit -> merged active profile triggers PTO + Shift Mismatch warnings & stays Active
+    draft_ver = await get_draft_schedule_version(
+        auth_context=_MGR_CTX, session=async_db_session
+    )
+    draft_commit = await commit_draft_board_edits_db(
+        [
+            BoardEditAction(
+                kind="assign",
+                target=BoardSlotRef(day_idx=3, vehicle_id="103", shift_key="Morning"),
+                driver="NewHire",
+            )
+        ],
+        auth_context=_MGR_CTX,
+        expected_saved_at=draft_ver,
+        session=async_db_session,
+    )
+    newhire_draft = next(
+        d for d in draft_commit.updated_result.driver_profiles if d.name == "NewHire"
+    )
+    assert newhire_draft.status == "Active"
+    assert any("PTO Warning" in w for w in draft_commit.warnings)
+    assert any("Shift Mismatch" in w for w in draft_commit.warnings)
+
+    # 2. Assign NewHire on legacy stacked block (matched via cycle_dates.week1_start fallback)
+    token = await get_live_schedule_version_token(
+        auth_context=_MGR_CTX, session=async_db_session
+    )
+    stacked_id = stacked_res.cycle_dates.week1_start.isoformat()
+    stacked_commit = await commit_live_board_edits_db(
+        [
+            BoardEditAction(
+                kind="assign",
+                target=BoardSlotRef(day_idx=3, vehicle_id="103", shift_key="Morning"),
+                driver="NewHire",
+            )
+        ],
+        block_id=stacked_id,
+        auth_context=_MGR_CTX,
+        expected_version_token=token,
+        session=async_db_session,
+    )
+    assert stacked_commit.updated_result.grid_lookup[(3, "103", "Morning")] == "NewHire"
+    newhire_stacked = next(
+        d for d in stacked_commit.updated_result.driver_profiles if d.name == "NewHire"
+    )
+    assert newhire_stacked.status == "Active"
+    assert any("PTO Warning" in w for w in stacked_commit.warnings)
 
 
 # ==============================================================================
