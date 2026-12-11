@@ -116,7 +116,9 @@ async def _resolve_cycle_length_days(session: AsyncSession, fallback: int = 14) 
     return max(1, int(fallback))
 
 
-def _decode_meta_payload(meta_orm: ActiveScheduleMetadataORM | None) -> dict[str, Any] | None:
+def _decode_meta_payload(
+    meta_orm: ActiveScheduleMetadataORM | None,
+) -> dict[str, Any] | None:
     """Decodes the JSON payload stored inside an `ActiveScheduleMetadataORM` row."""
     if meta_orm is None or not meta_orm.grid_lookup_serialized:
         return None
@@ -137,7 +139,9 @@ async def _load_json_meta_row(
     for_update: bool = False,
 ) -> dict[str, Any] | None:
     """Loads a JSON payload stored inside `ActiveScheduleMetadataORM(id=row_id)`."""
-    stmt = select(ActiveScheduleMetadataORM).where(ActiveScheduleMetadataORM.id == row_id)
+    stmt = select(ActiveScheduleMetadataORM).where(
+        ActiveScheduleMetadataORM.id == row_id
+    )
     if for_update:
         stmt = stmt.with_for_update()
     meta_orm = (await session.execute(stmt)).scalars().first()
@@ -173,7 +177,9 @@ async def _save_json_meta_row(
             .where(ActiveScheduleMetadataORM.id == row_id)
             .with_for_update()
         )
-        existing: ActiveScheduleMetadataORM | None = (await session.execute(stmt)).scalars().first()
+        existing: ActiveScheduleMetadataORM | None = (
+            (await session.execute(stmt)).scalars().first()
+        )
     else:
         existing = existing_row
 
@@ -266,7 +272,9 @@ async def _upsert_email_settings_in_session(
         )
 
     existing_bundle = _decode_meta_payload(existing)
-    base_bundle: dict[str, Any] = dict(existing_bundle) if isinstance(existing_bundle, dict) else {}
+    base_bundle: dict[str, Any] = (
+        dict(existing_bundle) if isinstance(existing_bundle, dict) else {}
+    )
 
     emails_final = (
         dict(custom_emails)
@@ -403,7 +411,9 @@ async def get_published_schedule_version_token(
         ).all()
         if not rows:
             return None
-        by_id: dict[int, datetime | None] = {int(row_id): saved_at for row_id, saved_at in rows}
+        by_id: dict[int, datetime | None] = {
+            int(row_id): saved_at for row_id, saved_at in rows
+        }
         return _format_published_version_token(
             by_id.get(PRIMARY_ACTIVE_META_ID),
             by_id.get(STACKED_BLOCKS_META_ID),
@@ -434,7 +444,9 @@ async def _load_extended_state_from_db(
     """
     ctx = require_passcode(auth_context)
 
-    async def _run_read(read_session: AsyncSession) -> tuple[
+    async def _run_read(
+        read_session: AsyncSession,
+    ) -> tuple[
         dict[str, Any] | None,
         list[dict[str, Any]],
         dict[str, dict[str, Any]],
@@ -444,25 +456,35 @@ async def _load_extended_state_from_db(
         archive_wrapper: dict[str, Any] | None = None
         if ctx.is_manager:
             draft_data = await _load_json_meta_row(read_session, DRAFT_SANDBOX_META_ID)
-            archive_wrapper = await _load_json_meta_row(read_session, ARCHIVE_SNAPSHOTS_META_ID)
+            archive_wrapper = await _load_json_meta_row(
+                read_session, ARCHIVE_SNAPSHOTS_META_ID
+            )
 
-        stacked_meta = await read_session.get(ActiveScheduleMetadataORM, STACKED_BLOCKS_META_ID)
+        stacked_meta = await read_session.get(
+            ActiveScheduleMetadataORM, STACKED_BLOCKS_META_ID
+        )
         stacked_wrapper = _decode_meta_payload(stacked_meta)
         email_wrapper = await _load_json_meta_row(read_session, EMAIL_SETTINGS_META_ID)
 
         primary_meta = await read_session.get(ActiveScheduleMetadataORM, 1)
         if primary_meta is None and PRIMARY_ACTIVE_META_ID != 1:
-            primary_meta = await read_session.get(ActiveScheduleMetadataORM, PRIMARY_ACTIVE_META_ID)
+            primary_meta = await read_session.get(
+                ActiveScheduleMetadataORM, PRIMARY_ACTIVE_META_ID
+            )
 
         a_rows = (
-            await read_session.execute(
-                select(AssignmentRecordORM).order_by(
-                    AssignmentRecordORM.day_idx,
-                    AssignmentRecordORM.vehicle,
-                    AssignmentRecordORM.shift,
+            (
+                await read_session.execute(
+                    select(AssignmentRecordORM).order_by(
+                        AssignmentRecordORM.day_idx,
+                        AssignmentRecordORM.vehicle,
+                        AssignmentRecordORM.shift,
+                    )
                 )
             )
-        ).scalars().all()
+            .scalars()
+            .all()
+        )
         d_rows = (await read_session.execute(select(DriverProfileORM))).scalars().all()
         valid_driver_names = {d.name for d in d_rows}
 
@@ -471,7 +493,11 @@ async def _load_extended_state_from_db(
             stacked_list = list(stacked_wrapper["blocks"])
 
         archive_map: dict[str, dict[str, Any]] = {}
-        if ctx.is_manager and archive_wrapper and isinstance(archive_wrapper.get("snapshots"), dict):
+        if (
+            ctx.is_manager
+            and archive_wrapper
+            and isinstance(archive_wrapper.get("snapshots"), dict)
+        ):
             archive_map = dict(archive_wrapper["snapshots"])
 
         raw_email_bundle: dict[str, Any] = (
@@ -480,19 +506,24 @@ async def _load_extended_state_from_db(
         if ctx.is_manager:
             email_bundle: dict[str, Any] = dict(raw_email_bundle)
             if isinstance(email_bundle.get("smtp_config"), dict):
-                email_bundle["smtp_config"] = _strip_smtp_passwords(email_bundle["smtp_config"])
+                email_bundle["smtp_config"] = _strip_smtp_passwords(
+                    email_bundle["smtp_config"]
+                )
         else:
             # Strip all manager-only fields (custom_driver_emails, smtp_config, email_dispatch_log)
             email_bundle = {}
             if isinstance(raw_email_bundle.get("vehicle_crew_sizes"), dict):
-                email_bundle["vehicle_crew_sizes"] = dict(raw_email_bundle["vehicle_crew_sizes"])
+                email_bundle["vehicle_crew_sizes"] = dict(
+                    raw_email_bundle["vehicle_crew_sizes"]
+                )
             if isinstance(raw_email_bundle.get("driver_two_person_qualified"), dict):
                 email_bundle["driver_two_person_qualified"] = dict(
                     raw_email_bundle["driver_two_person_qualified"]
                 )
             if isinstance(raw_email_bundle.get("driver_fill_in"), dict):
                 email_bundle["driver_fill_in"] = {
-                    str(k): bool(v) for k, v in raw_email_bundle["driver_fill_in"].items()
+                    str(k): bool(v)
+                    for k, v in raw_email_bundle["driver_fill_in"].items()
                 }
 
         primary_grid: dict[str, str] = {}
@@ -556,7 +587,9 @@ async def _save_email_settings_and_log_to_db(
     """
     require_manager(auth_context)
 
-    raw_smtp: dict[str, Any] | None = dict(smtp_config) if smtp_config is not None else None
+    raw_smtp: dict[str, Any] | None = (
+        dict(smtp_config) if smtp_config is not None else None
+    )
     if raw_smtp is not None:
         for pw_key in ("password", "smtp_password", "SMTP_PASSWORD"):
             raw_smtp.pop(pw_key, None)
@@ -617,22 +650,32 @@ async def _add_new_driver_to_roster_db(
         now_utc = datetime.now(UTC)
         # Canonical lock order: SystemConstraintParamsORM(1) -> DriverProfileORM -> Meta(1) -> Meta(5)
         sp_orm = (
-            await tx_session.execute(
-                select(SystemConstraintParamsORM)
-                .where(SystemConstraintParamsORM.id == 1)
-                .with_for_update()
+            (
+                await tx_session.execute(
+                    select(SystemConstraintParamsORM)
+                    .where(SystemConstraintParamsORM.id == 1)
+                    .with_for_update()
+                )
             )
-        ).scalars().first()
+            .scalars()
+            .first()
+        )
 
         existing = (
-            await tx_session.execute(
-                select(DriverProfileORM)
-                .where(DriverProfileORM.name == new_driver.name)
-                .with_for_update()
+            (
+                await tx_session.execute(
+                    select(DriverProfileORM)
+                    .where(DriverProfileORM.name == new_driver.name)
+                    .with_for_update()
+                )
             )
-        ).scalars().first()
+            .scalars()
+            .first()
+        )
         if existing is not None:
-            raise ValueError(f"Driver '{new_driver.name}' already exists on the roster.")
+            raise ValueError(
+                f"Driver '{new_driver.name}' already exists on the roster."
+            )
 
         v_rows = (await tx_session.execute(select(VehicleSpecORM))).scalars().all()
         valid_vids = {v.vehicle_id for v in v_rows} or set(ALL_VEHICLES)
@@ -649,7 +692,9 @@ async def _add_new_driver_to_roster_db(
         )
         await tx_session.flush()
 
-        all_d_rows = (await tx_session.execute(select(DriverProfileORM))).scalars().all()
+        all_d_rows = (
+            (await tx_session.execute(select(DriverProfileORM))).scalars().all()
+        )
         am_cnt = sum(1 for d in all_d_rows if d.shift_type == "Morning")
         pm_cnt = sum(1 for d in all_d_rows if d.shift_type == "Afternoon")
 
@@ -661,12 +706,16 @@ async def _add_new_driver_to_roster_db(
 
         cycle_len = await _resolve_cycle_length_days(tx_session)
         meta_orm = (
-            await tx_session.execute(
-                select(ActiveScheduleMetadataORM)
-                .where(ActiveScheduleMetadataORM.id == PRIMARY_ACTIVE_META_ID)
-                .with_for_update()
+            (
+                await tx_session.execute(
+                    select(ActiveScheduleMetadataORM)
+                    .where(ActiveScheduleMetadataORM.id == PRIMARY_ACTIVE_META_ID)
+                    .with_for_update()
+                )
             )
-        ).scalars().first()
+            .scalars()
+            .first()
+        )
         if meta_orm is not None:
             drv_ser = dict(meta_orm.driver_lookup_serialized or {})
             for t in range(cycle_len):
@@ -721,37 +770,55 @@ async def _remove_driver_from_roster_db(
         now_utc = datetime.now(UTC)
         # Canonical lock order: SystemConstraintParamsORM(1) -> DriverProfileORM -> Meta(1) -> Meta(5) -> DriverPinORM
         sp_orm = (
-            await tx_session.execute(
-                select(SystemConstraintParamsORM)
-                .where(SystemConstraintParamsORM.id == 1)
-                .with_for_update()
+            (
+                await tx_session.execute(
+                    select(SystemConstraintParamsORM)
+                    .where(SystemConstraintParamsORM.id == 1)
+                    .with_for_update()
+                )
             )
-        ).scalars().first()
+            .scalars()
+            .first()
+        )
 
         target_driver = (
-            await tx_session.execute(
-                select(DriverProfileORM)
-                .where(DriverProfileORM.name == driver_name)
-                .with_for_update()
+            (
+                await tx_session.execute(
+                    select(DriverProfileORM)
+                    .where(DriverProfileORM.name == driver_name)
+                    .with_for_update()
+                )
             )
-        ).scalars().first()
+            .scalars()
+            .first()
+        )
         if target_driver is None:
             raise LookupError(f"Driver '{driver_name}' not found on the roster.")
 
         existing_assigns = (
-            await tx_session.execute(
-                select(AssignmentRecordORM).where(AssignmentRecordORM.driver == driver_name)
+            (
+                await tx_session.execute(
+                    select(AssignmentRecordORM).where(
+                        AssignmentRecordORM.driver == driver_name
+                    )
+                )
             )
-        ).scalars().all()
+            .scalars()
+            .all()
+        )
         preserved_count = len(existing_assigns)
 
         meta_orm = (
-            await tx_session.execute(
-                select(ActiveScheduleMetadataORM)
-                .where(ActiveScheduleMetadataORM.id == PRIMARY_ACTIVE_META_ID)
-                .with_for_update()
+            (
+                await tx_session.execute(
+                    select(ActiveScheduleMetadataORM)
+                    .where(ActiveScheduleMetadataORM.id == PRIMARY_ACTIVE_META_ID)
+                    .with_for_update()
+                )
             )
-        ).scalars().first()
+            .scalars()
+            .first()
+        )
         if meta_orm is not None:
             # Keep grid_lookup_serialized and driver_lookup_serialized intact while advancing
             # saved_at so open sessions observe the updated active roster on next refresh.
@@ -760,7 +827,9 @@ async def _remove_driver_from_roster_db(
         await tx_session.delete(target_driver)
         await tx_session.flush()
 
-        all_d_rows = (await tx_session.execute(select(DriverProfileORM))).scalars().all()
+        all_d_rows = (
+            (await tx_session.execute(select(DriverProfileORM))).scalars().all()
+        )
         am_cnt = sum(1 for d in all_d_rows if d.shift_type == "Morning")
         pm_cnt = sum(1 for d in all_d_rows if d.shift_type == "Afternoon")
 
@@ -810,18 +879,24 @@ async def _save_draft_bundle_to_db(
     async def _run_in_tx(tx_session: AsyncSession) -> None:
         if draft_payload is None:
             existing = (
-                await tx_session.execute(
-                    select(ActiveScheduleMetadataORM)
-                    .where(ActiveScheduleMetadataORM.id == DRAFT_SANDBOX_META_ID)
-                    .with_for_update()
+                (
+                    await tx_session.execute(
+                        select(ActiveScheduleMetadataORM)
+                        .where(ActiveScheduleMetadataORM.id == DRAFT_SANDBOX_META_ID)
+                        .with_for_update()
+                    )
                 )
-            ).scalars().first()
+                .scalars()
+                .first()
+            )
             if expected_saved_at is not None:
                 if existing is None:
                     raise LookupError(
                         f"Metadata row id={DRAFT_SANDBOX_META_ID} not found or has been deleted."
                     )
-                if _normalize_utc_dt(existing.saved_at) != _normalize_utc_dt(expected_saved_at):
+                if _normalize_utc_dt(existing.saved_at) != _normalize_utc_dt(
+                    expected_saved_at
+                ):
                     raise ValueError(
                         f"Stale metadata version for row id={DRAFT_SANDBOX_META_ID}; reload before clearing."
                     )
@@ -897,12 +972,16 @@ async def _save_archive_snapshot_to_db(
 
     async def _run_in_tx(tx_session: AsyncSession) -> None:
         hist_row = (
-            await tx_session.execute(
-                select(HistoricalCycleRecordORM)
-                .where(HistoricalCycleRecordORM.record_id == record_id)
-                .with_for_update()
+            (
+                await tx_session.execute(
+                    select(HistoricalCycleRecordORM)
+                    .where(HistoricalCycleRecordORM.record_id == record_id)
+                    .with_for_update()
+                )
             )
-        ).scalars().first()
+            .scalars()
+            .first()
+        )
         if hist_row is None:
             raise LookupError(
                 f"HistoricalCycleRecord '{record_id}' not found or has been deleted."
@@ -914,7 +993,9 @@ async def _save_archive_snapshot_to_db(
         snapshots: dict[str, Any] = (
             dict(wrapper.get("snapshots", {})) if isinstance(wrapper, dict) else {}
         )
-        snapshots[record_id] = _serialize_schedule_result(res, block_label=label, notes=notes)
+        snapshots[record_id] = _serialize_schedule_result(
+            res, block_label=label, notes=notes
+        )
         await _save_json_meta_row(
             tx_session,
             ARCHIVE_SNAPSHOTS_META_ID,
@@ -933,7 +1014,9 @@ async def _save_archive_snapshot_to_db(
             await own_session.commit()
 
 
-def _parse_grid_serialized_to_tuples(raw_grid: dict[str, str]) -> dict[tuple[int, str, str], str]:
+def _parse_grid_serialized_to_tuples(
+    raw_grid: dict[str, str],
+) -> dict[tuple[int, str, str], str]:
     """Converts `'day_idx|veh|shift' -> occupant` strings into `(day_idx, veh, shift)` tuples."""
     parsed: dict[tuple[int, str, str], str] = {}
     for k_str, val in raw_grid.items():
@@ -950,7 +1033,11 @@ def _parse_driver_serialized_to_tuples(
     parsed: dict[tuple[str, int], tuple[str, str]] = {}
     for k_str, val_list in raw_driver_lookup.items():
         parts = str(k_str).split("|")
-        if len(parts) == 2 and parts[1].strip().lstrip("-").isdigit() and len(val_list) >= 2:
+        if (
+            len(parts) == 2
+            and parts[1].strip().lstrip("-").isdigit()
+            and len(val_list) >= 2
+        ):
             parsed[(parts[0], int(parts[1]))] = (str(val_list[0]), str(val_list[1]))
     return parsed
 
@@ -987,16 +1074,22 @@ async def _persist_and_sync_state_async(
     if re_solve:
         # Short read-only session to snapshot prior assignments/metadata, then CLOSE before solve
         async with get_db_session() as read_session:
-            prev_meta = await read_session.get(ActiveScheduleMetadataORM, PRIMARY_ACTIVE_META_ID)
+            prev_meta = await read_session.get(
+                ActiveScheduleMetadataORM, PRIMARY_ACTIVE_META_ID
+            )
             prev_assigns = (
-                await read_session.execute(
-                    select(AssignmentRecordORM).order_by(
-                        AssignmentRecordORM.day_idx,
-                        AssignmentRecordORM.vehicle,
-                        AssignmentRecordORM.shift,
+                (
+                    await read_session.execute(
+                        select(AssignmentRecordORM).order_by(
+                            AssignmentRecordORM.day_idx,
+                            AssignmentRecordORM.vehicle,
+                            AssignmentRecordORM.shift,
+                        )
                     )
                 )
-            ).scalars().all()
+                .scalars()
+                .all()
+            )
             if prev_meta is not None:
                 read_session.expunge(prev_meta)
             for row in prev_assigns:
@@ -1013,13 +1106,17 @@ async def _persist_and_sync_state_async(
             previous_assignments=prev_assigns if prev_assigns else None,
             previous_metadata=prev_meta,
         )
-        solved_res = await asyncio.to_thread(solver.solve, anchor_to_reference=anchor_ref)
+        solved_res = await asyncio.to_thread(
+            solver.solve, anchor_to_reference=anchor_ref
+        )
 
     now_utc = datetime.now(UTC)
     async with get_db_session() as session:
         # 1. Atomic upsert on SystemConstraintParamsORM (id=1)
         sp_vals: dict[str, Any] = {
-            "max_shifts_per_driver_day": int(target_sys_params.max_shifts_per_driver_day),
+            "max_shifts_per_driver_day": int(
+                target_sys_params.max_shifts_per_driver_day
+            ),
             "high_availability_threshold_days": int(
                 target_sys_params.high_availability_threshold_days
             ),
@@ -1027,8 +1124,12 @@ async def _persist_and_sync_state_async(
             "target_band_max": int(target_sys_params.target_band_max),
             "fair_share_target_avg": int(target_sys_params.fair_share_target_avg),
             "total_driver_headcount": int(target_sys_params.total_driver_headcount),
-            "morning_drivers_headcount": int(target_sys_params.morning_drivers_headcount),
-            "afternoon_drivers_headcount": int(target_sys_params.afternoon_drivers_headcount),
+            "morning_drivers_headcount": int(
+                target_sys_params.morning_drivers_headcount
+            ),
+            "afternoon_drivers_headcount": int(
+                target_sys_params.afternoon_drivers_headcount
+            ),
             "updated_at": now_utc,
         }
         await session.execute(
@@ -1061,18 +1162,28 @@ async def _persist_and_sync_state_async(
         cfg_vals: dict[str, Any] = {
             "time_limit_seconds": float(target_config.time_limit_seconds),
             "num_search_workers": int(target_config.num_search_workers),
-            "enforce_exact_weekly_targets": bool(target_config.enforce_exact_weekly_targets),
+            "enforce_exact_weekly_targets": bool(
+                target_config.enforce_exact_weekly_targets
+            ),
             "strict_shift_type": bool(target_config.strict_shift_type),
             "freeze_before_day_idx": int(target_config.freeze_before_day_idx),
-            "preserve_existing_schedule": bool(target_config.preserve_existing_schedule),
+            "preserve_existing_schedule": bool(
+                target_config.preserve_existing_schedule
+            ),
             "weight_2wk_variance": int(target_config.weight_2wk_variance),
-            "weight_weekly_split_variance": int(target_config.weight_weekly_split_variance),
-            "weight_priority_boost_bonus": int(target_config.weight_priority_boost_bonus),
+            "weight_weekly_split_variance": int(
+                target_config.weight_weekly_split_variance
+            ),
+            "weight_priority_boost_bonus": int(
+                target_config.weight_priority_boost_bonus
+            ),
             "weight_30d_equity_bonus": int(target_config.weight_30d_equity_bonus),
             "weight_preferred_vehicle": int(target_config.weight_preferred_vehicle),
             "weight_vehicle_consistency": int(target_config.weight_vehicle_consistency),
             "weight_consecutive_days": int(target_config.weight_consecutive_days),
-            "weight_reference_similarity": int(target_config.weight_reference_similarity),
+            "weight_reference_similarity": int(
+                target_config.weight_reference_similarity
+            ),
             "weight_day_work_change": int(target_config.weight_day_work_change),
             "weight_unaffected_vehicle_change": int(
                 target_config.weight_unaffected_vehicle_change
@@ -1136,7 +1247,9 @@ async def _persist_and_sync_state_async(
             unique_weekdays = sorted(
                 {int(w) for w in drv.available_weekdays if 0 <= int(w) <= 6}
             )
-            unique_unavail = sorted({int(d) for d in drv.unavailable_days if int(d) >= 0})
+            unique_unavail = sorted(
+                {int(d) for d in drv.unavailable_days if int(d) >= 0}
+            )
             seen_vehs: set[str] = set()
             ordered_prefs: list[str] = []
             for v_id in drv.preferred_vehicles:
@@ -1179,7 +1292,9 @@ async def _persist_and_sync_state_async(
                 )
             )
             for w_idx in unique_weekdays:
-                session.add(DriverAvailableWeekdayORM(driver_name=drv.name, weekday_idx=w_idx))
+                session.add(
+                    DriverAvailableWeekdayORM(driver_name=drv.name, weekday_idx=w_idx)
+                )
 
             await session.execute(
                 delete(DriverUnavailableDayORM).where(
@@ -1187,7 +1302,9 @@ async def _persist_and_sync_state_async(
                 )
             )
             for d_idx in unique_unavail:
-                session.add(DriverUnavailableDayORM(driver_name=drv.name, day_idx=d_idx))
+                session.add(
+                    DriverUnavailableDayORM(driver_name=drv.name, day_idx=d_idx)
+                )
 
             await session.execute(
                 delete(DriverPreferredVehicleORM).where(
@@ -1208,19 +1325,25 @@ async def _persist_and_sync_state_async(
         # 6. Lock primary ActiveScheduleMetadataORM (`id=1`) BEFORE `id=5` (canonical order:
         #    SystemConstraintParamsORM(1) -> ActiveScheduleMetadataORM(1) -> ActiveScheduleMetadataORM(5))
         meta_orm = (
-            await session.execute(
-                select(ActiveScheduleMetadataORM)
-                .where(ActiveScheduleMetadataORM.id == PRIMARY_ACTIVE_META_ID)
-                .with_for_update()
+            (
+                await session.execute(
+                    select(ActiveScheduleMetadataORM)
+                    .where(ActiveScheduleMetadataORM.id == PRIMARY_ACTIVE_META_ID)
+                    .with_for_update()
+                )
             )
-        ).scalars().first()
+            .scalars()
+            .first()
+        )
 
         if expected_saved_at is not None:
             if meta_orm is None:
                 raise LookupError(
                     f"Primary active schedule metadata (id={PRIMARY_ACTIVE_META_ID}) is missing."
                 )
-            if _normalize_utc_dt(meta_orm.saved_at) != _normalize_utc_dt(expected_saved_at):
+            if _normalize_utc_dt(meta_orm.saved_at) != _normalize_utc_dt(
+                expected_saved_at
+            ):
                 raise ValueError(
                     "Stale active schedule metadata version; reload before saving."
                 )
@@ -1246,10 +1369,12 @@ async def _persist_and_sync_state_async(
                         session.add(AssignmentRecordORM.from_domain(a_rec))
 
                 grid_serialized = {
-                    f"{k[0]}|{k[1]}|{k[2]}": v for k, v in solved_res.grid_lookup.items()
+                    f"{k[0]}|{k[1]}|{k[2]}": v
+                    for k, v in solved_res.grid_lookup.items()
                 }
                 driver_serialized = {
-                    f"{k[0]}|{k[1]}": [v[0], v[1]] for k, v in solved_res.driver_lookup.items()
+                    f"{k[0]}|{k[1]}": [v[0], v[1]]
+                    for k, v in solved_res.driver_lookup.items()
                 }
                 if meta_orm is not None:
                     meta_orm.status = solved_res.status
@@ -1315,7 +1440,8 @@ async def _persist_and_sync_state_async(
                                 delete(AssignmentRecordORM).where(
                                     and_(
                                         AssignmentRecordORM.day_idx == day_idx,
-                                        AssignmentRecordORM.vehicle == v_spec.vehicle_id,
+                                        AssignmentRecordORM.vehicle
+                                        == v_spec.vehicle_id,
                                         AssignmentRecordORM.shift == shf,
                                     )
                                 )
@@ -1323,13 +1449,19 @@ async def _persist_and_sync_state_async(
                         elif grid_serialized.get(cell_key) in (None, "GROUNDED"):
                             grid_serialized[cell_key] = "UNASSIGNED (Click Solve)"
                     if c_size == 1:
-                        for s2_shf in (f"Morning{SEAT_2_SUFFIX}", f"Afternoon{SEAT_2_SUFFIX}"):
-                            grid_serialized.pop(f"{day_idx}|{v_spec.vehicle_id}|{s2_shf}", None)
+                        for s2_shf in (
+                            f"Morning{SEAT_2_SUFFIX}",
+                            f"Afternoon{SEAT_2_SUFFIX}",
+                        ):
+                            grid_serialized.pop(
+                                f"{day_idx}|{v_spec.vehicle_id}|{s2_shf}", None
+                            )
                             await session.execute(
                                 delete(AssignmentRecordORM).where(
                                     and_(
                                         AssignmentRecordORM.day_idx == day_idx,
-                                        AssignmentRecordORM.vehicle == v_spec.vehicle_id,
+                                        AssignmentRecordORM.vehicle
+                                        == v_spec.vehicle_id,
                                         AssignmentRecordORM.shift == s2_shf,
                                     )
                                 )
@@ -1337,7 +1469,9 @@ async def _persist_and_sync_state_async(
 
             # Remove stale assignments beyond horizon_days if cycle length shrank
             await session.execute(
-                delete(AssignmentRecordORM).where(AssignmentRecordORM.day_idx >= horizon_days)
+                delete(AssignmentRecordORM).where(
+                    AssignmentRecordORM.day_idx >= horizon_days
+                )
             )
 
             # Rebuild driver_lookup_serialized in sync with the updated grid & dynamic cycle horizon
@@ -1426,7 +1560,9 @@ def _persist_and_sync_state(
     prev_result_snapshot = st.session_state.get("schedule_result")
 
     updated_crew_sizes = {v.vehicle_id: _get_vehicle_crew_size(v) for v in target_fleet}
-    updated_driver_qual = {d.name: _is_driver_two_person_qualified(d) for d in target_drivers}
+    updated_driver_qual = {
+        d.name: _is_driver_two_person_qualified(d) for d in target_drivers
+    }
     updated_driver_fill_in = {d.name: _is_driver_fill_in(d) for d in target_drivers}
 
     run_async(

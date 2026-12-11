@@ -122,7 +122,11 @@ async def _load_json_meta_row_locked(
             decoded = json.loads(raw_dict[PAYLOAD_JSON_KEY])
             return meta_orm, decoded if isinstance(decoded, dict) else None
         except (ValueError, TypeError) as exc:
-            logger.warning("Corrupt JSON payload in active_schedule_metadata id=%s: %s", row_id, exc)
+            logger.warning(
+                "Corrupt JSON payload in active_schedule_metadata id=%s: %s",
+                row_id,
+                exc,
+            )
             return meta_orm, None
     return meta_orm, raw_dict
 
@@ -205,7 +209,13 @@ def _resolve_grounded_from_day_idx(
         if prev_result is not None:
             had_prior_work = any(
                 prev_result.grid_lookup.get((t, old_vehicle.vehicle_id, s), "GROUNDED")
-                not in ("GROUNDED", "UNASSIGNED", "UNASSIGNED (Click Solve)", "OPEN (Unfilled)", "—")
+                not in (
+                    "GROUNDED",
+                    "UNASSIGNED",
+                    "UNASSIGNED (Click Solve)",
+                    "OPEN (Unfilled)",
+                    "—",
+                )
                 for t in range(freeze_cutoff)
                 for s in (
                     "Morning",
@@ -255,7 +265,9 @@ def _refresh_session_cache_from_db(
         st.session_state.draft_payload = draft_data
         st.session_state.archive_snapshots_map = archive_map
         if isinstance(email_bundle.get("custom_driver_emails"), dict):
-            st.session_state.custom_driver_emails = dict(email_bundle["custom_driver_emails"])
+            st.session_state.custom_driver_emails = dict(
+                email_bundle["custom_driver_emails"]
+            )
         elif "custom_driver_emails" not in st.session_state:
             st.session_state.custom_driver_emails = dict(DRIVER_EMAILS)
         if isinstance(email_bundle.get("smtp_config"), dict):
@@ -266,8 +278,17 @@ def _refresh_session_cache_from_db(
             st.session_state.email_dispatch_log = run_async(
                 load_recent_email_dispatch_logs(limit=40, auth_context=ctx)
             )
-        except (SQLAlchemyError, DatabaseConfigurationError, OSError, TimeoutError, RuntimeError) as exc:
-            logger.warning("Failed to hydrate email dispatch logs from EmailDispatchLogORM: %s", exc)
+        except (
+            SQLAlchemyError,
+            DatabaseConfigurationError,
+            OSError,
+            TimeoutError,
+            RuntimeError,
+        ) as exc:
+            logger.warning(
+                "Failed to hydrate email dispatch logs from EmailDispatchLogORM: %s",
+                exc,
+            )
             if "email_dispatch_log" not in st.session_state:
                 st.session_state.email_dispatch_log = []
     else:
@@ -275,14 +296,16 @@ def _refresh_session_cache_from_db(
 
     if isinstance(email_bundle.get("vehicle_crew_sizes"), dict):
         st.session_state.vehicle_crew_sizes = {
-            str(k): _normalize_crew_size(v) for k, v in email_bundle["vehicle_crew_sizes"].items()
+            str(k): _normalize_crew_size(v)
+            for k, v in email_bundle["vehicle_crew_sizes"].items()
         }
     elif "vehicle_crew_sizes" not in st.session_state:
         st.session_state.vehicle_crew_sizes = {v_id: 1 for v_id in ALL_VEHICLES}
 
     if isinstance(email_bundle.get("driver_two_person_qualified"), dict):
         st.session_state.driver_two_person_qualified = {
-            str(k): bool(v) for k, v in email_bundle["driver_two_person_qualified"].items()
+            str(k): bool(v)
+            for k, v in email_bundle["driver_two_person_qualified"].items()
         }
     elif "driver_two_person_qualified" not in st.session_state:
         st.session_state.driver_two_person_qualified = {}
@@ -299,8 +322,17 @@ def _refresh_session_cache_from_db(
         loaded = load_persistent_app_state_sync(auth_context=ctx)
     except AuthorizationError:
         raise
-    except (SQLAlchemyError, DatabaseConfigurationError, OSError, TimeoutError, RuntimeError) as exc:
-        logger.error("Failed to reload persistent app state in _refresh_session_cache_from_db: %s", exc)
+    except (
+        SQLAlchemyError,
+        DatabaseConfigurationError,
+        OSError,
+        TimeoutError,
+        RuntimeError,
+    ) as exc:
+        logger.error(
+            "Failed to reload persistent app state in _refresh_session_cache_from_db: %s",
+            exc,
+        )
         if raise_on_primary_error:
             raise
         primary_load_failed = True
@@ -328,18 +360,24 @@ def _refresh_session_cache_from_db(
             _set_vehicle_crew_size_attr(v_spec, c_map.get(v_spec.vehicle_id, 1))
         for d_prof in drivers:
             _set_driver_qualified_attr(d_prof, q_map.get(d_prof.name, False))
-            _set_driver_fill_in_attr(d_prof, _is_driver_fill_in(d_prof.name, fill_in_map_override=f_map))
+            _set_driver_fill_in_attr(
+                d_prof, _is_driver_fill_in(d_prof.name, fill_in_map_override=f_map)
+            )
         for d_prof in sched_res.driver_profiles:
             _set_driver_qualified_attr(d_prof, q_map.get(d_prof.name, False))
-            _set_driver_fill_in_attr(d_prof, _is_driver_fill_in(d_prof.name, fill_in_map_override=f_map))
+            _set_driver_fill_in_attr(
+                d_prof, _is_driver_fill_in(d_prof.name, fill_in_map_override=f_map)
+            )
 
-        assignments, clean_grid, driver_lookup = _rebuild_assignments_and_lookups_from_grid(
-            merged_grid,
-            sched_res.fleet,
-            sched_res.driver_profiles,
-            cyc_dates,
-            vehicle_crew_sizes=c_map,
-            existing_driver_lookup=sched_res.driver_lookup,
+        assignments, clean_grid, driver_lookup = (
+            _rebuild_assignments_and_lookups_from_grid(
+                merged_grid,
+                sched_res.fleet,
+                sched_res.driver_profiles,
+                cyc_dates,
+                vehicle_crew_sizes=c_map,
+                existing_driver_lookup=sched_res.driver_lookup,
+            )
         )
         sched_res.assignments = assignments
         sched_res.grid_lookup = clean_grid
@@ -387,14 +425,18 @@ def _get_published_schedule_blocks() -> list[tuple[str, str, ScheduleResult, boo
                 raw_b,
                 fallback_fleet=st.session_state.fleet,
                 fallback_drivers=st.session_state.drivers,
-                driver_two_person_qualified=st.session_state.get("driver_two_person_qualified"),
+                driver_two_person_qualified=st.session_state.get(
+                    "driver_two_person_qualified"
+                ),
                 driver_fill_in=st.session_state.get("driver_fill_in"),
                 supplement_drivers=st.session_state.drivers,
             )
             b_id = b_res.cycle_dates.week1_start.isoformat()
             if b_id == primary_id:
                 continue
-            b_lbl = str(raw_b.get("block_label") or f"Cycle: {b_res.cycle_dates.window_summary}")
+            b_lbl = str(
+                raw_b.get("block_label") or f"Cycle: {b_res.cycle_dates.window_summary}"
+            )
             blocks_by_id[b_id] = (b_id, b_lbl, b_res, False)
         except (ValueError, TypeError, KeyError, AttributeError) as exc:
             logger.warning("Skipping corrupt stacked schedule block payload: %s", exc)
@@ -440,7 +482,10 @@ def _find_stack_window_conflict(
     block's exact `week1_start` is allowed and updates that block in place.
     """
     latest_end = max(
-        [primary_cd.week2_end, *(blk[2].cycle_dates.week2_end for blk in published_blocks)]
+        [
+            primary_cd.week2_end,
+            *(blk[2].cycle_dates.week2_end for blk in published_blocks),
+        ]
     )
     next_free_start = latest_end + timedelta(days=1)
     guidance = (
@@ -448,7 +493,10 @@ def _find_stack_window_conflict(
         "2-week block, or use **⚡ Save & Re-Solve Primary Schedule** to change the live cycle."
     )
 
-    if stack_cd.week1_start <= primary_cd.week2_end and stack_cd.week2_end >= primary_cd.week1_start:
+    if (
+        stack_cd.week1_start <= primary_cd.week2_end
+        and stack_cd.week2_end >= primary_cd.week1_start
+    ):
         return (
             f"The selected window ({stack_cd.window_summary}) overlaps the live Primary Active "
             f"cycle ({primary_cd.window_summary}); stacking there would replace the live schedule. "
@@ -459,7 +507,10 @@ def _find_stack_window_conflict(
         blk_cd = blk_res.cycle_dates
         if is_primary or blk_cd.week1_start == stack_cd.week1_start:
             continue
-        if stack_cd.week1_start <= blk_cd.week2_end and stack_cd.week2_end >= blk_cd.week1_start:
+        if (
+            stack_cd.week1_start <= blk_cd.week2_end
+            and stack_cd.week2_end >= blk_cd.week1_start
+        ):
             return (
                 f"The selected window ({stack_cd.window_summary}) partially overlaps the stacked "
                 f"block {blk_cd.window_summary}. {guidance}"
@@ -489,13 +540,17 @@ def build_next_block_schedule_for_stack(
     require_manager(auth_context)
 
     src_fleet = list(fleet) if fleet is not None else list(st.session_state.fleet)
-    src_drivers = list(drivers) if drivers is not None else list(st.session_state.drivers)
+    src_drivers = (
+        list(drivers) if drivers is not None else list(st.session_state.drivers)
+    )
     src_sys_params = (
         deepcopy(system_params)
         if system_params is not None
         else deepcopy(st.session_state.system_params)
     )
-    src_cfg = deepcopy(config) if config is not None else deepcopy(st.session_state.config)
+    src_cfg = (
+        deepcopy(config) if config is not None else deepcopy(st.session_state.config)
+    )
     src_history = (
         list(history_records)
         if history_records is not None
@@ -612,9 +667,7 @@ def _add_or_update_stacked_schedule_block(
     published = _get_published_schedule_blocks()
     existing_starts = {b[2].cycle_dates.week1_start for b in published}
     latest_start = (
-        max(existing_starts)
-        if existing_starts
-        else primary_res.cycle_dates.week1_start
+        max(existing_starts) if existing_starts else primary_res.cycle_dates.week1_start
     )
 
     target_block = deepcopy(new_block_res)
@@ -640,7 +693,9 @@ def _add_or_update_stacked_schedule_block(
     if block_label.strip() and target_block.cycle_dates.window_summary in block_label:
         lbl = block_label.strip()
 
-    serialized_new = _serialize_schedule_result(target_block, block_label=lbl, notes=notes)
+    serialized_new = _serialize_schedule_result(
+        target_block, block_label=lbl, notes=notes
+    )
     clean_fill_in_updates: dict[str, bool] | None = (
         {str(k): bool(v) for k, v in driver_fill_in.items()}
         if driver_fill_in is not None
@@ -651,7 +706,9 @@ def _add_or_update_stacked_schedule_block(
         await init_db()
         async with get_db_session() as session:
             # Canonical ascending lock order: Meta(3) -> Meta(5)
-            meta_row, wrapper = await _load_json_meta_row_locked(session, STACKED_BLOCKS_META_ID)
+            meta_row, wrapper = await _load_json_meta_row_locked(
+                session, STACKED_BLOCKS_META_ID
+            )
             current_raw: list[dict[str, Any]] = (
                 list(wrapper["blocks"])
                 if isinstance(wrapper, dict) and isinstance(wrapper.get("blocks"), list)
@@ -711,7 +768,9 @@ def _remove_stacked_schedule_block(
     async def _delete_stacked_block_locked() -> None:
         await init_db()
         async with get_db_session() as session:
-            meta_row, wrapper = await _load_json_meta_row_locked(session, STACKED_BLOCKS_META_ID)
+            meta_row, wrapper = await _load_json_meta_row_locked(
+                session, STACKED_BLOCKS_META_ID
+            )
             existing_raw: list[dict[str, Any]] = (
                 list(wrapper["blocks"])
                 if isinstance(wrapper, dict) and isinstance(wrapper.get("blocks"), list)
@@ -720,7 +779,10 @@ def _remove_stacked_schedule_block(
             remaining = [
                 b
                 for b in existing_raw
-                if str(b.get("block_id") or (b.get("cycle_dates") or {}).get("week1_start", ""))
+                if str(
+                    b.get("block_id")
+                    or (b.get("cycle_dates") or {}).get("week1_start", "")
+                )
                 != block_id_week_of
             ]
             await _save_json_meta_row_locked(
@@ -753,9 +815,7 @@ def _reconcile_driver_profiles_with_active_roster(
     if not active_roster:
         return list(target_res.driver_profiles)
 
-    target_by_lower = {
-        d.name.strip().lower(): d for d in target_res.driver_profiles
-    }
+    target_by_lower = {d.name.strip().lower(): d for d in target_res.driver_profiles}
     reconciled: list[DriverProfile] = []
     for d_active in active_roster:
         low = d_active.name.strip().lower()
@@ -763,7 +823,9 @@ def _reconcile_driver_profiles_with_active_roster(
             chosen = deepcopy(target_by_lower[low])
             _set_driver_qualified_attr(
                 chosen,
-                _is_driver_two_person_qualified(target_by_lower[low], result=target_res),
+                _is_driver_two_person_qualified(
+                    target_by_lower[low], result=target_res
+                ),
             )
             _set_driver_fill_in_attr(
                 chosen,
@@ -798,9 +860,12 @@ def _activate_schedule_result_as_primary(
     ctx = require_manager(auth_context)
 
     outgoing_res: ScheduleResult | None = st.session_state.get("schedule_result")
-    active_roster_snapshot: list[DriverProfile] = list(st.session_state.get("drivers") or [])
+    active_roster_snapshot: list[DriverProfile] = list(
+        st.session_state.get("drivers") or []
+    )
     c_map_act = {
-        v.vehicle_id: _get_vehicle_crew_size(v, result=target_res) for v in target_res.fleet
+        v.vehicle_id: _get_vehicle_crew_size(v, result=target_res)
+        for v in target_res.fleet
     }
     target_week_of = target_res.cycle_dates.week1_start.isoformat()
 
@@ -817,7 +882,9 @@ def _activate_schedule_result_as_primary(
                 .with_for_update()
             )
             db_roster = await _load_roster_drivers_from_db(session)
-            effective_active_roster = db_roster if db_roster else list(active_roster_snapshot)
+            effective_active_roster = (
+                db_roster if db_roster else list(active_roster_snapshot)
+            )
 
             roster_to_persist = _reconcile_driver_profiles_with_active_roster(
                 target_res,
@@ -866,14 +933,16 @@ def _activate_schedule_result_as_primary(
                 )
                 existing_stacked = (
                     list(stk_wrapper["blocks"])
-                    if isinstance(stk_wrapper, dict) and isinstance(stk_wrapper.get("blocks"), list)
+                    if isinstance(stk_wrapper, dict)
+                    and isinstance(stk_wrapper.get("blocks"), list)
                     else []
                 )
                 remaining_stacked = [
                     b
                     for b in existing_stacked
                     if str(
-                        b.get("block_id") or (b.get("cycle_dates") or {}).get("week1_start", "")
+                        b.get("block_id")
+                        or (b.get("cycle_dates") or {}).get("week1_start", "")
                     )
                     != target_week_of
                 ]
@@ -888,7 +957,10 @@ def _activate_schedule_result_as_primary(
 
             # 3. Optionally archive outgoing primary schedule + snapshot under row lock (`id=4`)
             if archive_outgoing and outgoing_res is not None:
-                lbl = outgoing_label.strip() or f"Cycle: {outgoing_res.cycle_dates.window_summary}"
+                lbl = (
+                    outgoing_label.strip()
+                    or f"Cycle: {outgoing_res.cycle_dates.window_summary}"
+                )
                 rec = await archive_current_schedule(
                     outgoing_res,
                     cycle_label=lbl,
@@ -921,10 +993,14 @@ def _activate_schedule_result_as_primary(
             email_row, email_wrapper = await _load_json_meta_row_locked(
                 session, EMAIL_SETTINGS_META_ID
             )
-            email_payload = dict(email_wrapper) if isinstance(email_wrapper, dict) else {}
+            email_payload = (
+                dict(email_wrapper) if isinstance(email_wrapper, dict) else {}
+            )
             email_payload.pop("email_dispatch_log", None)
             if isinstance(email_payload.get("smtp_config"), dict):
-                email_payload["smtp_config"] = _strip_smtp_passwords(email_payload["smtp_config"])
+                email_payload["smtp_config"] = _strip_smtp_passwords(
+                    email_payload["smtp_config"]
+                )
             email_payload["vehicle_crew_sizes"] = {
                 str(k): _normalize_crew_size(v) for k, v in c_map_act.items()
             }
@@ -975,7 +1051,9 @@ def _apply_imported_excel_schedule(
 
     existing_fill_in_snapshot = dict(st.session_state.get("driver_fill_in", {}))
     for v_spec in imported_res.fleet:
-        _set_vehicle_crew_size_attr(v_spec, _get_vehicle_crew_size(v_spec, result=imported_res))
+        _set_vehicle_crew_size_attr(
+            v_spec, _get_vehicle_crew_size(v_spec, result=imported_res)
+        )
     for d_prof in imported_res.driver_profiles:
         _set_driver_qualified_attr(
             d_prof, _is_driver_two_person_qualified(d_prof, result=imported_res)
@@ -983,9 +1061,14 @@ def _apply_imported_excel_schedule(
         _set_driver_fill_in_attr(
             d_prof,
             bool(d_prof.is_fill_in)
-            or _is_driver_fill_in(d_prof.name, fill_in_map_override=existing_fill_in_snapshot),
+            or _is_driver_fill_in(
+                d_prof.name, fill_in_map_override=existing_fill_in_snapshot
+            ),
         )
-    c_map_imp = {v.vehicle_id: _get_vehicle_crew_size(v, result=imported_res) for v in imported_res.fleet}
+    c_map_imp = {
+        v.vehicle_id: _get_vehicle_crew_size(v, result=imported_res)
+        for v in imported_res.fleet
+    }
     q_map_imp = {
         d.name: _is_driver_two_person_qualified(d, result=imported_res)
         for d in imported_res.driver_profiles
@@ -1012,35 +1095,53 @@ def _apply_imported_excel_schedule(
         async with get_db_session() as session:
             # Canonical lock order (D-008): SystemConstraintParamsORM(1) -> Meta(1) -> Meta(4) -> Meta(5)
             sp_orm = (
-                await session.execute(
-                    select(SystemConstraintParamsORM)
-                    .where(SystemConstraintParamsORM.id == 1)
-                    .with_for_update()
+                (
+                    await session.execute(
+                        select(SystemConstraintParamsORM)
+                        .where(SystemConstraintParamsORM.id == 1)
+                        .with_for_update()
+                    )
                 )
-            ).scalars().first()
+                .scalars()
+                .first()
+            )
             primary_meta = (
-                await session.execute(
-                    select(ActiveScheduleMetadataORM)
-                    .where(ActiveScheduleMetadataORM.id == PRIMARY_ACTIVE_META_ID)
-                    .with_for_update()
+                (
+                    await session.execute(
+                        select(ActiveScheduleMetadataORM)
+                        .where(ActiveScheduleMetadataORM.id == PRIMARY_ACTIVE_META_ID)
+                        .with_for_update()
+                    )
                 )
-            ).scalars().first()
+                .scalars()
+                .first()
+            )
 
-            cd_stmt = select(CycleDateConfigORM).where(CycleDateConfigORM.id == 1).with_for_update()
+            cd_stmt = (
+                select(CycleDateConfigORM)
+                .where(CycleDateConfigORM.id == 1)
+                .with_for_update()
+            )
             cd_row = (await session.execute(cd_stmt)).scalars().first()
             if cd_row is not None:
                 cd_row.week1_start = imported_res.cycle_dates.week1_start
-                cd_row.cycle_length_days = int(imported_res.cycle_dates.cycle_length_days)
+                cd_row.cycle_length_days = int(
+                    imported_res.cycle_dates.cycle_length_days
+                )
                 cd_row.updated_at = now_utc
             else:
-                cd_new = CycleDateConfigORM.from_domain(imported_res.cycle_dates, row_id=1)
+                cd_new = CycleDateConfigORM.from_domain(
+                    imported_res.cycle_dates, row_id=1
+                )
                 cd_new.updated_at = now_utc
                 session.add(cd_new)
 
             # Upsert all imported vehicles under row locks so new vans satisfy FK constraints
             existing_v_rows = (
-                await session.execute(select(VehicleSpecORM).with_for_update())
-            ).scalars().all()
+                (await session.execute(select(VehicleSpecORM).with_for_update()))
+                .scalars()
+                .all()
+            )
             existing_v_by_id = {v.vehicle_id: v for v in existing_v_rows}
             for idx, v_spec in enumerate(imported_res.fleet):
                 if v_spec.vehicle_id in existing_v_by_id:
@@ -1069,7 +1170,9 @@ def _apply_imported_excel_schedule(
                     )
                     g_existing = (await session.execute(g_stmt)).scalars().first()
                     if g_existing is not None:
-                        g_existing.grounded_from_day_idx = int(v_spec.grounded_from_day_idx)
+                        g_existing.grounded_from_day_idx = int(
+                            v_spec.grounded_from_day_idx
+                        )
                     else:
                         session.add(
                             VehicleGroundedDayORM(
@@ -1091,7 +1194,9 @@ def _apply_imported_excel_schedule(
                     session=session,
                     auth_context=ctx,
                 )
-                all_recs = await load_schedule_history(session=session, auth_context=ctx)
+                all_recs = await load_schedule_history(
+                    session=session, auth_context=ctx
+                )
                 fair_share_bench = (
                     int(sp_orm.fair_share_target_avg)
                     if sp_orm is not None
@@ -1107,8 +1212,10 @@ def _apply_imported_excel_schedule(
 
             # Upsert all imported drivers under row locks so new drivers satisfy FK constraints
             existing_d_rows = (
-                await session.execute(select(DriverProfileORM).with_for_update())
-            ).scalars().all()
+                (await session.execute(select(DriverProfileORM).with_for_update()))
+                .scalars()
+                .all()
+            )
             existing_d_by_name = {d.name: d for d in existing_d_rows}
             next_order = len(existing_d_by_name)
             for d_prof in drivers_to_persist:
@@ -1134,8 +1241,10 @@ def _apply_imported_excel_schedule(
             await session.flush()
 
             existing_rows = (
-                await session.execute(select(AssignmentRecordORM).with_for_update())
-            ).scalars().all()
+                (await session.execute(select(AssignmentRecordORM).with_for_update()))
+                .scalars()
+                .all()
+            )
             existing_by_slot: dict[tuple[int, str, str], AssignmentRecordORM] = {
                 (int(r.day_idx), r.vehicle, r.shift): r for r in existing_rows
             }
@@ -1181,7 +1290,8 @@ def _apply_imported_excel_schedule(
                 f"{k[0]}|{k[1]}|{k[2]}": v for k, v in imported_res.grid_lookup.items()
             }
             driver_serialized = {
-                f"{k[0]}|{k[1]}": [v[0], v[1]] for k, v in imported_res.driver_lookup.items()
+                f"{k[0]}|{k[1]}": [v[0], v[1]]
+                for k, v in imported_res.driver_lookup.items()
             }
             if primary_meta is not None:
                 primary_meta.status = imported_res.status
@@ -1211,7 +1321,8 @@ def _apply_imported_excel_schedule(
                 )
                 snaps = (
                     dict(wrapper.get("snapshots", {}))
-                    if isinstance(wrapper, dict) and isinstance(wrapper.get("snapshots"), dict)
+                    if isinstance(wrapper, dict)
+                    and isinstance(wrapper.get("snapshots"), dict)
                     else {}
                 )
                 snaps[archived_rec.record_id] = _serialize_schedule_result(
@@ -1229,10 +1340,14 @@ def _apply_imported_excel_schedule(
             email_row, email_wrapper = await _load_json_meta_row_locked(
                 session, EMAIL_SETTINGS_META_ID
             )
-            email_payload = dict(email_wrapper) if isinstance(email_wrapper, dict) else {}
+            email_payload = (
+                dict(email_wrapper) if isinstance(email_wrapper, dict) else {}
+            )
             email_payload.pop("email_dispatch_log", None)
             if isinstance(email_payload.get("smtp_config"), dict):
-                email_payload["smtp_config"] = _strip_smtp_passwords(email_payload["smtp_config"])
+                email_payload["smtp_config"] = _strip_smtp_passwords(
+                    email_payload["smtp_config"]
+                )
             merged_crew = dict(email_payload.get("vehicle_crew_sizes") or {})
             for v_id, c_val in c_map_imp.items():
                 merged_crew[str(v_id)] = _normalize_crew_size(c_val)
@@ -1301,12 +1416,20 @@ def _init_session_state(*, auth_context: AuthContext | None = None) -> None:
     else:
         st.session_state.pop("designated_manager_emails", None)
 
-    prev_hydrated_for_manager = bool(st.session_state.get("_hydrated_for_manager", False))
+    prev_hydrated_for_manager = bool(
+        st.session_state.get("_hydrated_for_manager", False)
+    )
 
     if not st.session_state.get("initialized_from_disk"):
         try:
             loaded = load_persistent_app_state_sync(auth_context=ctx)
-        except (SQLAlchemyError, DatabaseConfigurationError, OSError, TimeoutError, RuntimeError) as exc:
+        except (
+            SQLAlchemyError,
+            DatabaseConfigurationError,
+            OSError,
+            TimeoutError,
+            RuntimeError,
+        ) as exc:
             logger.error(
                 "Database read/connection error during _init_session_state; "
                 "skipping save_persistent_app_state_sync and using in-memory fallback: %s",
@@ -1404,17 +1527,29 @@ def _init_session_state(*, auth_context: AuthContext | None = None) -> None:
         st.session_state._hydrated_for_manager = True
     elif (not is_manager) and prev_hydrated_for_manager:
         _clear_manager_only_session_state()
-        st.session_state.swap_requests = run_async(_execute_list_swaps(auth_context=ctx))
+        st.session_state.swap_requests = run_async(
+            _execute_list_swaps(auth_context=ctx)
+        )
         st.session_state._hydrated_for_manager = False
     elif not is_manager:
         # Lightweight published-schedule freshness check so Driver sessions see Manager updates
         # on their next interaction without crashing on transient DB errors.
         try:
-            latest_token = run_async(get_published_schedule_version_token(auth_context=ctx))
+            latest_token = run_async(
+                get_published_schedule_version_token(auth_context=ctx)
+            )
         except AuthorizationError:
             raise
-        except (SQLAlchemyError, DatabaseConfigurationError, OSError, TimeoutError, RuntimeError) as exc:
-            logger.warning("Skipping Driver auto-refresh probe due to DB error: %s", exc)
+        except (
+            SQLAlchemyError,
+            DatabaseConfigurationError,
+            OSError,
+            TimeoutError,
+            RuntimeError,
+        ) as exc:
+            logger.warning(
+                "Skipping Driver auto-refresh probe due to DB error: %s", exc
+            )
             return
 
         cached_token = st.session_state.get("_published_schedule_sync_token")
@@ -1427,7 +1562,13 @@ def _init_session_state(*, auth_context: AuthContext | None = None) -> None:
                 )
             except AuthorizationError:
                 raise
-            except (SQLAlchemyError, DatabaseConfigurationError, OSError, TimeoutError, RuntimeError) as exc:
+            except (
+                SQLAlchemyError,
+                DatabaseConfigurationError,
+                OSError,
+                TimeoutError,
+                RuntimeError,
+            ) as exc:
                 logger.warning("Driver auto-refresh failed due to DB error: %s", exc)
                 return
             st.session_state._schedule_auto_refreshed_notice = (

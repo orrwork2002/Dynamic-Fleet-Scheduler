@@ -199,7 +199,9 @@ def test_authenticate_manager_uniform_errors_no_plaintext_pin_and_backoff(
         ),
     ):
         ok1, err1 = authenticate_manager("wrong@example.com", "424242", now=200.0)
-        ok2, err2 = authenticate_manager("ops.director@example.com", "000000", now=201.0)
+        ok2, err2 = authenticate_manager(
+            "ops.director@example.com", "000000", now=201.0
+        )
         assert ok1 is False and ok2 is False
         assert err1 == err2 == UNIFORM_AUTH_ERROR
 
@@ -226,7 +228,9 @@ def test_authenticate_manager_uniform_errors_no_plaintext_pin_and_backoff(
         )
         assert ok_good is True
         assert mgr_email == "ops.director@example.com"
-        assert fake_session_state[SESSION_MANAGER_EMAIL_KEY] == "ops.director@example.com"
+        assert (
+            fake_session_state[SESSION_MANAGER_EMAIL_KEY] == "ops.director@example.com"
+        )
         assert "manager_access_pin" not in fake_session_state
         assert _is_manager_authenticated() is True
 
@@ -273,11 +277,17 @@ async def test_shared_passcode_seed_verify_rotate_and_stale_session_kickout(
         await ensure_app_passcode_seeded(None, session=async_db_session)
     with pytest.raises(AuthorizationError, match="not configured"):
         await register_driver_pin(
-            "Alex", "4829", auth_context=AuthContext.driver(passcode_version=1), session=async_db_session
+            "Alex",
+            "4829",
+            auth_context=AuthContext.driver(passcode_version=1),
+            session=async_db_session,
         )
     with pytest.raises(AuthorizationError, match="not configured"):
         await authenticate_driver_pin(
-            "Alex", "4829", auth_context=AuthContext.driver(passcode_version=1), session=async_db_session
+            "Alex",
+            "4829",
+            auth_context=AuthContext.driver(passcode_version=1),
+            session=async_db_session,
         )
 
     # Seed from env on first authentication
@@ -333,8 +343,12 @@ async def test_shared_passcode_seed_verify_rotate_and_stale_session_kickout(
         assert rotated.updated_by == "fleet.manager@example.com"
 
         # Old passcode fails, new passcode succeeds
-        old_ok, ver_old = await verify_app_passcode("fleet-hub-v1", session=async_db_session)
-        new_ok, ver_new = await verify_app_passcode("fleet-hub-v2", session=async_db_session)
+        old_ok, ver_old = await verify_app_passcode(
+            "fleet-hub-v1", session=async_db_session
+        )
+        new_ok, ver_new = await verify_app_passcode(
+            "fleet-hub-v2", session=async_db_session
+        )
         assert old_ok is False and ver_old == 2
         assert new_ok is True and ver_new == 2
 
@@ -448,7 +462,10 @@ async def test_driver_pin_self_setup_duplicate_refusal_concurrency_and_manager_r
         assert cleared_row.pin_hash == CLEARED_DRIVER_PIN_HASH
         assert cleared_row.pin_version == 2
         assert await verify_driver_pin("Alex", "4829", session=session) == (False, None)
-        assert all(s.driver_name != "Alex" for s in await list_driver_pin_statuses(session=session))
+        assert all(
+            s.driver_name != "Alex"
+            for s in await list_driver_pin_statuses(session=session)
+        )
 
         re_reg = await register_driver_pin(
             "Alex", "7351", auth_context=driver_ctx, session=session
@@ -523,7 +540,9 @@ async def test_verify_session_driver_pin_current_ends_session_after_manager_rese
 
     async with session_factory() as session:
         await ensure_app_passcode_seeded("hub-v1-pass", session=session)
-        session.add(DriverProfileORM(name="Alex", shift_type="Morning", status="Active"))
+        session.add(
+            DriverProfileORM(name="Alex", shift_type="Morning", status="Active")
+        )
         await session.flush()
         await set_driver_pin_if_unset("Alex", "4829", session=session)
         await session.commit()
@@ -545,7 +564,9 @@ async def test_verify_session_driver_pin_current_ends_session_after_manager_rese
                     "Alex", new_pin="6420", auth_context=mgr_ctx, session=session
                 )
             else:
-                await manager_reset_driver_pin("Alex", auth_context=mgr_ctx, session=session)
+                await manager_reset_driver_pin(
+                    "Alex", auth_context=mgr_ctx, session=session
+                )
                 if reset_kind == "clear_then_reregister":
                     await set_driver_pin_if_unset("Alex", "7351", session=session)
             await session.commit()
@@ -677,8 +698,12 @@ async def test_manager_only_auth_actions_role_matrix(
 ) -> None:
     """Parameterized allowed + denied checks for `require_manager`, passcode rotation, and PIN reset."""
     await ensure_app_passcode_seeded("seed-pass-1", session=async_db_session)
-    await rotate_app_passcode("seed-pass-2", updated_by="system", session=async_db_session)
-    async_db_session.add(DriverProfileORM(name="Alex", shift_type="Morning", status="Active"))
+    await rotate_app_passcode(
+        "seed-pass-2", updated_by="system", session=async_db_session
+    )
+    async_db_session.add(
+        DriverProfileORM(name="Alex", shift_type="Morning", status="Active")
+    )
     await async_db_session.flush()
     await set_driver_pin_if_unset("Alex", "4829", session=async_db_session)
 
@@ -783,7 +808,9 @@ async def test_save_email_settings_never_persists_plaintext_smtp_password_to_db(
         assert "persisted_smtp_config" not in fake_session_state
 
     async with session_factory() as verify_session:
-        meta5 = await verify_session.get(ActiveScheduleMetadataORM, EMAIL_SETTINGS_META_ID)
+        meta5 = await verify_session.get(
+            ActiveScheduleMetadataORM, EMAIL_SETTINGS_META_ID
+        )
         assert meta5 is not None
         raw_json_str = meta5.grid_lookup_serialized[PAYLOAD_JSON_KEY]
         assert "top-secret-app-password" not in raw_json_str
@@ -867,7 +894,10 @@ def test_background_thread_auth_read_without_context_is_refused(
         patch.object(st, "secrets", {}),
         patch.dict(
             os.environ,
-            {"DESIGNATED_MANAGER_EMAILS": "fleet.manager@example.com", "MANAGER_PIN": "135790"},
+            {
+                "DESIGNATED_MANAGER_EMAILS": "fleet.manager@example.com",
+                "MANAGER_PIN": "135790",
+            },
             clear=False,
         ),
     ):
@@ -902,13 +932,19 @@ def test_non_ascii_compare_digest_for_manager_and_driver_names(
             clear=False,
         ),
     ):
-        ok_bad_pin, err_bad = authenticate_manager("josé.ops@example.com", "wröng-pin", now=10.0)
+        ok_bad_pin, err_bad = authenticate_manager(
+            "josé.ops@example.com", "wröng-pin", now=10.0
+        )
         assert (ok_bad_pin, err_bad) == (False, UNIFORM_AUTH_ERROR)
 
-        ok_bad_email, err_bad_email = authenticate_manager("nôt.allowed@example.com", "pín-4242", now=11.0)
+        ok_bad_email, err_bad_email = authenticate_manager(
+            "nôt.allowed@example.com", "pín-4242", now=11.0
+        )
         assert (ok_bad_email, err_bad_email) == (False, UNIFORM_AUTH_ERROR)
 
-        ok_good, mgr_email = authenticate_manager("JOSÉ.OPS@example.com", "pín-4242", now=12.0)
+        ok_good, mgr_email = authenticate_manager(
+            "JOSÉ.OPS@example.com", "pín-4242", now=12.0
+        )
         assert ok_good is True
         assert mgr_email == "josé.ops@example.com"
         assert get_current_auth_context().is_manager is True
@@ -920,9 +956,16 @@ def test_non_ascii_compare_digest_for_manager_and_driver_names(
         driver_pin_verified=True,
         driver_pin_version=1,
     )
-    assert require_driver_pin("josé", jose_ctx, current_passcode_version=1, current_pin_version=1) == jose_ctx
+    assert (
+        require_driver_pin(
+            "josé", jose_ctx, current_passcode_version=1, current_pin_version=1
+        )
+        == jose_ctx
+    )
     with pytest.raises(AuthorizationError, match="does not match"):
-        require_driver_pin("Renée", jose_ctx, current_passcode_version=1, current_pin_version=1)
+        require_driver_pin(
+            "Renée", jose_ctx, current_passcode_version=1, current_pin_version=1
+        )
 
 
 @pytest.mark.asyncio
@@ -945,7 +988,9 @@ async def test_authenticate_app_passcode_malformed_env_length_fails_closed(
             clear=False,
         ),
     ):
-        ok, msg = await authenticate_app_passcode(bad_env_passcode, session=async_db_session, now=1.0)
+        ok, msg = await authenticate_app_passcode(
+            bad_env_passcode, session=async_db_session, now=1.0
+        )
         assert (ok, msg) == (False, UNIFORM_AUTH_ERROR)
         assert fake_session_state.get(SESSION_PASSCODE_VERIFIED_KEY) is not True
 
@@ -1023,7 +1068,9 @@ def test_authenticate_manager_resets_hydration_and_logout_purges_all_secret_keys
             "swap_drv_pin_setup_Taylor",
             "swap_drv_pin_setup_confirm_Taylor",
         ):
-            assert purged_key not in fake_session_state, f"{purged_key} was not purged by logout_manager()"
+            assert purged_key not in fake_session_state, (
+                f"{purged_key} was not purged by logout_manager()"
+            )
         # Unrelated operational key left intact
         assert fake_session_state["fleet"] == ["101"]
 
@@ -1036,7 +1083,9 @@ def test_shared_auth_session_snapshot_and_sync_helpers(
     fake_session_state[SESSION_PASSCODE_VERSION_KEY] = 2
     fake_session_state[SESSION_DRIVER_NAME_KEY] = "Alex"
     fake_session_state[SESSION_DRIVER_PIN_VERSION_KEY] = 1
-    fake_session_state[SESSION_AUTH_THROTTLE_KEY] = {"app_passcode": {"failures": 1.0, "locked_until": 0.0}}
+    fake_session_state[SESSION_AUTH_THROTTLE_KEY] = {
+        "app_passcode": {"failures": 1.0, "locked_until": 0.0}
+    }
     fake_session_state["unrelated_ui_key"] = "keep-me"
 
     with patch.object(st, "session_state", fake_session_state):
@@ -1046,7 +1095,10 @@ def test_shared_auth_session_snapshot_and_sync_helpers(
 
         # Mutating nested throttle state in snapshot does not mutate st.session_state until synced
         snap[SESSION_AUTH_THROTTLE_KEY]["app_passcode"]["failures"] = 3.0
-        assert fake_session_state[SESSION_AUTH_THROTTLE_KEY]["app_passcode"]["failures"] == 1.0
+        assert (
+            fake_session_state[SESSION_AUTH_THROTTLE_KEY]["app_passcode"]["failures"]
+            == 1.0
+        )
 
         # Simulate background auth coroutine clearing Driver PIN and updating throttle
         snap.pop(SESSION_DRIVER_NAME_KEY)
@@ -1056,7 +1108,10 @@ def test_shared_auth_session_snapshot_and_sync_helpers(
         sync_auth_session_state(snap)
 
         assert fake_session_state[SESSION_PASSCODE_VERSION_KEY] == 3
-        assert fake_session_state[SESSION_AUTH_THROTTLE_KEY]["app_passcode"]["failures"] == 3.0
+        assert (
+            fake_session_state[SESSION_AUTH_THROTTLE_KEY]["app_passcode"]["failures"]
+            == 3.0
+        )
         assert SESSION_DRIVER_NAME_KEY not in fake_session_state
         assert SESSION_DRIVER_PIN_VERSION_KEY not in fake_session_state
         assert fake_session_state["unrelated_ui_key"] == "keep-me"
@@ -1099,7 +1154,9 @@ async def test_weak_driver_pins_rejected_on_registration_and_manager_reset(
         validate_driver_pin_format(weak_pin)
 
     with pytest.raises(ValueError, match="too easy to guess"):
-        await register_driver_pin("Alex", weak_pin, auth_context=driver_ctx, session=async_db_session)
+        await register_driver_pin(
+            "Alex", weak_pin, auth_context=driver_ctx, session=async_db_session
+        )
 
     with pytest.raises(ValueError, match="too easy to guess"):
         await manager_reset_driver_pin(
@@ -1124,7 +1181,9 @@ async def test_strong_driver_pins_accepted_and_legacy_weak_pin_still_verifies(
     legacy_hash, legacy_salt = hash_secret("1234")
     async_db_session.add_all(
         [
-            DriverProfileORM(name="LegacyDriver", shift_type="Morning", status="Active"),
+            DriverProfileORM(
+                name="LegacyDriver", shift_type="Morning", status="Active"
+            ),
             DriverPinORM(
                 driver_name="LegacyDriver",
                 pin_hash=legacy_hash,
@@ -1135,7 +1194,9 @@ async def test_strong_driver_pins_accepted_and_legacy_weak_pin_still_verifies(
     )
     await async_db_session.commit()
 
-    ok_verify, ver = await verify_driver_pin("LegacyDriver", "1234", session=async_db_session)
+    ok_verify, ver = await verify_driver_pin(
+        "LegacyDriver", "1234", session=async_db_session
+    )
     assert ok_verify is True
     assert ver == 1
 
@@ -1168,8 +1229,12 @@ async def test_driver_pin_active_roster_guard_blocks_removed_and_inactive_driver
     await ensure_app_passcode_seeded("hub-roster-pin-gate", session=async_db_session)
     async_db_session.add_all(
         [
-            DriverProfileORM(name="ActiveDriver", shift_type="Morning", status="Active"),
-            DriverProfileORM(name="InactiveDriver", shift_type="Afternoon", status="Inactive"),
+            DriverProfileORM(
+                name="ActiveDriver", shift_type="Morning", status="Active"
+            ),
+            DriverProfileORM(
+                name="InactiveDriver", shift_type="Afternoon", status="Inactive"
+            ),
         ]
     )
     # Pre-seed a PIN row for InactiveDriver to verify verification & session checks also fail closed
@@ -1191,7 +1256,9 @@ async def test_driver_pin_active_roster_guard_blocks_removed_and_inactive_driver
         "ActiveDriver", "4829", auth_context=driver_ctx, session=async_db_session
     )
     assert reg.has_pin is True and reg.pin_version == 1
-    assert await verify_driver_pin("ActiveDriver", "4829", session=async_db_session) == (True, 1)
+    assert await verify_driver_pin(
+        "ActiveDriver", "4829", session=async_db_session
+    ) == (True, 1)
 
     active_pin_ctx = AuthContext.driver(
         passcode_version=1,
@@ -1199,7 +1266,9 @@ async def test_driver_pin_active_roster_guard_blocks_removed_and_inactive_driver
         driver_pin_verified=True,
         driver_pin_version=1,
     )
-    checked = await verify_session_driver_pin_current(active_pin_ctx, session=async_db_session)
+    checked = await verify_session_driver_pin_current(
+        active_pin_ctx, session=async_db_session
+    )
     assert checked.driver_pin_verified is True
 
     # 2. Denied: Unknown / removed driver cannot register or verify a PIN
@@ -1219,7 +1288,9 @@ async def test_driver_pin_active_roster_guard_blocks_removed_and_inactive_driver
 
     # 3. Denied: Inactive driver cannot register, verify, authenticate, or keep a PIN session
     with pytest.raises(AuthorizationError, match="active roster"):
-        await set_driver_pin_if_unset("InactiveDriver", "6174", session=async_db_session)
+        await set_driver_pin_if_unset(
+            "InactiveDriver", "6174", session=async_db_session
+        )
     with pytest.raises(AuthorizationError, match="active roster"):
         await verify_driver_pin("InactiveDriver", "5924", session=async_db_session)
     with pytest.raises(AuthorizationError, match="active roster"):

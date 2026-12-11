@@ -114,7 +114,9 @@ def _make_small_bundle(
         morning_drivers_headcount=1,
         afternoon_drivers_headcount=1,
     )
-    cycle_dates = CycleDateConfig(week1_start=week1_start, cycle_length_days=cycle_length_days)
+    cycle_dates = CycleDateConfig(
+        week1_start=week1_start, cycle_length_days=cycle_length_days
+    )
     config = SolverConfig()
     res = ScheduleResult(
         status="OPTIMAL",
@@ -226,13 +228,19 @@ async def test_state_persistence_mutations_role_matrix(
                 custom_emails={"Alex": "alex@fleet.example"},
                 auth_context=ctx,
             )
-            await sp_mod._save_draft_bundle_to_db({"block_label": "Draft A"}, auth_context=ctx)
+            await sp_mod._save_draft_bundle_to_db(
+                {"block_label": "Draft A"}, auth_context=ctx
+            )
             await sp_mod._save_stacked_blocks_to_db([], auth_context=ctx)
             await sp_mod._save_archive_snapshot_to_db(
                 "hist-allow-1", res, "Seed Cycle", "Snapshot", auth_context=ctx
             )
-            await sp_mod._add_new_driver_to_roster_db(new_drv, "jordan@fleet.example", auth_context=ctx)
-            vacated = await sp_mod._remove_driver_from_roster_db("Jordan", auth_context=ctx)
+            await sp_mod._add_new_driver_to_roster_db(
+                new_drv, "jordan@fleet.example", auth_context=ctx
+            )
+            vacated = await sp_mod._remove_driver_from_roster_db(
+                "Jordan", auth_context=ctx
+            )
             assert vacated == 0
             await sp_mod._persist_and_sync_state_async(
                 re_solve=False,
@@ -252,7 +260,9 @@ async def test_state_persistence_mutations_role_matrix(
                     custom_emails={"Alex": "tampered@example.com"}, auth_context=ctx
                 )
             with pytest.raises(AuthorizationError):
-                await sp_mod._save_draft_bundle_to_db({"block_label": "Tampered"}, auth_context=ctx)
+                await sp_mod._save_draft_bundle_to_db(
+                    {"block_label": "Tampered"}, auth_context=ctx
+                )
             with pytest.raises(AuthorizationError):
                 await sp_mod._save_stacked_blocks_to_db([], auth_context=ctx)
             with pytest.raises(AuthorizationError):
@@ -260,7 +270,9 @@ async def test_state_persistence_mutations_role_matrix(
                     "hist-allow-1", res, "Tampered", "", auth_context=ctx
                 )
             with pytest.raises(AuthorizationError):
-                await sp_mod._add_new_driver_to_roster_db(new_drv, "j@example.com", auth_context=ctx)
+                await sp_mod._add_new_driver_to_roster_db(
+                    new_drv, "j@example.com", auth_context=ctx
+                )
             with pytest.raises(AuthorizationError):
                 await sp_mod._remove_driver_from_roster_db("Alex", auth_context=ctx)
             with pytest.raises(AuthorizationError):
@@ -368,7 +380,9 @@ async def test_persist_and_sync_runs_cpsat_off_loop_outside_db_session_and_commi
     async with session_factory() as verify_sess:
         meta1 = await verify_sess.get(ActiveScheduleMetadataORM, PRIMARY_ACTIVE_META_ID)
         meta5 = await verify_sess.get(ActiveScheduleMetadataORM, EMAIL_SETTINGS_META_ID)
-        assigns = (await verify_sess.execute(select(AssignmentRecordORM))).scalars().all()
+        assigns = (
+            (await verify_sess.execute(select(AssignmentRecordORM))).scalars().all()
+        )
         assert meta1 is not None
         assert meta5 is not None
         assert len(assigns) == 1
@@ -400,11 +414,17 @@ async def test_add_driver_rolls_back_atomically_if_settings_upsert_fails(
     async with session_factory() as seed_sess:
         seed_sess.add(
             SystemConstraintParamsORM.from_domain(
-                SystemConstraintParams(total_driver_headcount=0, morning_drivers_headcount=0),
+                SystemConstraintParams(
+                    total_driver_headcount=0, morning_drivers_headcount=0
+                ),
                 row_id=1,
             )
         )
-        seed_sess.add(CycleDateConfigORM(id=1, week1_start=date(2026, 10, 25), cycle_length_days=14))
+        seed_sess.add(
+            CycleDateConfigORM(
+                id=1, week1_start=date(2026, 10, 25), cycle_length_days=14
+            )
+        )
         await seed_sess.commit()
 
     new_drv = DriverProfile(
@@ -459,7 +479,12 @@ async def test_stale_version_and_missing_target_refusals(
         # 2. Saving archive snapshot for deleted/nonexistent HistoricalCycleRecord raises LookupError
         with pytest.raises(LookupError, match="not found or has been deleted"):
             await sp_mod._save_archive_snapshot_to_db(
-                "deleted-cycle-id", res, "Missing", "", session=async_db_session, auth_context=_MGR_CTX
+                "deleted-cycle-id",
+                res,
+                "Missing",
+                "",
+                session=async_db_session,
+                auth_context=_MGR_CTX,
             )
 
         # 3. Updating draft with expected_saved_at when row is absent raises LookupError
@@ -479,7 +504,9 @@ async def test_stale_version_and_missing_target_refusals(
         )
         await async_db_session.commit()
 
-        draft_row = await async_db_session.get(ActiveScheduleMetadataORM, DRAFT_SANDBOX_META_ID)
+        draft_row = await async_db_session.get(
+            ActiveScheduleMetadataORM, DRAFT_SANDBOX_META_ID
+        )
         assert draft_row is not None
         stale_ts = sp_mod._normalize_utc_dt(draft_row.saved_at)
         assert stale_ts is not None
@@ -542,7 +569,11 @@ async def test_resolve_false_rebuilds_driver_lookup_dynamic_cycle_length_and_utc
             seed_sess.add(VehicleSpecORM.from_domain(v, display_order=idx))
         await seed_sess.flush()
         for idx, d in enumerate(drivers):
-            seed_sess.add(DriverProfileORM.from_domain(d, roster_order=idx, valid_vehicle_ids={"102", "101"}))
+            seed_sess.add(
+                DriverProfileORM.from_domain(
+                    d, roster_order=idx, valid_vehicle_ids={"102", "101"}
+                )
+            )
         await seed_sess.flush()
         seed_sess.add(
             AssignmentRecordORM(
@@ -611,7 +642,9 @@ async def test_resolve_false_rebuilds_driver_lookup_dynamic_cycle_length_and_utc
         )
 
         async with session_factory() as check_sess:
-            meta1 = await check_sess.get(ActiveScheduleMetadataORM, PRIMARY_ACTIVE_META_ID)
+            meta1 = await check_sess.get(
+                ActiveScheduleMetadataORM, PRIMARY_ACTIVE_META_ID
+            )
             assert meta1 is not None
             assert "Morgan|0" in meta1.driver_lookup_serialized
             assert "Morgan|20" in meta1.driver_lookup_serialized
@@ -649,11 +682,16 @@ async def test_resolve_false_rebuilds_driver_lookup_dynamic_cycle_length_and_utc
         assert meta1.grid_lookup_serialized.get("3|102|Morning") == "GROUNDED"
         assert meta1.driver_lookup_serialized.get("Alex|3") == ["OFF", "—"]
         # Called-out status on day 2 must be preserved during rebuild
-        assert meta1.driver_lookup_serialized.get("Alex|2") == ["CALLED OUT (Morning)", "102"]
+        assert meta1.driver_lookup_serialized.get("Alex|2") == [
+            "CALLED OUT (Morning)",
+            "102",
+        ]
         # Dynamic 21-day horizon preserved across rebuild
         assert "Alex|20" in meta1.driver_lookup_serialized
         # Grounded assignment deleted
-        assigns = (await verify_sess.execute(select(AssignmentRecordORM))).scalars().all()
+        assigns = (
+            (await verify_sess.execute(select(AssignmentRecordORM))).scalars().all()
+        )
         assert assigns == []
 
 
@@ -689,20 +727,30 @@ async def test_stacked_block_preserves_original_week1_start_by_default_and_suppo
     cfg = SolverConfig()
 
     primary_cd = CycleDateConfig(week1_start=date(2026, 10, 25))
-    primary_res = build_control_panel_baseline_result(fleet, drivers, sys_params, primary_cd, cfg)
+    primary_res = build_control_panel_baseline_result(
+        fleet, drivers, sys_params, primary_cd, cfg
+    )
 
     stacked_cd = CycleDateConfig(week1_start=date(2026, 11, 8))
-    stacked_res_v1 = build_control_panel_baseline_result(fleet, drivers, sys_params, stacked_cd, cfg)
-    stacked_res_v2 = build_control_panel_baseline_result(fleet, drivers, sys_params, stacked_cd, cfg)
+    stacked_res_v1 = build_control_panel_baseline_result(
+        fleet, drivers, sys_params, stacked_cd, cfg
+    )
+    stacked_res_v2 = build_control_panel_baseline_result(
+        fleet, drivers, sys_params, stacked_cd, cfg
+    )
     stacked_res_v2.status = "UPDATED STACKED V2"
 
-    serialized_v1 = _serialize_schedule_result(stacked_res_v1, block_label="Cycle: Nov 08 – Nov 21")
+    serialized_v1 = _serialize_schedule_result(
+        stacked_res_v1, block_label="Cycle: Nov 08 – Nov 21"
+    )
     async with session_factory() as seed_sess:
         seed_sess.add(
             ActiveScheduleMetadataORM(
                 id=STACKED_BLOCKS_META_ID,
                 status="STACKED_BLOCKS (1)",
-                grid_lookup_serialized={PAYLOAD_JSON_KEY: json.dumps({"blocks": [serialized_v1]})},
+                grid_lookup_serialized={
+                    PAYLOAD_JSON_KEY: json.dumps({"blocks": [serialized_v1]})
+                },
                 driver_lookup_serialized={},
                 saved_at=datetime.now(UTC),
             )
@@ -731,7 +779,9 @@ async def test_stacked_block_preserves_original_week1_start_by_default_and_suppo
             patch.object(sm_mod, "get_db_session", _db_ctx),
             patch.object(sm_mod, "run_async", side_effect=_run_sync_inline),
             patch.object(sm_mod, "_refresh_session_cache_from_db"),
-            patch.object(sm_mod, "_activate_schedule_result_as_primary") as mock_activate,
+            patch.object(
+                sm_mod, "_activate_schedule_result_as_primary"
+            ) as mock_activate,
         ):
             out = sm_mod._add_or_update_stacked_schedule_block(
                 block_res, auth_context=_MGR_CTX, **kwargs
@@ -795,7 +845,11 @@ async def test_remove_driver_preserves_shifts_revokes_pin_and_updates_settings_i
         seed_sess.add(CycleDateConfigORM.from_domain(cycle_dates, row_id=1))
         seed_sess.add(VehicleSpecORM.from_domain(fleet[0], display_order=0))
         await seed_sess.flush()
-        seed_sess.add(DriverProfileORM.from_domain(drivers[0], roster_order=0, valid_vehicle_ids={"102"}))
+        seed_sess.add(
+            DriverProfileORM.from_domain(
+                drivers[0], roster_order=0, valid_vehicle_ids={"102"}
+            )
+        )
         await seed_sess.flush()
         await set_driver_pin_if_unset("Alex", "4829", session=seed_sess)
         seed_sess.add(
@@ -844,7 +898,9 @@ async def test_remove_driver_preserves_shifts_revokes_pin_and_updates_settings_i
         patch.object(sp_mod, "init_db", AsyncMock()),
         patch.object(sp_mod, "get_db_session", _tracked_db_ctx),
     ):
-        preserved = await sp_mod._remove_driver_from_roster_db("Alex", auth_context=_MGR_CTX)
+        preserved = await sp_mod._remove_driver_from_roster_db(
+            "Alex", auth_context=_MGR_CTX
+        )
 
     assert preserved == 1
     assert commit_count == 1
@@ -861,10 +917,16 @@ async def test_remove_driver_preserves_shifts_revokes_pin_and_updates_settings_i
 
         # Existing shifts & metadata preserved intact
         assigns = (
-            await verify_sess.execute(
-                select(AssignmentRecordORM).where(AssignmentRecordORM.driver == "Alex")
+            (
+                await verify_sess.execute(
+                    select(AssignmentRecordORM).where(
+                        AssignmentRecordORM.driver == "Alex"
+                    )
+                )
             )
-        ).scalars().all()
+            .scalars()
+            .all()
+        )
         assert len(assigns) == 1
         meta1 = await verify_sess.get(ActiveScheduleMetadataORM, PRIMARY_ACTIVE_META_ID)
         assert meta1 is not None
@@ -921,7 +983,9 @@ async def test_remove_driver_rolls_back_pin_revocation_on_failure_and_roster_loa
         await seed_sess.flush()
         for idx, d in enumerate(drivers):
             seed_sess.add(
-                DriverProfileORM.from_domain(d, roster_order=idx, valid_vehicle_ids={"102", "101"})
+                DriverProfileORM.from_domain(
+                    d, roster_order=idx, valid_vehicle_ids={"102", "101"}
+                )
             )
         await seed_sess.flush()
         await set_driver_pin_if_unset("Alex", "4829", session=seed_sess)
@@ -1035,7 +1099,9 @@ async def test_persist_and_sync_preserves_live_schedule_on_real_infeasible_and_t
         await seed_sess.flush()
         for idx, d in enumerate(drivers):
             seed_sess.add(
-                DriverProfileORM.from_domain(d, roster_order=idx, valid_vehicle_ids={"102", "101"})
+                DriverProfileORM.from_domain(
+                    d, roster_order=idx, valid_vehicle_ids={"102", "101"}
+                )
             )
         await seed_sess.flush()
         seed_sess.add(AssignmentRecordORM.from_domain(live_res.assignments[0]))
@@ -1079,7 +1145,9 @@ async def test_persist_and_sync_preserves_live_schedule_on_real_infeasible_and_t
 
     # Verify live AssignmentRecordORM and ActiveScheduleMetadataORM(id=1) were NOT wiped
     async with session_factory() as verify_sess:
-        assigns = (await verify_sess.execute(select(AssignmentRecordORM))).scalars().all()
+        assigns = (
+            (await verify_sess.execute(select(AssignmentRecordORM))).scalars().all()
+        )
         assert len(assigns) == 1
         assert assigns[0].driver == "Alex"
         assert assigns[0].vehicle == "102"
@@ -1134,7 +1202,9 @@ async def test_load_extended_state_from_db_enforces_3_role_rbac_and_redaction(
                 id=STACKED_BLOCKS_META_ID,
                 status="STACKED_BLOCKS (1)",
                 grid_lookup_serialized={
-                    PAYLOAD_JSON_KEY: json.dumps({"blocks": [{"block_id": "2026-11-08"}]})
+                    PAYLOAD_JSON_KEY: json.dumps(
+                        {"blocks": [{"block_id": "2026-11-08"}]}
+                    )
                 },
                 driver_lookup_serialized={},
                 saved_at=now_utc,
@@ -1190,10 +1260,13 @@ async def test_load_extended_state_from_db_enforces_3_role_rbac_and_redaction(
         return await orig_load_meta(sess, row_id, for_update=for_update)
 
     with patch.object(sp_mod, "_load_json_meta_row", side_effect=_spy_load_meta):
-        draft_data, stacked_list, archive_map, email_bundle = (
-            await sp_mod._load_extended_state_from_db(
-                auth_context=ctx, session=async_db_session
-            )
+        (
+            draft_data,
+            stacked_list,
+            archive_map,
+            email_bundle,
+        ) = await sp_mod._load_extended_state_from_db(
+            auth_context=ctx, session=async_db_session
         )
 
     assert stacked_list == [{"block_id": "2026-11-08"}]
@@ -1203,13 +1276,18 @@ async def test_load_extended_state_from_db_enforces_3_role_rbac_and_redaction(
     expected_version_token = await sp_mod.get_published_schedule_version_token(
         auth_context=ctx, session=async_db_session
     )
-    assert email_bundle["__published_schedule_version_token__"] == expected_version_token
+    assert (
+        email_bundle["__published_schedule_version_token__"] == expected_version_token
+    )
 
     if expect_manager:
         assert draft_data == {"block_label": "Private Draft"}
         assert archive_map == {"rec-1": {"block_label": "Archived Cycle"}}
         assert email_bundle["custom_driver_emails"] == {"Alex": "alex@private.example"}
-        assert email_bundle["smtp_config"] == {"host": "smtp.internal.example", "port": 587}
+        assert email_bundle["smtp_config"] == {
+            "host": "smtp.internal.example",
+            "port": 587,
+        }
         assert "password" not in email_bundle["smtp_config"]
         assert DRAFT_SANDBOX_META_ID in loaded_meta_ids
         assert ARCHIVE_SNAPSHOTS_META_ID in loaded_meta_ids
@@ -1252,7 +1330,9 @@ async def test_state_persistence_async_ops_zero_foreign_session_state_access(
         await seed_sess.flush()
         for idx, d in enumerate(drivers):
             seed_sess.add(
-                DriverProfileORM.from_domain(d, roster_order=idx, valid_vehicle_ids={"102", "101"})
+                DriverProfileORM.from_domain(
+                    d, roster_order=idx, valid_vehicle_ids={"102", "101"}
+                )
             )
         await seed_sess.commit()
 
@@ -1293,7 +1373,9 @@ async def test_state_persistence_async_ops_zero_foreign_session_state_access(
         saved_add = await sp_mod._add_new_driver_to_roster_db(
             new_drv, "ts@fleet.example", auth_context=_MGR_CTX
         )
-        assert saved_add["custom_driver_emails"]["ThreadSafeDriver"] == "ts@fleet.example"
+        assert (
+            saved_add["custom_driver_emails"]["ThreadSafeDriver"] == "ts@fleet.example"
+        )
         assert saved_add["driver_two_person_qualified"]["ThreadSafeDriver"] is True
 
         vacated = await sp_mod._remove_driver_from_roster_db(
@@ -1346,7 +1428,9 @@ async def test_canonical_lock_order_and_single_id5_lock_across_persistence_trans
         await seed_sess.flush()
         for idx, d in enumerate(drivers):
             seed_sess.add(
-                DriverProfileORM.from_domain(d, roster_order=idx, valid_vehicle_ids={"102", "101"})
+                DriverProfileORM.from_domain(
+                    d, roster_order=idx, valid_vehicle_ids={"102", "101"}
+                )
             )
         await seed_sess.flush()
         seed_sess.add(
@@ -1381,7 +1465,10 @@ async def test_canonical_lock_order_and_single_id5_lock_across_persistence_trans
                         elif "ACTIVE_SCHEDULE_METADATA" in upper_sql:
                             meta_id: int | None = None
                             for candidate in (1, 2, 3, 4, 5):
-                                if f".ID = {candidate}" in upper_sql or f"ID = {candidate}" in upper_sql:
+                                if (
+                                    f".ID = {candidate}" in upper_sql
+                                    or f"ID = {candidate}" in upper_sql
+                                ):
                                     meta_id = candidate
                                     break
                             tx_locks.append(("active_schedule_metadata", meta_id))
@@ -1410,7 +1497,9 @@ async def test_canonical_lock_order_and_single_id5_lock_across_persistence_trans
             updated_driver_qual={"Alex": True, "Taylor": False},
             auth_context=_MGR_CTX,
         )
-    meta_ids_persist = [row_id for tbl, row_id in persist_locks if tbl == "active_schedule_metadata"]
+    meta_ids_persist = [
+        row_id for tbl, row_id in persist_locks if tbl == "active_schedule_metadata"
+    ]
     assert meta_ids_persist == [1, 5]
 
     # 2. _add_new_driver_to_roster_db:
@@ -1448,7 +1537,9 @@ async def test_canonical_lock_order_and_single_id5_lock_across_persistence_trans
         patch.object(sp_mod, "init_db", AsyncMock()),
         patch.object(sp_mod, "get_db_session", _record_lock_events(rem_locks)),
     ):
-        await sp_mod._remove_driver_from_roster_db("LockOrderDriver", auth_context=_MGR_CTX)
+        await sp_mod._remove_driver_from_roster_db(
+            "LockOrderDriver", auth_context=_MGR_CTX
+        )
     assert rem_locks == [
         ("system_constraint_params", 1),
         ("driver_profiles", None),
@@ -1645,7 +1736,10 @@ async def test_driver_fill_in_id5_persistence_hydration_and_rbac(
         assert "smtp_config" not in drv_bundle
 
         hydrated = await _load_roster_drivers_from_db(verify_sess)
-        assert {d.name: d.is_fill_in for d in hydrated} == {"Alex": False, "Taylor": True}
+        assert {d.name: d.is_fill_in for d in hydrated} == {
+            "Alex": False,
+            "Taylor": True,
+        }
 
     # 4. Adding a new Fill-In driver writes `driver_fill_in` atomically; removing clears them from `id=5`
     new_fill = DriverProfile(

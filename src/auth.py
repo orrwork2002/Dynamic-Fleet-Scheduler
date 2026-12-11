@@ -49,7 +49,9 @@ DEFAULT_DESIGNATED_MANAGER_EMAILS: list[str] = [
 DEV_DEMO_MANAGER_CODE: str = "909090"
 DEV_DEMO_APP_CODE: str = "fleet-demo"
 
-UNIFORM_AUTH_ERROR: str = "Invalid credentials. Please verify your information and try again."
+UNIFORM_AUTH_ERROR: str = (
+    "Invalid credentials. Please verify your information and try again."
+)
 
 SESSION_MANAGER_EMAIL_KEY: str = "authenticated_manager_email"
 SESSION_PASSCODE_VERIFIED_KEY: str = "app_passcode_verified"
@@ -81,7 +83,9 @@ class BackgroundAuthContextError(AuthorizationError):
     """
 
     def __init__(self) -> None:
-        super().__init__("Couldn't confirm your access for this request. Please reload the page and try again.")
+        super().__init__(
+            "Couldn't confirm your access for this request. Please reload the page and try again."
+        )
 
 
 class AuthConfigurationError(RuntimeError):
@@ -118,7 +122,9 @@ class AuthContext:
 
     @property
     def has_app_access(self) -> bool:
-        return self.is_manager or (self.passcode_verified and self.passcode_version is not None)
+        return self.is_manager or (
+            self.passcode_verified and self.passcode_version is not None
+        )
 
     @classmethod
     def unauthenticated(cls) -> AuthContext:
@@ -146,7 +152,9 @@ class AuthContext:
             driver_name=clean_driver,
             driver_pin_verified=pin_ok,
             driver_pin_version=(
-                int(driver_pin_version) if (pin_ok and driver_pin_version is not None) else None
+                int(driver_pin_version)
+                if (pin_ok and driver_pin_version is not None)
+                else None
             ),
         )
 
@@ -235,7 +243,11 @@ def _get_manager_auth_config() -> tuple[list[str], str]:
 
     if is_dev_demo_auth_enabled():
         if not emails:
-            emails = [e.strip().lower() for e in DEFAULT_DESIGNATED_MANAGER_EMAILS if e.strip()]
+            emails = [
+                e.strip().lower()
+                for e in DEFAULT_DESIGNATED_MANAGER_EMAILS
+                if e.strip()
+            ]
         if not pin:
             pin = DEV_DEMO_MANAGER_CODE
 
@@ -255,7 +267,9 @@ def get_initial_app_passcode() -> str | None:
     return None
 
 
-def _constant_time_email_in_allowlist(candidate_email: str, allowlist: list[str]) -> bool:
+def _constant_time_email_in_allowlist(
+    candidate_email: str, allowlist: list[str]
+) -> bool:
     """Checks email allowlist membership without short-circuiting comparisons."""
     candidate_bytes = candidate_email.encode("utf-8")
     matched = False
@@ -356,11 +370,7 @@ def snapshot_auth_session_state(
 ) -> dict[str, Any]:
     """Copies auth-related keys from session state into a plain dict safe on `_bg_loop`."""
     state = _resolve_session_state(session_state)
-    return {
-        key: deepcopy(state[key])
-        for key in AUTH_SESSION_KEYS
-        if key in state
-    }
+    return {key: deepcopy(state[key]) for key in AUTH_SESSION_KEYS if key in state}
 
 
 def sync_auth_session_state(
@@ -386,7 +396,9 @@ def get_current_auth_context(
     raw_passcode_ver = state.get(SESSION_PASSCODE_VERSION_KEY)
     passcode_version: int | None = (
         int(raw_passcode_ver)
-        if isinstance(raw_passcode_ver, int) and not isinstance(raw_passcode_ver, bool) and raw_passcode_ver >= 1
+        if isinstance(raw_passcode_ver, int)
+        and not isinstance(raw_passcode_ver, bool)
+        and raw_passcode_ver >= 1
         else None
     )
 
@@ -394,7 +406,11 @@ def get_current_auth_context(
     if isinstance(raw_mgr_email, str) and raw_mgr_email.strip():
         clean_mgr = raw_mgr_email.strip().lower()
         allowed_emails, expected_pin = _get_manager_auth_config()
-        if allowed_emails and expected_pin and _constant_time_email_in_allowlist(clean_mgr, allowed_emails):
+        if (
+            allowed_emails
+            and expected_pin
+            and _constant_time_email_in_allowlist(clean_mgr, allowed_emails)
+        ):
             return AuthContext.manager(clean_mgr, passcode_version=passcode_version)
 
     if bool(state.get(SESSION_PASSCODE_VERIFIED_KEY)) and passcode_version is not None:
@@ -407,7 +423,9 @@ def get_current_auth_context(
         raw_pin_ver = state.get(SESSION_DRIVER_PIN_VERSION_KEY)
         pin_version: int | None = (
             int(raw_pin_ver)
-            if isinstance(raw_pin_ver, int) and not isinstance(raw_pin_ver, bool) and raw_pin_ver >= 1
+            if isinstance(raw_pin_ver, int)
+            and not isinstance(raw_pin_ver, bool)
+            and raw_pin_ver >= 1
             else None
         )
         return AuthContext.driver(
@@ -426,7 +444,11 @@ def _is_manager_authenticated(
     session_state: MutableMapping[str, Any] | None = None,
 ) -> bool:
     """Returns True when the current caller holds an authenticated Dispatch Manager session."""
-    ctx = auth_context if auth_context is not None else get_current_auth_context(session_state=session_state)
+    ctx = (
+        auth_context
+        if auth_context is not None
+        else get_current_auth_context(session_state=session_state)
+    )
     return ctx.is_manager
 
 
@@ -440,14 +462,20 @@ def require_passcode(
     Server-side RBAC guard requiring a verified shared app passcode (or Dispatch Manager role).
     When `current_passcode_version` is supplied, immediately kicks out stale Driver sessions.
     """
-    ctx = auth_context if auth_context is not None else get_current_auth_context(session_state=session_state)
+    ctx = (
+        auth_context
+        if auth_context is not None
+        else get_current_auth_context(session_state=session_state)
+    )
     if ctx.is_manager:
         return ctx
 
     if not ctx.passcode_verified or ctx.passcode_version is None:
         raise AuthorizationError("Shared app access passcode is required.")
 
-    if current_passcode_version is not None and ctx.passcode_version != int(current_passcode_version):
+    if current_passcode_version is not None and ctx.passcode_version != int(
+        current_passcode_version
+    ):
         if auth_context is None:
             clear_passcode_session(session_state=session_state)
         raise AuthorizationError(
@@ -489,12 +517,18 @@ def require_driver_pin(
         ctx.driver_name.lower().encode("utf-8"),
         target_driver.lower().encode("utf-8"),
     ):
-        raise AuthorizationError("Driver PIN session does not match the requested driver.")
+        raise AuthorizationError(
+            "Driver PIN session does not match the requested driver."
+        )
 
-    if current_pin_version is not None and ctx.driver_pin_version != int(current_pin_version):
+    if current_pin_version is not None and ctx.driver_pin_version != int(
+        current_pin_version
+    ):
         if auth_context is None:
             clear_driver_pin_session(session_state=session_state)
-        raise AuthorizationError("Your Driver PIN was reset or updated. Please verify again.")
+        raise AuthorizationError(
+            "Your Driver PIN was reset or updated. Please verify again."
+        )
 
     return ctx
 
@@ -505,9 +539,15 @@ def require_manager(
     session_state: MutableMapping[str, Any] | None = None,
 ) -> AuthContext:
     """Server-side RBAC guard requiring an authenticated Dispatch Manager."""
-    ctx = auth_context if auth_context is not None else get_current_auth_context(session_state=session_state)
+    ctx = (
+        auth_context
+        if auth_context is not None
+        else get_current_auth_context(session_state=session_state)
+    )
     if not ctx.is_manager:
-        raise AuthorizationError("Dispatch Manager authorization is required for this action.")
+        raise AuthorizationError(
+            "Dispatch Manager authorization is required for this action."
+        )
     return ctx
 
 
@@ -531,14 +571,18 @@ def authenticate_manager(
 
     allowed_emails, expected_pin = _get_manager_auth_config()
     if not allowed_emails or not expected_pin:
-        logger.warning("Manager login blocked because DESIGNATED_MANAGER_EMAILS or MANAGER_PIN is unset.")
+        logger.warning(
+            "Manager login blocked because DESIGNATED_MANAGER_EMAILS or MANAGER_PIN is unset."
+        )
         return (False, UNIFORM_AUTH_ERROR)
 
     clean_email = str(email or "").strip().lower()
     clean_pin = str(pin or "").strip()
 
     # Evaluate both checks unconditionally to avoid timing/oracle leaks between email and PIN
-    email_ok = bool(clean_email) and _constant_time_email_in_allowlist(clean_email, allowed_emails)
+    email_ok = bool(clean_email) and _constant_time_email_in_allowlist(
+        clean_email, allowed_emails
+    )
     pin_ok = bool(clean_pin) and hmac.compare_digest(
         clean_pin.encode("utf-8"),
         expected_pin.encode("utf-8"),
@@ -587,7 +631,9 @@ def logout_manager(
     ):
         state.pop(key, None)
     # Purge any per-driver PIN widget keys (e.g. "<prefix>_drv_pin_verify_<driver>")
-    for dynamic_key in [k for k in list(state.keys()) if isinstance(k, str) and "_drv_pin_" in k]:
+    for dynamic_key in [
+        k for k in list(state.keys()) if isinstance(k, str) and "_drv_pin_" in k
+    ]:
         state.pop(dynamic_key, None)
 
 
@@ -601,7 +647,11 @@ async def verify_session_passcode_current(
     Verifies that the caller's session still matches the authoritative `passcode_version`
     stored in `app_security_settings`. Fails closed if unseeded (for non-managers).
     """
-    ctx = auth_context if auth_context is not None else get_current_auth_context(session_state=session_state)
+    ctx = (
+        auth_context
+        if auth_context is not None
+        else get_current_auth_context(session_state=session_state)
+    )
     if ctx.is_manager:
         return ctx
     current_version = await get_current_passcode_version(session=session)
@@ -629,7 +679,11 @@ async def verify_session_driver_pin_current(
     and must verify again. Managers and sessions without a verified Driver PIN return
     unchanged without a database read.
     """
-    ctx = auth_context if auth_context is not None else get_current_auth_context(session_state=session_state)
+    ctx = (
+        auth_context
+        if auth_context is not None
+        else get_current_auth_context(session_state=session_state)
+    )
     if ctx.is_manager or not ctx.driver_pin_verified or not ctx.driver_name:
         return ctx
     try:
@@ -645,7 +699,9 @@ async def verify_session_driver_pin_current(
     if not status.has_pin or status.pin_version is None:
         if auth_context is None:
             clear_driver_pin_session(session_state=session_state)
-        raise AuthorizationError("Your Driver PIN was reset or updated. Please verify again.")
+        raise AuthorizationError(
+            "Your Driver PIN was reset or updated. Please verify again."
+        )
     return require_driver_pin(
         ctx.driver_name,
         auth_context,
