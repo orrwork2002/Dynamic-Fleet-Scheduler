@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import html
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from datetime import date
 from typing import Any, Literal
 
@@ -34,11 +35,14 @@ from src.serialization import _collect_grid_driver_shift_votes
 from src.ui.board_dialogs import (
     PENDING_LIVE_EDIT_KEY,
     PENDING_PICKUP_EVENT_KEY,
+    _live_edit_conflict_key,
+    _pickup_conflict_key,
     board_flash_notice_key,
     live_edit_review_dialog,
     open_shift_pickup_dialog,
 )
 from src.ui.interactive_board import (
+    InteractiveBoardEvent,
     InteractiveBoardPickupEvent,
     InteractiveBoardSaveEvent,
     render_interactive_board,
@@ -512,13 +516,21 @@ def _render_visual_master_board_html(
     st.markdown(table_html, unsafe_allow_html=True)
 
 
+@dataclass(slots=True, frozen=True)
+class _RenderedBoardBlock:
+    """Rendered interactive board block paired with any fresh event emitted this rerun."""
+
+    block_id: str
+    block_res: ScheduleResult
+    dialog_key_prefix: str
+    event: InteractiveBoardEvent | None
+
+
 def _render_visual_board_for_block(
     block_res: ScheduleResult,
     *,
     auth_ctx: AuthContext,
     component_mode: BoardMode | None,
-    master_mode: MasterBoardMode,
-    block_id: str,
     block_label: str,
     is_primary: bool,
     week_filter: int,
@@ -531,10 +543,7 @@ def _render_visual_board_for_block(
     db_degraded: bool,
     version_token: str | None,
     component_key: str,
-    dialog_key_prefix: str,
-    flash_notice_target: str,
-    on_draft_save_event: Callable[[InteractiveBoardSaveEvent], None] | None,
-) -> None:
+) -> InteractiveBoardEvent | None:
     """Renders either the static HTML board or the bidirectional interactive board component."""
     if component_mode is None:
         _render_visual_master_board_html(
@@ -546,7 +555,7 @@ def _render_visual_board_for_block(
             is_manager=is_manager,
             verified_driver_name=verified_driver_name,
         )
-        return
+        return None
 
     fallback_html = _build_visual_master_board_html(
         block_res,
@@ -571,95 +580,118 @@ def _render_visual_board_for_block(
         db_read_error=db_degraded,
         version_token=version_token,
     )
-    event = render_interactive_board(
+    return render_interactive_board(
         payload,
         key=component_key,
         fallback_html=fallback_html,
     )
 
-    if db_degraded:
+
+def _dispatch_board_events_and_dialogs(
+    rendered_blocks: Sequence[_RenderedBoardBlock],
+    *,
+    master_mode: MasterBoardMode,
+    is_manager: bool,
+    verified_driver_name: str | None,
+    all_blocks: list[tuple[str, str, ScheduleResult, bool]],
+    db_degraded: bool,
+    version_token: str | None,
+    flash_notice_target: str,
+    on_draft_save_event: Callable[[InteractiveBoardSaveEvent], None] | None,
+) -> None:
+    """
+    Processes fresh component events across all rendered blocks BEFORE considering any
+    pending modal, enforcing at most one `@st.dialog` invocation per Streamlit rerun and
+    preventing stuck `PENDING_*` reopen loops after `×`/Escape dismissal (`High #3`).
+    """
+    if db_degraded or not rendered_blocks:
         return
 
-    if (
-        isinstance(event, InteractiveBoardPickupEvent)
-        and master_mode == "driver_pickup"
-    ):
-        st.session_state[PENDING_PICKUP_EVENT_KEY] = {
-            "block_id": block_id,
-            "slot": event.slot,
-            "flash_notice_target": flash_notice_target,
-        }
-        open_shift_pickup_dialog(
-            block_res,
-            event.slot,
-            published_blocks=all_blocks,
-            key_prefix=dialog_key_prefix,
-            flash_notice_target=flash_notice_target,
+    if master_mode == "manager_draft_edit":
+        if is_manager and on_draft_save_event is not None:
+            for blk in rendered_blocks:
+                if isinstance(blk.event, InteractiveBoardSaveEvent):
+                    on_draft_save_event(blk.event)
+        return
+
+    if master_mode == "driver_pickup":
+        fresh_pickup: tuple[_RenderedBoardBlock, InteractiveBoardPickupEvent] | None = (
+            None
         )
-        return
+        for blk in rendered_blocks:
+            if isinstance(blk.event, InteractiveBoardPickupEvent):
+                fresh_pickup = (blk, blk.event)
 
-    if isinstance(event, InteractiveBoardSaveEvent):
-        if master_mode == "manager_live_edit" and is_manager:
-            st.session_state[PENDING_LIVE_EDIT_KEY] = {
-                "block_id": block_id,
-                "edits": event.edits,
-                "version_token": event.version_token or version_token,
-                "flash_notice_target": flash_notice_target,
-            }
-            live_edit_review_dialog(
-                block_res,
-                event.edits,
-                block_id=block_id,
-                expected_version_token=event.version_token or version_token,
+        if fresh_pickup is not None:
+            blk, pickup_ev = fresh_pickup
+            st.session_state.pop(PENDING_LIVE_EDIT_KEY, None)
+            st.session_state.pop(_pickup_conflict_key(blk.dialog_key_prefix), None)
+            # Only retain pending pickup state across full reruns while an unverified Driver
+            # is inside `_render_driver_pin_gate` (which calls `st.rerun()` after PIN unlock).
+            if not is_manager and not verified_driver_name:
+                st.session_state[PENDING_PICKUP_EVENT_KEY] = {
+                    "block_id": blk.block_id,
+                    "slot": pickup_ev.slot,
+                    "flash_notice_target": flash_notice_target,
+                    "awaiting_pin": True,
+                }
+            else:
+                st.session_state.pop(PENDING_PICKUP_EVENT_KEY, None)
+            open_shift_pickup_dialog(
+                blk.block_res,
+                pickup_ev.slot,
                 published_blocks=all_blocks,
-                key_prefix=dialog_key_prefix,
+                key_prefix=blk.dialog_key_prefix,
                 flash_notice_target=flash_notice_target,
             )
             return
-        if (
-            master_mode == "manager_draft_edit"
-            and is_manager
-            and on_draft_save_event is not None
-        ):
-            on_draft_save_event(event)
-            return
 
-    # Resume an already-open modal across Streamlit reruns (e.g., after Driver PIN unlock)
-    if master_mode == "driver_pickup":
-        pending_pickup = st.session_state.get(PENDING_PICKUP_EVENT_KEY)
+        pending_pickup = st.session_state.pop(PENDING_PICKUP_EVENT_KEY, None)
         if (
             isinstance(pending_pickup, dict)
-            and pending_pickup.get("block_id") == block_id
             and pending_pickup.get("slot") is not None
+            and (bool(verified_driver_name) or is_manager)
         ):
-            open_shift_pickup_dialog(
-                block_res,
-                pending_pickup["slot"],
-                published_blocks=all_blocks,
-                key_prefix=dialog_key_prefix,
-                flash_notice_target=str(
-                    pending_pickup.get("flash_notice_target") or flash_notice_target
-                ),
-            )
-    elif master_mode == "manager_live_edit" and is_manager:
-        pending_live = st.session_state.get(PENDING_LIVE_EDIT_KEY)
-        if (
-            isinstance(pending_live, dict)
-            and pending_live.get("block_id") == block_id
-            and pending_live.get("edits")
-        ):
+            target_block_id = pending_pickup.get("block_id")
+            for blk in rendered_blocks:
+                if blk.block_id == target_block_id:
+                    open_shift_pickup_dialog(
+                        blk.block_res,
+                        pending_pickup["slot"],
+                        published_blocks=all_blocks,
+                        key_prefix=blk.dialog_key_prefix,
+                        flash_notice_target=str(
+                            pending_pickup.get("flash_notice_target")
+                            or flash_notice_target
+                        ),
+                    )
+                    return
+        return
+
+    if master_mode == "manager_live_edit" and is_manager:
+        fresh_save: tuple[_RenderedBoardBlock, InteractiveBoardSaveEvent] | None = None
+        for blk in rendered_blocks:
+            if isinstance(blk.event, InteractiveBoardSaveEvent):
+                fresh_save = (blk, blk.event)
+
+        if fresh_save is not None:
+            blk, save_ev = fresh_save
+            st.session_state.pop(PENDING_LIVE_EDIT_KEY, None)
+            st.session_state.pop(PENDING_PICKUP_EVENT_KEY, None)
+            st.session_state.pop(_live_edit_conflict_key(blk.dialog_key_prefix), None)
             live_edit_review_dialog(
-                block_res,
-                pending_live["edits"],
-                block_id=block_id,
-                expected_version_token=pending_live.get("version_token")
-                or version_token,
+                blk.block_res,
+                save_ev.edits,
+                block_id=blk.block_id,
+                expected_version_token=save_ev.version_token or version_token,
                 published_blocks=all_blocks,
-                key_prefix=dialog_key_prefix,
-                flash_notice_target=str(
-                    pending_live.get("flash_notice_target") or flash_notice_target
-                ),
+                key_prefix=blk.dialog_key_prefix,
+                flash_notice_target=flash_notice_target,
             )
+            return
+
+        # Consume any stale pending live-edit state without reopening dismissed modals.
+        st.session_state.pop(PENDING_LIVE_EDIT_KEY, None)
 
 
 def _render_master_schedule_section(
@@ -901,12 +933,10 @@ def _render_master_schedule_section(
         b_id, b_lbl, b_res, is_prim = blocks_list[0]
         wf = 0 if "Full" in view_mode else (1 if "Week 1" in view_mode else 2)
         if "Visual" in display_style:
-            _render_visual_board_for_block(
+            block_event = _render_visual_board_for_block(
                 b_res,
                 auth_ctx=auth_ctx,
                 component_mode=component_mode,
-                master_mode=eff_board_mode,
-                block_id=b_id,
                 block_label=b_lbl,
                 is_primary=is_prim,
                 week_filter=wf,
@@ -919,7 +949,22 @@ def _render_master_schedule_section(
                 db_degraded=db_degraded,
                 version_token=active_version_token,
                 component_key=f"{key_prefix}_iboard_0_{b_id}",
-                dialog_key_prefix=f"{key_prefix}_dlg_0",
+            )
+            _dispatch_board_events_and_dialogs(
+                [
+                    _RenderedBoardBlock(
+                        block_id=b_id,
+                        block_res=b_res,
+                        dialog_key_prefix=f"{key_prefix}_dlg_0",
+                        event=block_event,
+                    )
+                ],
+                master_mode=eff_board_mode,
+                is_manager=eff_is_manager,
+                verified_driver_name=eff_verified_driver,
+                all_blocks=blocks_list,
+                db_degraded=db_degraded,
+                version_token=active_version_token,
                 flash_notice_target=key_prefix,
                 on_draft_save_event=on_draft_save_event,
             )
@@ -952,6 +997,7 @@ def _render_master_schedule_section(
             ]
 
         if "Visual" in display_style:
+            rendered_blocks: list[_RenderedBoardBlock] = []
             for idx, b_id, b_lbl, b_res, is_prim in selected_blocks:
                 wk_offset = idx * 2
                 cls_extra = "" if is_prim else "stacked"
@@ -968,12 +1014,10 @@ def _render_master_schedule_section(
                     """,
                     unsafe_allow_html=True,
                 )
-                _render_visual_board_for_block(
+                block_event = _render_visual_board_for_block(
                     b_res,
                     auth_ctx=auth_ctx,
                     component_mode=component_mode,
-                    master_mode=eff_board_mode,
-                    block_id=b_id,
                     block_label=b_lbl,
                     is_primary=is_prim,
                     week_filter=0,
@@ -986,10 +1030,26 @@ def _render_master_schedule_section(
                     db_degraded=db_degraded,
                     version_token=active_version_token,
                     component_key=f"{key_prefix}_iboard_{idx}_{b_id}",
-                    dialog_key_prefix=f"{key_prefix}_dlg_{idx}",
-                    flash_notice_target=key_prefix,
-                    on_draft_save_event=on_draft_save_event,
                 )
+                rendered_blocks.append(
+                    _RenderedBoardBlock(
+                        block_id=b_id,
+                        block_res=b_res,
+                        dialog_key_prefix=f"{key_prefix}_dlg_{idx}",
+                        event=block_event,
+                    )
+                )
+            _dispatch_board_events_and_dialogs(
+                rendered_blocks,
+                master_mode=eff_board_mode,
+                is_manager=eff_is_manager,
+                verified_driver_name=eff_verified_driver,
+                all_blocks=blocks_list,
+                db_degraded=db_degraded,
+                version_token=active_version_token,
+                flash_notice_target=key_prefix,
+                on_draft_save_event=on_draft_save_event,
+            )
         else:
             dfs = [
                 _build_master_dataframe(

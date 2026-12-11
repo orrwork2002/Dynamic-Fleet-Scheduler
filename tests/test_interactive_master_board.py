@@ -277,7 +277,8 @@ def test_driver_pickup_mode_renders_redacted_payload_and_opens_pickup_dialog(
     assert "CALLED OUT: Bob" not in str(payload)
     assert captured["success"] == ["Submitted Pending pickup!"]
     dialog_spy.assert_called_once()
-    assert isolated_session_state[PENDING_PICKUP_EVENT_KEY]["slot"] == slot
+    assert dialog_spy.call_args.args[1] == slot
+    assert PENDING_PICKUP_EVENT_KEY not in isolated_session_state
 
 
 def test_driver_cannot_escalate_to_manager_live_edit_mode(
@@ -385,9 +386,10 @@ def test_manager_live_edit_supports_stacked_blocks_and_opens_review_dialog(
     ]
     dialog_spy.assert_called_once()
     assert (
-        isolated_session_state[PENDING_LIVE_EDIT_KEY]["block_id"]
+        dialog_spy.call_args.kwargs["block_id"]
         == res_stacked.cycle_dates.week1_start.isoformat()
     )
+    assert PENDING_LIVE_EDIT_KEY not in isolated_session_state
 
 
 def test_db_read_error_locks_out_live_edit_toggle_and_driver_pickup_dialog(
@@ -1006,3 +1008,271 @@ def test_draft_sandbox_never_steals_live_master_board_flash_notice(
     assert captured_draft["success"] == []
     assert len(captured_live["success"]) == 1
     assert "live schedule change" in str(captured_live["success"][0]).lower()
+
+
+def test_dismissing_live_edit_dialog_via_escape_does_not_reopen_on_unrelated_rerun(
+    isolated_session_state: _AttrDict,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Task 19 (High #3): Dismissing `live_edit_review_dialog` via `×`/Escape (without clicking
+    Cancel) must never leave `PENDING_LIVE_EDIT_KEY` stuck or reopen the modal on unrelated reruns.
+    """
+    monkeypatch.setenv("DESIGNATED_MANAGER_EMAILS", "manager@example.com")
+    monkeypatch.setenv("MANAGER_PIN", "1234")
+    isolated_session_state[SESSION_PASSCODE_VERIFIED_KEY] = True
+    isolated_session_state[SESSION_PASSCODE_VERSION_KEY] = 1
+    isolated_session_state[SESSION_MANAGER_EMAIL_KEY] = "manager@example.com"
+    isolated_session_state["_published_schedule_sync_token"] = "ver-token-1"
+
+    res = _make_schedule()
+    edit = BoardEditAction(
+        kind="move",
+        source=BoardSlotRef(day_idx=0, vehicle_id="101", shift_key="Morning"),
+        target=BoardSlotRef(day_idx=1, vehicle_id="101", shift_key="Morning"),
+    )
+    save_event = InteractiveBoardSaveEvent(
+        event_id=81,
+        block_id=res.cycle_dates.week1_start.isoformat(),
+        version_token="ver-token-1",
+        edits=(edit,),
+    )
+
+    _patch_master_board_st(monkeypatch, toggle_value=True)
+    dialog_spy = MagicMock()
+    monkeypatch.setattr("src.ui.master_board.live_edit_review_dialog", dialog_spy)
+    monkeypatch.setattr(
+        "src.ui.master_board.run_async",
+        lambda coro: (coro.close(), "ver-token-1")[1],
+    )
+
+    # Pass 1: Fresh save event opens live_edit_review_dialog once
+    monkeypatch.setattr(
+        "src.ui.master_board.render_interactive_board", lambda *_a, **_kw: save_event
+    )
+    _render_master_schedule_section(
+        res,
+        key_prefix="mgr_escape",
+        board_mode="manager_live_edit",
+    )
+    assert dialog_spy.call_count == 1
+    assert PENDING_LIVE_EDIT_KEY not in isolated_session_state
+
+    # Pass 2: Manager dismissed via ×/Escape and clicks unrelated widget (component returns None)
+    dialog_spy.reset_mock()
+    monkeypatch.setattr(
+        "src.ui.master_board.render_interactive_board", lambda *_a, **_kw: None
+    )
+    _render_master_schedule_section(
+        res,
+        key_prefix="mgr_escape",
+        board_mode="manager_live_edit",
+    )
+    dialog_spy.assert_not_called()
+
+
+def test_pickup_dialog_dismissal_and_pin_unlock_resume_lifecycle(
+    isolated_session_state: _AttrDict,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Task 19 (High #3): Verified Drivers never retain `PENDING_PICKUP_EVENT_KEY` after open;
+    unverified Drivers retain it only while inside the PIN gate so PIN unlock resumes the
+    modal once, while `×`/Escape dismissal (before or after unlock) never reopens on rerun.
+    """
+    res = _make_schedule()
+    slot = BoardSlotRef(day_idx=1, vehicle_id="101", shift_key="Morning")
+    pickup_event = InteractiveBoardPickupEvent(
+        event_id=91,
+        block_id=res.cycle_dates.week1_start.isoformat(),
+        slot=slot,
+    )
+
+    _patch_master_board_st(monkeypatch)
+    dialog_spy = MagicMock()
+    monkeypatch.setattr("src.ui.master_board.open_shift_pickup_dialog", dialog_spy)
+
+    # Part A: Verified Driver taps open shift -> opens once, does not stick, never reopens on rerun
+    isolated_session_state[SESSION_PASSCODE_VERIFIED_KEY] = True
+    isolated_session_state[SESSION_PASSCODE_VERSION_KEY] = 1
+    isolated_session_state[SESSION_DRIVER_NAME_KEY] = "Alice"
+    isolated_session_state[SESSION_DRIVER_PIN_VERSION_KEY] = 1
+
+    monkeypatch.setattr(
+        "src.ui.master_board.render_interactive_board", lambda *_a, **_kw: pickup_event
+    )
+    _render_master_schedule_section(
+        res, key_prefix="drv_escape_a", board_mode="driver_pickup"
+    )
+    assert dialog_spy.call_count == 1
+    assert PENDING_PICKUP_EVENT_KEY not in isolated_session_state
+
+    dialog_spy.reset_mock()
+    monkeypatch.setattr(
+        "src.ui.master_board.render_interactive_board", lambda *_a, **_kw: None
+    )
+    _render_master_schedule_section(
+        res, key_prefix="drv_escape_a", board_mode="driver_pickup"
+    )
+    dialog_spy.assert_not_called()
+
+    # Part B: Unverified Driver taps open shift -> PIN gate persists pending -> PIN unlock resumes once -> rerun stays closed
+    isolated_session_state.pop(SESSION_DRIVER_NAME_KEY, None)
+    isolated_session_state.pop(SESSION_DRIVER_PIN_VERSION_KEY, None)
+    dialog_spy.reset_mock()
+    monkeypatch.setattr(
+        "src.ui.master_board.render_interactive_board", lambda *_a, **_kw: pickup_event
+    )
+    _render_master_schedule_section(
+        res, key_prefix="drv_escape_b", board_mode="driver_pickup"
+    )
+    assert dialog_spy.call_count == 1
+    assert PENDING_PICKUP_EVENT_KEY in isolated_session_state
+
+    # Driver unlocks PIN and Streamlit reruns (component deduplicates event_id -> returns None)
+    isolated_session_state[SESSION_DRIVER_NAME_KEY] = "Alice"
+    isolated_session_state[SESSION_DRIVER_PIN_VERSION_KEY] = 1
+    dialog_spy.reset_mock()
+    monkeypatch.setattr(
+        "src.ui.master_board.render_interactive_board", lambda *_a, **_kw: None
+    )
+    _render_master_schedule_section(
+        res, key_prefix="drv_escape_b", board_mode="driver_pickup"
+    )
+    assert dialog_spy.call_count == 1
+    assert dialog_spy.call_args.args[1] == slot
+    assert PENDING_PICKUP_EVENT_KEY not in isolated_session_state
+
+    # Driver dismisses resumed modal with ×/Escape and triggers unrelated rerun -> stays closed
+    dialog_spy.reset_mock()
+    _render_master_schedule_section(
+        res, key_prefix="drv_escape_b", board_mode="driver_pickup"
+    )
+    dialog_spy.assert_not_called()
+
+    # Part C: Unverified Driver dismisses PIN gate with ×/Escape without unlocking PIN -> stays closed
+    isolated_session_state.pop(SESSION_DRIVER_NAME_KEY, None)
+    isolated_session_state.pop(SESSION_DRIVER_PIN_VERSION_KEY, None)
+    dialog_spy.reset_mock()
+    monkeypatch.setattr(
+        "src.ui.master_board.render_interactive_board", lambda *_a, **_kw: pickup_event
+    )
+    _render_master_schedule_section(
+        res, key_prefix="drv_escape_c", board_mode="driver_pickup"
+    )
+    assert dialog_spy.call_count == 1
+
+    dialog_spy.reset_mock()
+    monkeypatch.setattr(
+        "src.ui.master_board.render_interactive_board", lambda *_a, **_kw: None
+    )
+    _render_master_schedule_section(
+        res, key_prefix="drv_escape_c", board_mode="driver_pickup"
+    )
+    dialog_spy.assert_not_called()
+    assert PENDING_PICKUP_EVENT_KEY not in isolated_session_state
+
+
+def test_stacked_blocks_enforce_single_dialog_and_prefer_fresh_block2_event(
+    isolated_session_state: _AttrDict,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Task 19 (High #3): With multiple stacked blocks rendered, a stale pending modal on Block 1
+    plus a fresh event on Block 2 must invoke `@st.dialog` strictly ONCE (for Block 2), preventing
+    `StreamlitAPIException: Only one dialog is allowed to be opened at the same time`.
+    """
+    monkeypatch.setenv("DESIGNATED_MANAGER_EMAILS", "manager@example.com")
+    monkeypatch.setenv("MANAGER_PIN", "1234")
+    res_b1 = _make_schedule(date(2026, 7, 5))
+    res_b2 = _make_schedule(date(2026, 7, 19))
+    b1_id = res_b1.cycle_dates.week1_start.isoformat()
+    b2_id = res_b2.cycle_dates.week1_start.isoformat()
+    blocks = [
+        (b1_id, "Primary", res_b1, True),
+        (b2_id, "Stacked", res_b2, False),
+    ]
+
+    # 1. Manager Live Edit: stale PENDING_LIVE_EDIT_KEY on Block 1 + fresh save on Block 2
+    isolated_session_state[SESSION_PASSCODE_VERIFIED_KEY] = True
+    isolated_session_state[SESSION_PASSCODE_VERSION_KEY] = 1
+    isolated_session_state[SESSION_MANAGER_EMAIL_KEY] = "manager@example.com"
+    isolated_session_state["_published_schedule_sync_token"] = "ver-token-1"
+    b1_edit = BoardEditAction(
+        kind="open",
+        target=BoardSlotRef(day_idx=0, vehicle_id="101", shift_key="Morning"),
+    )
+    b2_edit = BoardEditAction(
+        kind="move",
+        source=BoardSlotRef(day_idx=0, vehicle_id="101", shift_key="Morning"),
+        target=BoardSlotRef(day_idx=1, vehicle_id="101", shift_key="Morning"),
+    )
+    isolated_session_state[PENDING_LIVE_EDIT_KEY] = {
+        "block_id": b1_id,
+        "edits": (b1_edit,),
+        "version_token": "ver-token-1",
+    }
+    b2_save_event = InteractiveBoardSaveEvent(
+        event_id=101,
+        block_id=b2_id,
+        version_token="ver-token-1",
+        edits=(b2_edit,),
+    )
+
+    _patch_master_board_st(monkeypatch, toggle_value=True)
+    live_dialog_spy = MagicMock()
+    monkeypatch.setattr("src.ui.master_board.live_edit_review_dialog", live_dialog_spy)
+    monkeypatch.setattr(
+        "src.ui.master_board.run_async",
+        lambda coro: (coro.close(), "ver-token-1")[1],
+    )
+    monkeypatch.setattr(
+        "src.ui.master_board.render_interactive_board",
+        lambda payload, **_kw: b2_save_event if payload["blockId"] == b2_id else None,
+    )
+
+    _render_master_schedule_section(
+        res_b1,
+        published_blocks=blocks,
+        key_prefix="mgr_stacked_guard",
+        board_mode="manager_live_edit",
+    )
+    assert live_dialog_spy.call_count == 1
+    assert live_dialog_spy.call_args.kwargs["block_id"] == b2_id
+    assert PENDING_LIVE_EDIT_KEY not in isolated_session_state
+
+    # 2. Driver Pickup: stale PENDING_PICKUP_EVENT_KEY on Block 1 + fresh pickup tap on Block 2
+    isolated_session_state.pop(SESSION_MANAGER_EMAIL_KEY, None)
+    isolated_session_state[SESSION_DRIVER_NAME_KEY] = "Alice"
+    isolated_session_state[SESSION_DRIVER_PIN_VERSION_KEY] = 1
+    b1_slot = BoardSlotRef(day_idx=0, vehicle_id="101", shift_key="Afternoon")
+    b2_slot = BoardSlotRef(day_idx=1, vehicle_id="101", shift_key="Morning")
+    isolated_session_state[PENDING_PICKUP_EVENT_KEY] = {
+        "block_id": b1_id,
+        "slot": b1_slot,
+        "awaiting_pin": True,
+    }
+    b2_pickup_event = InteractiveBoardPickupEvent(
+        event_id=102,
+        block_id=b2_id,
+        slot=b2_slot,
+    )
+
+    pickup_dialog_spy = MagicMock()
+    monkeypatch.setattr(
+        "src.ui.master_board.open_shift_pickup_dialog", pickup_dialog_spy
+    )
+    monkeypatch.setattr(
+        "src.ui.master_board.render_interactive_board",
+        lambda payload, **_kw: b2_pickup_event if payload["blockId"] == b2_id else None,
+    )
+
+    _render_master_schedule_section(
+        res_b1,
+        published_blocks=blocks,
+        key_prefix="drv_stacked_guard",
+        board_mode="driver_pickup",
+    )
+    assert pickup_dialog_spy.call_count == 1
+    assert pickup_dialog_spy.call_args.args[1] == b2_slot
+    assert PENDING_PICKUP_EVENT_KEY not in isolated_session_state

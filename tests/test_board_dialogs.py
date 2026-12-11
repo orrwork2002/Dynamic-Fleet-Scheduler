@@ -256,6 +256,10 @@ def test_pickup_dialog_prompts_driver_selector_and_pin_gate_when_unverified(
     res = _make_schedule()
     isolated_session_state[SESSION_PASSCODE_VERIFIED_KEY] = True
     isolated_session_state[SESSION_PASSCODE_VERSION_KEY] = 1
+    isolated_session_state[PENDING_PICKUP_EVENT_KEY] = {
+        "slot": BoardSlotRef(day_idx=1, vehicle_id="101", shift_key="Morning"),
+        "awaiting_pin": True,
+    }
 
     captured = _patch_basic_streamlit_ui(monkeypatch, selectbox_value="Alice")
     pin_gate_mock = MagicMock()
@@ -272,6 +276,8 @@ def test_pickup_dialog_prompts_driver_selector_and_pin_gate_when_unverified(
     assert args[0] == "Alice"
     assert kwargs["db_degraded"] is False
     assert not captured["error"]
+    # Pending pickup state is retained while inside the unverified PIN gate
+    assert PENDING_PICKUP_EVENT_KEY in isolated_session_state
 
 
 def test_pickup_dialog_blocks_on_rate_limit(

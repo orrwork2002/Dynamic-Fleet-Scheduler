@@ -229,6 +229,9 @@ def _render_open_shift_pickup_body(
         )
         return
 
+    # Consume pending pickup state once past the PIN gate so ×/Escape dismissal never reopens.
+    st.session_state.pop(PENDING_PICKUP_EVENT_KEY, None)
+
     conflict_key = _pickup_conflict_key(key_prefix)
 
     try:
@@ -418,6 +421,10 @@ def _render_live_edit_review_body(
             "Live schedule edits are disabled until connectivity is restored."
         )
         return
+
+    # Consume pending live-edit state on open (`@st.dialog` reruns its own fragment;
+    # ×/Escape dismissal skips Cancel and must never reopen on unrelated reruns).
+    st.session_state.pop(PENDING_LIVE_EDIT_KEY, None)
 
     conflict_key = _live_edit_conflict_key(key_prefix)
 
