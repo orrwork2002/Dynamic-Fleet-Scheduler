@@ -1329,3 +1329,60 @@ def test_logout_manager_purges_draft_schedule_saved_at(
     assert fake_session_state["draft_payload"] is None
     assert "_draft_schedule_saved_at" not in fake_session_state
     assert "_published_schedule_sync_token" not in fake_session_state
+
+
+def test_logout_and_clear_manager_state_purge_ranking_and_quick_log_keys(
+    fake_session_state: AttrDict,
+) -> None:
+    """Task 4 (D-003): Both `logout_manager` and `_clear_manager_only_session_state` purge all manager ranking & quick-log keys."""
+    from src.auth import (
+        MANAGER_RANKING_SESSION_KEY_PREFIXES,
+        MANAGER_RANKING_SESSION_KEYS,
+    )
+    from src.schedule_manager import _clear_manager_only_session_state
+
+    assert len(MANAGER_RANKING_SESSION_KEYS) >= 10
+    assert len(MANAGER_RANKING_SESSION_KEY_PREFIXES) >= 4
+
+    dynamic_keys = (
+        "ranking_metric_weight_safety",
+        "_ranking_cache_token",
+        "_iboard_pending_attendance_slot",
+        "_iboard_attendance_notes_101",
+        "quick_log_selected_date",
+        "_quick_log_modal_open",
+        "daily_quick_log_filter",
+    )
+
+    # 1. `logout_manager` purges every canonical and dynamic ranking/quick-log key
+    fake_session_state[SESSION_MANAGER_EMAIL_KEY] = "ops.lead@example.com"
+    fake_session_state["fleet"] = ["101"]
+    for key in MANAGER_RANKING_SESSION_KEYS:
+        fake_session_state[key] = {"sensitive": key}
+    for key in dynamic_keys:
+        fake_session_state[key] = f"secret-{key}"
+
+    logout_manager(session_state=fake_session_state)
+
+    assert fake_session_state[SESSION_MANAGER_EMAIL_KEY] is None
+    for key in (*MANAGER_RANKING_SESSION_KEYS, *dynamic_keys):
+        assert key not in fake_session_state, (
+            f"{key} was not purged by logout_manager()"
+        )
+    assert fake_session_state["fleet"] == ["101"]
+
+    # 2. `_clear_manager_only_session_state` purges the exact same set of keys
+    clear_state = AttrDict({"fleet": ["102"]})
+    for key in MANAGER_RANKING_SESSION_KEYS:
+        clear_state[key] = {"sensitive": key}
+    for key in dynamic_keys:
+        clear_state[key] = f"secret-{key}"
+
+    with patch.object(st, "session_state", clear_state):
+        _clear_manager_only_session_state()
+
+    for key in (*MANAGER_RANKING_SESSION_KEYS, *dynamic_keys):
+        assert key not in clear_state, (
+            f"{key} was not purged by _clear_manager_only_session_state()"
+        )
+    assert clear_state["fleet"] == ["102"]

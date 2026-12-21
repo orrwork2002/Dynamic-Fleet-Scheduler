@@ -69,6 +69,37 @@ AUTH_SESSION_KEYS: tuple[str, ...] = (
     SESSION_AUTH_THROTTLE_KEY,
 )
 
+# Canonical manager-only ranking and quick-log attendance session keys purged on logout (`D-003`)
+MANAGER_RANKING_SESSION_KEYS: tuple[str, ...] = (
+    "ranking_snapshots",
+    "ranking_snapshots_cache",
+    "ranking_policy_config",
+    "ranking_metric_definitions",
+    "driver_ranking_values",
+    "driver_rank_overrides",
+    "ranking_editor_state",
+    "ranking_metrics_editor",
+    "ranking_values_editor",
+    "ranking_overrides_editor",
+    "ranking_csv_import_state",
+    "ranking_csv_upload_preview",
+    "_iboard_pending_attendance",
+    "_iboard_pending_quick_log",
+    "_iboard_attendance_dialog_state",
+    "quick_log_attendance_state",
+    "daily_quick_log_state",
+)
+
+MANAGER_RANKING_SESSION_KEY_PREFIXES: tuple[str, ...] = (
+    "ranking_",
+    "_ranking_",
+    "_iboard_pending_attendance",
+    "_iboard_attendance_",
+    "quick_log_",
+    "_quick_log_",
+    "daily_quick_log_",
+)
+
 MAX_FAILED_ATTEMPTS_BEFORE_LOCKOUT: int = 5
 BASE_LOCKOUT_SECONDS: float = 15.0
 MAX_LOCKOUT_SECONDS: float = 300.0
@@ -602,6 +633,21 @@ def authenticate_manager(
     return (True, clean_email)
 
 
+def purge_manager_ranking_session_keys(
+    session_state: MutableMapping[str, Any] | None = None,
+) -> None:
+    """Purges all canonical and dynamic manager-only ranking & quick-log keys from `session_state` (`D-003`)."""
+    state = _resolve_session_state(session_state)
+    for key in MANAGER_RANKING_SESSION_KEYS:
+        state.pop(key, None)
+    for dynamic_key in [
+        k
+        for k in list(state.keys())
+        if isinstance(k, str) and k.startswith(MANAGER_RANKING_SESSION_KEY_PREFIXES)
+    ]:
+        state.pop(dynamic_key, None)
+
+
 def logout_manager(
     *,
     session_state: MutableMapping[str, Any] | None = None,
@@ -631,6 +677,7 @@ def logout_manager(
         "_schedule_auto_refreshed_notice",
     ):
         state.pop(key, None)
+    purge_manager_ranking_session_keys(state)
     # Purge any per-driver PIN widget keys (e.g. "<prefix>_drv_pin_verify_<driver>")
     for dynamic_key in [
         k for k in list(state.keys()) if isinstance(k, str) and "_drv_pin_" in k

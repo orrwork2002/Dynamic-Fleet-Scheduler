@@ -20,6 +20,7 @@ from src.auth import (
     AuthorizationError,
     _get_manager_auth_config,
     get_current_auth_context,
+    purge_manager_ranking_session_keys,
     require_manager,
 )
 from src.database import (
@@ -185,6 +186,7 @@ def _clear_manager_only_session_state() -> None:
     st.session_state.pop("email_dispatch_log", None)
     st.session_state.pop("designated_manager_emails", None)
     st.session_state.pop("manager_access_pin", None)
+    purge_manager_ranking_session_keys()
 
 
 def _resolve_grounded_from_day_idx(
