@@ -89,7 +89,9 @@ async def _db_record_tardiness(
         resolved_week_of = week_of
         if not resolved_week_of:
             cd_orm = await db.get(CycleDateConfigORM, 1)
-            resolved_week_of = cd_orm.week1_start.isoformat() if cd_orm is not None else iso_clean
+            resolved_week_of = (
+                cd_orm.week1_start.isoformat() if cd_orm is not None else iso_clean
+            )
 
         stmt = (
             select(TardinessRecordORM)
@@ -275,7 +277,9 @@ def _find_driver_shift_on_date(
                 if t_k != day_idx:
                     continue
                 occ_str = str(raw_occ or "").strip()
-                if is_synthetic_slot_status(occ_str) and not _is_called_out_cell(occ_str):
+                if is_synthetic_slot_status(occ_str) and not _is_called_out_cell(
+                    occ_str
+                ):
                     continue
                 cell_drv = (
                     _extract_called_out_driver(occ_str)
@@ -330,7 +334,9 @@ def _get_driver_scheduled_dates_list(
                 if t_k != day_idx:
                     continue
                 occ_str = str(raw_occ or "").strip()
-                if is_synthetic_slot_status(occ_str) and not _is_called_out_cell(occ_str):
+                if is_synthetic_slot_status(occ_str) and not _is_called_out_cell(
+                    occ_str
+                ):
                     continue
                 if _is_called_out_cell(occ_str):
                     cell_drv = _extract_called_out_driver(occ_str)
@@ -391,12 +397,16 @@ def _compute_rolling_callout_metrics(
         (b_res.cycle_dates.week2_end for _, b_res, is_live in all_blocks if is_live),
         default=today_dt,
     )
-    end_cutoff_dt = max(today_dt, max_published_dt) if include_future_cycle_days else today_dt
+    end_cutoff_dt = (
+        max(today_dt, max_published_dt) if include_future_cycle_days else today_dt
+    )
 
     db_callouts: list[CallOutRecordResponse] = run_async(
         _execute_list_call_out_records(auth_context=ctx)
     )
-    db_tardies: list[dict[str, Any]] = run_async(_db_list_tardiness_records(auth_context=ctx))
+    db_tardies: list[dict[str, Any]] = run_async(
+        _db_list_tardiness_records(auth_context=ctx)
+    )
 
     # Keyed by (calendar_date_iso, driver_lower, base_shift) to support multi-shift days
     scheduled_by_slot: dict[tuple[str, str, str], dict[str, str]] = {}
@@ -417,7 +427,9 @@ def _compute_rolling_callout_metrics(
                 if t_k != day_idx:
                     continue
                 occ_str = str(raw_occ or "").strip()
-                if is_synthetic_slot_status(occ_str) and not _is_called_out_cell(occ_str):
+                if is_synthetic_slot_status(occ_str) and not _is_called_out_cell(
+                    occ_str
+                ):
                     continue
 
                 base_shf = normalize_raw_shift(s_k)
@@ -505,7 +517,9 @@ def _compute_rolling_callout_metrics(
             "shift": base_shf,
             "shift_key": co_rec.shift,
             "SlotAction": (
-                "Vacated to OPEN SHIFT" if co_rec.vacatedToOpen else "Kept Marked as Called Out"
+                "Vacated to OPEN SHIFT"
+                if co_rec.vacatedToOpen
+                else "Kept Marked as Called Out"
             ),
             "notes": co_rec.notes or "",
             "created_at": co_rec.createdAt,
@@ -569,12 +583,16 @@ def _compute_rolling_callout_metrics(
                 continue
             if drv_lower not in active_roster_lower:
                 former_display_names.setdefault(drv_lower, raw_drv_name)
-                votes = former_shift_votes.setdefault(drv_lower, {"Morning": 0, "Afternoon": 0})
+                votes = former_shift_votes.setdefault(
+                    drv_lower, {"Morning": 0, "Afternoon": 0}
+                )
                 votes["Morning" if shf == "Morning" else "Afternoon"] += 1
 
     for drv_lower in sorted(former_display_names.keys()):
         votes = former_shift_votes.get(drv_lower, {"Morning": 0, "Afternoon": 0})
-        inferred_window = "Afternoon" if votes["Afternoon"] > votes["Morning"] else "Morning"
+        inferred_window = (
+            "Afternoon" if votes["Afternoon"] > votes["Morning"] else "Morning"
+        )
         driver_entries.append((former_display_names[drv_lower], inferred_window, True))
 
     driver_rows: list[dict[str, Any]] = []
@@ -590,9 +608,15 @@ def _compute_rolling_callout_metrics(
 
     for d_name, shift_window, is_former in driver_entries:
         d_lower = d_name.lower()
-        d_sched_items = [v for (_dt, drv, _shf), v in scheduled_by_slot.items() if drv == d_lower]
-        d_co_items = [v for (_dt, drv, _shf), v in callout_by_slot.items() if drv == d_lower]
-        d_td_items = [v for (_dt, drv, _shf), v in tardy_by_slot.items() if drv == d_lower]
+        d_sched_items = [
+            v for (_dt, drv, _shf), v in scheduled_by_slot.items() if drv == d_lower
+        ]
+        d_co_items = [
+            v for (_dt, drv, _shf), v in callout_by_slot.items() if drv == d_lower
+        ]
+        d_td_items = [
+            v for (_dt, drv, _shf), v in tardy_by_slot.items() if drv == d_lower
+        ]
 
         sched_cnt = len(d_sched_items)
         co_cnt = len(d_co_items)
@@ -640,7 +664,9 @@ def _compute_rolling_callout_metrics(
             )
         ]
 
-        window_badge = f"☀️ {shift_window}" if shift_window == "Morning" else f"🌇 {shift_window}"
+        window_badge = (
+            f"☀️ {shift_window}" if shift_window == "Morning" else f"🌇 {shift_window}"
+        )
         if is_former:
             window_badge = f"{window_badge} (Former)"
 
@@ -666,13 +692,21 @@ def _compute_rolling_callout_metrics(
         )
 
     fleet_worked = max(0, fleet_scheduled - fleet_callouts)
-    fleet_co_pct = (fleet_callouts / fleet_scheduled * 100.0) if fleet_scheduled > 0 else 0.0
+    fleet_co_pct = (
+        (fleet_callouts / fleet_scheduled * 100.0) if fleet_scheduled > 0 else 0.0
+    )
     fleet_rel_pct = 100.0 - fleet_co_pct if fleet_scheduled > 0 else 100.0
     fleet_td_pct = (fleet_tardies / fleet_worked * 100.0) if fleet_worked > 0 else 0.0
     fleet_ontime_pct = max(0.0, 100.0 - fleet_td_pct) if fleet_worked > 0 else 100.0
 
-    am_co_pct = (morning_callouts / morning_scheduled * 100.0) if morning_scheduled > 0 else 0.0
-    pm_co_pct = (afternoon_callouts / afternoon_scheduled * 100.0) if afternoon_scheduled > 0 else 0.0
+    am_co_pct = (
+        (morning_callouts / morning_scheduled * 100.0) if morning_scheduled > 0 else 0.0
+    )
+    pm_co_pct = (
+        (afternoon_callouts / afternoon_scheduled * 100.0)
+        if afternoon_scheduled > 0
+        else 0.0
+    )
 
     all_callout_events = sorted(
         callout_by_slot.values(),
@@ -757,7 +791,9 @@ def find_default_shift_index_for_date(
         return 0
 
     resolved_target = _coerce_item_date(target_date) or get_hub_today()
-    getter: Callable[[_T], Any] = date_getter if date_getter is not None else (lambda x: x)
+    getter: Callable[[_T], Any] = (
+        date_getter if date_getter is not None else (lambda x: x)
+    )
 
     best_idx = 0
     best_delta: int | None = None
@@ -807,7 +843,9 @@ def find_default_block_index_for_date(
             continue
         if start_dt <= resolved_target <= end_dt:
             return idx
-        dist = min(abs((resolved_target - start_dt).days), abs((resolved_target - end_dt).days))
+        dist = min(
+            abs((resolved_target - start_dt).days), abs((resolved_target - end_dt).days)
+        )
         if best_dist is None or dist < best_dist:
             best_dist = dist
             best_idx = idx
