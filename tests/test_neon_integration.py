@@ -68,13 +68,20 @@ from src.database import (
     ActiveScheduleMetadataORM,
     AppSecuritySettingsORM,
     AssignmentRecordORM,
+    CallOutRecordORM,
     DriverPinORM,
     DriverProfileORM,
+    DriverRankingValueORM,
+    DriverRankOverrideORM,
     EmailDispatchLogORM,
     HistoricalCycleRecordORM,
     HistoricalGridCellORM,
+    RankingMetricDefinitionORM,
+    RankingPolicyConfigORM,
+    SolverConfigORM,
     SwapRequest,
     SystemConstraintParamsORM,
+    TardinessRecordORM,
     build_asyncpg_connect_args,
     normalize_database_url,
 )
@@ -487,7 +494,7 @@ async def test_neon_alembic_upgrade_downgrade_upgrade_and_constraints(
             ).all()
         return [(str(r[0]), str(r[1]), str(r[2]), bool(r[3])) for r in rows]
 
-    # 1. Upgrade to head (0001 -> 0002 -> 0003)
+    # 1. Upgrade to head (0001 -> 0002 -> 0003 -> 0004)
     await _run_alembic_on_engine(
         schema_engine, normalized_url, lambda cfg: command.upgrade(cfg, "head")
     )
@@ -496,6 +503,10 @@ async def test_neon_alembic_upgrade_downgrade_upgrade_and_constraints(
         "app_security_settings",
         "driver_pins",
         "email_dispatch_logs",
+        "ranking_policy_configs",
+        "ranking_metric_definitions",
+        "driver_ranking_values",
+        "driver_rank_overrides",
         "alembic_version",
     }.issubset(tables)
     assert cols[("assignment_records", "shift")][1] == 32
@@ -507,6 +518,10 @@ async def test_neon_alembic_upgrade_downgrade_upgrade_and_constraints(
     assert (
         cols[("app_security_settings", "updated_at")][0] == "timestamp with time zone"
     )
+    assert ("driver_profiles", "hard_min_wkly") in cols
+    assert ("solver_configs", "use_rank_priority_mode") in cols
+    assert ("call_out_records", "is_excused") in cols
+    assert ("tardiness_records", "incident_category") in cols
 
     fks_head = await _inspect_assignment_fks()
     assert not any(
@@ -520,7 +535,7 @@ async def test_neon_alembic_upgrade_downgrade_upgrade_and_constraints(
         rev_head = (
             await conn.execute(text("SELECT version_num FROM alembic_version"))
         ).scalar_one()
-        assert rev_head == "0003_drop_assignment_driver_fk"
+        assert rev_head == "0004_driver_rankings_and_excused"
         convalidated = (
             await conn.execute(
                 text(
@@ -562,7 +577,25 @@ async def test_neon_alembic_upgrade_downgrade_upgrade_and_constraints(
                 )
             )
 
-    # 2. Downgrade -1 cleanly reverses 0003 (restores validated fk_assignment_records_driver)
+    # 2. Downgrade -1 cleanly reverses 0004 (drops 4 ranking tables & additive columns)
+    await _run_alembic_on_engine(
+        schema_engine, normalized_url, lambda cfg: command.downgrade(cfg, "-1")
+    )
+    async with schema_engine.connect() as conn:
+        rev_0003 = (
+            await conn.execute(text("SELECT version_num FROM alembic_version"))
+        ).scalar_one()
+        assert rev_0003 == "0003_drop_assignment_driver_fk"
+    tables_0003, cols_0003 = await _inspect_pg_schema()
+    assert {
+        "ranking_policy_configs",
+        "ranking_metric_definitions",
+        "driver_ranking_values",
+        "driver_rank_overrides",
+    }.isdisjoint(tables_0003)
+    assert ("driver_profiles", "hard_min_wkly") not in cols_0003
+
+    # 3. Downgrade -1 cleanly reverses 0003 (restores validated fk_assignment_records_driver)
     await _run_alembic_on_engine(
         schema_engine, normalized_url, lambda cfg: command.downgrade(cfg, "-1")
     )
@@ -672,7 +705,7 @@ async def test_neon_alembic_upgrade_downgrade_upgrade_and_constraints(
         rev_final = (
             await conn.execute(text("SELECT version_num FROM alembic_version"))
         ).scalar_one()
-        assert rev_final == "0003_drop_assignment_driver_fk"
+        assert rev_final == "0004_driver_rankings_and_excused"
         idx_rebuilt = (
             await conn.execute(
                 text(
@@ -2457,9 +2490,11 @@ async def test_neon_alembic_0003_legacy_unnamed_fk_idempotent_drop_and_downgrade
                 )
             )
 
-    # 2. Upgrade to head (0003) -> legacy unnamed FK dropped; vehicle FK & unique/index preserved
+    # 2. Upgrade to 0003 -> legacy unnamed FK dropped; vehicle FK & unique/index preserved
     await _run_alembic_on_engine(
-        schema_engine, normalized_url, lambda cfg: command.upgrade(cfg, "head")
+        schema_engine,
+        normalized_url,
+        lambda cfg: command.upgrade(cfg, "0003_drop_assignment_driver_fk"),
     )
     assert await _driver_fk_names() == []
 
@@ -2503,14 +2538,16 @@ async def test_neon_alembic_0003_legacy_unnamed_fk_idempotent_drop_and_downgrade
                 )
             )
 
-    # 3. Idempotent re-run when FK is already absent (stamp 0002 -> upgrade head)
+    # 3. Idempotent re-run when FK is already absent (stamp 0002 -> upgrade 0003)
     await _run_alembic_on_engine(
         schema_engine,
         normalized_url,
         lambda cfg: command.stamp(cfg, "0002_driver_pins_lower_unique"),
     )
     await _run_alembic_on_engine(
-        schema_engine, normalized_url, lambda cfg: command.upgrade(cfg, "head")
+        schema_engine,
+        normalized_url,
+        lambda cfg: command.upgrade(cfg, "0003_drop_assignment_driver_fk"),
     )
     assert await _driver_fk_names() == []
     async with schema_engine.connect() as conn:
@@ -2533,7 +2570,9 @@ async def test_neon_alembic_0003_legacy_unnamed_fk_idempotent_drop_and_downgrade
     assert await _driver_fk_names() == ["fk_assignment_records_driver"]
 
     await _run_alembic_on_engine(
-        schema_engine, normalized_url, lambda cfg: command.upgrade(cfg, "head")
+        schema_engine,
+        normalized_url,
+        lambda cfg: command.upgrade(cfg, "0003_drop_assignment_driver_fk"),
     )
     assert await _driver_fk_names() == []
 
@@ -3324,3 +3363,235 @@ async def test_neon_db_first_activation_and_stacked_publish_fill_in_sync(
         event.remove(
             schema_engine.sync_engine, "before_cursor_execute", _trace_activation_sql
         )
+
+
+# ==============================================================================
+# 12. ALEMBIC 0004 DRIVER RANKINGS & EXCUSED ATTENDANCE ROUND-TRIP (EPHEMERAL PG)
+# ==============================================================================
+
+
+@pytest.mark.asyncio
+async def test_neon_alembic_0004_round_trip_backfill_and_constraints(
+    neon_raw_schema: tuple[AsyncEngine, str, str],
+) -> None:
+    """
+    Verifies Alembic `0004_driver_rankings_and_excused` on live PostgreSQL inside an ephemeral schema:
+    1. Upgrades `0003 -> 0004` on populated rows including Fill-In (`min_wkly=0`), validating
+       `hard_min_wkly <= min_wkly` backfill and `convalidated=True` for all additive CheckConstraints.
+    2. Enforces `uq_driver_rank_overrides_lower_name`, boolean parity constraints, and zero FK to
+       `driver_profiles.name` (ranking rows survive `delete(DriverProfileORM)`).
+    3. Cleanly reverses `0004 -> 0003` via `downgrade -1` and re-applies `0004` via `upgrade head`.
+    """
+    schema_engine, schema_name, normalized_url = neon_raw_schema
+
+    # 1. Upgrade to 0003 and seed populated pre-0004 rows (including Fill-In min_wkly=0)
+    await _run_alembic_on_engine(
+        schema_engine,
+        normalized_url,
+        lambda cfg: command.upgrade(cfg, "0003_drop_assignment_driver_fk"),
+    )
+    async with schema_engine.begin() as conn:
+        await conn.execute(
+            text(
+                "INSERT INTO driver_profiles "
+                "(name, shift_type, status, avail_days_per_wk, min_wkly, max_wkly, target_2wk, "
+                "target_w1, target_w2, require_consecutive_days, min_weekend_days_off, "
+                "max_consecutive_days, priority_boost, previous_cycle_shifts, last_30_days_shifts, "
+                "custom_notes, roster_order) VALUES "
+                "('Alex', 'Morning', 'Active', 7, 3, 5, 8, 4, 4, false, 0, 5, false, 8, 16, '', 0), "
+                "('FillInPat', 'Afternoon', 'Active', 7, 0, 2, 0, 0, 0, false, 0, 5, false, 0, 0, '', 1)"
+            )
+        )
+        await conn.execute(
+            text(
+                "INSERT INTO solver_configs "
+                "(id, time_limit_seconds, num_search_workers, enforce_exact_weekly_targets, "
+                "strict_shift_type, freeze_before_day_idx, preserve_existing_schedule, "
+                "weight_2wk_variance, weight_weekly_split_variance, weight_priority_boost_bonus, "
+                "weight_30d_equity_bonus, weight_preferred_vehicle, weight_vehicle_consistency, "
+                "weight_consecutive_days, weight_reference_similarity, weight_day_work_change, "
+                "weight_unaffected_vehicle_change) VALUES "
+                "(1, 15.0, 4, false, true, 0, true, 1200, 250, 600, 350, 12000, 400, 40, 10, 450, 1400)"
+            )
+        )
+        await conn.execute(
+            text(
+                "INSERT INTO call_out_records "
+                "(week_of, day_idx, day_label, calendar_date, vehicle, shift, driver, vacated_to_open, notes) "
+                "VALUES ('2026-10-25', 0, 'Sun 10/25', '2026-10-25', '102', 'Morning', 'Alex', false, 'legacy')"
+            )
+        )
+        await conn.execute(
+            text(
+                "INSERT INTO tardiness_records "
+                "(week_of, day_idx, day_label, calendar_date, vehicle, shift, driver, notes) "
+                "VALUES ('2026-10-25', 1, 'Mon 10/26', '2026-10-26', '102', 'Morning', 'Alex', 'late')"
+            )
+        )
+
+    # 2. Upgrade 0003 -> 0004 (head)
+    await _run_alembic_on_engine(
+        schema_engine, normalized_url, lambda cfg: command.upgrade(cfg, "head")
+    )
+
+    expected_validated_checks = (
+        "ck_driver_profiles_hard_min_wkly",
+        "ck_solver_configs_tier2_soft_max_non_neg",
+        "ck_solver_configs_hard_floor_non_neg",
+        "ck_solver_configs_soft_min_non_neg",
+        "ck_solver_configs_rank_priority_non_neg",
+        "ck_call_out_records_excused_category_parity",
+        "ck_tardiness_records_excused_category_parity",
+    )
+    async with schema_engine.connect() as conn:
+        assert (
+            await conn.execute(text("SELECT version_num FROM alembic_version"))
+        ).scalar_one() == "0004_driver_rankings_and_excused"
+        hard_mins = dict(
+            (
+                await conn.execute(
+                    text("SELECT name, hard_min_wkly FROM driver_profiles")
+                )
+            ).all()
+        )
+        assert hard_mins == {"Alex": 2, "FillInPat": 0}
+
+        for ck_name in expected_validated_checks:
+            validated = (
+                await conn.execute(
+                    text(
+                        "SELECT c.convalidated FROM pg_constraint c "
+                        "JOIN pg_namespace n ON n.oid = c.connamespace "
+                        "WHERE n.nspname = :schema AND c.conname = :ck_name"
+                    ),
+                    {"schema": schema_name, "ck_name": ck_name},
+                )
+            ).scalar_one()
+            assert validated is True, f"Constraint {ck_name!r} was not validated"
+
+        idx_def = (
+            await conn.execute(
+                text(
+                    "SELECT indexdef FROM pg_indexes "
+                    "WHERE schemaname = :schema AND tablename = 'driver_rank_overrides' "
+                    "AND indexname = 'uq_driver_rank_overrides_lower_name'"
+                ),
+                {"schema": schema_name},
+            )
+        ).scalar_one()
+        assert "UNIQUE INDEX" in idx_def.upper()
+        assert "lower((driver_name)::text)" in idx_def.lower()
+
+    # 3. Verify ORM CRUD, constraint rejection, and survival across delete(DriverProfileORM)
+    factory = async_sessionmaker(
+        bind=schema_engine, class_=AsyncSession, expire_on_commit=False
+    )
+    async with factory() as session:
+        session.add_all(
+            [
+                RankingPolicyConfigORM(id=1),
+                RankingMetricDefinitionORM(
+                    metric_key="safety_score",
+                    display_name="Safety Score",
+                    weight=25.0,
+                ),
+            ]
+        )
+        await session.flush()
+        session.add_all(
+            [
+                DriverRankingValueORM(
+                    driver_name="Alex", metric_key="safety_score", numeric_value=97.0
+                ),
+                DriverRankOverrideORM(
+                    driver_name="Alex", manual_rank=1, override_reason="Lead trainer"
+                ),
+            ]
+        )
+        await session.commit()
+
+        # Case-variant override rejected by uq_driver_rank_overrides_lower_name
+        session.add(
+            DriverRankOverrideORM(
+                driver_name="alex", manual_rank=2, override_reason="Duplicate case"
+            )
+        )
+        with pytest.raises(IntegrityError):
+            await session.commit()
+        await session.rollback()
+
+        # Invalid parity / floor / config rejected by PostgreSQL CheckConstraints
+        for invalid_obj in (
+            CallOutRecordORM(
+                week_of="2026-10-25",
+                day_idx=2,
+                day_label="Tue 10/27",
+                calendar_date="2026-10-27",
+                vehicle="102",
+                shift="Morning",
+                driver="Alex",
+                is_excused=True,
+                incident_category="unexcused_callout",
+            ),
+            TardinessRecordORM(
+                week_of="2026-10-25",
+                day_idx=2,
+                day_label="Tue 10/27",
+                calendar_date="2026-10-27",
+                vehicle="102",
+                shift="Morning",
+                driver="Alex",
+                is_excused=False,
+                incident_category="excused_tardy",
+            ),
+            SolverConfigORM(id=2, weight_rank_priority_bonus=-10),
+        ):
+            session.add(invalid_obj)
+            with pytest.raises(IntegrityError):
+                await session.commit()
+            await session.rollback()
+
+        # Roster wipe must preserve driver_ranking_values and driver_rank_overrides
+        await session.execute(delete(DriverProfileORM))
+        await session.commit()
+        assert (
+            await session.get(DriverRankingValueORM, ("Alex", "safety_score"))
+            is not None
+        )
+        assert await session.get(DriverRankOverrideORM, "Alex") is not None
+
+        session.add(
+            DriverProfileORM(
+                name="FillInPat",
+                shift_type="Afternoon",
+                status="Active",
+                min_wkly=0,
+                hard_min_wkly=0,
+            )
+        )
+        await session.commit()
+
+    # 4. Downgrade -1 (0004 -> 0003) and re-upgrade to head (0004)
+    await _run_alembic_on_engine(
+        schema_engine, normalized_url, lambda cfg: command.downgrade(cfg, "-1")
+    )
+    async with schema_engine.connect() as conn:
+        assert (
+            await conn.execute(text("SELECT version_num FROM alembic_version"))
+        ).scalar_one() == "0003_drop_assignment_driver_fk"
+
+    await _run_alembic_on_engine(
+        schema_engine, normalized_url, lambda cfg: command.upgrade(cfg, "head")
+    )
+    async with schema_engine.connect() as conn:
+        assert (
+            await conn.execute(text("SELECT version_num FROM alembic_version"))
+        ).scalar_one() == "0004_driver_rankings_and_excused"
+        fill_in_hard = (
+            await conn.execute(
+                text(
+                    "SELECT hard_min_wkly FROM driver_profiles WHERE name = 'FillInPat'"
+                )
+            )
+        ).scalar_one()
+        assert fill_in_hard == 0

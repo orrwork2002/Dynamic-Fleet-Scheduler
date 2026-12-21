@@ -52,6 +52,14 @@ from src.database import (
 from tests.conftest import REPO_ROOT, install_thread_isolated_session_state
 
 _NEW_TABLES = {"app_security_settings", "driver_pins", "email_dispatch_logs"}
+_RANKING_TABLES = {
+    "ranking_policy_configs",
+    "ranking_metric_definitions",
+    "driver_ranking_values",
+    "driver_rank_overrides",
+}
+_REV_0003 = "0003_drop_assignment_driver_fk"
+_REV_0004 = "0004_driver_rankings_and_excused"
 _STRUCTURED_SWAP_COLS = (
     "request_kind",
     "pto_day_indices",
@@ -703,8 +711,91 @@ def test_alembic_offline_sql_emits_postgres_expand_ddl(
         "pg_constraint",
         "DROP CONSTRAINT IF EXISTS",
         "0003_drop_assignment_driver_fk",
+        "CREATE TABLE ranking_policy_configs",
+        "CREATE TABLE ranking_metric_definitions",
+        "CREATE TABLE driver_ranking_values",
+        "CREATE TABLE driver_rank_overrides",
+        "CREATE UNIQUE INDEX uq_driver_rank_overrides_lower_name ON driver_rank_overrides (lower(driver_name))",
+        _REV_0004,
     ):
         assert expected in sql_out
+
+
+def test_alembic_0004_offline_postgres_upgrade_and_downgrade_sql(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verifies Alembic `0004` offline PostgreSQL SQL emits timeouts, backfill, NOT VALID + VALIDATE, 4 ranking tables (zero driver_profiles FK), lower index, and PG-safe boolean parity."""
+    cfg = _make_alembic_config(
+        "postgresql://u:p@ep-dev-direct.us-west-2.aws.neon.tech/neondb?sslmode=verify-full"
+    )
+    command.upgrade(cfg, f"{_REV_0003}:{_REV_0004}", sql=True)
+    upgrade_sql = capsys.readouterr().out
+    for expected in (
+        "SET lock_timeout = '5s'",
+        "SET statement_timeout = '30s'",
+        "ALTER TABLE driver_profiles ADD COLUMN hard_min_wkly INTEGER DEFAULT 2 NOT NULL",
+        "UPDATE driver_profiles",
+        "hard_min_wkly",
+        "ADD CONSTRAINT ck_driver_profiles_hard_min_wkly",
+        "VALIDATE CONSTRAINT ck_driver_profiles_hard_min_wkly",
+        "ADD COLUMN use_rank_priority_mode BOOLEAN DEFAULT true NOT NULL",
+        "ADD COLUMN weight_tier2_soft_max_excess INTEGER DEFAULT 180000 NOT NULL",
+        "ADD COLUMN weight_hard_floor_shortfall INTEGER DEFAULT 80000 NOT NULL",
+        "ADD COLUMN weight_soft_min_shortfall INTEGER DEFAULT 35000 NOT NULL",
+        "ADD COLUMN weight_rank_priority_bonus INTEGER DEFAULT 4000 NOT NULL",
+        "VALIDATE CONSTRAINT ck_solver_configs_tier2_soft_max_non_neg",
+        "VALIDATE CONSTRAINT ck_solver_configs_hard_floor_non_neg",
+        "VALIDATE CONSTRAINT ck_solver_configs_soft_min_non_neg",
+        "VALIDATE CONSTRAINT ck_solver_configs_rank_priority_non_neg",
+        "ADD COLUMN is_excused BOOLEAN DEFAULT false NOT NULL",
+        "ADD COLUMN incident_category VARCHAR(32) DEFAULT 'unexcused_callout' NOT NULL",
+        "is_excused = false AND incident_category = 'unexcused_callout'",
+        "is_excused = true AND incident_category IN ('excused_sick', 'excused_pto', 'excused_other')",
+        "VALIDATE CONSTRAINT ck_call_out_records_excused_category_parity",
+        "ADD COLUMN incident_category VARCHAR(32) DEFAULT 'unexcused_tardy' NOT NULL",
+        "is_excused = false AND incident_category = 'unexcused_tardy'",
+        "is_excused = true AND incident_category = 'excused_tardy'",
+        "VALIDATE CONSTRAINT ck_tardiness_records_excused_category_parity",
+        "NOT VALID",
+        "CREATE TABLE ranking_policy_configs",
+        "CREATE TABLE ranking_metric_definitions",
+        "CREATE TABLE driver_ranking_values",
+        "CREATE TABLE driver_rank_overrides",
+        "FOREIGN KEY(metric_key) REFERENCES ranking_metric_definitions (metric_key) ON DELETE CASCADE",
+        "CREATE UNIQUE INDEX uq_driver_rank_overrides_lower_name ON driver_rank_overrides (lower(driver_name))",
+        "ix_ranking_metric_defs_order",
+        "ix_driver_ranking_values_driver_name",
+        "ix_driver_ranking_values_metric_key",
+    ):
+        assert expected in upgrade_sql
+
+    # Deltas-only & zero cascading FK to driver_profiles
+    assert "REFERENCES driver_profiles" not in upgrade_sql
+    assert "CREATE TABLE driver_profiles" not in upgrade_sql
+    assert "CREATE TABLE solver_configs" not in upgrade_sql
+
+    # Verify hard_min_wkly backfill runs BEFORE validating ck_driver_profiles_hard_min_wkly
+    assert upgrade_sql.index("UPDATE driver_profiles") < upgrade_sql.index(
+        "ADD CONSTRAINT ck_driver_profiles_hard_min_wkly"
+    )
+
+    command.downgrade(cfg, f"{_REV_0004}:{_REV_0003}", sql=True)
+    downgrade_sql = capsys.readouterr().out
+    for expected in (
+        "SET lock_timeout = '5s'",
+        "SET statement_timeout = '30s'",
+        "DROP INDEX uq_driver_rank_overrides_lower_name",
+        "DROP TABLE driver_rank_overrides",
+        "DROP TABLE driver_ranking_values",
+        "DROP TABLE ranking_metric_definitions",
+        "DROP TABLE ranking_policy_configs",
+        "DROP CONSTRAINT ck_tardiness_records_excused_category_parity",
+        "DROP CONSTRAINT ck_call_out_records_excused_category_parity",
+        "DROP CONSTRAINT ck_solver_configs_rank_priority_non_neg",
+        "DROP CONSTRAINT ck_driver_profiles_hard_min_wkly",
+        "DROP COLUMN hard_min_wkly",
+    ):
+        assert expected in downgrade_sql
 
 
 def test_alembic_0003_offline_postgres_upgrade_and_downgrade_sql(
@@ -767,16 +858,17 @@ def _create_sqlite_engine_with_fk_enforcement(sync_url: str) -> Any:
 def test_alembic_upgrade_downgrade_upgrade_round_trip_and_row_preservation_sqlite(
     tmp_path: Path,
 ) -> None:
-    """Verifies Alembic `0001` + `0002` + `0003` upgrade, downgrade, row preservation, index, and FK drop."""
+    """Verifies Alembic `0001` + `0002` + `0003` + `0004` upgrade, downgrade, row preservation, indexes, and FK drop."""
     db_file = tmp_path / "alembic_roundtrip.db"
     sync_url = f"sqlite:///{db_file.as_posix()}"
     cfg = _make_alembic_config(f"sqlite+aiosqlite:///{db_file.as_posix()}")
 
-    # 1. Upgrade to head (0003) and verify expanded schema, functional unique index, and dropped driver FK
+    # 1. Upgrade to head (0004) and verify expanded schema, ranking tables, functional unique index, and dropped driver FK
     command.upgrade(cfg, "head")
     tables, cols = _sqlite_schema_snapshot(sync_url)
     assert (
         _NEW_TABLES
+        | _RANKING_TABLES
         | {
             "assignment_records",
             "historical_grid_cells",
@@ -829,7 +921,16 @@ def test_alembic_upgrade_downgrade_upgrade_round_trip_and_row_preservation_sqlit
     finally:
         eng.dispose()
 
-    # 2. Downgrade -1 reverses 0003 only (restores driver FK, keeps 0002 index and driver_pins)
+    # 2. Downgrade -1 reverses 0004 only (drops 4 ranking tables, preserves 0003 FK drop and driver_pins)
+    command.downgrade(cfg, "-1")
+    tables_0003, _ = _sqlite_schema_snapshot(sync_url)
+    assert _RANKING_TABLES.isdisjoint(tables_0003)
+    assert not any(
+        fk["referred_table"] == "driver_profiles"
+        for fk in _sqlite_assignment_fks(sync_url)
+    )
+
+    # 3. Downgrade -1 reverses 0003 only (restores driver FK, keeps 0002 index and driver_pins)
     command.downgrade(cfg, "-1")
     fks_at_0002 = _sqlite_assignment_fks(sync_url)
     assert any(
@@ -839,7 +940,7 @@ def test_alembic_upgrade_downgrade_upgrade_round_trip_and_row_preservation_sqlit
     )
     assert any(fk["referred_table"] == "vehicle_specs" for fk in fks_at_0002)
 
-    # 3. Downgrade -1 reverses 0002 only (drops uq_driver_pins_lower_name, preserves driver_pins)
+    # 4. Downgrade -1 reverses 0002 only (drops uq_driver_pins_lower_name, preserves driver_pins)
     command.downgrade(cfg, "-1")
     eng = create_engine(sync_url)
     try:
@@ -852,7 +953,7 @@ def test_alembic_upgrade_downgrade_upgrade_round_trip_and_row_preservation_sqlit
     finally:
         eng.dispose()
 
-    # 4. Downgrade -1 again reverses 0001 cleanly without dropping legacy tables
+    # 5. Downgrade -1 again reverses 0001 cleanly without dropping legacy tables
     command.downgrade(cfg, "-1")
     tables, cols = _sqlite_schema_snapshot(sync_url)
     assert _NEW_TABLES.isdisjoint(tables)
@@ -861,7 +962,7 @@ def test_alembic_upgrade_downgrade_upgrade_round_trip_and_row_preservation_sqlit
     assert cols["historical_grid_cells"]["assigned_value"]["type"].length == 64
     assert all(c not in cols["swap_requests"] for c in _STRUCTURED_SWAP_COLS)
 
-    # 5. Seed legacy pre-0001 rows, re-upgrade to head (0003), and confirm data, index, and FK drop survive
+    # 6. Seed legacy pre-0001 rows, re-upgrade to head (0004), and confirm data, index, FK drop, and ranking tables survive
     eng = create_engine(sync_url)
     try:
         with eng.begin() as conn:
@@ -896,10 +997,9 @@ def test_alembic_upgrade_downgrade_upgrade_round_trip_and_row_preservation_sqlit
 
     command.upgrade(cfg, "head")
     tables, cols = _sqlite_schema_snapshot(sync_url)
-    assert (
-        _NEW_TABLES.issubset(tables)
-        and cols["assignment_records"]["shift"]["type"].length == 32
-    )
+    assert (_NEW_TABLES | _RANKING_TABLES).issubset(tables) and cols[
+        "assignment_records"
+    ]["shift"]["type"].length == 32
     fks_reupgraded = _sqlite_assignment_fks(sync_url)
     assert not any(fk["referred_table"] == "driver_profiles" for fk in fks_reupgraded)
     assert any(fk["referred_table"] == "vehicle_specs" for fk in fks_reupgraded)
@@ -972,7 +1072,7 @@ def test_alembic_0003_drops_named_and_unnamed_driver_fk_and_is_idempotent_sqlite
         eng.dispose()
 
     # Upgrade to 0003
-    command.upgrade(named_cfg, "head")
+    command.upgrade(named_cfg, _REV_0003)
     fks_after = _sqlite_assignment_fks(named_sync)
     assert not any(fk["referred_table"] == "driver_profiles" for fk in fks_after)
     assert any(fk["referred_table"] == "vehicle_specs" for fk in fks_after)
@@ -1046,7 +1146,7 @@ def test_alembic_0003_drops_named_and_unnamed_driver_fk_and_is_idempotent_sqlite
     finally:
         eng.dispose()
 
-    command.upgrade(named_cfg, "head")
+    command.upgrade(named_cfg, _REV_0003)
     assert not any(
         fk["referred_table"] == "driver_profiles"
         for fk in _sqlite_assignment_fks(named_sync)
@@ -1115,7 +1215,7 @@ def test_alembic_0003_drops_named_and_unnamed_driver_fk_and_is_idempotent_sqlite
     )
 
     command.stamp(unnamed_cfg, "0002_driver_pins_lower_unique")
-    command.upgrade(unnamed_cfg, "head")
+    command.upgrade(unnamed_cfg, _REV_0003)
 
     unnamed_fks_after = _sqlite_assignment_fks(unnamed_sync)
     assert not any(
@@ -1154,7 +1254,7 @@ def test_alembic_0003_drops_named_and_unnamed_driver_fk_and_is_idempotent_sqlite
         for fk in _sqlite_assignment_fks(noop_sync)
     )
     command.stamp(noop_cfg, "0002_driver_pins_lower_unique")
-    command.upgrade(noop_cfg, "head")
+    command.upgrade(noop_cfg, _REV_0003)
     assert not any(
         fk["referred_table"] == "driver_profiles"
         for fk in _sqlite_assignment_fks(noop_sync)
@@ -1419,3 +1519,342 @@ async def test_alembic_0002_round_trip_against_neon_dev_ephemeral_schema() -> No
                 )
         finally:
             await admin_engine.dispose()
+
+
+def test_alembic_0004_upgrade_downgrade_upgrade_backfill_survival_and_metadata_parity_sqlite(
+    tmp_path: Path,
+) -> None:
+    """
+    Verifies Alembic `0004` on SQLite starting from `0003` with populated rows:
+    1. Fill-In (`min_wkly=0`) and part-time (`min_wkly=1`) drivers backfill `hard_min_wkly <= min_wkly`.
+    2. `solver_configs`, `call_out_records`, and `tardiness_records` receive defaults & parity checks.
+    3. All 4 ranking tables exist with zero FK to `driver_profiles.name`, `uq_driver_rank_overrides_lower_name`
+       rejects case-variant duplicates, and ranking rows survive `delete(DriverProfileORM)`.
+    4. Migrated schema matches `Base.metadata` (tables, columns, nullability, FKs, indexes).
+    5. `downgrade -1` cleanly reverts to `0003` preserving pre-existing rows, and `upgrade head`
+       re-applies `0004` cleanly with backfill intact.
+    """
+    db_file = tmp_path / "alembic_0004_roundtrip.db"
+    sync_url = f"sqlite:///{db_file.as_posix()}"
+    async_url = f"sqlite+aiosqlite:///{db_file.as_posix()}"
+    cfg = _make_alembic_config(async_url)
+
+    # 1. Start from 0003 and seed populated pre-0004 rows including Fill-In (min_wkly=0)
+    command.upgrade(cfg, _REV_0003)
+    eng = _create_sqlite_engine_with_fk_enforcement(sync_url)
+    try:
+        with eng.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO driver_profiles "
+                    "(name, shift_type, status, avail_days_per_wk, min_wkly, max_wkly, target_2wk, "
+                    "target_w1, target_w2, require_consecutive_days, min_weekend_days_off, "
+                    "max_consecutive_days, priority_boost, previous_cycle_shifts, "
+                    "last_30_days_shifts, custom_notes, roster_order) VALUES "
+                    "('Alex', 'Morning', 'Active', 7, 3, 5, 8, 4, 4, 0, 0, 5, 0, 8, 16, '', 0), "
+                    "('PartTime', 'Morning', 'Active', 3, 1, 2, 2, 1, 1, 0, 0, 5, 0, 2, 4, '', 1), "
+                    "('FillInPat', 'Afternoon', 'Active', 7, 0, 2, 0, 0, 0, 0, 0, 5, 0, 0, 0, '', 2)"
+                )
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO solver_configs "
+                    "(id, time_limit_seconds, num_search_workers, enforce_exact_weekly_targets, "
+                    "strict_shift_type, freeze_before_day_idx, preserve_existing_schedule, "
+                    "weight_2wk_variance, weight_weekly_split_variance, weight_priority_boost_bonus, "
+                    "weight_30d_equity_bonus, weight_preferred_vehicle, weight_vehicle_consistency, "
+                    "weight_consecutive_days, weight_reference_similarity, weight_day_work_change, "
+                    "weight_unaffected_vehicle_change) VALUES "
+                    "(1, 15.0, 4, 0, 1, 0, 1, 1200, 250, 600, 350, 12000, 400, 40, 10, 450, 1400)"
+                )
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO call_out_records "
+                    "(week_of, day_idx, day_label, calendar_date, vehicle, shift, driver, "
+                    "vacated_to_open, notes) VALUES "
+                    "('2026-10-25', 0, 'Sun 10/25', '2026-10-25', '102', 'Morning', 'Alex', 0, 'legacy')"
+                )
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO tardiness_records "
+                    "(week_of, day_idx, day_label, calendar_date, vehicle, shift, driver, notes) VALUES "
+                    "('2026-10-25', 1, 'Mon 10/26', '2026-10-26', '102', 'Morning', 'Alex', 'late 10m')"
+                )
+            )
+    finally:
+        eng.dispose()
+
+    # 2. Upgrade 0003 -> 0004 (head)
+    command.upgrade(cfg, "head")
+
+    eng = _create_sqlite_engine_with_fk_enforcement(sync_url)
+    try:
+        insp = inspect(eng)
+        migrated_tables = set(insp.get_table_names())
+        assert _RANKING_TABLES.issubset(migrated_tables)
+
+        # Verify migrated schema matches Base.metadata (all ORM tables & columns present with matching nullability)
+        expected_orm_tables = set(db_mod.Base.metadata.tables.keys())
+        assert expected_orm_tables == (migrated_tables - {"alembic_version"})
+        for tbl_name, orm_table in db_mod.Base.metadata.tables.items():
+            reflected_cols = {c["name"]: c for c in insp.get_columns(tbl_name)}
+            orm_col_names = {c.name for c in orm_table.columns}
+            assert set(reflected_cols.keys()) == orm_col_names, (
+                f"Column mismatch on table {tbl_name!r}: "
+                f"migrated={sorted(reflected_cols)} vs orm={sorted(orm_col_names)}"
+            )
+            for col in orm_table.columns:
+                assert bool(reflected_cols[col.name]["nullable"]) is bool(
+                    col.nullable
+                ), f"Nullability mismatch on {tbl_name}.{col.name}"
+
+        # Zero FK to driver_profiles on any new ranking table; metric FK cascades on driver_ranking_values
+        for ranking_tbl in _RANKING_TABLES:
+            fks = insp.get_foreign_keys(ranking_tbl)
+            assert not any(fk["referred_table"] == "driver_profiles" for fk in fks)
+        drv_val_fks = insp.get_foreign_keys("driver_ranking_values")
+        assert any(
+            fk["referred_table"] == "ranking_metric_definitions"
+            and fk["constrained_columns"] == ["metric_key"]
+            and (fk.get("options") or {}).get("ondelete", "").upper() == "CASCADE"
+            for fk in drv_val_fks
+        )
+
+        # Verify indexes on new ranking tables
+        assert "ix_ranking_metric_defs_order" in {
+            idx["name"] for idx in insp.get_indexes("ranking_metric_definitions")
+        }
+        assert {
+            "ix_driver_ranking_values_driver_name",
+            "ix_driver_ranking_values_metric_key",
+        }.issubset({idx["name"] for idx in insp.get_indexes("driver_ranking_values")})
+
+        with eng.connect() as conn:
+            assert (
+                conn.execute(
+                    text("SELECT version_num FROM alembic_version")
+                ).scalar_one()
+                == _REV_0004
+            )
+            idx_names = set(
+                conn.execute(
+                    text(
+                        "SELECT name FROM sqlite_master "
+                        "WHERE type = 'index' AND tbl_name = 'driver_rank_overrides'"
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            assert "uq_driver_rank_overrides_lower_name" in idx_names
+
+            # Verify hard_min_wkly backfill on populated rows including Fill-In (min_wkly=0 -> hard_min_wkly=0)
+            hard_mins = dict(
+                conn.execute(
+                    text("SELECT name, hard_min_wkly FROM driver_profiles")
+                ).all()
+            )
+            assert hard_mins == {"Alex": 2, "PartTime": 1, "FillInPat": 0}
+
+            # Verify solver_configs, call_out_records, tardiness_records defaults on existing rows
+            cfg_row = conn.execute(
+                text(
+                    "SELECT use_rank_priority_mode, weight_tier2_soft_max_excess, "
+                    "weight_hard_floor_shortfall, weight_soft_min_shortfall, "
+                    "weight_rank_priority_bonus FROM solver_configs WHERE id = 1"
+                )
+            ).one()
+            assert tuple(cfg_row) == (1, 180000, 80000, 35000, 4000)
+
+            co_row = conn.execute(
+                text("SELECT is_excused, incident_category FROM call_out_records")
+            ).one()
+            assert tuple(co_row) == (0, "unexcused_callout")
+
+            tr_row = conn.execute(
+                text("SELECT is_excused, incident_category FROM tardiness_records")
+            ).one()
+            assert tuple(tr_row) == (0, "unexcused_tardy")
+
+        # Verify CheckConstraints & case-insensitive unique index enforcement
+        for bad_sql in (
+            "UPDATE driver_profiles SET hard_min_wkly = 2 WHERE name = 'FillInPat'",
+            "UPDATE solver_configs SET weight_rank_priority_bonus = -1 WHERE id = 1",
+            "UPDATE call_out_records SET is_excused = true, incident_category = 'unexcused_callout'",
+            "UPDATE tardiness_records SET is_excused = true, incident_category = 'unexcused_tardy'",
+            "INSERT INTO ranking_policy_configs (id) VALUES (2)",
+            "INSERT INTO ranking_policy_configs (id, tier1_reliability_threshold, tier2_floor_reliability_pct) VALUES (1, 80.0, 85.0)",
+            "INSERT INTO ranking_metric_definitions (metric_key, display_name, direction) VALUES ('m1', 'M1', 'sideways')",
+            "INSERT INTO driver_rank_overrides (driver_name, manual_rank, override_reason) VALUES ('Alex', 0, 'bad rank')",
+            "INSERT INTO driver_rank_overrides (driver_name, manual_rank, override_reason) VALUES ('Alex', 1, '   ')",
+        ):
+            with pytest.raises(IntegrityError), eng.begin() as conn:
+                conn.execute(text(bad_sql))
+
+        # Insert valid ranking rows and verify case-insensitive override uniqueness
+        with eng.begin() as conn:
+            conn.execute(text("INSERT INTO ranking_policy_configs (id) VALUES (1)"))
+            conn.execute(
+                text(
+                    "INSERT INTO ranking_metric_definitions (metric_key, display_name, weight) "
+                    "VALUES ('safety_score', 'Safety Score', 25.0), ('temp_metric', 'Temp', 10.0)"
+                )
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO driver_ranking_values (driver_name, metric_key, numeric_value) "
+                    "VALUES ('Alex', 'safety_score', 98.5), ('Alex', 'temp_metric', 50.0)"
+                )
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO driver_rank_overrides (driver_name, manual_rank, override_reason) "
+                    "VALUES ('Alex', 1, 'Lead trainer')"
+                )
+            )
+
+        with pytest.raises(IntegrityError), eng.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO driver_rank_overrides (driver_name, manual_rank, override_reason) "
+                    "VALUES ('alex', 2, 'Case collision')"
+                )
+            )
+
+        # Deleting a custom metric cascades to driver_ranking_values
+        with eng.begin() as conn:
+            conn.execute(
+                text(
+                    "DELETE FROM ranking_metric_definitions WHERE metric_key = 'temp_metric'"
+                )
+            )
+        with eng.connect() as conn:
+            remaining_metrics = (
+                conn.execute(
+                    text(
+                        "SELECT metric_key FROM driver_ranking_values WHERE driver_name = 'Alex'"
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            assert remaining_metrics == ["safety_score"]
+    finally:
+        eng.dispose()
+
+    # 3. Verify ranking rows survive ORM `delete(DriverProfileORM)` under PRAGMA foreign_keys=ON
+    async def _verify_orm_delete_and_reseed() -> None:
+        async_eng = create_async_engine(async_url)
+
+        @event.listens_for(async_eng.sync_engine, "connect")
+        def _enable_async_fk(dbapi_connection: Any, _connection_record: Any) -> None:
+            cursor = dbapi_connection.cursor()
+            cursor.execute("PRAGMA foreign_keys=ON")
+            cursor.close()
+
+        try:
+            async with AsyncSession(async_eng, expire_on_commit=False) as session:
+                await session.execute(delete(DriverProfileORM))
+                await session.commit()
+
+                surviving_val = (
+                    await session.execute(
+                        select(db_mod.DriverRankingValueORM).where(
+                            db_mod.DriverRankingValueORM.driver_name == "Alex"
+                        )
+                    )
+                ).scalar_one()
+                surviving_override = await session.get(
+                    db_mod.DriverRankOverrideORM, "Alex"
+                )
+                assert surviving_val.numeric_value == pytest.approx(98.5)
+                assert surviving_override is not None
+                assert surviving_override.manual_rank == 1
+
+                # Re-seed drivers including Fill-In before downgrade so post-downgrade -> re-upgrade proves backfill again
+                session.add_all(
+                    [
+                        DriverProfileORM(
+                            name="Alex",
+                            shift_type="Morning",
+                            status="Active",
+                            min_wkly=3,
+                            hard_min_wkly=2,
+                        ),
+                        DriverProfileORM(
+                            name="FillInPat",
+                            shift_type="Afternoon",
+                            status="Active",
+                            min_wkly=0,
+                            hard_min_wkly=0,
+                        ),
+                    ]
+                )
+                await session.commit()
+        finally:
+            await async_eng.dispose()
+
+    asyncio.run(_verify_orm_delete_and_reseed())
+
+    # 4. Downgrade -1 (0004 -> 0003) cleanly drops ranking tables & additive columns while preserving rows
+    command.downgrade(cfg, "-1")
+    eng = _create_sqlite_engine_with_fk_enforcement(sync_url)
+    try:
+        insp = inspect(eng)
+        assert _RANKING_TABLES.isdisjoint(set(insp.get_table_names()))
+        assert "hard_min_wkly" not in {
+            c["name"] for c in insp.get_columns("driver_profiles")
+        }
+        assert "use_rank_priority_mode" not in {
+            c["name"] for c in insp.get_columns("solver_configs")
+        }
+        assert "is_excused" not in {
+            c["name"] for c in insp.get_columns("call_out_records")
+        }
+        assert "is_excused" not in {
+            c["name"] for c in insp.get_columns("tardiness_records")
+        }
+        with eng.connect() as conn:
+            assert (
+                conn.execute(
+                    text("SELECT version_num FROM alembic_version")
+                ).scalar_one()
+                == _REV_0003
+            )
+            assert sorted(
+                conn.execute(text("SELECT name FROM driver_profiles")).scalars().all()
+            ) == ["Alex", "FillInPat"]
+            assert (
+                conn.execute(text("SELECT driver FROM call_out_records")).scalar_one()
+                == "Alex"
+            )
+            assert (
+                conn.execute(text("SELECT driver FROM tardiness_records")).scalar_one()
+                == "Alex"
+            )
+    finally:
+        eng.dispose()
+
+    # 5. Re-upgrade 0003 -> 0004 (head) cleanly restores tables, constraints, and Fill-In backfill
+    command.upgrade(cfg, "head")
+    eng = _create_sqlite_engine_with_fk_enforcement(sync_url)
+    try:
+        insp = inspect(eng)
+        assert _RANKING_TABLES.issubset(set(insp.get_table_names()))
+        with eng.connect() as conn:
+            assert (
+                conn.execute(
+                    text("SELECT version_num FROM alembic_version")
+                ).scalar_one()
+                == _REV_0004
+            )
+            hard_mins_after = dict(
+                conn.execute(
+                    text("SELECT name, hard_min_wkly FROM driver_profiles")
+                ).all()
+            )
+            assert hard_mins_after == {"Alex": 2, "FillInPat": 0}
+    finally:
+        eng.dispose()
