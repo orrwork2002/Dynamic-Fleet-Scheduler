@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import threading
 import tomllib
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -845,3 +846,389 @@ async def test_normalized_ranking_tables_constraints_and_roster_reload_survival(
         (await async_db_session.execute(select(DriverRankingValueORM))).scalars().all()
     )
     assert remaining_vals == []
+
+
+@pytest.mark.asyncio
+async def test_tardiness_excused_crud_parity_and_rbac(
+    async_db_session: AsyncSession,
+    fake_session_state: AttrDict,
+) -> None:
+    """Verifies excused tardiness CRUD, parity validation, 1-click toggle, and fail-closed RBAC."""
+    import streamlit as st
+
+    import src.attendance_service as att_mod
+    from src.auth import AuthContext, AuthorizationError
+
+    mgr_ctx = AuthContext.manager("fleet.manager@example.com")
+    drv_ctx = AuthContext.driver(
+        passcode_version=1,
+        driver_name="Alex",
+        driver_pin_verified=True,
+        driver_pin_version=1,
+    )
+    unauth_ctx = AuthContext.unauthenticated()
+
+    # Poison session_state to prove fail-closed when auth_context is None
+    fake_session_state["is_manager_mode"] = True
+    fake_session_state["manager_email"] = "fleet.manager@example.com"
+    fake_session_state["passcode_authenticated"] = True
+
+    with patch.object(st, "session_state", fake_session_state):
+        # 1. Manager logs default unexcused tardy
+        unexcused = await att_mod._db_record_tardiness(
+            "2026-10-26",
+            "Alex",
+            "102",
+            "Morning",
+            day_idx=1,
+            week_of="2026-10-25",
+            notes="10 min late",
+            session=async_db_session,
+            auth_context=mgr_ctx,
+        )
+        assert unexcused["isExcused"] is False
+        assert unexcused["incidentCategory"] == "unexcused_tardy"
+
+        # 2. Manager logs explicit excused tardy
+        excused = await att_mod._db_record_tardiness(
+            "2026-10-27",
+            "Alex",
+            "102",
+            "Morning",
+            day_idx=2,
+            week_of="2026-10-25",
+            notes="Approved traffic delay",
+            is_excused=True,
+            incident_category="excused_tardy",
+            session=async_db_session,
+            auth_context=mgr_ctx,
+        )
+        assert excused["isExcused"] is True
+        assert excused["incidentCategory"] == "excused_tardy"
+
+        # 3. Parity violations raise ValueError / TypeError
+        with pytest.raises(ValueError, match="unexcused_tardy"):
+            await att_mod._db_record_tardiness(
+                "2026-10-28",
+                "Alex",
+                "102",
+                "Morning",
+                is_excused=False,
+                incident_category="excused_tardy",
+                session=async_db_session,
+                auth_context=mgr_ctx,
+            )
+        with pytest.raises(ValueError, match="excused_tardy"):
+            await att_mod._db_record_tardiness(
+                "2026-10-28",
+                "Alex",
+                "102",
+                "Morning",
+                is_excused=True,
+                incident_category="excused_sick",
+                session=async_db_session,
+                auth_context=mgr_ctx,
+            )
+
+        # 4. 1-click toggle by ID and by natural key
+        toggled = await att_mod._db_update_tardiness_excused(
+            unexcused["id"],
+            is_excused=True,
+            session=async_db_session,
+            auth_context=mgr_ctx,
+        )
+        assert toggled["id"] == unexcused["id"]
+        assert toggled["isExcused"] is True
+        assert toggled["incidentCategory"] == "excused_tardy"
+
+        toggled_back = await att_mod.update_tardiness_excused(
+            None,
+            is_excused=False,
+            calendar_date_iso="2026-10-26",
+            driver_name="alex",
+            vehicle_id="102",
+            shift_key="Morning",
+            session=async_db_session,
+            auth_context=mgr_ctx,
+        )
+        assert toggled_back["id"] == unexcused["id"]
+        assert toggled_back["isExcused"] is False
+        assert toggled_back["incidentCategory"] == "unexcused_tardy"
+
+        with pytest.raises(LookupError, match="999999"):
+            await att_mod._db_update_tardiness_excused(
+                999999,
+                is_excused=True,
+                session=async_db_session,
+                auth_context=mgr_ctx,
+            )
+
+        # 5. Fail-closed RBAC: None, Unauthenticated, and Driver denied
+        for denied_ctx in (None, unauth_ctx, drv_ctx):
+            with pytest.raises(AuthorizationError):
+                await att_mod._db_record_tardiness(
+                    "2026-10-29",
+                    "Alex",
+                    "102",
+                    "Morning",
+                    is_excused=True,
+                    session=async_db_session,
+                    auth_context=denied_ctx,
+                )
+            with pytest.raises(AuthorizationError):
+                await att_mod._db_update_tardiness_excused(
+                    unexcused["id"],
+                    is_excused=True,
+                    session=async_db_session,
+                    auth_context=denied_ctx,
+                )
+
+
+def test_list_scheduled_shifts_for_date_and_excused_rolling_metrics(
+    tmp_path: Path,
+    fake_session_state: AttrDict,
+) -> None:
+    """Verifies Daily Quick-Log shift listing (including vacated call-outs) and denominator-excluding excused metrics against real SQLite collaborators."""
+    from contextlib import asynccontextmanager
+    from datetime import date
+
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    import src.attendance_service as att_mod
+    import src.swap_routes as sr_mod
+    from src.database import Base, CycleDateConfigORM
+    from src.models import OPEN_SHIFT_LABEL, ScheduleResult, VehicleSpec
+
+    mgr_ctx = AuthContext.manager("fleet.manager@example.com")
+    drv_ctx = AuthContext.driver(
+        passcode_version=1,
+        driver_name="Alex",
+        driver_pin_verified=True,
+        driver_pin_version=1,
+    )
+    unauth_ctx = AuthContext.unauthenticated()
+
+    week1_start = date(2026, 10, 25)
+    cd = CycleDateConfig(week1_start=week1_start, cycle_length_days=14)
+    fleet = [
+        VehicleSpec(vehicle_id="102", status="Active", shifts_per_day=2),
+        VehicleSpec(vehicle_id="103", status="Active", shifts_per_day=2),
+    ]
+    drivers = [
+        DriverProfile(
+            name="Alex",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=7,
+            min_wkly=3,
+            max_wkly=5,
+            target_2wk=8,
+            target_w1=4,
+            target_w2=4,
+        ),
+        DriverProfile(
+            name="Taylor",
+            shift_type="Afternoon",
+            status="Active",
+            avail_days_per_wk=7,
+            min_wkly=3,
+            max_wkly=5,
+            target_2wk=8,
+            target_w1=4,
+            target_w2=4,
+        ),
+    ]
+    # Alex scheduled 5 days (Sun Oct 25..Thu Oct 29), Taylor scheduled 4 days (Sun..Wed).
+    # Day 1 (Oct 26) for Alex is vacated to OPEN_SHIFT_LABEL so list_scheduled_shifts_for_date
+    # exercises its vacated-slot call-out branch alongside Taylor's on-grid call-out.
+    grid: dict[tuple[int, str, str], str] = {
+        (0, "102", "Morning"): "Alex",
+        (1, "102", "Morning"): OPEN_SHIFT_LABEL,
+        (2, "102", "Morning"): "Alex",
+        (3, "102", "Morning"): "Alex",
+        (4, "102", "Morning"): "Alex",
+        (0, "103", "Afternoon"): "Taylor",
+        (1, "103", "Afternoon"): "Taylor",
+        (2, "103", "Afternoon"): "Taylor",
+        (3, "103", "Afternoon"): "Taylor",
+    }
+    res = ScheduleResult(
+        status="OPTIMAL",
+        objective_value=0.0,
+        solve_time_seconds=0.1,
+        fleet=fleet,
+        system_params=SystemConstraintParams(),
+        cycle_dates=cd,
+        driver_profiles=drivers,
+        assignments=[],
+        grid_lookup=grid,
+        driver_lookup={},
+        config=SolverConfig(),
+    )
+
+    db_url = f"sqlite+aiosqlite:///{(tmp_path / 'attendance_metrics.db').as_posix()}"
+
+    @asynccontextmanager
+    async def _sqlite_db_ctx():
+        engine = create_async_engine(db_url)
+        try:
+            sf = async_sessionmaker(
+                bind=engine, class_=AsyncSession, expire_on_commit=False
+            )
+            async with sf() as sess:
+                yield sess
+        finally:
+            await engine.dispose()
+
+    async def _seed_real_incidents() -> None:
+        engine = create_async_engine(db_url)
+        try:
+            async with engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+        finally:
+            await engine.dispose()
+
+        async with _sqlite_db_ctx() as seed_sess:
+            seed_sess.add(CycleDateConfigORM.from_domain(cd))
+            seed_sess.add(
+                ActiveScheduleMetadataORM(
+                    id=PRIMARY_ACTIVE_META_ID,
+                    status="OPTIMAL",
+                    grid_lookup_serialized={
+                        "1|102|Morning": "Alex",
+                        "1|103|Afternoon": "Taylor",
+                    },
+                    driver_lookup_serialized={},
+                )
+            )
+            await seed_sess.commit()
+
+        # Alex: 1 excused call-out (vacated_to_open=True on Oct 26) + 1 excused tardy (Oct 27)
+        await sr_mod._execute_mark_slot_called_out(
+            1,
+            "102",
+            "Morning",
+            "Alex",
+            vacate_to_open=True,
+            is_excused=True,
+            incident_category="excused_sick",
+            notes="Doctor note",
+            auth_context=mgr_ctx,
+        )
+        await att_mod._db_record_tardiness(
+            "2026-10-27",
+            "Alex",
+            "102",
+            "Morning",
+            day_idx=2,
+            week_of="2026-10-25",
+            notes="Approved delay",
+            is_excused=True,
+            incident_category="excused_tardy",
+            auth_context=mgr_ctx,
+        )
+        # Taylor: 1 unexcused call-out (Oct 26) + 1 unexcused tardy (Oct 27)
+        await sr_mod._execute_mark_slot_called_out(
+            1,
+            "103",
+            "Afternoon",
+            "Taylor",
+            vacate_to_open=False,
+            is_excused=False,
+            incident_category="unexcused_callout",
+            notes="No-show",
+            auth_context=mgr_ctx,
+        )
+        await att_mod._db_record_tardiness(
+            "2026-10-27",
+            "Taylor",
+            "103",
+            "Afternoon",
+            day_idx=2,
+            week_of="2026-10-25",
+            notes="Late 20m",
+            is_excused=False,
+            incident_category="unexcused_tardy",
+            auth_context=mgr_ctx,
+        )
+
+    # RBAC check on list_scheduled_shifts_for_date
+    blocks = [("Active Cycle", res, True)]
+    for denied_ctx in (None, unauth_ctx, drv_ctx):
+        with pytest.raises(AuthorizationError):
+            att_mod.list_scheduled_shifts_for_date(
+                "2026-10-26", blocks, auth_context=denied_ctx
+            )
+
+    fake_session_state.fleet = fleet
+    fake_session_state.drivers = drivers
+    fake_session_state.schedule_result = res
+    fake_session_state.stacked_blocks_raw = []
+    fake_session_state.history_records = []
+    fake_session_state.archive_snapshots_map = {}
+
+    with (
+        patch.object(st, "session_state", fake_session_state),
+        patch.object(att_mod, "_pacific_today", return_value=date(2026, 10, 29)),
+        patch.object(sr_mod, "init_db", AsyncMock()),
+        patch.object(sr_mod, "get_db_session", _sqlite_db_ctx),
+        patch.object(att_mod, "init_db", AsyncMock()),
+        patch.object(att_mod, "get_db_session", _sqlite_db_ctx),
+        patch.object(att_mod, "run_async", side_effect=asyncio.run),
+    ):
+        asyncio.run(_seed_real_incidents())
+        metrics = att_mod._compute_rolling_callout_metrics(
+            window_days=60,
+            include_future_cycle_days=False,
+            auth_context=mgr_ctx,
+        )
+
+    # Verify Daily Quick-Log roster sheet on 2026-10-26 (Alex recovered via vacated call-out branch!)
+    quick_rows = att_mod.list_scheduled_shifts_for_date(
+        "2026-10-26",
+        blocks,
+        callout_events=metrics["callout_events"],
+        tardy_events=metrics["tardy_events"],
+        auth_context=mgr_ctx,
+    )
+    assert [(r["driver"], r["base_shift"], r["status"]) for r in quick_rows] == [
+        ("Alex", "Morning", "Excused Absence"),
+        ("Taylor", "Afternoon", "Called Out"),
+    ]
+
+    # Verify denominator-excluding attendance_summaries
+    summaries = metrics["attendance_summaries"]
+    assert summaries["Alex"].total_scheduled_shifts == 5
+    assert summaries["Alex"].excused_callouts == 1
+    assert summaries["Alex"].unexcused_callouts == 0
+    assert summaries["Alex"].excused_tardies == 1
+    assert summaries["Alex"].effective_scheduled_shifts == 4
+
+    assert summaries["Taylor"].total_scheduled_shifts == 4
+    assert summaries["Taylor"].unexcused_callouts == 1
+    assert summaries["Taylor"].unexcused_tardies == 1
+    assert summaries["Taylor"].effective_scheduled_shifts == 4
+
+    # Verify legacy driver_rows keys preserved & excused reliability math updated
+    rows_by_drv = {r["Driver"]: r for r in metrics["driver_rows"]}
+    expected_legacy_keys = {
+        "Driver",
+        "Shift Window",
+        "Scheduled Shifts",
+        "Shifts Worked",
+        "Call-Outs",
+        "Call-Out %",
+        "Tardies",
+        "Tardy %",
+        "Attendance Reliability %",
+        "On-Time %",
+        "Call-Out Dates & Notes",
+        "Tardy Dates & Notes",
+    }
+    assert expected_legacy_keys.issubset(rows_by_drv["Alex"].keys())
+    assert rows_by_drv["Alex"]["Attendance Reliability %"] == 100.0
+    assert rows_by_drv["Alex"]["On-Time %"] == 100.0
+    assert rows_by_drv["Alex"]["Excused Call-Outs"] == 1
+    assert rows_by_drv["Alex"]["Effective Scheduled Shifts"] == 4
+    assert rows_by_drv["Taylor"]["Attendance Reliability %"] == 75.0
+    assert rows_by_drv["Taylor"]["Unexcused Call-Outs"] == 1

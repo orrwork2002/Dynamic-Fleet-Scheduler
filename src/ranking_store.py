@@ -32,6 +32,7 @@ from src.database import (
     CycleDateConfigORM,
     DriverRankingValueORM,
     DriverRankOverrideORM,
+    HistoricalCycleRecordORM,
     RankingMetricDefinitionORM,
     RankingPolicyConfigORM,
     TardinessRecordORM,
@@ -57,6 +58,7 @@ from src.ranking_engine import (
     evaluate_driver_rankings,
     get_default_builtin_metrics,
 )
+from src.serialization import _parse_start_date_from_cycle_label
 
 logger = logging.getLogger(__name__)
 
@@ -1269,10 +1271,16 @@ async def _load_db_attendance_summaries(
                     callout_slots=callout_slots,
                 )
 
+    ingested_archive_record_ids: set[str] = set()
     archive_map = _decode_meta_json_payload(meta_by_id.get(ARCHIVE_SNAPSHOTS_META_ID))
     if isinstance(archive_map, Mapping):
-        for snap in archive_map.values():
+        nested_snapshots = archive_map.get("snapshots")
+        snapshot_entries: Mapping[str, Any] = (
+            nested_snapshots if isinstance(nested_snapshots, Mapping) else archive_map
+        )
+        for rec_id, snap in snapshot_entries.items():
             if isinstance(snap, Mapping):
+                ingested_archive_record_ids.add(str(rec_id))
                 _ingest_serialized_block_dict(
                     snap,
                     start_dt=start_dt,
@@ -1280,6 +1288,33 @@ async def _load_db_attendance_summaries(
                     scheduled_slots=scheduled_slots,
                     callout_slots=callout_slots,
                 )
+
+    # 2b. HistoricalCycleRecordORM fallback for archived cycles without an `id=4` snapshot
+    hist_rows = (
+        (await session.execute(select(HistoricalCycleRecordORM))).scalars().all()
+    )
+    for hist in hist_rows:
+        if hist.record_id in ingested_archive_record_ids:
+            continue
+        hist_grid: dict[str, str] = (
+            {
+                f"{c.day_idx}|{c.vehicle_id}|{c.shift}": c.assigned_value
+                for c in hist.grid_cell_rows
+            }
+            if hist.grid_cell_rows
+            else dict(hist.grid_lookup_serialized or {})
+        )
+        if not hist_grid:
+            continue
+        hist_start = _parse_start_date_from_cycle_label(hist.cycle_label, hist.saved_at)
+        _ingest_serialized_grid_slots(
+            hist_grid,
+            hist_start,
+            start_dt=start_dt,
+            end_dt=end_dt,
+            scheduled_slots=scheduled_slots,
+            callout_slots=callout_slots,
+        )
 
     # 3. Authoritative DB call-out ledger (overrides grid-only excused flag)
     co_rows = (
