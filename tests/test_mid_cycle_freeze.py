@@ -38,7 +38,9 @@ def _make_driver(
     last_30_days_shifts: int = 16,
     priority_boost: bool = False,
 ) -> DriverProfile:
-    wkdays = list(avail_weekdays) if avail_weekdays is not None else [0, 1, 2, 3, 4, 5, 6]
+    wkdays = (
+        list(avail_weekdays) if avail_weekdays is not None else [0, 1, 2, 3, 4, 5, 6]
+    )
     return DriverProfile(
         name=name,
         shift_type=shift_type,
@@ -63,7 +65,9 @@ def _make_schedule_result(
     *,
     cycle_dates: CycleDateConfig | None = None,
 ) -> ScheduleResult:
-    cd = cycle_dates or CycleDateConfig(week1_start=date(2026, 10, 25), cycle_length_days=14)
+    cd = cycle_dates or CycleDateConfig(
+        week1_start=date(2026, 10, 25), cycle_length_days=14
+    )
     return ScheduleResult(
         status="OPTIMAL",
         objective_value=0.0,
@@ -89,10 +93,18 @@ def test_removed_locked_vehicle_preserves_work_counts_and_solves_feasibly() -> N
         VehicleSpec(vehicle_id="102", status="Active", shifts_per_day=2, crew_size=1),
     ]
     drivers = [
-        _make_driver("Alex", shift_type="Morning", target_2wk=8, target_w1=4, target_w2=4),
-        _make_driver("Taylor", shift_type="Morning", target_2wk=6, target_w1=3, target_w2=3),
-        _make_driver("Jordan", shift_type="Afternoon", target_2wk=7, target_w1=4, target_w2=3),
-        _make_driver("Morgan", shift_type="Afternoon", target_2wk=7, target_w1=3, target_w2=4),
+        _make_driver(
+            "Alex", shift_type="Morning", target_2wk=8, target_w1=4, target_w2=4
+        ),
+        _make_driver(
+            "Taylor", shift_type="Morning", target_2wk=6, target_w1=3, target_w2=3
+        ),
+        _make_driver(
+            "Jordan", shift_type="Afternoon", target_2wk=7, target_w1=4, target_w2=3
+        ),
+        _make_driver(
+            "Morgan", shift_type="Afternoon", target_2wk=7, target_w1=3, target_w2=4
+        ),
     ]
 
     grid_lookup: dict[tuple[int, str, str], str] = {}
@@ -136,7 +148,9 @@ def test_removed_locked_vehicle_preserves_work_counts_and_solves_feasibly() -> N
 
 def test_called_out_shifts_excluded_in_both_parenthesized_and_colon_forms() -> None:
     """Neither `CALLED OUT (Morning)` nor `CALLED OUT: <Driver>` may be counted as worked."""
-    fleet = [VehicleSpec(vehicle_id="101", status="Active", shifts_per_day=2, crew_size=1)]
+    fleet = [
+        VehicleSpec(vehicle_id="101", status="Active", shifts_per_day=2, crew_size=1)
+    ]
     drivers = [
         _make_driver("Alex", shift_type="Morning"),
         _make_driver("Taylor", shift_type="Afternoon"),
@@ -152,7 +166,9 @@ def test_called_out_shifts_excluded_in_both_parenthesized_and_colon_forms() -> N
     prev_lookup[("Alex", 13)] = ("CALLED OUT (Morning)", "101")
     prev_lookup[("Taylor", 12)] = ("Afternoon", "101")
     prev_lookup[("Taylor", 13)] = ("CALLED OUT: Taylor", "101")
-    preceding_block = _make_schedule_result(fleet, drivers, {}, prev_lookup, cycle_dates=prev_dates)
+    preceding_block = _make_schedule_result(
+        fleet, drivers, {}, prev_lookup, cycle_dates=prev_dates
+    )
 
     # Current lock source: day 0 worked, day 1 parenthesized call-out, day 2 colon call-out
     cur_grid: dict[tuple[int, str, str], str] = {
@@ -457,4 +473,3 @@ def test_fill_in_targets_scale_to_zero_and_excluded_from_priority_boost() -> Non
     assert by_name["RegMorning"].target_2wk == 9
     assert by_name["FillMorning"].priority_boost is False
     assert by_name["FillMorning"].target_2wk == 0
-

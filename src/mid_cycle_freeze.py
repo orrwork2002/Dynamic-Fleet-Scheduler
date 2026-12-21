@@ -44,8 +44,12 @@ class LockedCycleState:
     num_days: int
     locked_slot_occupants: dict[tuple[int, str, str], str] = field(default_factory=dict)
     locked_driver_work: dict[tuple[str, int], int] = field(default_factory=dict)
-    locked_driver_shift_veh: dict[tuple[str, int], tuple[str, str]] = field(default_factory=dict)
-    locked_removed_vehicle_shifts: dict[tuple[str, int], tuple[str, str]] = field(default_factory=dict)
+    locked_driver_shift_veh: dict[tuple[str, int], tuple[str, str]] = field(
+        default_factory=dict
+    )
+    locked_removed_vehicle_shifts: dict[tuple[str, int], tuple[str, str]] = field(
+        default_factory=dict
+    )
     locked_w1_counts: dict[str, int] = field(default_factory=dict)
     locked_w2_counts: dict[str, int] = field(default_factory=dict)
     locked_2wk_counts: dict[str, int] = field(default_factory=dict)
@@ -53,7 +57,9 @@ class LockedCycleState:
     pre_cutoff_consecutive_streak: dict[str, int] = field(default_factory=dict)
 
 
-def _is_valid_worked_occupant(raw_occ: str | None, valid_driver_names_lower: dict[str, str]) -> str | None:
+def _is_valid_worked_occupant(
+    raw_occ: str | None, valid_driver_names_lower: dict[str, str]
+) -> str | None:
     """
     Returns the canonical driver name if `raw_occ` represents an actual worked assignment
     (excluding OPEN, GROUNDED, OFF, PTO, and CALLED OUT tokens).
@@ -86,7 +92,10 @@ def resolve_authoritative_lock_source(
     for _, _, blk_res, _ in published_blocks:
         if blk_res.cycle_dates.week1_start == target_start:
             return blk_res
-    if primary_result is not None and primary_result.cycle_dates.week1_start == target_start:
+    if (
+        primary_result is not None
+        and primary_result.cycle_dates.week1_start == target_start
+    ):
         return primary_result
     if fallback_result is not None:
         return fallback_result
@@ -124,7 +133,9 @@ def extract_locked_cycle_state(
     if lock_source is None:
         freeze_cutoff = 0
 
-    valid_drivers_lower: dict[str, str] = {d.name.strip().lower(): d.name for d in drivers}
+    valid_drivers_lower: dict[str, str] = {
+        d.name.strip().lower(): d.name for d in drivers
+    }
     for d in drivers:
         norm_d = normalize_driver_name(d.name)
         valid_drivers_lower[norm_d.lower()] = d.name
@@ -150,7 +161,9 @@ def extract_locked_cycle_state(
         for d in drivers:
             streak = 0
             for t in range(prev_len - 1, -1, -1):
-                shf_p, veh_p = preceding_block.driver_lookup.get((d.name, t), ("OFF", "—"))
+                shf_p, veh_p = preceding_block.driver_lookup.get(
+                    (d.name, t), ("OFF", "—")
+                )
                 if is_worked_driver_lookup_entry(shf_p, veh_p):
                     streak += 1
                 else:
@@ -159,7 +172,9 @@ def extract_locked_cycle_state(
 
     if freeze_cutoff <= 0 or lock_source is None:
         for d in drivers:
-            state.pre_cutoff_consecutive_streak[d.name] = state.prior_cycle_trailing_streak[d.name]
+            state.pre_cutoff_consecutive_streak[d.name] = (
+                state.prior_cycle_trailing_streak[d.name]
+            )
         return state
 
     # 2. Extract locked slot occupants and driver work indicators for 0 <= t < freeze_cutoff
@@ -173,7 +188,9 @@ def extract_locked_cycle_state(
                 for seat in (1, 2):
                     s_key = _shift_key_for_seat(s, seat)
                     raw_occ = lock_source.grid_lookup.get((t, v_id, s_key))
-                    matched_drv = _is_valid_worked_occupant(raw_occ, valid_drivers_lower)
+                    matched_drv = _is_valid_worked_occupant(
+                        raw_occ, valid_drivers_lower
+                    )
                     if matched_drv is not None and matched_drv not in worked_today:
                         state.locked_slot_occupants[(t, v_id, s_key)] = matched_drv
                         state.locked_driver_work[(matched_drv, t)] = 1
@@ -188,7 +205,10 @@ def extract_locked_cycle_state(
             if matched_drv is not None and matched_drv not in worked_today:
                 state.locked_driver_work[(matched_drv, t)] = 1
                 state.locked_driver_shift_veh[(matched_drv, t)] = (str(s_k), str(v_k))
-                state.locked_removed_vehicle_shifts[(matched_drv, t)] = (str(s_k), str(v_k))
+                state.locked_removed_vehicle_shifts[(matched_drv, t)] = (
+                    str(s_k),
+                    str(v_k),
+                )
                 worked_today.add(matched_drv)
 
         # Fallback check against lock_source.driver_lookup in case a vehicle ID or seat key changed
@@ -201,7 +221,9 @@ def extract_locked_cycle_state(
                 state.locked_driver_shift_veh[(d.name, t)] = (shf_l, veh_l)
                 if veh_l in current_fleet_ids:
                     s_norm = normalize_raw_shift(shf_l)
-                    s_key = _shift_key_for_seat(s_norm, 2 if s_norm != shf_l and SEAT_2_SUFFIX in shf_l else 1)
+                    s_key = _shift_key_for_seat(
+                        s_norm, 2 if s_norm != shf_l and SEAT_2_SUFFIX in shf_l else 1
+                    )
                     if (t, veh_l, s_key) not in state.locked_slot_occupants:
                         state.locked_slot_occupants[(t, veh_l, s_key)] = d.name
                 else:
@@ -210,8 +232,13 @@ def extract_locked_cycle_state(
 
     # 3. Aggregate cumulative W1, W2, and 2-Week locked shift counts per driver
     for d in drivers:
-        w1_cnt = sum(state.locked_driver_work[(d.name, t)] for t in range(min(7, freeze_cutoff)))
-        w2_cnt = sum(state.locked_driver_work[(d.name, t)] for t in range(7, min(num_days, freeze_cutoff)))
+        w1_cnt = sum(
+            state.locked_driver_work[(d.name, t)] for t in range(min(7, freeze_cutoff))
+        )
+        w2_cnt = sum(
+            state.locked_driver_work[(d.name, t)]
+            for t in range(7, min(num_days, freeze_cutoff))
+        )
         state.locked_w1_counts[d.name] = w1_cnt
         state.locked_w2_counts[d.name] = w2_cnt
         state.locked_2wk_counts[d.name] = w1_cnt + w2_cnt
@@ -251,7 +278,7 @@ def sync_locked_days_into_draft_grid(
 
     merged_grid = dict(updated.grid_lookup)
     # Clear existing keys in [0 .. freeze_cutoff - 1]
-    for (t_k, v_k, s_k) in list(merged_grid.keys()):
+    for t_k, v_k, s_k in list(merged_grid.keys()):
         if 0 <= int(t_k) < freeze_cutoff:
             del merged_grid[(t_k, v_k, s_k)]
 
@@ -344,7 +371,9 @@ def resolve_fleet_grounding_for_mid_cycle(
         status_str = str(row["Status"]).strip()
         old_v = old_map.get(v_id)
         default_shifts = int(old_v.shifts_per_day) if old_v is not None else 2
-        shifts_per_day = _safe_shifts_per_day(row.get("Shifts/Day"), default_shifts=default_shifts)
+        shifts_per_day = _safe_shifts_per_day(
+            row.get("Shifts/Day"), default_shifts=default_shifts
+        )
         crew_sz = _normalize_crew_size(row.get("Crew Size (1 or 2)", 1))
 
         grounded_from: int | None = None
@@ -370,7 +399,9 @@ def resolve_fleet_grounding_for_mid_cycle(
                             "Afternoon",
                             f"Afternoon{SEAT_2_SUFFIX}",
                         )
-                        for occ in (lock_source.grid_lookup.get((t, v_id, s_k), "GROUNDED"),)
+                        for occ in (
+                            lock_source.grid_lookup.get((t, v_id, s_k), "GROUNDED"),
+                        )
                     )
                     if had_locked_work:
                         grounded_from = freeze_cutoff
@@ -586,7 +617,10 @@ def compute_crew_aware_scaled_targets(
             chosen = candidates[0]
             l_w1 = locked_state.locked_w1_counts.get(chosen.name, 0)
             l_w2 = locked_state.locked_w2_counts.get(chosen.name, 0)
-            if eff_w2[chosen.name] > l_w2 and (eff_w2[chosen.name] >= eff_w1[chosen.name] or eff_w1[chosen.name] <= l_w1):
+            if eff_w2[chosen.name] > l_w2 and (
+                eff_w2[chosen.name] >= eff_w1[chosen.name]
+                or eff_w1[chosen.name] <= l_w1
+            ):
                 eff_w2[chosen.name] -= 1
             elif eff_w1[chosen.name] > l_w1:
                 eff_w1[chosen.name] -= 1
