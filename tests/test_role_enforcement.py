@@ -83,7 +83,9 @@ def _make_baseline_bundle(
     sys_params = SystemConstraintParams()
     cycle_dates = CycleDateConfig(week1_start=week1_start)
     config = SolverConfig()
-    res = build_control_panel_baseline_result(fleet, drivers, sys_params, cycle_dates, config)
+    res = build_control_panel_baseline_result(
+        fleet, drivers, sys_params, cycle_dates, config
+    )
     return fleet, drivers, sys_params, cycle_dates, config, res
 
 
@@ -145,7 +147,9 @@ async def test_history_store_writes_and_resets_role_matrix(
             auth_context=ctx,
         )
         assert updated.driver_shift_counts["Alex"] == 9
-        await save_history_records([archived, updated], session=async_db_session, auth_context=ctx)
+        await save_history_records(
+            [archived, updated], session=async_db_session, auth_context=ctx
+        )
         await reset_persistent_app_state(session=async_db_session, auth_context=ctx)
     else:
         with pytest.raises(AuthorizationError):
@@ -207,27 +211,39 @@ async def test_factory_reset_preserves_metadata_rows_2_through_5_and_respects_ca
             ActiveScheduleMetadataORM(
                 id=row_id,
                 status=label,
-                grid_lookup_serialized={PAYLOAD_JSON_KEY: json.dumps({"marker": label})},
+                grid_lookup_serialized={
+                    PAYLOAD_JSON_KEY: json.dumps({"marker": label})
+                },
                 driver_lookup_serialized={},
                 saved_at=datetime.now(UTC),
             )
         )
     await async_db_session.commit()
 
-    with patch.object(async_db_session, "commit", wraps=async_db_session.commit) as spy_commit:
-        await reset_persistent_app_state(session=async_db_session, auth_context=_MGR_CTX)
+    with patch.object(
+        async_db_session, "commit", wraps=async_db_session.commit
+    ) as spy_commit:
+        await reset_persistent_app_state(
+            session=async_db_session, auth_context=_MGR_CTX
+        )
         assert spy_commit.await_count == 0
 
     await async_db_session.commit()
 
-    assert await async_db_session.get(ActiveScheduleMetadataORM, PRIMARY_ACTIVE_META_ID) is None
+    assert (
+        await async_db_session.get(ActiveScheduleMetadataORM, PRIMARY_ACTIVE_META_ID)
+        is None
+    )
     for preserved_id in (
         DRAFT_SANDBOX_META_ID,
         STACKED_BLOCKS_META_ID,
         ARCHIVE_SNAPSHOTS_META_ID,
         EMAIL_SETTINGS_META_ID,
     ):
-        assert await async_db_session.get(ActiveScheduleMetadataORM, preserved_id) is not None
+        assert (
+            await async_db_session.get(ActiveScheduleMetadataORM, preserved_id)
+            is not None
+        )
 
 
 @pytest.mark.asyncio
@@ -262,7 +278,9 @@ async def test_history_refuses_deleted_record_updates_archived_overwrite_and_ili
     )
     await async_db_session.commit()
     assert wildcard_rec.record_id != rec1.record_id
-    all_hist = await load_schedule_history(session=async_db_session, auth_context=_MGR_CTX)
+    all_hist = await load_schedule_history(
+        session=async_db_session, auth_context=_MGR_CTX
+    )
     labels = {h.cycle_label for h in all_hist}
     assert "Cycle Nov 8 – Nov 21" in labels
     assert "Cycle %" in labels
@@ -278,7 +296,9 @@ async def test_history_refuses_deleted_record_updates_archived_overwrite_and_ili
         )
 
     # Deleting a record and attempting to update its counts raises LookupError
-    row_to_delete = await async_db_session.get(HistoricalCycleRecordORM, wildcard_rec.record_id)
+    row_to_delete = await async_db_session.get(
+        HistoricalCycleRecordORM, wildcard_rec.record_id
+    )
     assert row_to_delete is not None
     await async_db_session.delete(row_to_delete)
     await async_db_session.commit()
@@ -339,7 +359,12 @@ def test_schedule_manager_hydration_gates_manager_only_data_and_never_caches_pin
         if coro.__name__ == "_load_extended_state_from_db":
             return fake_extended
         if coro.__name__ == "load_recent_email_dispatch_logs":
-            return [{"subject": "ORM Dispatch Broadcast", "timestamp": "2026-10-25T10:00:00+00:00"}]
+            return [
+                {
+                    "subject": "ORM Dispatch Broadcast",
+                    "timestamp": "2026-10-25T10:00:00+00:00",
+                }
+            ]
         if coro.__name__ == "_execute_list_swaps":
             return []
         raise AssertionError(f"Unexpected coroutine {coro.__name__}")
@@ -382,11 +407,20 @@ def test_schedule_manager_hydration_gates_manager_only_data_and_never_caches_pin
         assert "manager_access_pin" not in fake_session_state
 
         if expect_manager_hydrated:
-            assert fake_session_state.draft_payload == {"block_label": "Private Manager Draft"}
-            assert fake_session_state.custom_driver_emails == {"Alex": "alex@fleet.example"}
-            assert fake_session_state.persisted_smtp_config == {"host": "smtp.gmail.com"}
+            assert fake_session_state.draft_payload == {
+                "block_label": "Private Manager Draft"
+            }
+            assert fake_session_state.custom_driver_emails == {
+                "Alex": "alex@fleet.example"
+            }
+            assert fake_session_state.persisted_smtp_config == {
+                "host": "smtp.gmail.com"
+            }
             assert "password" not in fake_session_state.persisted_smtp_config
-            assert fake_session_state.email_dispatch_log[0]["subject"] == "ORM Dispatch Broadcast"
+            assert (
+                fake_session_state.email_dispatch_log[0]["subject"]
+                == "ORM Dispatch Broadcast"
+            )
             assert len(fake_session_state.history_records) == 1
             mock_load_hist.assert_called_once()
         else:
@@ -459,9 +493,13 @@ async def test_activate_schedule_result_as_primary_single_transaction_and_seat2_
             session.commit = _counted_commit  # type: ignore[method-assign]
             yield session
 
-    fleet, drivers, sys_params, _cd_old, cfg, outgoing_res = _make_baseline_bundle(date(2026, 10, 25))
+    fleet, drivers, sys_params, _cd_old, cfg, outgoing_res = _make_baseline_bundle(
+        date(2026, 10, 25)
+    )
     target_cd = CycleDateConfig(week1_start=date(2026, 11, 8))
-    target_res = build_control_panel_baseline_result(fleet, drivers, sys_params, target_cd, cfg)
+    target_res = build_control_panel_baseline_result(
+        fleet, drivers, sys_params, target_cd, cfg
+    )
     # Add an explicit 2-crew Afternoon (Seat 2) assignment to confirm single-pass Seat 2 persistence
     seat2_shift = f"Afternoon{SEAT_2_SUFFIX}"
     target_res.assignments.append(
@@ -485,7 +523,13 @@ async def test_activate_schedule_result_as_primary_single_transaction_and_seat2_
                 status="STACKED_BLOCKS (1)",
                 grid_lookup_serialized={
                     PAYLOAD_JSON_KEY: json.dumps(
-                        {"blocks": [_serialize_schedule_result(target_res, block_label="Next")]}
+                        {
+                            "blocks": [
+                                _serialize_schedule_result(
+                                    target_res, block_label="Next"
+                                )
+                            ]
+                        }
                     )
                 },
                 driver_lookup_serialized={},
@@ -525,7 +569,9 @@ async def test_activate_schedule_result_as_primary_single_transaction_and_seat2_
     assert commit_count == 1
 
     async with session_factory() as verify_sess:
-        assign_rows = (await verify_sess.execute(select(AssignmentRecordORM))).scalars().all()
+        assign_rows = (
+            (await verify_sess.execute(select(AssignmentRecordORM))).scalars().all()
+        )
         assert any(r.shift == seat2_shift and r.driver == "Dana" for r in assign_rows)
 
         meta1 = await verify_sess.get(ActiveScheduleMetadataORM, PRIMARY_ACTIVE_META_ID)
@@ -537,7 +583,11 @@ async def test_activate_schedule_result_as_primary_single_transaction_and_seat2_
         stk_payload = json.loads(meta3.grid_lookup_serialized[PAYLOAD_JSON_KEY])
         assert stk_payload["blocks"] == []
 
-        hist_rows = (await verify_sess.execute(select(HistoricalCycleRecordORM))).scalars().all()
+        hist_rows = (
+            (await verify_sess.execute(select(HistoricalCycleRecordORM)))
+            .scalars()
+            .all()
+        )
         assert any(h.cycle_label == "Outgoing Oct 25" for h in hist_rows)
 
 
@@ -588,18 +638,29 @@ async def test_attendance_service_role_matrix(
         )
         assert len(listed) == 1
         await att_mod._db_delete_tardiness_record(
-            "2026-10-25", "Alex", "102", "Morning", session=async_db_session, auth_context=ctx
+            "2026-10-25",
+            "Alex",
+            "102",
+            "Morning",
+            session=async_db_session,
+            auth_context=ctx,
         )
         assert (
-            await att_mod._db_list_tardiness_records(session=async_db_session, auth_context=ctx)
+            await att_mod._db_list_tardiness_records(
+                session=async_db_session, auth_context=ctx
+            )
             == []
         )
 
         with patch.object(st, "session_state", fake_session_state):
-            blocks = att_mod._collect_all_schedule_blocks_for_analytics(auth_context=ctx)
+            blocks = att_mod._collect_all_schedule_blocks_for_analytics(
+                auth_context=ctx
+            )
             assert len(blocks) == 1
             att_mod._get_driver_scheduled_dates_list("Alex", blocks, auth_context=ctx)
-            att_mod._find_driver_shift_on_date("Alex", "2026-10-25", blocks, auth_context=ctx)
+            att_mod._find_driver_shift_on_date(
+                "Alex", "2026-10-25", blocks, auth_context=ctx
+            )
     else:
         with pytest.raises(AuthorizationError):
             await att_mod._db_record_tardiness(
@@ -611,7 +672,9 @@ async def test_attendance_service_role_matrix(
                 auth_context=ctx,
             )
         with pytest.raises(AuthorizationError):
-            await att_mod._db_list_tardiness_records(session=async_db_session, auth_context=ctx)
+            await att_mod._db_list_tardiness_records(
+                session=async_db_session, auth_context=ctx
+            )
         with pytest.raises(AuthorizationError):
             await att_mod._db_delete_tardiness_record(
                 "2026-10-25",
@@ -627,7 +690,9 @@ async def test_attendance_service_role_matrix(
             with pytest.raises(AuthorizationError):
                 att_mod._compute_rolling_callout_metrics(auth_context=ctx)
             with pytest.raises(AuthorizationError):
-                att_mod._find_driver_shift_on_date("Alex", "2026-10-25", [], auth_context=ctx)
+                att_mod._find_driver_shift_on_date(
+                    "Alex", "2026-10-25", [], auth_context=ctx
+                )
             with pytest.raises(AuthorizationError):
                 att_mod._get_driver_scheduled_dates_list("Alex", [], auth_context=ctx)
 
@@ -690,7 +755,9 @@ async def test_attendance_multi_shift_same_day_former_drivers_and_pacific_utc_ti
         auth_context=_MGR_CTX,
     )
     await async_db_session.commit()
-    tardy_row = (await async_db_session.execute(select(TardinessRecordORM))).scalars().first()
+    tardy_row = (
+        (await async_db_session.execute(select(TardinessRecordORM))).scalars().first()
+    )
     assert tardy_row is not None
     assert tardy_row.created_at is not None
 
@@ -762,9 +829,17 @@ async def test_attendance_multi_shift_same_day_former_drivers_and_pacific_utc_ti
         patch.object(att_mod, "_pacific_today", return_value=fixed_pacific_today),
         patch.object(att_mod, "run_async", side_effect=_run_sync),
     ):
-        blocks = att_mod._collect_all_schedule_blocks_for_analytics(auth_context=_MGR_CTX)
-        alex_sched = att_mod._get_driver_scheduled_dates_list("Alex", blocks, auth_context=_MGR_CTX)
-        day0_shifts = {item["base_shift"] for item in alex_sched if item["calendar_date"] == "2026-10-25"}
+        blocks = att_mod._collect_all_schedule_blocks_for_analytics(
+            auth_context=_MGR_CTX
+        )
+        alex_sched = att_mod._get_driver_scheduled_dates_list(
+            "Alex", blocks, auth_context=_MGR_CTX
+        )
+        day0_shifts = {
+            item["base_shift"]
+            for item in alex_sched
+            if item["calendar_date"] == "2026-10-25"
+        }
         assert day0_shifts == {"Morning", "Afternoon"}
 
         metrics = att_mod._compute_rolling_callout_metrics(
@@ -830,9 +905,15 @@ def test_role_transition_driver_to_manager_hydrates_and_lock_purges(
         name = coro.__name__
         coro.close()
         if name == "_load_extended_state_from_db":
-            return fake_extended_mgr if (ctx_arg and ctx_arg.is_manager) else fake_extended_drv
+            return (
+                fake_extended_mgr
+                if (ctx_arg and ctx_arg.is_manager)
+                else fake_extended_drv
+            )
         if name == "load_recent_email_dispatch_logs":
-            return [{"subject": "Dispatch Alert", "timestamp": "2026-10-25T10:00:00+00:00"}]
+            return [
+                {"subject": "Dispatch Alert", "timestamp": "2026-10-25T10:00:00+00:00"}
+            ]
         if name == "_execute_list_swaps":
             return []
         raise AssertionError(f"Unexpected coroutine {name}")
@@ -880,7 +961,9 @@ def test_role_transition_driver_to_manager_hydrates_and_lock_purges(
         # 2. Unlock Manager Mode while initialized_from_disk is already True -> hydrates immediately
         sm_mod._init_session_state(auth_context=_MGR_CTX)
         assert fake_session_state._hydrated_for_manager is True
-        assert fake_session_state.draft_payload == {"block_label": "Manager Sandbox Draft"}
+        assert fake_session_state.draft_payload == {
+            "block_label": "Manager Sandbox Draft"
+        }
         assert fake_session_state.email_dispatch_log[0]["subject"] == "Dispatch Alert"
         assert len(fake_session_state.history_records) == 1
 
@@ -902,10 +985,16 @@ def test_centralized_stack_overlap_guard_refuses_primary_and_partial_overlap(
     `_find_stack_window_conflict` centrally and raises `ValueError` on primary overlap or
     partial overlap with an existing stacked block.
     """
-    fleet, drivers, sys_params, _, cfg, primary_res = _make_baseline_bundle(date(2026, 10, 25))
+    fleet, drivers, sys_params, _, cfg, primary_res = _make_baseline_bundle(
+        date(2026, 10, 25)
+    )
     stacked_cd = CycleDateConfig(week1_start=date(2026, 11, 8))
-    stacked_res = build_control_panel_baseline_result(fleet, drivers, sys_params, stacked_cd, cfg)
-    stacked_raw = _serialize_schedule_result(stacked_res, block_label="Cycle: Nov 08 – Nov 21")
+    stacked_res = build_control_panel_baseline_result(
+        fleet, drivers, sys_params, stacked_cd, cfg
+    )
+    stacked_raw = _serialize_schedule_result(
+        stacked_res, block_label="Cycle: Nov 08 – Nov 21"
+    )
 
     fake_session_state.update(
         fleet=fleet,
@@ -920,12 +1009,18 @@ def test_centralized_stack_overlap_guard_refuses_primary_and_partial_overlap(
     ):
         # 1. Exact primary date match -> refused with ValueError (never silently replaces primary)
         with pytest.raises(ValueError, match="overlaps the live Primary Active"):
-            sm_mod._add_or_update_stacked_schedule_block(primary_res, auth_context=_MGR_CTX)
+            sm_mod._add_or_update_stacked_schedule_block(
+                primary_res, auth_context=_MGR_CTX
+            )
         mock_activate.assert_not_called()
 
         # 2. Partial overlap with primary (Nov 1 – Nov 14) -> refused
         partial_primary_res = build_control_panel_baseline_result(
-            fleet, drivers, sys_params, CycleDateConfig(week1_start=date(2026, 11, 1)), cfg
+            fleet,
+            drivers,
+            sys_params,
+            CycleDateConfig(week1_start=date(2026, 11, 1)),
+            cfg,
         )
         with pytest.raises(ValueError, match="overlaps the live Primary Active"):
             sm_mod._add_or_update_stacked_schedule_block(
@@ -934,7 +1029,11 @@ def test_centralized_stack_overlap_guard_refuses_primary_and_partial_overlap(
 
         # 3. Partial overlap with stacked block (Nov 15 – Nov 28) -> refused
         partial_stacked_res = build_control_panel_baseline_result(
-            fleet, drivers, sys_params, CycleDateConfig(week1_start=date(2026, 11, 15)), cfg
+            fleet,
+            drivers,
+            sys_params,
+            CycleDateConfig(week1_start=date(2026, 11, 15)),
+            cfg,
         )
         with pytest.raises(ValueError, match="partially overlaps the stacked"):
             sm_mod._add_or_update_stacked_schedule_block(
@@ -1048,7 +1147,9 @@ async def test_apply_imported_excel_schedule_upserts_new_2crew_vehicle_and_drive
         d_new = await verify_sess.get(DriverProfileORM, "NewCrewDriver")
         assert v999 is not None
         assert d_new is not None
-        assigns = (await verify_sess.execute(select(AssignmentRecordORM))).scalars().all()
+        assigns = (
+            (await verify_sess.execute(select(AssignmentRecordORM))).scalars().all()
+        )
         assert {(a.vehicle, a.shift, a.driver) for a in assigns} == {
             ("999", "Morning", "Alex"),
             ("999", seat2_shift, "NewCrewDriver"),
@@ -1106,16 +1207,22 @@ async def test_remove_driver_role_enforcement_and_pin_session_revocation(
         auth_context=_MGR_CTX,
     )
     target_driver = drivers[0].name
-    pin_status = await set_driver_pin_if_unset(target_driver, "7391", session=async_db_session)
+    pin_status = await set_driver_pin_if_unset(
+        target_driver, "7391", session=async_db_session
+    )
     assert pin_status.pin_version == 1
     await async_db_session.commit()
 
     expected_shifts = len(
         (
             await async_db_session.execute(
-                select(AssignmentRecordORM).where(AssignmentRecordORM.driver == target_driver)
+                select(AssignmentRecordORM).where(
+                    AssignmentRecordORM.driver == target_driver
+                )
             )
-        ).scalars().all()
+        )
+        .scalars()
+        .all()
     )
     assert expected_shifts >= 1
 
@@ -1150,10 +1257,16 @@ async def test_remove_driver_role_enforcement_and_pin_session_revocation(
         assert preserved == expected_shifts
         assert await async_db_session.get(DriverProfileORM, target_driver) is None
         remaining_assigns = (
-            await async_db_session.execute(
-                select(AssignmentRecordORM).where(AssignmentRecordORM.driver == target_driver)
+            (
+                await async_db_session.execute(
+                    select(AssignmentRecordORM).where(
+                        AssignmentRecordORM.driver == target_driver
+                    )
+                )
             )
-        ).scalars().all()
+            .scalars()
+            .all()
+        )
         assert len(remaining_assigns) == expected_shifts
         with pytest.raises(AuthorizationError, match="active roster"):
             await verify_session_driver_pin_current(
@@ -1162,22 +1275,33 @@ async def test_remove_driver_role_enforcement_and_pin_session_revocation(
         # Removed driver (or coworker with shared passcode) must NOT self-register or verify a PIN
         passcode_only_ctx = AuthContext.driver(passcode_version=1)
         with pytest.raises(AuthorizationError, match="active roster"):
-            await set_driver_pin_if_unset(target_driver, "6174", session=async_db_session)
+            await set_driver_pin_if_unset(
+                target_driver, "6174", session=async_db_session
+            )
         with pytest.raises(AuthorizationError, match="active roster"):
             await register_driver_pin(
-                target_driver, "6174", auth_context=passcode_only_ctx, session=async_db_session
+                target_driver,
+                "6174",
+                auth_context=passcode_only_ctx,
+                session=async_db_session,
             )
         with pytest.raises(AuthorizationError, match="active roster"):
             await verify_driver_pin(target_driver, "7391", session=async_db_session)
         with pytest.raises(AuthorizationError, match="active roster"):
             await authenticate_driver_pin(
-                target_driver, "7391", auth_context=passcode_only_ctx, session=async_db_session
+                target_driver,
+                "7391",
+                auth_context=passcode_only_ctx,
+                session=async_db_session,
             )
         # PIN row stays cleared at version 2; meanwhile another active driver is still allowed to register
         pin_row = await async_db_session.get(DriverPinORM, target_driver)
         assert pin_row is not None and int(pin_row.pin_version) == 2
         other_active = drivers[1].name
         other_reg = await register_driver_pin(
-            other_active, "6174", auth_context=passcode_only_ctx, session=async_db_session
+            other_active,
+            "6174",
+            auth_context=passcode_only_ctx,
+            session=async_db_session,
         )
         assert other_reg.has_pin is True and other_reg.pin_version == 1
