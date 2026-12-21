@@ -2268,7 +2268,6 @@ def test_solver_legacy_fair_share_parity_when_disabled_or_snapshots_omitted(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """When use_rank_priority_mode=False or ranking_snapshots is None/empty, solver preserves 100% Legacy Fair-Share parity."""
-    _pin_deterministic_cp_sat(monkeypatch, max_deterministic_time=0.5, random_seed=42)
     fleet = deepcopy(get_default_fleet())
     drivers = deepcopy(get_default_drivers())
     cd = CycleDateConfig(week1_start=date(2026, 10, 25), cycle_length_days=14)
@@ -2277,27 +2276,29 @@ def test_solver_legacy_fair_share_parity_when_disabled_or_snapshots_omitted(
         unexcused_callouts_by_driver={"Alex": 4, "Casey": 5},
     )
 
-    res_legacy_none = solve_schedule(
-        drivers=deepcopy(drivers),
-        fleet=deepcopy(fleet),
-        cycle_dates=cd,
-        config=SolverConfig(time_limit_seconds=5.0, use_rank_priority_mode=True),
-        ranking_snapshots=None,
-    )
-    res_flag_off = solve_schedule(
-        drivers=deepcopy(drivers),
-        fleet=deepcopy(fleet),
-        cycle_dates=cd,
-        config=SolverConfig(time_limit_seconds=5.0, use_rank_priority_mode=False),
-        ranking_snapshots=snapshots,
-    )
-    res_empty_snaps = FleetScheduleSolver(
-        fleet=deepcopy(fleet),
-        drivers=deepcopy(drivers),
-        cycle_dates=cd,
-        config=SolverConfig(time_limit_seconds=5.0, use_rank_priority_mode=True),
-        ranking_snapshots={},
-    ).solve(anchor_to_reference=False)
+    with monkeypatch.context() as det_mp:
+        _pin_deterministic_cp_sat(det_mp, max_deterministic_time=0.5, random_seed=42)
+        res_legacy_none = solve_schedule(
+            drivers=deepcopy(drivers),
+            fleet=deepcopy(fleet),
+            cycle_dates=cd,
+            config=SolverConfig(time_limit_seconds=5.0, use_rank_priority_mode=True),
+            ranking_snapshots=None,
+        )
+        res_flag_off = solve_schedule(
+            drivers=deepcopy(drivers),
+            fleet=deepcopy(fleet),
+            cycle_dates=cd,
+            config=SolverConfig(time_limit_seconds=5.0, use_rank_priority_mode=False),
+            ranking_snapshots=snapshots,
+        )
+        res_empty_snaps = FleetScheduleSolver(
+            fleet=deepcopy(fleet),
+            drivers=deepcopy(drivers),
+            cycle_dates=cd,
+            config=SolverConfig(time_limit_seconds=5.0, use_rank_priority_mode=True),
+            ranking_snapshots={},
+        ).solve(anchor_to_reference=False)
 
     assert res_legacy_none.status in ("OPTIMAL", "FEASIBLE")
     assert res_flag_off.grid_lookup == res_legacy_none.grid_lookup
@@ -2305,14 +2306,15 @@ def test_solver_legacy_fair_share_parity_when_disabled_or_snapshots_omitted(
     assert res_empty_snaps.grid_lookup == res_legacy_none.grid_lookup
     assert res_empty_snaps.objective_value == res_legacy_none.objective_value
 
-    # And when rank mode IS active with snapshots, standard 7-vehicle/18-driver/14-day solve succeeds within regression budget
+    # Un-pinned real CP-SAT solve on standard 7-vehicle/18-driver/14-day fixture honors time_limit_seconds within 15.0s budget
     res_rank_on = solve_schedule(
         drivers=deepcopy(drivers),
         fleet=deepcopy(fleet),
         cycle_dates=cd,
-        config=SolverConfig(time_limit_seconds=15.0, use_rank_priority_mode=True),
+        config=SolverConfig(time_limit_seconds=5.0, use_rank_priority_mode=True),
         ranking_snapshots=snapshots,
     )
     assert res_rank_on.status in ("OPTIMAL", "FEASIBLE")
+    assert len(res_rank_on.assignments) == 140
     assert res_rank_on.solve_time_seconds < 15.0
     assert res_rank_on.grid_lookup != res_legacy_none.grid_lookup
