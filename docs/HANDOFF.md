@@ -29,3 +29,9 @@
   - `3865d4118b8b` — `feat(ranking): add Manager-only async ranking store and logout session purge` (`5 files, +2796/-0`)
 - **Verification & Gates:** Task 3 Green Stage 1 (`10 passed`, 553 → 571, zero `streamlit`/DB imports); Task 4 Red (`1 failed` in `tests/test_auth.py`) → Python Stage 2 (`568 passed, 15 skipped`, 553 → 583; live PG skipped/unverified; RBAC allowed/denied across `None`/Unauthenticated/Driver/Manager, roster-reload `delete(DriverProfileORM)` survival, foreign-thread `_bg_loop` DB snapshot evaluation, dual logout purge); `_evidence.py check` & `_receipt.py check --scoped` PASS.
 - **Wave 3 Track A Follow-Up Note:** Unwrap `archive_map.get("snapshots")` (per `src/state_persistence.py:511,1017`) and verify real archive snapshots in Task 6 `compute_live_ranking_snapshots_db`.
+
+### Wave 3 Pre-Merge Checkpoint — Verified Track Tips Ready for Sequential Join
+- **Wave 3 Base SHA:** `6684f64971980a2ef0e25d6b7392aeabcfdce4d7` (`feat/driver-rankings-excused-attendance`)
+- **Cleared Track A Tip (`attendance`, `gemini-4-neon-medium`, `swarm-attendance-2eec797e`):** `4642dc15b45f5477f1d7f1f9b698f4e236e931d5` (1 verifier-directed correction; 7 owned files; frozen-contract diff empty; Task 6 Stage 2 & `_evidence.py check` PASS; 50/50 turns `ROUTING PASS`).
+- **Cleared Track B Tip (`solver`, `gemini-4-carbon-medium`, `swarm-solver-f6d38472`):** `24d44a333d17d0899b024e8cdaf5a90fd106eeef` (0 retries; 4 owned files; frozen-contract diff empty; Stage 1 & benchmark PASS; 39/39 turns `ROUTING PASS`).
+- **Verified By:** `@verifier` (`gemini-4-neon-xhigh`, 42/42 turns `ROUTING PASS`, board `#36`). Proceeding to sequential merge into `feat/driver-rankings-excused-attendance` and integrated Python Stage 2.
