@@ -127,15 +127,27 @@ Run Stage 1 and commit each concern. At handoff, run Stage 2 (`--full-suite --se
 
 ---
 
-## Wave 3: Excused Attendance Backend, Redaction & Daily Quick-Log Service (Sequential — 1 chat)
+## Wave 3: Attendance and Solver (Parallel — 2 tracks)
 
-### Chat 3A: Excused Call-Out / Tardiness CRUD, Driver Redaction & Rolling Summaries
-**Model:** Gemini 4 Neon (Medium) *(Fresh chat)*
+**Model:** Gemini 4 Carbon (Medium) — CP-SAT feasibility, objective scaling and hard-floor guarantees on the solver track *(Fresh chat)*
+
 ```text
-First run `python -B "$HOME/repos/agy-config/dev-kit/hooks/_receipt.py" check --scoped`; if it exits non-zero, stop and report its output.
-Execute Wave 3 / Tasks 5–6 from @docs/ROADMAP.md following @docs/INVARIANTS.md and @docs/HANDOFF.md.
-Land a mechanical `ruff format` prep commit on legacy unformatted files in `Files` before behavioral commits (`AGENTS.md` §5.2). Run Stage 1 and commit each concern. At handoff, run Stage 2 (`--full-suite --security --format-check`) and `_evidence.py check` for attendance persistence and `D-003` redaction. Record results in @docs/HANDOFF.md and commit.
+/swarm Execute Wave 3 from @docs/ROADMAP.md following @docs/INVARIANTS.md and @docs/HANDOFF.md.
+First run `python -B "$HOME/repos/agy-config/dev-kit/hooks/_receipt.py" check --scoped`. Stop and report on failure. Confirm the Task 4 gate and handoff, then record the clean base SHA with `git rev-parse HEAD`.
+- Track A (workspace: share, model: Gemini 4 Neon (Medium)): @attendance, Tasks 5 then 6.
+- Track B (workspace: share, model: Gemini 4 Carbon (Medium) — CP-SAT feasibility and objective scaling): @solver, Tasks 7 then 8.
+Dispatch both from that SHA before waiting for either. Follow the Wave 3 verification and integration rules below. One shared read-only @verifier checks both tracks. Only the coordinator integrates and commits the handoff.
 ```
+
+**Entry and ownership.** In the full Swarm trial, use this launcher on the existing board. The standalone wave header reflects the highest track requirement. Keep the session coordinator on the selected Neon Extra model. This schedule supersedes the old single-goal launch note in the initial handoff. After Task 4 has passed Stage 2 and evidence checks, create two distinct native working copies of this same repository. Before either writer starts, confirm distinct working directories and branches, the identical base SHA and clean trees. Run DevKit from each track root with the trial’s Python 3.12 interpreter. If native worktrees omit ignored dependencies, invoke the coordinator’s `.venv/Scripts/python.exe` directly. Verify that `src` imports from the current track and never copy receipts. Resolve every task file by its repository-relative label inside its own working copy. Never edit the coordinator checkout through an absolute documentation link. Stop and report a missing dependency, an unavailable isolated workspace or wrong routing. Do not silently serialize the experiment.
+
+**Concurrent work.** Check the two authors’ requested, roster and transcript models first. Release both together before waiting on either task, and record actual edit or test overlap separately from dispatch. Each edits only its two tasks’ declared files, including tests. Keep `src/models.py`, `src/database.py`, `src/ranking_engine.py` and `alembic/versions/0004_driver_rankings_and_excused_attendance.py` frozen. If either track needs a contract change, stop and flag it to the coordinator. No cross-track imports or shared mutable state. Only the coordinator edits `docs/HANDOFF.md`. Each author lands separate mechanical format prep commits for listed legacy debt, follows Red → Green, runs Stage 1 and commits each concern. Track A also runs the full Task 6 gate below. Keep tests, caches and Git writes isolated per working copy.
+
+**Verification before merging.** Each author sends the same read-only @verifier its base and tip SHAs, task results and raw output of `git diff <base-sha> -- src/models.py src/database.py src/ranking_engine.py alembic/versions/0004_driver_rankings_and_excused_attendance.py`, including an explicitly empty result. From each clean track tree, @verifier independently repeats that diff, checks `git diff --name-only <base-sha>..HEAD` against ownership, verifies tests and routing, and rejects changed contracts, overlapping edits or mocks of local collaborators. Allow one correction per track, then report any unresolved blocker. Preserve the Task 20 reviewer’s independence.
+
+**Join before Task 9.** After both tracks clear, the coordinator records their tips in a committed handoff checkpoint. Then merge those exact tips one at a time into the feature branch. Never merge into `main`. Stop on ownership conflicts. Re-run the Task 6 Python Stage 2 command on the integrated branch, adding `src/mid_cycle_freeze.py src/solver.py tests/test_mid_cycle_freeze.py tests/test_solver.py` and any other changed Python targets to its file list. Include merge resolutions, regenerate any missing receipts locally and run `_evidence.py check`. Record actual models, worker start and finish times, overlap, both tips, integrated SHA, per-commit stats and gate results in one merged wave handoff. Commit it, confirm `_evidence.py check` and `_receipt.py check --scoped` on the clean integrated head, then retire the two merged workers. Task 9 remains blocked until this join passes.
+
+### Track A — Excused attendance, redaction and Daily Quick-Log
 
 #### Task 5: Extend Call-Out Service With Excused Categories, 1-Click Reclassification & Non-Manager Redaction
 - **Model:** Gemini 4 Neon (Medium) — transactional row-locked call-out updates, natural-key upsert fallback, and `D-003` non-Manager redaction
@@ -152,17 +164,7 @@ Land a mechanical `ruff format` prep commit on legacy unformatted files in `File
 - **Verification:** Stage 2 (persisted excused attendance mutations, `D-003` redaction & DB-backed ranking evaluation) — Red: `python -B "$HOME/repos/agy-config/dev-kit/skills/verify-python-build/scripts/run_checks.py" --expect-red tests/test_persistence.py tests/test_ranking_store.py`; Green Stage 2: `python -B "$HOME/repos/agy-config/dev-kit/skills/verify-python-build/scripts/run_checks.py" --full-suite --security --format-check src/models.py src/database.py alembic/versions/0004_driver_rankings_and_excused_attendance.py src/ranking_engine.py src/ranking_store.py src/auth.py src/schedule_manager.py src/swap_routes.py src/attendance_service.py tests/test_persistence.py tests/test_migrations.py tests/test_neon_integration.py tests/test_ranking_engine.py tests/test_ranking_store.py tests/test_auth.py tests/test_swap_routes.py tests/test_role_enforcement.py` and `python -B "$HOME/repos/agy-config/dev-kit/hooks/_evidence.py" check`.
 - **Handoff:** Excused call-outs/tardies, Driver redaction, Daily Quick-Log helper, and DB-backed ranking snapshots pass Python Stage 2 and `_evidence.py check`.
 
----
-
-## Wave 4: CP-SAT Solver, Mid-Cycle Freeze & Persistence/Solve Seam Wiring (Sequential — 2 chats)
-
-### Chat 4A: Rank-Prioritized Mid-Cycle Target Allocation & CP-SAT Objective Integration
-**Model:** Gemini 4 Carbon (Medium) — CP-SAT mathematical objective scaling, hard-floor vs. guardrail penalty hierarchy, and feasibility edge cases *(Fresh chat)*
-```text
-First run `python -B "$HOME/repos/agy-config/dev-kit/hooks/_receipt.py" check --scoped`; if it exits non-zero, stop and report its output.
-Execute Wave 4 / Tasks 7–8 from @docs/ROADMAP.md following @docs/INVARIANTS.md and @docs/HANDOFF.md.
-Land a mechanical `ruff format` prep commit on legacy unformatted files in `Files` before behavioral commits (`AGENTS.md` §5.2). Run Stage 1 and commit each concern. Record results in @docs/HANDOFF.md and commit.
-```
+### Track B — Mid-cycle target allocation and CP-SAT integration
 
 #### Task 7: Add Rank-Prioritized Phases A–D Target Allocation to Mid-Cycle Freeze
 - **Model:** Gemini 4 Carbon (Medium) — mathematical target feasibility, hard-floor protection under groundings, and weekend-rest capacity clamping
@@ -181,10 +183,13 @@ Land a mechanical `ruff format` prep commit on legacy unformatted files in `File
 
 ---
 
-### Chat 4B: Persistence, Serialization, Excel Import & `_bg_loop`-Safe Solve Seam Wiring
+## Wave 4: Persistence and Solve Integration (Sequential — 1 chat)
+
+### Chat 4A: Persistence, Serialization, Excel Import & `_bg_loop`-Safe Solve Seam Wiring
 **Model:** Gemini 4 Neon (Medium) *(Fresh chat)*
 ```text
 First run `python -B "$HOME/repos/agy-config/dev-kit/hooks/_receipt.py" check --scoped`; if it exits non-zero, stop and report its output.
+Confirm the Wave 3 handoff names both merged track tips and a passing integrated Stage 2 gate. Stop if either track or the gate is missing.
 Execute Wave 4 / Task 9 from @docs/ROADMAP.md following @docs/INVARIANTS.md and @docs/HANDOFF.md.
 Land a mechanical `ruff format` prep commit on legacy unformatted files in `Files` before the behavioral commit (`AGENTS.md` §5.2). Run Stage 2 (`--full-suite --security --format-check`) and `_evidence.py check` for shared solver/persistence contracts, record results in @docs/HANDOFF.md, and commit.
 ```
@@ -353,9 +358,8 @@ Run read-only adversarial-code-review on commits main..HEAD using only @docs/ROA
 | Wave 1 / Chat 1A | Task 1 | sequential chat | Gemini 4 Neon (Medium) | Stage 1 (branch cut, domain models & normalized ORM schema) |
 | Wave 1 / Chat 1B | Task 2 | isolated chat | Gemini 4 Neon (High) | Stage 2 (Alembic migration `0004` upgrade/downgrade/upgrade & PG SQL parity) |
 | Wave 2 / Chat 2A | Tasks 3–4 | batched chat | Gemini 4 Neon (High) | Stage 2 (pure ranking engine, Manager-only async store, roster-reload durability & logout purge) |
-| Wave 3 / Chat 3A | Tasks 5–6 | batched chat | Gemini 4 Neon (Medium) | Stage 2 (excused call-out/tardy persistence, Driver redaction & DB-backed ranking analytics) |
-| Wave 4 / Chat 4A | Tasks 7–8 | batched chat | Gemini 4 Carbon (Medium) | Stage 1 (mid-cycle Phases A–D & CP-SAT rank-priority solver math) |
-| Wave 4 / Chat 4B | Task 9 | sequential chat | Gemini 4 Neon (Medium) | Stage 2 (serialization, DB upserts, Excel import `hard_min_wkly` & `_bg_loop` solves) |
+| Wave 3 | Tasks 5–8 | `/swarm` | Gemini 4 Carbon (Medium) | A (Neon Medium) 5 → 6 and B (Carbon Medium) 7 → 8 in parallel. Task 6 Stage 2, then verified merge and integrated Stage 2 before Task 9. |
+| Wave 4 / Chat 4A | Task 9 | sequential chat | Gemini 4 Neon (Medium) | Stage 2 (serialization, DB upserts, Excel import `hard_min_wkly` & `_bg_loop` solves) |
 | Wave 5 / Chat 5A | Task 10 | sequential chat | Gemini 4 Hydrogen (High) | Stage 1 + Vite build parity (frontend context menu, touch `⋮` & committed bundle) |
 | Wave 5 / Chat 5B | Tasks 11–12 | batched chat | Gemini 4 Neon (Medium) | Stage 2 (cross-stack `canQuickLogAttendance` RBAC, dialog lifecycle & dual-stack parity) |
 | Wave 6 / Chat 6A | Tasks 13–14 | batched chat | Gemini 4 Hydrogen (High) | Stage 1 (Rankings tab, Manager-only routing, Sidebar toggle/token & Add Driver seam) |
