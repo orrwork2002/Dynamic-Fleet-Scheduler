@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import date, timedelta
@@ -12,6 +12,7 @@ from typing import Any
 import pandas as pd
 
 from src.models import (
+    MAX_CONSECUTIVE_DAYS_LIMIT,
     SEAT_2_SUFFIX,
     CycleDateConfig,
     DriverProfile,
@@ -28,6 +29,7 @@ from src.models import (
     normalize_driver_name,
     normalize_raw_shift,
 )
+from src.ranking_engine import DriverRankingSnapshot
 from src.serialization import _rebuild_assignments_and_lookups_from_grid
 
 
@@ -420,6 +422,214 @@ def resolve_fleet_grounding_for_mid_cycle(
     return resolved_fleet
 
 
+def _build_ranking_snapshot_lookup(
+    ranking_snapshots: Mapping[str, DriverRankingSnapshot] | None,
+) -> dict[str, DriverRankingSnapshot]:
+    """Builds a case-insensitive normalized driver-name lookup for `DriverRankingSnapshot`."""
+    if not ranking_snapshots:
+        return {}
+    lookup: dict[str, DriverRankingSnapshot] = {}
+    for raw_key, snap in ranking_snapshots.items():
+        clean_key = str(raw_key or "").strip().lower()
+        if clean_key:
+            lookup[clean_key] = snap
+        norm_key = normalize_driver_name(raw_key).strip().lower()
+        if norm_key:
+            lookup[norm_key] = snap
+        snap_norm = normalize_driver_name(snap.driver_name).strip().lower()
+        if snap_norm:
+            lookup[snap_norm] = snap
+    return lookup
+
+
+def _compute_weekly_usable_unlocked_days(
+    drv: DriverProfile,
+    week_days: range,
+    freeze_cutoff: int,
+    fleet: Sequence[VehicleSpec],
+    locked_state: LockedCycleState,
+    cycle_dates: CycleDateConfig | None,
+) -> int:
+    """Computes unlocked usable days in `week_days` clamped by availability, active fleet, 6-day streak, and weekend rest."""
+    if not week_days:
+        return 0
+
+    avail_wkdays = set(drv.available_weekdays)
+    unavail_days = set(drv.unavailable_days)
+    pre_streak = int(locked_state.pre_cutoff_consecutive_streak.get(drv.name, 0))
+    has_fleet = len(fleet) > 0
+
+    def _wkday(day_t: int) -> int:
+        if cycle_dates is not None:
+            return calendar_weekday_idx(cycle_dates.week1_start, day_t)
+        return day_t % 7
+
+    avail_unlocked_weekday = 0
+    avail_unlocked_weekend = 0
+    for t in week_days:
+        if t < freeze_cutoff:
+            continue
+        if has_fleet and not any(v.is_active_on_day(t) for v in fleet):
+            continue
+        if t == freeze_cutoff and pre_streak >= MAX_CONSECUTIVE_DAYS_LIMIT:
+            continue
+        w_idx = _wkday(t)
+        if w_idx not in avail_wkdays or t in unavail_days:
+            continue
+        if w_idx in (0, 6):
+            avail_unlocked_weekend += 1
+        else:
+            avail_unlocked_weekday += 1
+
+    wknd_off_req = max(0, min(2, int(drv.min_weekend_days_off)))
+    if wknd_off_req > 0:
+        max_wknd_work = 2 - wknd_off_req
+        wknd_days = [t for t in week_days if _wkday(t) in (0, 6)]
+        if len(wknd_days) > max_wknd_work:
+            locked_wknd_worked = sum(
+                int(locked_state.locked_driver_work.get((drv.name, t), 0))
+                for t in wknd_days
+                if t < freeze_cutoff
+            )
+            rem_wknd_allowance = max(0, max_wknd_work - locked_wknd_worked)
+            return avail_unlocked_weekday + min(
+                avail_unlocked_weekend, rem_wknd_allowance
+            )
+
+    return avail_unlocked_weekday + avail_unlocked_weekend
+
+
+def _allocate_rank_prioritized_week(
+    ranked_drivers: Sequence[DriverProfile],
+    snap_lookup: Mapping[str, DriverRankingSnapshot],
+    locked_counts: Mapping[str, int],
+    week_days: range,
+    week_supply: int,
+    freeze_cutoff: int,
+    fleet: Sequence[VehicleSpec],
+    locked_state: LockedCycleState,
+    cycle_dates: CycleDateConfig | None,
+) -> dict[str, int]:
+    """
+    Executes Rank-Prioritized Phases A–D for a single week (`D-013a`, `D-013b`):
+    - Phase A: Protect `hard_min_wkly` floors first (respecting locked shifts & weekend-rest / available-day clamping).
+    - Phase B: Raise drivers toward `eff_min_wkly` in ascending `final_shift_rank` order.
+    - Phase C: Award surplus top-down by `final_shift_rank` up to `eff_max_wkly`, spilling over Tier 2 up to
+      `base_max_wkly` (higher ranks first) ONLY when `week_supply` exceeds Tier 1+2 soft capacity (`D-013a`).
+    - Phase D: Under van groundings/shortfalls, cut bottom-up (lowest ranks first) down to `hard_min_wkly`,
+      then below floor down to `locked_w` only in emergency (`D-013b`).
+    """
+    if not week_days:
+        return {d.name: 0 for d in ranked_drivers}
+
+    consec_wk_cap = (
+        MAX_CONSECUTIVE_DAYS_LIMIT
+        if (
+            len(week_days) > MAX_CONSECUTIVE_DAYS_LIMIT
+            and week_days[-1] >= freeze_cutoff
+        )
+        else len(week_days)
+    )
+
+    hard_cap: dict[str, int] = {}
+    soft_cap: dict[str, int] = {}
+    eff_min_cap: dict[str, int] = {}
+    floor_cap: dict[str, int] = {}
+
+    for d in ranked_drivers:
+        locked_w = max(0, int(locked_counts.get(d.name, 0)))
+        rem_usable = _compute_weekly_usable_unlocked_days(
+            drv=d,
+            week_days=week_days,
+            freeze_cutoff=freeze_cutoff,
+            fleet=fleet,
+            locked_state=locked_state,
+            cycle_dates=cycle_dates,
+        )
+        snap = snap_lookup.get(
+            normalize_driver_name(d.name).strip().lower()
+        ) or snap_lookup.get(d.name.strip().lower())
+
+        base_max = max(0, int(d.max_wkly))
+        base_min = min(base_max, max(0, int(d.min_wkly)))
+        if snap is not None:
+            hard_min = max(0, min(base_max, int(snap.hard_min_wkly)))
+            eff_min = max(hard_min, min(base_max, int(snap.eff_min_wkly)))
+            eff_max = max(eff_min, min(base_max, int(snap.eff_max_wkly)))
+        else:
+            hard_min = max(0, min(base_min, int(d.hard_min_wkly)))
+            eff_min = base_min
+            eff_max = base_max
+
+        h_cap = max(locked_w, min(base_max, consec_wk_cap, locked_w + rem_usable))
+        s_cap = max(locked_w, min(eff_max, h_cap))
+        e_min_cap = max(locked_w, min(eff_min, s_cap))
+        f_cap = max(locked_w, min(hard_min, s_cap))
+
+        hard_cap[d.name] = h_cap
+        soft_cap[d.name] = s_cap
+        eff_min_cap[d.name] = e_min_cap
+        floor_cap[d.name] = f_cap
+
+    # Phase A: Protect per-driver Hard Floors first
+    alloc: dict[str, int] = {d.name: floor_cap[d.name] for d in ranked_drivers}
+
+    # Phase B: Raise drivers toward Effective Min in ascending final_shift_rank order
+    for d in ranked_drivers:
+        if sum(alloc.values()) >= week_supply:
+            break
+        give = min(
+            eff_min_cap[d.name] - alloc[d.name], week_supply - sum(alloc.values())
+        )
+        if give > 0:
+            alloc[d.name] += give
+
+    # Phase C1: Top-down surplus waterfall up to Tier-aware eff_max_wkly (D-013b)
+    for d in ranked_drivers:
+        if sum(alloc.values()) >= week_supply:
+            break
+        give = min(soft_cap[d.name] - alloc[d.name], week_supply - sum(alloc.values()))
+        if give > 0:
+            alloc[d.name] += give
+
+    # Phase C2: D-013a utilization spillover above Tier 2 eff_max_wkly up to base_max_wkly
+    # ONLY when fleet demand exceeds Tier 1 + Tier 2 soft capacity (higher ranks first)
+    if sum(alloc.values()) < week_supply:
+        for d in ranked_drivers:
+            if sum(alloc.values()) >= week_supply:
+                break
+            give = min(
+                hard_cap[d.name] - alloc[d.name], week_supply - sum(alloc.values())
+            )
+            if give > 0:
+                alloc[d.name] += give
+
+    # Phase D: Grounding / shortfall cuts strictly bottom-up (lowest ranks first, D-013b)
+    if sum(alloc.values()) > week_supply:
+        # Phase D1: Cut mutable shifts above Hard Floor first
+        for d in reversed(ranked_drivers):
+            excess = sum(alloc.values()) - week_supply
+            if excess <= 0:
+                break
+            protected_floor = max(int(locked_counts.get(d.name, 0)), floor_cap[d.name])
+            cut = min(max(0, alloc[d.name] - protected_floor), excess)
+            if cut > 0:
+                alloc[d.name] -= cut
+
+    if sum(alloc.values()) > week_supply:
+        # Phase D2: Emergency under-floor cuts strictly bottom-up down to immutable locked_w
+        for d in reversed(ranked_drivers):
+            excess = sum(alloc.values()) - week_supply
+            if excess <= 0:
+                break
+            locked_w = max(0, int(locked_counts.get(d.name, 0)))
+            cut = min(max(0, alloc[d.name] - locked_w), excess)
+            if cut > 0:
+                alloc[d.name] -= cut
+
+    return alloc
+
+
 def compute_crew_aware_scaled_targets(
     fleet: Sequence[VehicleSpec],
     drivers: Sequence[DriverProfile],
@@ -427,6 +637,8 @@ def compute_crew_aware_scaled_targets(
     locked_state: LockedCycleState,
     num_days: int = 14,
     cycle_dates: CycleDateConfig | None = None,
+    ranking_snapshots: Mapping[str, DriverRankingSnapshot] | None = None,
+    use_rank_priority_mode: bool = True,
 ) -> dict[str, tuple[int, int, int]]:
     """
     Computes `(eff_target_2wk, eff_target_w1, eff_target_w2)` for every driver, accounting for:
@@ -439,6 +651,12 @@ def compute_crew_aware_scaled_targets(
     freeze_cutoff = locked_state.freeze_cutoff
     scaled: dict[str, tuple[int, int, int]] = {}
     shifts_tuple = ("Morning", "Afternoon")
+    snap_lookup = (
+        _build_ranking_snapshot_lookup(ranking_snapshots)
+        if use_rank_priority_mode and ranking_snapshots
+        else {}
+    )
+    rank_mode_active = bool(use_rank_priority_mode and snap_lookup)
 
     for s in shifts_tuple:
         shift_drivers = [
@@ -482,6 +700,91 @@ def compute_crew_aware_scaled_targets(
         w1_total_supply = w1_locked_supply + w1_open_supply
         w2_total_supply = w2_locked_supply + w2_open_supply
         total_supply = w1_total_supply + w2_total_supply
+
+        if rank_mode_active:
+            w1_days = range(min(7, num_days))
+            w2_days = range(7, max(7, num_days))
+            locked_w1_map = {
+                d.name: max(
+                    int(locked_state.locked_w1_counts.get(d.name, 0)),
+                    sum(
+                        1
+                        for t in range(min(7, freeze_cutoff, num_days))
+                        if locked_state.locked_driver_work.get((d.name, t), 0) == 1
+                    ),
+                )
+                for d in shift_drivers
+            }
+            locked_w2_map = {
+                d.name: (
+                    max(
+                        int(locked_state.locked_w2_counts.get(d.name, 0)),
+                        sum(
+                            1
+                            for t in range(7, min(num_days, freeze_cutoff))
+                            if locked_state.locked_driver_work.get((d.name, t), 0) == 1
+                        ),
+                    )
+                    if num_days > 7
+                    else 0
+                )
+                for d in shift_drivers
+            }
+            rank_w1_supply = sum(locked_w1_map.values()) + w1_open_supply
+            rank_w2_supply = sum(locked_w2_map.values()) + w2_open_supply
+
+            def _driver_rank_sort_key(
+                drv_item: DriverProfile,
+            ) -> tuple[int, int, int, float, str]:
+                s_item = snap_lookup.get(
+                    normalize_driver_name(drv_item.name).strip().lower()
+                ) or snap_lookup.get(drv_item.name.strip().lower())
+                if s_item is not None:
+                    return (
+                        0,
+                        int(s_item.final_shift_rank),
+                        int(s_item.tier),
+                        -float(s_item.composite_score),
+                        drv_item.name.lower(),
+                    )
+                return (
+                    1,
+                    0 if bool(drv_item.priority_boost) else 1,
+                    -int(drv_item.avail_days_per_wk),
+                    0.0,
+                    drv_item.name.lower(),
+                )
+
+            ranked_shift_drivers = sorted(shift_drivers, key=_driver_rank_sort_key)
+            alloc_w1 = _allocate_rank_prioritized_week(
+                ranked_drivers=ranked_shift_drivers,
+                snap_lookup=snap_lookup,
+                locked_counts=locked_w1_map,
+                week_days=w1_days,
+                week_supply=rank_w1_supply,
+                freeze_cutoff=freeze_cutoff,
+                fleet=fleet,
+                locked_state=locked_state,
+                cycle_dates=cycle_dates,
+            )
+            alloc_w2 = _allocate_rank_prioritized_week(
+                ranked_drivers=ranked_shift_drivers,
+                snap_lookup=snap_lookup,
+                locked_counts=locked_w2_map,
+                week_days=w2_days,
+                week_supply=rank_w2_supply,
+                freeze_cutoff=freeze_cutoff,
+                fleet=fleet,
+                locked_state=locked_state,
+                cycle_dates=cycle_dates,
+            )
+            for d in shift_drivers:
+                scaled[d.name] = (
+                    alloc_w1[d.name] + alloc_w2[d.name],
+                    alloc_w1[d.name],
+                    alloc_w2[d.name],
+                )
+            continue
 
         eff_w1: dict[str, int] = {}
         eff_w2: dict[str, int] = {}
