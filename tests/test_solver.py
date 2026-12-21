@@ -142,7 +142,9 @@ def _pin_deterministic_cp_sat(
         self.parameters.interleave_search = True
         self.parameters.max_deterministic_time = max_deterministic_time
         self.parameters.num_search_workers = num_search_workers
-        self.parameters.max_time_in_seconds = max(60.0, self.parameters.max_time_in_seconds)
+        self.parameters.max_time_in_seconds = max(
+            60.0, self.parameters.max_time_in_seconds
+        )
         return int(orig_solve(self, model))
 
     monkeypatch.setattr(cp_model.CpSolver, "Solve", _deterministic_solve)
@@ -170,7 +172,9 @@ def test_solver_1_person_crew_optimization_and_reference_anchoring(
 
     assert res_unanchored.status in ("OPTIMAL", "FEASIBLE")
     assert len(res_unanchored.assignments) > 0
-    assert not any(SEAT_2_SUFFIX in s_key for (_, _, s_key) in res_unanchored.grid_lookup)
+    assert not any(
+        SEAT_2_SUFFIX in s_key for (_, _, s_key) in res_unanchored.grid_lookup
+    )
 
     # Verify no driver exceeds MAX_CONSECUTIVE_DAYS_LIMIT (6 days)
     for drv in drivers:
@@ -191,7 +195,9 @@ def test_solver_1_person_crew_optimization_and_reference_anchoring(
     ).solve(anchor_to_reference=True)
 
     assert res_anchored.status in ("OPTIMAL", "FEASIBLE")
-    assert _count_reference_matches(res_anchored) > _count_reference_matches(res_unanchored)
+    assert _count_reference_matches(res_anchored) > _count_reference_matches(
+        res_unanchored
+    )
     assert res_anchored.objective_value > res_unanchored.objective_value
 
 
@@ -202,7 +208,16 @@ def test_solver_2_person_crew_qualification_and_co_driver_separation() -> None:
         v.crew_size = 2 if v.vehicle_id == "102" else 1
 
     drivers = deepcopy(get_default_drivers())
-    qualified_names = {"Alex", "Taylor", "Jordan", "Morgan", "Dana", "Avery", "Reese", "Quinn"}
+    qualified_names = {
+        "Alex",
+        "Taylor",
+        "Jordan",
+        "Morgan",
+        "Dana",
+        "Avery",
+        "Reese",
+        "Quinn",
+    }
     for d in drivers:
         d.two_person_qualified = d.name in qualified_names
 
@@ -266,7 +281,9 @@ def test_solver_mid_cycle_freeze_preserves_locked_days() -> None:
     ).solve(anchor_to_reference=False)
 
     freeze_cutoff = 4
-    frozen_cfg = SolverConfig(time_limit_seconds=5.0, freeze_before_day_idx=freeze_cutoff)
+    frozen_cfg = SolverConfig(
+        time_limit_seconds=5.0, freeze_before_day_idx=freeze_cutoff
+    )
     frozen_res = FleetScheduleSolver(
         fleet=fleet,
         drivers=drivers,
@@ -296,11 +313,17 @@ async def test_solver_from_db_session_hydrates_orm_and_crew_metadata(
 
     for idx, d in enumerate(drivers):
         async_db_session.add(
-            DriverProfileORM.from_domain(d, roster_order=idx, valid_vehicle_ids=valid_vids)
+            DriverProfileORM.from_domain(
+                d, roster_order=idx, valid_vehicle_ids=valid_vids
+            )
         )
-    async_db_session.add(SystemConstraintParamsORM.from_domain(SystemConstraintParams(), row_id=1))
+    async_db_session.add(
+        SystemConstraintParamsORM.from_domain(SystemConstraintParams(), row_id=1)
+    )
     async_db_session.add(CycleDateConfigORM.from_domain(CycleDateConfig(), row_id=1))
-    async_db_session.add(SolverConfigORM.from_domain(SolverConfig(time_limit_seconds=5.0), row_id=1))
+    async_db_session.add(
+        SolverConfigORM.from_domain(SolverConfig(time_limit_seconds=5.0), row_id=1)
+    )
     async_db_session.add(
         ActiveScheduleMetadataORM(
             id=EMAIL_SETTINGS_META_ID,
@@ -351,7 +374,9 @@ def test_headless_solve_schedule_and_synthetic_factories() -> None:
     assert len(res.assignments) > 0
 
 
-def test_solver_ungrounding_vehicle_with_preserve_existing_schedule_assigns_drivers() -> None:
+def test_solver_ungrounding_vehicle_with_preserve_existing_schedule_assigns_drivers() -> (
+    None
+):
     """Verifies un-grounding a vehicle with `preserve_existing_schedule=True` keeps solver assignments."""
     fleet_grounded = [
         VehicleSpec(vehicle_id="101", status="Active", shifts_per_day=2, crew_size=1),
@@ -417,7 +442,9 @@ def test_solver_ungrounding_vehicle_with_preserve_existing_schedule_assigns_driv
     )
     assert res_full.status in ("OPTIMAL", "FEASIBLE")
     v758_cells = [
-        res_full.grid_lookup[(t, "105", s)] for t in range(14) for s in ("Morning", "Afternoon")
+        res_full.grid_lookup[(t, "105", s)]
+        for t in range(14)
+        for s in ("Morning", "Afternoon")
     ]
     assert "GROUNDED" not in v758_cells
     assert sum(1 for c in v758_cells if not c.startswith("OPEN")) >= 20
@@ -440,7 +467,9 @@ def test_solver_ungrounding_vehicle_with_preserve_existing_schedule_assigns_driv
         for s in ("Morning", "Afternoon"):
             assert res_mid.grid_lookup[(t, "105", s)] == "GROUNDED"
     unlocked_758 = [
-        res_mid.grid_lookup[(t, "105", s)] for t in range(4, 14) for s in ("Morning", "Afternoon")
+        res_mid.grid_lookup[(t, "105", s)]
+        for t in range(4, 14)
+        for s in ("Morning", "Afternoon")
     ]
     assert "GROUNDED" not in unlocked_758
     assert sum(1 for c in unlocked_758 if not c.startswith("OPEN")) >= 12
@@ -450,7 +479,9 @@ def test_solver_non_sunday_cycle_start_enforces_calendar_weekdays() -> None:
     """Verifies weekday availability and weekend guardrails use calendar weekday from `week1_start`."""
     # 2026-10-26 is Monday: day 0=Mon(1), 5=Sat(6), 6=Sun(0), 7=Mon(1), 12=Sat(6), 13=Sun(0)
     monday_dates = CycleDateConfig(week1_start=date(2026, 10, 26), cycle_length_days=14)
-    fleet = [VehicleSpec(vehicle_id="101", status="Active", shifts_per_day=2, crew_size=1)]
+    fleet = [
+        VehicleSpec(vehicle_id="101", status="Active", shifts_per_day=2, crew_size=1)
+    ]
     drivers = [
         DriverProfile(
             name="MonOnly",
@@ -533,19 +564,25 @@ def test_solver_non_sunday_cycle_start_enforces_calendar_weekdays() -> None:
     assert res.status in ("OPTIMAL", "FEASIBLE")
 
     mon_days_worked = [
-        t for t in range(14) if is_worked_driver_lookup_entry(res.driver_lookup[("MonOnly", t)])
+        t
+        for t in range(14)
+        if is_worked_driver_lookup_entry(res.driver_lookup[("MonOnly", t)])
     ]
     assert set(mon_days_worked) == {0, 7}
 
     no_sun_days_worked = [
-        t for t in range(14) if is_worked_driver_lookup_entry(res.driver_lookup[("NoSunday", t)])
+        t
+        for t in range(14)
+        if is_worked_driver_lookup_entry(res.driver_lookup[("NoSunday", t)])
     ]
     assert 6 not in no_sun_days_worked
     assert 13 not in no_sun_days_worked
     assert len(no_sun_days_worked) > 0
 
     wknd_off_days = [
-        t for t in range(14) if is_worked_driver_lookup_entry(res.driver_lookup[("WkndOff", t)])
+        t
+        for t in range(14)
+        if is_worked_driver_lookup_entry(res.driver_lookup[("WkndOff", t)])
     ]
     for sat_sun in (5, 6, 12, 13):
         assert sat_sun not in wknd_off_days
@@ -684,8 +721,12 @@ def test_solver_honors_weight_preferred_vehicle_and_worker_cap(
     assert res_pref.status in ("OPTIMAL", "FEASIBLE")
     assert res_zero.status in ("OPTIMAL", "FEASIBLE")
     assert res_pref.objective_value > res_zero.objective_value
-    assert all(a.vehicle == "101" for a in res_pref.assignments if a.driver == "Pref730")
-    assert all(a.vehicle == "102" for a in res_pref.assignments if a.driver == "Pref731")
+    assert all(
+        a.vehicle == "101" for a in res_pref.assignments if a.driver == "Pref730"
+    )
+    assert all(
+        a.vehicle == "102" for a in res_pref.assignments if a.driver == "Pref731"
+    )
 
     # Verify SOLVER_NUM_WORKERS caps CpSolver search workers even if config was mutated post-init
     monkeypatch.setenv("SOLVER_NUM_WORKERS", "2")
@@ -705,7 +746,9 @@ def test_solver_honors_weight_preferred_vehicle_and_worker_cap(
 
 def test_solver_solve_schedule_accepts_preceding_published_block() -> None:
     """Verifies `solve_schedule` enforces cross-cycle consecutive-day limit from `preceding_published_block`."""
-    fleet = [VehicleSpec(vehicle_id="101", status="Active", shifts_per_day=2, crew_size=1)]
+    fleet = [
+        VehicleSpec(vehicle_id="101", status="Active", shifts_per_day=2, crew_size=1)
+    ]
     drivers = [
         DriverProfile(
             name="Alex",
@@ -792,7 +835,9 @@ async def test_solver_fresh_db_snapshot_overrides_stale_previous_result(
     async_db_session: AsyncSession,
 ) -> None:
     """Fresh DB `previous_metadata`/`previous_assignments` override a stale session `previous_result`."""
-    fleet = [VehicleSpec(vehicle_id="101", status="Active", shifts_per_day=2, crew_size=1)]
+    fleet = [
+        VehicleSpec(vehicle_id="101", status="Active", shifts_per_day=2, crew_size=1)
+    ]
     drivers = [
         DriverProfile(
             name="Alex",
@@ -868,9 +913,13 @@ async def test_solver_fresh_db_snapshot_overrides_stale_previous_result(
     async_db_session.add(VehicleSpecORM.from_domain(fleet[0], display_order=0))
     await async_db_session.flush()
     for idx, d in enumerate(drivers):
-        async_db_session.add(DriverProfileORM.from_domain(d, roster_order=idx, valid_vehicle_ids={"101"}))
+        async_db_session.add(
+            DriverProfileORM.from_domain(d, roster_order=idx, valid_vehicle_ids={"101"})
+        )
     await async_db_session.flush()
-    async_db_session.add(SystemConstraintParamsORM.from_domain(SystemConstraintParams(), row_id=1))
+    async_db_session.add(
+        SystemConstraintParamsORM.from_domain(SystemConstraintParams(), row_id=1)
+    )
     async_db_session.add(CycleDateConfigORM.from_domain(cycle_dates, row_id=1))
     async_db_session.add(
         SolverConfigORM.from_domain(
@@ -931,7 +980,9 @@ async def test_solver_fresh_db_snapshot_overrides_stale_previous_result(
     )
     await async_db_session.commit()
 
-    solver = await FleetScheduleSolver.from_db_session(async_db_session, previous_result=stale_prev)
+    solver = await FleetScheduleSolver.from_db_session(
+        async_db_session, previous_result=stale_prev
+    )
     res = solver.solve(anchor_to_reference=False)
 
     assert res.status.startswith(("OPTIMAL", "FEASIBLE"))
@@ -946,7 +997,9 @@ async def test_solver_fresh_db_snapshot_overrides_stale_previous_result(
 
 def test_solver_explicit_empty_fleet_and_drivers_do_not_fallback_to_defaults() -> None:
     """Explicit `fleet=[]` and/or `drivers=[]` stay empty rather than loading synthetic defaults."""
-    one_vehicle = [VehicleSpec(vehicle_id="101", status="Active", shifts_per_day=2, crew_size=1)]
+    one_vehicle = [
+        VehicleSpec(vehicle_id="101", status="Active", shifts_per_day=2, crew_size=1)
+    ]
     one_driver = [
         DriverProfile(
             name="SoloAlex",
@@ -964,7 +1017,9 @@ def test_solver_explicit_empty_fleet_and_drivers_do_not_fallback_to_defaults() -
     cfg = SolverConfig(time_limit_seconds=2.0)
 
     # 1. Explicit empty fleet
-    res_no_fleet = solve_schedule(drivers=one_driver, fleet=[], cycle_dates=cd, config=cfg)
+    res_no_fleet = solve_schedule(
+        drivers=one_driver, fleet=[], cycle_dates=cd, config=cfg
+    )
     assert res_no_fleet.status == "OPTIMAL"
     assert res_no_fleet.fleet == []
     assert res_no_fleet.assignments == []
@@ -972,7 +1027,9 @@ def test_solver_explicit_empty_fleet_and_drivers_do_not_fallback_to_defaults() -
     assert all(val == ("OFF", "—") for val in res_no_fleet.driver_lookup.values())
 
     # 2. Explicit empty drivers
-    res_no_drivers = solve_schedule(drivers=[], fleet=one_vehicle, cycle_dates=cd, config=cfg)
+    res_no_drivers = solve_schedule(
+        drivers=[], fleet=one_vehicle, cycle_dates=cd, config=cfg
+    )
     assert res_no_drivers.status.startswith("OPTIMAL")
     assert res_no_drivers.driver_profiles == []
     assert res_no_drivers.assignments == []
@@ -989,7 +1046,9 @@ def test_solver_explicit_empty_fleet_and_drivers_do_not_fallback_to_defaults() -
     assert res_both_empty.driver_lookup == {}
 
 
-def test_solver_full_cycle_grounding_with_freeze_preserves_locked_shifts_without_double_counting() -> None:
+def test_solver_full_cycle_grounding_with_freeze_preserves_locked_shifts_without_double_counting() -> (
+    None
+):
     """Full-cycle grounding (`grounded_from_day_idx=None`) with `freeze_before_day_idx > 0` keeps locked shifts intact and counts them once."""
     fleet_initial = [
         VehicleSpec(vehicle_id="101", status="Active", shifts_per_day=2, crew_size=1),
@@ -1037,7 +1096,10 @@ def test_solver_full_cycle_grounding_with_freeze_preserves_locked_shifts_without
         for t in range(4)
         for s in ("Morning", "Afternoon")
     }
-    assert any(not val.startswith("OPEN") and val != "GROUNDED" for val in locked_731_expected.values())
+    assert any(
+        not val.startswith("OPEN") and val != "GROUNDED"
+        for val in locked_731_expected.values()
+    )
 
     # Now ground 102 with full-cycle grounding (grounded_from_day_idx=None) while freezing days 0..3
     fleet_grounded_full = [
@@ -1072,7 +1134,10 @@ def test_solver_full_cycle_grounding_with_freeze_preserves_locked_shifts_without
         if not expected_occ.startswith("OPEN") and expected_occ != "GROUNDED":
             assert res.driver_lookup[(expected_occ, t)] == (s, "102")
             assert any(
-                a.day_idx == t and a.vehicle == "102" and a.shift == s and a.driver == expected_occ
+                a.day_idx == t
+                and a.vehicle == "102"
+                and a.shift == s
+                and a.driver == expected_occ
                 for a in res.assignments
             )
 
@@ -1088,19 +1153,29 @@ def test_solver_full_cycle_grounding_with_freeze_preserves_locked_shifts_without
 
     # 4. Locked shifts are counted once (every driver stays within max_wkly and has exact assignment parity)
     for drv in drivers:
-        w1_assigns = [a for a in res.assignments if a.driver == drv.name and a.day_idx < 7]
-        w2_assigns = [a for a in res.assignments if a.driver == drv.name and a.day_idx >= 7]
+        w1_assigns = [
+            a for a in res.assignments if a.driver == drv.name and a.day_idx < 7
+        ]
+        w2_assigns = [
+            a for a in res.assignments if a.driver == drv.name and a.day_idx >= 7
+        ]
         w1_lookup = sum(
-            1 for t in range(7) if is_worked_driver_lookup_entry(res.driver_lookup[(drv.name, t)])
+            1
+            for t in range(7)
+            if is_worked_driver_lookup_entry(res.driver_lookup[(drv.name, t)])
         )
         w2_lookup = sum(
-            1 for t in range(7, 14) if is_worked_driver_lookup_entry(res.driver_lookup[(drv.name, t)])
+            1
+            for t in range(7, 14)
+            if is_worked_driver_lookup_entry(res.driver_lookup[(drv.name, t)])
         )
         assert len(w1_assigns) == w1_lookup <= drv.max_wkly
         assert len(w2_assigns) == w2_lookup <= drv.max_wkly
 
 
-def test_mid_cycle_resolve_preserves_removed_driver_on_locked_seat2_after_downgrade() -> None:
+def test_mid_cycle_resolve_preserves_removed_driver_on_locked_seat2_after_downgrade() -> (
+    None
+):
     """
     A removed driver assigned to Seat 2 of a 2-crew van on a locked day (`t < freeze_cutoff`)
     remains preserved after a mid-cycle 2->1 crew downgrade and is never scheduled on unlocked days.
@@ -1215,7 +1290,10 @@ def test_mid_cycle_resolve_preserves_removed_driver_on_locked_seat2_after_downgr
     assert solved.grid_lookup.get((1, "102", seat2_key)) == "RemovedSeat2"
     assert solved.driver_lookup.get(("RemovedSeat2", 1)) == ("Morning", "102")
     assert any(
-        a.day_idx == 1 and a.vehicle == "102" and a.shift == seat2_key and a.driver == "RemovedSeat2"
+        a.day_idx == 1
+        and a.vehicle == "102"
+        and a.shift == seat2_key
+        and a.driver == "RemovedSeat2"
         for a in solved.assignments
     )
     # Unlocked days (t >= 4) must contain neither RemovedSeat2 nor Seat 2 slots
@@ -1225,7 +1303,9 @@ def test_mid_cycle_resolve_preserves_removed_driver_on_locked_seat2_after_downgr
     )
 
 
-def test_fill_in_pass2_fills_only_open_slots_cross_shift_without_session_state() -> None:
+def test_fill_in_pass2_fills_only_open_slots_cross_shift_without_session_state() -> (
+    None
+):
     """Pass 1 excludes Fill-In drivers so primary drivers fill first; Pass 2 fills remaining OPEN slots cross-shift without touching `st.session_state`."""
     from unittest.mock import patch
 
@@ -1235,7 +1315,9 @@ def test_fill_in_pass2_fills_only_open_slots_cross_shift_without_session_state()
         def get(self, *_a: object, **_k: object) -> object:
             raise AssertionError("solver.solve must not read st.session_state")
 
-    fleet = [VehicleSpec(vehicle_id="102", status="Active", shifts_per_day=2, crew_size=1)]
+    fleet = [
+        VehicleSpec(vehicle_id="102", status="Active", shifts_per_day=2, crew_size=1)
+    ]
     cd = CycleDateConfig(week1_start=date(2026, 10, 25), cycle_length_days=7)
     # PrimaryAM works Sun-Tue (days 0..2), leaving Morning open on days 3..6 (4 slots).
     # PrimaryPM works Wed-Sat (days 3..6), leaving Afternoon open on days 0..2 (3 slots).
@@ -1302,9 +1384,13 @@ def test_fill_in_pass2_fills_only_open_slots_cross_shift_without_session_state()
     assert "2 Open Seats" in res.status
 
 
-def test_fill_in_pass2_does_not_displace_primary_and_ignores_called_out_perturbation() -> None:
+def test_fill_in_pass2_does_not_displace_primary_and_ignores_called_out_perturbation() -> (
+    None
+):
     """When primary drivers cover all slots, Fill-In works 0 shifts; when Pass 2 runs with prior call-out, called-out entries are not treated as worked shifts."""
-    fleet = [VehicleSpec(vehicle_id="102", status="Active", shifts_per_day=2, crew_size=1)]
+    fleet = [
+        VehicleSpec(vehicle_id="102", status="Active", shifts_per_day=2, crew_size=1)
+    ]
     cd = CycleDateConfig(week1_start=date(2026, 10, 25), cycle_length_days=2)
 
     # 1. Full primary coverage -> Fill-In gets 0 shifts
@@ -1432,7 +1518,9 @@ def test_fill_in_pass2_honors_remaining_time_budget_and_worker_cap(
     """When Pass 1 exhausts the solve time budget, Pass 2 is skipped cleanly while keeping Pass 1 results; otherwise Pass 2 receives remaining budget & capped workers."""
     import src.solver as solver_mod
 
-    fleet = [VehicleSpec(vehicle_id="102", status="Active", shifts_per_day=2, crew_size=1)]
+    fleet = [
+        VehicleSpec(vehicle_id="102", status="Active", shifts_per_day=2, crew_size=1)
+    ]
     cd = CycleDateConfig(week1_start=date(2026, 10, 25), cycle_length_days=2)
     drivers = [
         DriverProfile(
@@ -1462,7 +1550,9 @@ def test_fill_in_pass2_honors_remaining_time_budget_and_worker_cap(
 
     # Simulate Pass 1 consuming the entire 2.0s budget before Pass 2 starts
     clock_ticks = iter([100.0, 102.5, 102.5, 102.6])
-    monkeypatch.setattr(solver_mod.time, "perf_counter", lambda: next(clock_ticks, 102.6))
+    monkeypatch.setattr(
+        solver_mod.time, "perf_counter", lambda: next(clock_ticks, 102.6)
+    )
 
     res_exhausted = solve_schedule(
         drivers=drivers,
@@ -1475,6 +1565,3 @@ def test_fill_in_pass2_honors_remaining_time_budget_and_worker_cap(
     assert res_exhausted.grid_lookup[(0, "102", "Afternoon")] == "RegPM"
     assert res_exhausted.grid_lookup[(0, "102", "Morning")] == OPEN_SHIFT_LABEL
     assert not any(a.driver == "FillAM" for a in res_exhausted.assignments)
-
-
-
