@@ -12,3 +12,12 @@
 
 ---
 *(Append ~100–150 word delta per completed chat below, including actual model used, changed files, per-commit `+ins/-del` stats, commit SHA, checks run and counts, and any open follow-ups.)*
+
+### Wave 1 Complete — Branch Setup, Domain/ORM Schema & Alembic Migration `0004` (Tasks 1–2)
+- **Models & Routing:** Task 1 (`rank-neon`, `gemini-4-neon-medium`, 23/23 turns), Task 2 (`mig-neon-hi`, `gemini-4-neon-high`, 25/25 turns), read-only verifier (`scope-carbon`, `gemini-4-carbon-medium`), coordinator (`gemini-4-neon-xhigh`) — all verified `ROUTING PASS`.
+- **Commits & Stats (`feat/driver-rankings-excused-attendance`, cut from `main` `746107922966`):**
+  - `c6e73574c57b` — `style: format legacy models, database, and persistence tests` (`3 files, +333/-97`, AST-identical)
+  - `078937f9e3f9` — `feat(schema): add hard_min_wkly, rank solver config, excused parity, and normalized ranking ORM tables` (`3 files, +788/-1`)
+  - `76483fd58348` — `style: format legacy migration tests` (`2 files, +1049/-332`, AST-identical)
+  - `e7685acaf861` — `feat(migrations): add reversible Alembic 0004 for driver rankings and excused attendance` (`3 files, +1462/-23`)
+- **Verification & Gates:** Task 1 Red (`5 failed`) → Green Stage 1 (`15 passed`, 553 → 558); Task 2 Red (`4 failed`) → Python Stage 2 (`546 passed, 15 skipped`, 553 → 561, offline PG SQL + SQLite `0003→0004→0003→0004` backfill/reversibility verified; live PostgreSQL skipped/unverified per trial boundaries); `_evidence.py check` & `_receipt.py check --scoped` PASS.
