@@ -10,6 +10,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 import streamlit as st
 from packaging.requirements import Requirement
+from sqlalchemy import delete, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 import src.database as db_mod
@@ -18,7 +20,15 @@ from src.auth import AuthContext, AuthorizationError
 from src.database import (
     PRIMARY_ACTIVE_META_ID,
     ActiveScheduleMetadataORM,
+    CallOutRecordORM,
+    DriverProfileORM,
+    DriverRankingValueORM,
+    DriverRankOverrideORM,
     HistoricalCycleRecordORM,
+    RankingMetricDefinitionORM,
+    RankingPolicyConfigORM,
+    SolverConfigORM,
+    TardinessRecordORM,
     get_background_event_loop,
     init_db,
 )
@@ -35,7 +45,12 @@ from src.history_store import (
     run_async,
     save_persistent_app_state,
 )
-from src.models import CycleDateConfig, SolverConfig, SystemConstraintParams
+from src.models import (
+    CycleDateConfig,
+    DriverProfile,
+    SolverConfig,
+    SystemConstraintParams,
+)
 from tests.conftest import REPO_ROOT, AttrDict
 
 _UNAUTH_CTX = AuthContext.unauthenticated()
@@ -394,3 +409,439 @@ def test_requirements_txt_manifest_integrity() -> None:
     assert "pyinstaller" not in req_names
     assert "python-dotenv" in req_names
     assert "alembic" in req_names
+
+
+def test_driver_profile_hard_min_wkly_defaults_and_clamping() -> None:
+    """Verifies `DriverProfile.hard_min_wkly` defaults to 2 and clamps to `0 <= hard_min_wkly <= min_wkly`."""
+    regular = DriverProfile(
+        name="Alex",
+        shift_type="Morning",
+        status="Active",
+        avail_days_per_wk=5,
+        min_wkly=3,
+        max_wkly=5,
+        target_2wk=8,
+        target_w1=4,
+        target_w2=4,
+    )
+    assert regular.hard_min_wkly == 2
+
+    clamped_high = DriverProfile(
+        name="Taylor",
+        shift_type="Morning",
+        status="Active",
+        avail_days_per_wk=5,
+        min_wkly=3,
+        max_wkly=5,
+        target_2wk=8,
+        target_w1=4,
+        target_w2=4,
+        hard_min_wkly=5,
+    )
+    assert clamped_high.hard_min_wkly == 3
+
+    clamped_low = DriverProfile(
+        name="Jordan",
+        shift_type="Afternoon",
+        status="Active",
+        avail_days_per_wk=5,
+        min_wkly=3,
+        max_wkly=5,
+        target_2wk=8,
+        target_w1=4,
+        target_w2=4,
+        hard_min_wkly=-2,
+    )
+    assert clamped_low.hard_min_wkly == 0
+
+    fill_in = DriverProfile(
+        name="FillInOne",
+        shift_type="Morning",
+        status="Active",
+        avail_days_per_wk=7,
+        min_wkly=0,
+        max_wkly=5,
+        target_2wk=0,
+        target_w1=0,
+        target_w2=0,
+        is_fill_in=True,
+    )
+    assert fill_in.hard_min_wkly == 0
+
+
+def test_solver_config_rank_fields_defaults_and_clamping() -> None:
+    """Verifies `SolverConfig` rank-priority defaults (`D-013a`, `D-013c`) and non-negative weight clamping."""
+    cfg = SolverConfig()
+    assert cfg.use_rank_priority_mode is True
+    assert cfg.weight_tier2_soft_max_excess == 180000
+    assert cfg.weight_hard_floor_shortfall == 80000
+    assert cfg.weight_soft_min_shortfall == 35000
+    assert cfg.weight_rank_priority_bonus == 4000
+
+    clamped = SolverConfig(
+        use_rank_priority_mode=False,
+        weight_tier2_soft_max_excess=-10,
+        weight_hard_floor_shortfall=-5,
+        weight_soft_min_shortfall=-1,
+        weight_rank_priority_bonus=-100,
+    )
+    assert clamped.use_rank_priority_mode is False
+    assert clamped.weight_tier2_soft_max_excess == 0
+    assert clamped.weight_hard_floor_shortfall == 0
+    assert clamped.weight_soft_min_shortfall == 0
+    assert clamped.weight_rank_priority_bonus == 0
+
+
+@pytest.mark.asyncio
+async def test_driver_profile_and_solver_config_orm_rank_roundtrip_and_constraints(
+    async_db_session: AsyncSession,
+) -> None:
+    """Verifies `hard_min_wkly` and `SolverConfig` rank fields round-trip and enforce DB constraints."""
+    fleet = get_default_fleet()
+    drivers = get_default_drivers()
+    for drv in drivers:
+        if drv.name == "Alex":
+            drv.hard_min_wkly = 1
+        elif drv.name == "Taylor":
+            drv.min_wkly = 0
+            drv.is_fill_in = True
+            drv.hard_min_wkly = 0
+
+    sys_params = SystemConstraintParams()
+    cycle_dates = CycleDateConfig()
+    config = SolverConfig(
+        use_rank_priority_mode=False,
+        weight_tier2_soft_max_excess=190000,
+        weight_hard_floor_shortfall=85000,
+        weight_soft_min_shortfall=40000,
+        weight_rank_priority_bonus=4500,
+    )
+    sched_res = build_control_panel_baseline_result(
+        fleet, drivers, sys_params, cycle_dates, config
+    )
+
+    await save_persistent_app_state(
+        fleet=fleet,
+        drivers=drivers,
+        system_params=sys_params,
+        cycle_dates=cycle_dates,
+        config=config,
+        schedule_result=sched_res,
+        session=async_db_session,
+        auth_context=_MGR_CTX,
+    )
+    await async_db_session.commit()
+
+    loaded = await load_persistent_app_state(
+        session=async_db_session, auth_context=_DRV_CTX
+    )
+    assert loaded is not None
+    _, l_drivers, _, _, l_cfg, _ = loaded
+    alex = next(d for d in l_drivers if d.name == "Alex")
+    taylor = next(d for d in l_drivers if d.name == "Taylor")
+    assert alex.hard_min_wkly == 1
+    assert taylor.hard_min_wkly == 0
+    assert l_cfg.use_rank_priority_mode is False
+    assert l_cfg.weight_tier2_soft_max_excess == 190000
+    assert l_cfg.weight_hard_floor_shortfall == 85000
+    assert l_cfg.weight_soft_min_shortfall == 40000
+    assert l_cfg.weight_rank_priority_bonus == 4500
+
+    # Omitted hard_min_wkly on a min_wkly=0 Fill-In ORM insert clamps to 0 via context-sensitive default
+    omitted_fill_in = DriverProfileORM(
+        name="OmittedFillIn",
+        shift_type="Morning",
+        status="Active",
+        avail_days_per_wk=7,
+        min_wkly=0,
+        max_wkly=5,
+        target_2wk=0,
+        target_w1=0,
+        target_w2=0,
+    )
+    async_db_session.add(omitted_fill_in)
+    await async_db_session.flush()
+    assert omitted_fill_in.hard_min_wkly == 0
+
+    # Explicit invalid hard_min_wkly > min_wkly must fail CheckConstraint
+    async with async_db_session.begin_nested():
+        async_db_session.add(
+            DriverProfileORM(
+                name="InvalidFloorDriver",
+                shift_type="Morning",
+                status="Active",
+                avail_days_per_wk=5,
+                min_wkly=2,
+                max_wkly=5,
+                target_2wk=6,
+                target_w1=3,
+                target_w2=3,
+                hard_min_wkly=3,
+            )
+        )
+        with pytest.raises(IntegrityError):
+            await async_db_session.flush()
+
+    # Negative rank weight on SolverConfigORM must fail CheckConstraint
+    async with async_db_session.begin_nested():
+        async_db_session.add(
+            SolverConfigORM(
+                id=99,
+                weight_hard_floor_shortfall=-1,
+            )
+        )
+        with pytest.raises(IntegrityError):
+            await async_db_session.flush()
+
+
+@pytest.mark.asyncio
+async def test_callout_and_tardiness_excused_parity_constraints(
+    async_db_session: AsyncSession,
+) -> None:
+    """Verifies `is_excused` <-> `incident_category` defaults, valid categories, and parity CheckConstraints."""
+    default_co = CallOutRecordORM(
+        week_of="2026-10-25",
+        day_idx=0,
+        day_label="Sun 25th",
+        calendar_date="2026-10-25",
+        vehicle="101",
+        shift="Morning",
+        driver="Alex",
+    )
+    excused_co = CallOutRecordORM(
+        week_of="2026-10-25",
+        day_idx=1,
+        day_label="Mon 26th",
+        calendar_date="2026-10-26",
+        vehicle="101",
+        shift="Morning",
+        driver="Alex",
+        is_excused=True,
+        incident_category="excused_pto",
+    )
+    default_td = TardinessRecordORM(
+        week_of="2026-10-25",
+        day_idx=0,
+        day_label="Sun 25th",
+        calendar_date="2026-10-25",
+        vehicle="102",
+        shift="Morning",
+        driver="Taylor",
+    )
+    excused_td = TardinessRecordORM(
+        week_of="2026-10-25",
+        day_idx=1,
+        day_label="Mon 26th",
+        calendar_date="2026-10-26",
+        vehicle="102",
+        shift="Morning",
+        driver="Taylor",
+        is_excused=True,
+        incident_category="excused_tardy",
+    )
+    async_db_session.add_all([default_co, excused_co, default_td, excused_td])
+    await async_db_session.flush()
+
+    assert default_co.to_dict()["isExcused"] is False
+    assert default_co.to_dict()["incidentCategory"] == "unexcused_callout"
+    assert excused_co.to_dict()["isExcused"] is True
+    assert excused_co.to_dict()["incidentCategory"] == "excused_pto"
+    assert default_td.to_dict()["isExcused"] is False
+    assert default_td.to_dict()["incidentCategory"] == "unexcused_tardy"
+    assert excused_td.to_dict()["isExcused"] is True
+    assert excused_td.to_dict()["incidentCategory"] == "excused_tardy"
+
+    # Mismatched CallOutRecordORM parity (is_excused=True with unexcused_callout)
+    async with async_db_session.begin_nested():
+        async_db_session.add(
+            CallOutRecordORM(
+                week_of="2026-10-25",
+                day_idx=2,
+                day_label="Tue 27th",
+                calendar_date="2026-10-27",
+                vehicle="101",
+                shift="Morning",
+                driver="Alex",
+                is_excused=True,
+                incident_category="unexcused_callout",
+            )
+        )
+        with pytest.raises(IntegrityError):
+            await async_db_session.flush()
+
+    # Mismatched CallOutRecordORM parity (is_excused=False with excused_sick)
+    async with async_db_session.begin_nested():
+        async_db_session.add(
+            CallOutRecordORM(
+                week_of="2026-10-25",
+                day_idx=3,
+                day_label="Wed 28th",
+                calendar_date="2026-10-28",
+                vehicle="101",
+                shift="Morning",
+                driver="Alex",
+                is_excused=False,
+                incident_category="excused_sick",
+            )
+        )
+        with pytest.raises(IntegrityError):
+            await async_db_session.flush()
+
+    # Mismatched TardinessRecordORM parity (is_excused=True with unexcused_tardy)
+    async with async_db_session.begin_nested():
+        async_db_session.add(
+            TardinessRecordORM(
+                week_of="2026-10-25",
+                day_idx=2,
+                day_label="Tue 27th",
+                calendar_date="2026-10-27",
+                vehicle="102",
+                shift="Morning",
+                driver="Taylor",
+                is_excused=True,
+                incident_category="unexcused_tardy",
+            )
+        )
+        with pytest.raises(IntegrityError):
+            await async_db_session.flush()
+
+
+@pytest.mark.asyncio
+async def test_normalized_ranking_tables_constraints_and_roster_reload_survival(
+    async_db_session: AsyncSession,
+) -> None:
+    """Verifies the 4 normalized ranking ORM tables, their constraints, and survival across `delete(DriverProfileORM)`."""
+    # Seed a driver profile to verify delete(DriverProfileORM) does not cascade into ranking tables
+    async_db_session.add(
+        DriverProfileORM(
+            name="Alex",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=5,
+            min_wkly=3,
+            max_wkly=5,
+            target_2wk=8,
+            target_w1=4,
+            target_w2=4,
+            hard_min_wkly=2,
+        )
+    )
+    policy = RankingPolicyConfigORM(id=1)
+    metric = RankingMetricDefinitionORM(
+        metric_key="safety_score",
+        display_name="Safety Score",
+        is_builtin=False,
+        is_active=True,
+        weight=25.0,
+        direction="higher_is_better",
+        normalization_mode="percent_0_100",
+        display_order=10,
+    )
+    async_db_session.add_all([policy, metric])
+    await async_db_session.flush()
+
+    val = DriverRankingValueORM(
+        driver_name="Alex",
+        metric_key="safety_score",
+        numeric_value=94.5,
+        updated_by="fleet.manager@example.com",
+    )
+    override = DriverRankOverrideORM(
+        driver_name="Alex",
+        manual_rank=1,
+        override_reason="Senior lead trainer",
+        updated_by="fleet.manager@example.com",
+    )
+    async_db_session.add_all([val, override])
+    await async_db_session.commit()
+
+    # Verify policy defaults
+    loaded_policy = await async_db_session.get(RankingPolicyConfigORM, 1)
+    assert loaded_policy is not None
+    assert loaded_policy.enabled is True
+    assert loaded_policy.tier1_reliability_threshold == 95.0
+    assert loaded_policy.tier2_floor_reliability_pct == 70.0
+    assert loaded_policy.tardy_weight == 0.5
+    assert loaded_policy.lookback_days == 60
+    assert loaded_policy.min_scheduled_shifts_for_tier2 == 5
+    assert loaded_policy.legacy_review_acknowledged is False
+
+    # Verify delete(DriverProfileORM) preserves driver_ranking_values and driver_rank_overrides
+    await async_db_session.execute(delete(DriverProfileORM))
+    await async_db_session.commit()
+
+    surviving_vals = (
+        (await async_db_session.execute(select(DriverRankingValueORM))).scalars().all()
+    )
+    surviving_overrides = (
+        (await async_db_session.execute(select(DriverRankOverrideORM))).scalars().all()
+    )
+    assert len(surviving_vals) == 1
+    assert surviving_vals[0].driver_name == "Alex"
+    assert surviving_vals[0].numeric_value == 94.5
+    assert len(surviving_overrides) == 1
+    assert surviving_overrides[0].driver_name == "Alex"
+    assert surviving_overrides[0].manual_rank == 1
+
+    # Verify CheckConstraints reject invalid rows
+    async with async_db_session.begin_nested():
+        async_db_session.add(RankingPolicyConfigORM(id=2))
+        with pytest.raises(IntegrityError):
+            await async_db_session.flush()
+
+    async with async_db_session.begin_nested():
+        async_db_session.add(
+            RankingMetricDefinitionORM(
+                metric_key="bad_norm",
+                display_name="Bad Norm",
+                normalization_mode="invalid_mode",
+            )
+        )
+        with pytest.raises(IntegrityError):
+            await async_db_session.flush()
+
+    async with async_db_session.begin_nested():
+        async_db_session.add(
+            DriverRankOverrideORM(
+                driver_name="Taylor",
+                manual_rank=0,
+                override_reason="Invalid rank",
+            )
+        )
+        with pytest.raises(IntegrityError):
+            await async_db_session.flush()
+
+    async with async_db_session.begin_nested():
+        async_db_session.add(
+            DriverRankOverrideORM(
+                driver_name="Taylor",
+                manual_rank=2,
+                override_reason="   ",
+            )
+        )
+        with pytest.raises(IntegrityError):
+            await async_db_session.flush()
+
+    # Case-insensitive unique index on driver_rank_overrides.driver_name
+    async with async_db_session.begin_nested():
+        async_db_session.add(
+            DriverRankOverrideORM(
+                driver_name="alex",
+                manual_rank=2,
+                override_reason="Duplicate case-insensitive name",
+            )
+        )
+        with pytest.raises(IntegrityError):
+            await async_db_session.flush()
+
+    # Verify FK on metric_key cascades when custom metric is deleted
+    await async_db_session.execute(
+        delete(RankingMetricDefinitionORM).where(
+            RankingMetricDefinitionORM.metric_key == "safety_score"
+        )
+    )
+    await async_db_session.commit()
+    remaining_vals = (
+        (await async_db_session.execute(select(DriverRankingValueORM))).scalars().all()
+    )
+    assert remaining_vals == []

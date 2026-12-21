@@ -272,10 +272,23 @@ class DriverProfile:
     custom_notes: str = ""
     two_person_qualified: bool = False
     is_fill_in: bool = False
+    hard_min_wkly: int = 2
 
     def __post_init__(self) -> None:
         self.two_person_qualified = bool(self.two_person_qualified)
         self.is_fill_in = bool(self.is_fill_in)
+        try:
+            min_wkly_clamped = max(0, int(self.min_wkly))
+        except (TypeError, ValueError):
+            min_wkly_clamped = 0
+        if self.hard_min_wkly is None:
+            raw_hard_min = 2
+        else:
+            try:
+                raw_hard_min = int(self.hard_min_wkly)
+            except (TypeError, ValueError):
+                raw_hard_min = 2
+        self.hard_min_wkly = max(0, min(raw_hard_min, min_wkly_clamped))
 
     @property
     def available_weekdays_label(self) -> str:
@@ -320,6 +333,11 @@ class SolverConfig:
     weight_reference_similarity: int = 10
     weight_day_work_change: int = 450
     weight_unaffected_vehicle_change: int = 1400
+    use_rank_priority_mode: bool = True
+    weight_tier2_soft_max_excess: int = 180000
+    weight_hard_floor_shortfall: int = 80000
+    weight_soft_min_shortfall: int = 35000
+    weight_rank_priority_bonus: int = 4000
 
     def __post_init__(self) -> None:
         worker_limit = get_solver_num_workers_limit()
@@ -328,6 +346,18 @@ class SolverConfig:
         except (TypeError, ValueError):
             requested = worker_limit
         self.num_search_workers = max(1, min(requested, worker_limit))
+        self.use_rank_priority_mode = bool(self.use_rank_priority_mode)
+        for attr, default_val in (
+            ("weight_tier2_soft_max_excess", 180000),
+            ("weight_hard_floor_shortfall", 80000),
+            ("weight_soft_min_shortfall", 35000),
+            ("weight_rank_priority_bonus", 4000),
+        ):
+            try:
+                coerced = int(getattr(self, attr))
+            except (TypeError, ValueError):
+                coerced = default_val
+            setattr(self, attr, max(0, coerced))
 
 
 @dataclass

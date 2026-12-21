@@ -522,6 +522,24 @@ class SolverConfigORM(Base):
     """Relational mapping for `SolverConfig` (OR-Tools CP-SAT execution & penalty weights)."""
 
     __tablename__ = "solver_configs"
+    __table_args__ = (
+        CheckConstraint(
+            "weight_tier2_soft_max_excess >= 0",
+            name="ck_solver_configs_tier2_soft_max_non_neg",
+        ),
+        CheckConstraint(
+            "weight_hard_floor_shortfall >= 0",
+            name="ck_solver_configs_hard_floor_non_neg",
+        ),
+        CheckConstraint(
+            "weight_soft_min_shortfall >= 0",
+            name="ck_solver_configs_soft_min_non_neg",
+        ),
+        CheckConstraint(
+            "weight_rank_priority_bonus >= 0",
+            name="ck_solver_configs_rank_priority_non_neg",
+        ),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
     time_limit_seconds: Mapped[float] = mapped_column(
@@ -570,6 +588,21 @@ class SolverConfigORM(Base):
     weight_unaffected_vehicle_change: Mapped[int] = mapped_column(
         Integer, nullable=False, default=1400
     )
+    use_rank_priority_mode: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default=text("true")
+    )
+    weight_tier2_soft_max_excess: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=180000, server_default=text("180000")
+    )
+    weight_hard_floor_shortfall: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=80000, server_default=text("80000")
+    )
+    weight_soft_min_shortfall: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=35000, server_default=text("35000")
+    )
+    weight_rank_priority_bonus: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=4000, server_default=text("4000")
+    )
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         server_default=func.now(),
@@ -595,6 +628,11 @@ class SolverConfigORM(Base):
             weight_reference_similarity=int(self.weight_reference_similarity),
             weight_day_work_change=int(self.weight_day_work_change),
             weight_unaffected_vehicle_change=int(self.weight_unaffected_vehicle_change),
+            use_rank_priority_mode=bool(self.use_rank_priority_mode),
+            weight_tier2_soft_max_excess=int(self.weight_tier2_soft_max_excess),
+            weight_hard_floor_shortfall=int(self.weight_hard_floor_shortfall),
+            weight_soft_min_shortfall=int(self.weight_soft_min_shortfall),
+            weight_rank_priority_bonus=int(self.weight_rank_priority_bonus),
         )
 
     @classmethod
@@ -617,6 +655,11 @@ class SolverConfigORM(Base):
             weight_reference_similarity=int(cfg.weight_reference_similarity),
             weight_day_work_change=int(cfg.weight_day_work_change),
             weight_unaffected_vehicle_change=int(cfg.weight_unaffected_vehicle_change),
+            use_rank_priority_mode=bool(cfg.use_rank_priority_mode),
+            weight_tier2_soft_max_excess=int(cfg.weight_tier2_soft_max_excess),
+            weight_hard_floor_shortfall=int(cfg.weight_hard_floor_shortfall),
+            weight_soft_min_shortfall=int(cfg.weight_soft_min_shortfall),
+            weight_rank_priority_bonus=int(cfg.weight_rank_priority_bonus),
         )
 
 
@@ -834,6 +877,19 @@ class DriverPreferredVehicleORM(Base):
     )
 
 
+def _default_driver_hard_min_wkly(context: Any) -> int:
+    """Clamps omitted `hard_min_wkly` to `min(2, max(0, min_wkly))` for pre-Task-9 upserts."""
+    params = context.get_current_parameters() if context is not None else {}
+    raw_min = params.get("min_wkly")
+    if raw_min is None:
+        return 2
+    try:
+        min_wkly_val = max(0, int(raw_min))
+    except (TypeError, ValueError):
+        return 2
+    return min(2, min_wkly_val)
+
+
 class DriverProfileORM(Base):
     """Relational mapping for `DriverProfile` (Section 4: Driver Roster & Priority Shift Allocator)."""
 
@@ -843,6 +899,10 @@ class DriverProfileORM(Base):
             "shift_type IN ('Morning', 'Afternoon')", name="ck_driver_shift_type"
         ),
         CheckConstraint("status IN ('Active', 'Inactive')", name="ck_driver_status"),
+        CheckConstraint(
+            "hard_min_wkly >= 0 AND hard_min_wkly <= min_wkly",
+            name="ck_driver_profiles_hard_min_wkly",
+        ),
     )
 
     name: Mapped[str] = mapped_column(String(64), primary_key=True)
@@ -872,6 +932,12 @@ class DriverProfileORM(Base):
     )
     custom_notes: Mapped[str] = mapped_column(Text, nullable=False, default="")
     roster_order: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    hard_min_wkly: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=_default_driver_hard_min_wkly,
+        server_default=text("2"),
+    )
 
     available_weekday_rows: Mapped[list[DriverAvailableWeekdayORM]] = relationship(
         "DriverAvailableWeekdayORM",
@@ -926,6 +992,7 @@ class DriverProfileORM(Base):
             previous_cycle_shifts=int(self.previous_cycle_shifts),
             last_30_days_shifts=int(self.last_30_days_shifts),
             custom_notes=self.custom_notes or "",
+            hard_min_wkly=int(self.hard_min_wkly),
         )
 
     @classmethod
@@ -967,6 +1034,7 @@ class DriverProfileORM(Base):
             last_30_days_shifts=int(prof.last_30_days_shifts),
             custom_notes=prof.custom_notes or "",
             roster_order=roster_order,
+            hard_min_wkly=int(prof.hard_min_wkly),
             available_weekday_rows=[
                 DriverAvailableWeekdayORM(driver_name=prof.name, weekday_idx=w)
                 for w in unique_weekdays
@@ -1394,6 +1462,11 @@ class CallOutRecordORM(Base):
             "shift",
             name="uq_callout_date_driver_veh_shift",
         ),
+        CheckConstraint(
+            "(is_excused = false AND incident_category = 'unexcused_callout') OR "
+            "(is_excused = true AND incident_category IN ('excused_sick', 'excused_pto', 'excused_other'))",
+            name="ck_call_out_records_excused_category_parity",
+        ),
         Index("ix_call_out_records_date_driver", "calendar_date", "driver"),
         Index("ix_call_out_records_week_of", "week_of"),
     )
@@ -1408,6 +1481,15 @@ class CallOutRecordORM(Base):
     driver: Mapped[str] = mapped_column(String(64), nullable=False)
     vacated_to_open: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False
+    )
+    is_excused: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    incident_category: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        default="unexcused_callout",
+        server_default=text("'unexcused_callout'"),
     )
     notes: Mapped[str] = mapped_column(Text, nullable=False, default="")
     created_at: Mapped[datetime] = mapped_column(
@@ -1428,6 +1510,8 @@ class CallOutRecordORM(Base):
             "shift": self.shift,
             "driver": self.driver,
             "vacatedToOpen": bool(self.vacated_to_open),
+            "isExcused": bool(self.is_excused),
+            "incidentCategory": self.incident_category,
             "notes": self.notes or "",
             "createdAt": self.created_at.strftime("%Y-%m-%d %H:%M:%S")
             if self.created_at
@@ -1453,6 +1537,11 @@ class TardinessRecordORM(Base):
             "shift",
             name="uq_tardiness_date_driver_veh_shift",
         ),
+        CheckConstraint(
+            "(is_excused = false AND incident_category = 'unexcused_tardy') OR "
+            "(is_excused = true AND incident_category = 'excused_tardy')",
+            name="ck_tardiness_records_excused_category_parity",
+        ),
         Index("ix_tardiness_records_date_driver", "calendar_date", "driver"),
         Index("ix_tardiness_records_week_of", "week_of"),
     )
@@ -1465,6 +1554,15 @@ class TardinessRecordORM(Base):
     vehicle: Mapped[str] = mapped_column(String(16), nullable=False)
     shift: Mapped[str] = mapped_column(String(32), nullable=False)
     driver: Mapped[str] = mapped_column(String(64), nullable=False)
+    is_excused: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    incident_category: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        default="unexcused_tardy",
+        server_default=text("'unexcused_tardy'"),
+    )
     notes: Mapped[str] = mapped_column(Text, nullable=False, default="")
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
@@ -1483,6 +1581,8 @@ class TardinessRecordORM(Base):
             "vehicle": self.vehicle,
             "shift": self.shift,
             "driver": self.driver,
+            "isExcused": bool(self.is_excused),
+            "incidentCategory": self.incident_category,
             "notes": self.notes or "",
             "createdAt": self.created_at.strftime("%Y-%m-%d %H:%M:%S")
             if self.created_at
@@ -1608,6 +1708,212 @@ class EmailDispatchLogORM(Base):
             "gmail_url": self.gmail_url,
             "mailto_url": self.mailto_url,
         }
+
+
+# ------------------------------------------------------------------------------
+# 2.14 RankingPolicyConfigORM -> `ranking_policy_configs` (Singleton Policy)
+# ------------------------------------------------------------------------------
+class RankingPolicyConfigORM(Base):
+    """
+    Singleton Manager-only policy table for Weighted Driver Ranking & Two-Tier
+    Attendance Reliability Bounds (`D-013`).
+    """
+
+    __tablename__ = "ranking_policy_configs"
+    __table_args__ = (
+        CheckConstraint("id = 1", name="ck_ranking_policy_configs_singleton"),
+        CheckConstraint(
+            "tier1_reliability_threshold >= 0.0 AND tier1_reliability_threshold <= 100.0",
+            name="ck_ranking_policy_tier1_threshold_range",
+        ),
+        CheckConstraint(
+            "tier2_floor_reliability_pct >= 0.0 AND tier2_floor_reliability_pct <= 100.0",
+            name="ck_ranking_policy_tier2_floor_range",
+        ),
+        CheckConstraint(
+            "tier2_floor_reliability_pct < tier1_reliability_threshold",
+            name="ck_ranking_policy_tier2_below_tier1",
+        ),
+        CheckConstraint(
+            "tardy_weight >= 0.0", name="ck_ranking_policy_tardy_weight_non_neg"
+        ),
+        CheckConstraint(
+            "lookback_days >= 1", name="ck_ranking_policy_lookback_days_pos"
+        ),
+        CheckConstraint(
+            "min_scheduled_shifts_for_tier2 >= 0",
+            name="ck_ranking_policy_min_shifts_non_neg",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
+    enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default=text("true")
+    )
+    tier1_reliability_threshold: Mapped[float] = mapped_column(
+        Float, nullable=False, default=95.0, server_default=text("95.0")
+    )
+    tier2_floor_reliability_pct: Mapped[float] = mapped_column(
+        Float, nullable=False, default=70.0, server_default=text("70.0")
+    )
+    tardy_weight: Mapped[float] = mapped_column(
+        Float, nullable=False, default=0.5, server_default=text("0.5")
+    )
+    lookback_days: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=60, server_default=text("60")
+    )
+    min_scheduled_shifts_for_tier2: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=5, server_default=text("5")
+    )
+    legacy_review_acknowledged: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    updated_by: Mapped[str] = mapped_column(
+        String(128), nullable=False, default="system", server_default=text("'system'")
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        onupdate=func.now(),
+        nullable=False,
+    )
+
+
+# ------------------------------------------------------------------------------
+# 2.15 RankingMetricDefinitionORM -> `ranking_metric_definitions`
+# ------------------------------------------------------------------------------
+class RankingMetricDefinitionORM(Base):
+    """
+    Defines built-in and custom numeric ranking metrics, weights, direction,
+    and normalization mode (`percent_0_100` vs `fleet_minmax`).
+    """
+
+    __tablename__ = "ranking_metric_definitions"
+    __table_args__ = (
+        CheckConstraint("weight >= 0.0", name="ck_ranking_metric_defs_weight_non_neg"),
+        CheckConstraint(
+            "direction IN ('higher_is_better', 'lower_is_better')",
+            name="ck_ranking_metric_defs_direction",
+        ),
+        CheckConstraint(
+            "normalization_mode IN ('percent_0_100', 'fleet_minmax')",
+            name="ck_ranking_metric_defs_norm_mode",
+        ),
+        Index("ix_ranking_metric_defs_order", "display_order", "metric_key"),
+    )
+
+    metric_key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    display_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    is_builtin: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    is_active: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default=text("true")
+    )
+    weight: Mapped[float] = mapped_column(
+        Float, nullable=False, default=0.0, server_default=text("0.0")
+    )
+    direction: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default="higher_is_better",
+        server_default=text("'higher_is_better'"),
+    )
+    normalization_mode: Mapped[str] = mapped_column(
+        String(24),
+        nullable=False,
+        default="fleet_minmax",
+        server_default=text("'fleet_minmax'"),
+    )
+    display_order: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        nullable=False,
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        onupdate=func.now(),
+        nullable=False,
+    )
+
+
+# ------------------------------------------------------------------------------
+# 2.16 DriverRankingValueORM -> `driver_ranking_values`
+# ------------------------------------------------------------------------------
+class DriverRankingValueORM(Base):
+    """
+    Stores per-driver custom numeric metric values. Intentionally decoupled from
+    `driver_profiles.name` (zero FK) so roster reloads (`delete(DriverProfileORM)`)
+    never wipe driver stats, while cascading deletes on custom metric removal.
+    """
+
+    __tablename__ = "driver_ranking_values"
+    __table_args__ = (
+        Index("ix_driver_ranking_values_driver_name", "driver_name"),
+        Index("ix_driver_ranking_values_metric_key", "metric_key"),
+    )
+
+    driver_name: Mapped[str] = mapped_column(String(64), primary_key=True)
+    metric_key: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("ranking_metric_definitions.metric_key", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    numeric_value: Mapped[float] = mapped_column(Float, nullable=False)
+    updated_by: Mapped[str] = mapped_column(
+        String(128), nullable=False, default="system", server_default=text("'system'")
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        onupdate=func.now(),
+        nullable=False,
+    )
+
+
+# ------------------------------------------------------------------------------
+# 2.17 DriverRankOverrideORM -> `driver_rank_overrides`
+# ------------------------------------------------------------------------------
+class DriverRankOverrideORM(Base):
+    """
+    Stores Manager manual shift-rank pins with logged reasons (`D-013c`).
+    Intentionally decoupled from `driver_profiles.name` (zero FK) so roster reloads
+    never wipe overrides, and omits `shift_type` so live `DriverProfile.shift_type`
+    remains the single source of truth.
+    """
+
+    __tablename__ = "driver_rank_overrides"
+    __table_args__ = (
+        CheckConstraint(
+            "manual_rank >= 1", name="ck_driver_rank_overrides_manual_rank_pos"
+        ),
+        CheckConstraint(
+            "length(trim(override_reason)) > 0",
+            name="ck_driver_rank_overrides_reason_non_empty",
+        ),
+        Index(
+            "uq_driver_rank_overrides_lower_name",
+            text("lower(driver_name)"),
+            unique=True,
+        ),
+    )
+
+    driver_name: Mapped[str] = mapped_column(String(64), primary_key=True)
+    manual_rank: Mapped[int] = mapped_column(Integer, nullable=False)
+    override_reason: Mapped[str] = mapped_column(Text, nullable=False)
+    updated_by: Mapped[str] = mapped_column(
+        String(128), nullable=False, default="system", server_default=text("'system'")
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        onupdate=func.now(),
+        nullable=False,
+    )
 
 
 # ==============================================================================
