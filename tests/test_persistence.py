@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import threading
 import tomllib
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -984,17 +985,19 @@ async def test_tardiness_excused_crud_parity_and_rbac(
 
 
 def test_list_scheduled_shifts_for_date_and_excused_rolling_metrics(
+    tmp_path: Path,
     fake_session_state: AttrDict,
 ) -> None:
-    """Verifies Daily Quick-Log shift listing and denominator-excluding excused metrics with legacy key parity."""
+    """Verifies Daily Quick-Log shift listing (including vacated call-outs) and denominator-excluding excused metrics against real SQLite collaborators."""
+    from contextlib import asynccontextmanager
     from datetime import date
 
-    import streamlit as st
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
     import src.attendance_service as att_mod
-    from src.auth import AuthContext, AuthorizationError
-    from src.models import ScheduleResult, VehicleSpec
-    from src.swap_routes import CallOutRecordResponse
+    import src.swap_routes as sr_mod
+    from src.database import Base, CycleDateConfigORM
+    from src.models import OPEN_SHIFT_LABEL, ScheduleResult, VehicleSpec
 
     mgr_ctx = AuthContext.manager("fleet.manager@example.com")
     drv_ctx = AuthContext.driver(
@@ -1035,10 +1038,12 @@ def test_list_scheduled_shifts_for_date_and_excused_rolling_metrics(
             target_w2=4,
         ),
     ]
-    # Alex scheduled 5 days (Sun Oct 25..Thu Oct 29), Taylor scheduled 4 days (Sun..Wed)
+    # Alex scheduled 5 days (Sun Oct 25..Thu Oct 29), Taylor scheduled 4 days (Sun..Wed).
+    # Day 1 (Oct 26) for Alex is vacated to OPEN_SHIFT_LABEL so list_scheduled_shifts_for_date
+    # exercises its vacated-slot call-out branch alongside Taylor's on-grid call-out.
     grid: dict[tuple[int, str, str], str] = {
         (0, "102", "Morning"): "Alex",
-        (1, "102", "Morning"): "Alex",
+        (1, "102", "Morning"): OPEN_SHIFT_LABEL,
         (2, "102", "Morning"): "Alex",
         (3, "102", "Morning"): "Alex",
         (4, "102", "Morning"): "Alex",
@@ -1061,70 +1066,91 @@ def test_list_scheduled_shifts_for_date_and_excused_rolling_metrics(
         config=SolverConfig(),
     )
 
-    # Alex has 1 excused call-out (Oct 26) and 1 excused tardy (Oct 27) -> 100% reliability, 4 effective scheduled!
-    # Taylor has 1 unexcused call-out (Oct 26) and 1 unexcused tardy (Oct 27) -> 75% reliability, 4 effective scheduled!
-    fake_callouts = [
-        CallOutRecordResponse(
-            id=10,
-            weekOf="2026-10-25",
-            dayIdx=1,
-            dayLabel="Mon 26th",
-            calendarDate="2026-10-26",
-            vehicle="102",
-            shift="Morning",
-            driver="Alex",
-            vacatedToOpen=True,
-            isExcused=True,
-            incidentCategory="excused_sick",
+    db_url = f"sqlite+aiosqlite:///{(tmp_path / 'attendance_metrics.db').as_posix()}"
+
+    @asynccontextmanager
+    async def _sqlite_db_ctx():
+        engine = create_async_engine(db_url)
+        try:
+            sf = async_sessionmaker(
+                bind=engine, class_=AsyncSession, expire_on_commit=False
+            )
+            async with sf() as sess:
+                yield sess
+        finally:
+            await engine.dispose()
+
+    async def _seed_real_incidents() -> None:
+        engine = create_async_engine(db_url)
+        try:
+            async with engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+        finally:
+            await engine.dispose()
+
+        async with _sqlite_db_ctx() as seed_sess:
+            seed_sess.add(CycleDateConfigORM.from_domain(cd))
+            seed_sess.add(
+                ActiveScheduleMetadataORM(
+                    id=PRIMARY_ACTIVE_META_ID,
+                    status="OPTIMAL",
+                    grid_lookup_serialized={
+                        "1|102|Morning": "Alex",
+                        "1|103|Afternoon": "Taylor",
+                    },
+                    driver_lookup_serialized={},
+                )
+            )
+            await seed_sess.commit()
+
+        # Alex: 1 excused call-out (vacated_to_open=True on Oct 26) + 1 excused tardy (Oct 27)
+        await sr_mod._execute_mark_slot_called_out(
+            1,
+            "102",
+            "Morning",
+            "Alex",
+            vacate_to_open=True,
+            is_excused=True,
+            incident_category="excused_sick",
             notes="Doctor note",
-            createdAt="2026-10-26 07:00:00",
-        ),
-        CallOutRecordResponse(
-            id=11,
-            weekOf="2026-10-25",
-            dayIdx=1,
-            dayLabel="Mon 26th",
-            calendarDate="2026-10-26",
-            vehicle="103",
-            shift="Afternoon",
-            driver="Taylor",
-            vacatedToOpen=False,
-            isExcused=False,
-            incidentCategory="unexcused_callout",
+            auth_context=mgr_ctx,
+        )
+        await att_mod._db_record_tardiness(
+            "2026-10-27",
+            "Alex",
+            "102",
+            "Morning",
+            day_idx=2,
+            week_of="2026-10-25",
+            notes="Approved delay",
+            is_excused=True,
+            incident_category="excused_tardy",
+            auth_context=mgr_ctx,
+        )
+        # Taylor: 1 unexcused call-out (Oct 26) + 1 unexcused tardy (Oct 27)
+        await sr_mod._execute_mark_slot_called_out(
+            1,
+            "103",
+            "Afternoon",
+            "Taylor",
+            vacate_to_open=False,
+            is_excused=False,
+            incident_category="unexcused_callout",
             notes="No-show",
-            createdAt="2026-10-26 13:00:00",
-        ),
-    ]
-    fake_tardies = [
-        {
-            "id": 20,
-            "weekOf": "2026-10-25",
-            "dayIdx": 2,
-            "dayLabel": "Tue 27th",
-            "calendarDate": "2026-10-27",
-            "vehicle": "102",
-            "shift": "Morning",
-            "driver": "Alex",
-            "isExcused": True,
-            "incidentCategory": "excused_tardy",
-            "notes": "Approved delay",
-            "createdAt": "2026-10-27 07:15:00",
-        },
-        {
-            "id": 21,
-            "weekOf": "2026-10-25",
-            "dayIdx": 2,
-            "dayLabel": "Tue 27th",
-            "calendarDate": "2026-10-27",
-            "vehicle": "103",
-            "shift": "Afternoon",
-            "driver": "Taylor",
-            "isExcused": False,
-            "incidentCategory": "unexcused_tardy",
-            "notes": "Late 20m",
-            "createdAt": "2026-10-27 13:20:00",
-        },
-    ]
+            auth_context=mgr_ctx,
+        )
+        await att_mod._db_record_tardiness(
+            "2026-10-27",
+            "Taylor",
+            "103",
+            "Afternoon",
+            day_idx=2,
+            week_of="2026-10-25",
+            notes="Late 20m",
+            is_excused=False,
+            incident_category="unexcused_tardy",
+            auth_context=mgr_ctx,
+        )
 
     # RBAC check on list_scheduled_shifts_for_date
     blocks = [("Active Cycle", res, True)]
@@ -1141,26 +1167,23 @@ def test_list_scheduled_shifts_for_date_and_excused_rolling_metrics(
     fake_session_state.history_records = []
     fake_session_state.archive_snapshots_map = {}
 
-    def _run_sync(coro):
-        coro.close()
-        if coro.__name__ == "_execute_list_call_out_records":
-            return fake_callouts
-        if coro.__name__ == "_db_list_tardiness_records":
-            return fake_tardies
-        raise AssertionError(f"Unexpected coroutine {coro.__name__}")
-
     with (
         patch.object(st, "session_state", fake_session_state),
         patch.object(att_mod, "_pacific_today", return_value=date(2026, 10, 29)),
-        patch.object(att_mod, "run_async", side_effect=_run_sync),
+        patch.object(sr_mod, "init_db", AsyncMock()),
+        patch.object(sr_mod, "get_db_session", _sqlite_db_ctx),
+        patch.object(att_mod, "init_db", AsyncMock()),
+        patch.object(att_mod, "get_db_session", _sqlite_db_ctx),
+        patch.object(att_mod, "run_async", side_effect=asyncio.run),
     ):
+        asyncio.run(_seed_real_incidents())
         metrics = att_mod._compute_rolling_callout_metrics(
             window_days=60,
             include_future_cycle_days=False,
             auth_context=mgr_ctx,
         )
 
-    # Verify Daily Quick-Log roster sheet on 2026-10-26
+    # Verify Daily Quick-Log roster sheet on 2026-10-26 (Alex recovered via vacated call-out branch!)
     quick_rows = att_mod.list_scheduled_shifts_for_date(
         "2026-10-26",
         blocks,
