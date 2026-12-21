@@ -1234,3 +1234,112 @@ async def test_compute_live_ranking_snapshots_db_read_only_and_foreign_thread_sa
     assert ranks == {"Alex": 1, "Taylor": 2}
     assert thread_state.foreign_reads == []
     assert thread_state.foreign_writes == []
+
+
+@pytest.mark.asyncio
+async def test_compute_live_ranking_snapshots_db_unwraps_real_archive_snapshots_and_history_records(
+    async_db_engine: AsyncEngine,
+) -> None:
+    """
+    Verifies Wave 2 follow-up seam (#20 / `docs/HANDOFF.md`):
+    - `_save_archive_snapshot_to_db` stores `ARCHIVE_SNAPSHOTS_META_ID` wrapped under
+      `{"snapshots": {record_id: serialized_res}}` (`src/state_persistence.py:1017`).
+    - Archived cycles stored only in `HistoricalCycleRecordORM` (without an `id=4` snapshot)
+      are also ingested into `compute_live_ranking_snapshots_db`.
+    """
+    from src.default_data import (
+        build_control_panel_baseline_result,
+        get_default_fleet,
+    )
+    from src.history_store import archive_current_schedule
+    from src.models import CycleDateConfig, SolverConfig, SystemConstraintParams
+    from src.state_persistence import _save_archive_snapshot_to_db
+
+    session_factory = async_sessionmaker(
+        bind=async_db_engine, class_=AsyncSession, expire_on_commit=False
+    )
+    as_of = date(2026, 11, 10)
+    fleet = get_default_fleet()[:2]
+    drivers = [
+        _make_driver("Alex", shift_type="Morning"),
+        _make_driver("Taylor", shift_type="Morning"),
+    ]
+    sys_params = SystemConstraintParams()
+    cfg = SolverConfig()
+
+    # Cycle 1 (Oct 11..24): saved via REAL archive_current_schedule + _save_archive_snapshot_to_db
+    # (wrapped under {"snapshots": {record_id: ...}} in ARCHIVE_SNAPSHOTS_META_ID)
+    cd1 = CycleDateConfig(week1_start=date(2026, 10, 11), cycle_length_days=14)
+    res1 = build_control_panel_baseline_result(fleet, drivers, sys_params, cd1, cfg)
+    res1.grid_lookup = {
+        (idx, fleet[0].vehicle_id, "Morning"): "Alex" for idx in range(5)
+    }
+
+    # Cycle 2 (Oct 25..Nov 7): saved ONLY in HistoricalCycleRecordORM (no id=4 snapshot!)
+    cd2 = CycleDateConfig(week1_start=date(2026, 10, 25), cycle_length_days=14)
+    res2 = build_control_panel_baseline_result(fleet, drivers, sys_params, cd2, cfg)
+    res2.grid_lookup = {
+        (idx, fleet[1].vehicle_id, "Morning"): "Taylor" for idx in range(6)
+    }
+
+    async with session_factory() as seed_sess:
+        rec1 = await archive_current_schedule(
+            res1,
+            cycle_label="Cycle: Oct 11, 2026 – Oct 24, 2026",
+            notes="Wrapped snapshot archive",
+            session=seed_sess,
+            auth_context=_MGR_CTX,
+        )
+        await _save_archive_snapshot_to_db(
+            rec1.record_id,
+            res1,
+            label=rec1.cycle_label,
+            notes=rec1.notes,
+            session=seed_sess,
+            auth_context=_MGR_CTX,
+        )
+        # Archive Cycle 2 into HistoricalCycleRecordORM ONLY (deliberately no id=4 snapshot)
+        await archive_current_schedule(
+            res2,
+            cycle_label="Cycle: Oct 25, 2026 – Nov 07, 2026",
+            notes="History table only",
+            session=seed_sess,
+            auth_context=_MGR_CTX,
+        )
+        # Seed 1 unexcused call-out for Taylor on Oct 26 so Taylor drops to Tier 2 (5/6 = 83.33%)
+        seed_sess.add(
+            CallOutRecordORM(
+                week_of="2026-10-25",
+                day_idx=1,
+                day_label="Mon 26th",
+                calendar_date="2026-10-26",
+                vehicle=fleet[1].vehicle_id,
+                shift="Morning",
+                driver="Taylor",
+                vacated_to_open=False,
+                is_excused=False,
+                incident_category="unexcused_callout",
+                notes="Missed archived shift",
+            )
+        )
+        await seed_sess.commit()
+
+    async with session_factory() as read_sess:
+        snaps = await compute_live_ranking_snapshots_db(
+            read_sess,
+            drivers,
+            auth_context=_MGR_CTX,
+            as_of_date=as_of,
+        )
+
+    # Alex's 5 shifts came exclusively from wrapped {"snapshots": {...}} in ARCHIVE_SNAPSHOTS_META_ID
+    assert snaps["Alex"].effective_scheduled_shifts == 5
+    assert snaps["Alex"].in_grace_period is False
+    assert snaps["Alex"].tier == 1
+    assert snaps["Alex"].attendance_reliability_pct == 100.0
+
+    # Taylor's 6 shifts came exclusively from HistoricalCycleRecordORM (no id=4 snapshot)
+    assert snaps["Taylor"].effective_scheduled_shifts == 6
+    assert snaps["Taylor"].unexcused_callouts == 1
+    assert snaps["Taylor"].in_grace_period is False
+    assert snaps["Taylor"].tier == 2
