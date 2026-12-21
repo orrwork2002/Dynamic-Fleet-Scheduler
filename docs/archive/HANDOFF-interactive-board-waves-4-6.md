@@ -2,7 +2,7 @@
 
 - **Milestone:** Option 2 — Interactive Schedule Board (Driver Tap-to-Pick-Up + Manager Draft & Live Drag-and-Drop)
 - **Active Branch:** `feat/interactive-schedule-board` (cut from `main` `26fdde0`)
-- **Prior Waves Archive:** Waves 1–3 (`Tasks 1–12`, `36e3c3f..47c77ac`) archived in [HANDOFF-interactive-board-waves-1-3.md](file:///c:/Dynamic-Fleet-Scheduler-local/Dynamic-Fleet-Scheduler-local/docs/archive/HANDOFF-interactive-board-waves-1-3.md).
+- **Prior Waves Archive:** Waves 1–3 (`Tasks 1–12`, `36e3c3f..47c77ac`) archived in [HANDOFF-interactive-board-waves-1-3.md](file:///c:/Users/yoyoy/swarm_projects/DriverRanking/docs/archive/HANDOFF-interactive-board-waves-1-3.md).
 - **Status:** Wave 5 Chat 5C (`Tasks 20–21`) completed (`83bec6b..e4bd11a`), closing all 9 Wave 4 audit findings (Medium #2 and Nit #1 in Chat 5C) under dual-stack Stage 2 + `_evidence.py check`; ready for Wave 6 Chat 6A (`Task 22` adversarial delta re-check).
 
 ---
