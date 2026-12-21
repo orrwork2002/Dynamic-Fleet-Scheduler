@@ -2363,3 +2363,222 @@ async def test_slot_vehicle_fallback_uses_live_custom_fleet_not_hardcoded_731(
             ent_name="OPEN SHIFTS",
             explicit_v="",
         )
+
+
+@pytest.mark.asyncio
+async def test_mark_slot_called_out_excused_categories_and_parity_validation(
+    async_db_engine: AsyncEngine,
+) -> None:
+    """Verifies `_execute_mark_slot_called_out` persists excused categories and enforces parity."""
+    session_factory = async_sessionmaker(
+        bind=async_db_engine, class_=AsyncSession, expire_on_commit=False
+    )
+
+    @asynccontextmanager
+    async def _db_ctx():
+        async with session_factory() as sess:
+            yield sess
+
+    async with session_factory() as seed_sess:
+        await _seed_basic_roster(seed_sess)
+        seed_sess.add(
+            ActiveScheduleMetadataORM(
+                id=1,
+                status="OPTIMAL",
+                grid_lookup_serialized={
+                    "1|102|Morning": "Alex",
+                    "2|102|Morning": "Alex",
+                    "3|103|Afternoon": "Taylor",
+                },
+                driver_lookup_serialized={},
+                saved_at=datetime.now(UTC),
+            )
+        )
+        await seed_sess.commit()
+
+    with (
+        patch.object(swap_routes_mod, "init_db", AsyncMock()),
+        patch.object(swap_routes_mod, "get_db_session", _db_ctx),
+    ):
+        # 1. Default unexcused call-out
+        unexcused_res = await _execute_mark_slot_called_out(
+            1,
+            "102",
+            "Morning",
+            "Alex",
+            notes="No-show",
+            auth_context=_MGR_CTX,
+        )
+        assert unexcused_res.isExcused is False
+        assert unexcused_res.incidentCategory == "unexcused_callout"
+
+        # 2. Explicit excused sick call-out
+        excused_sick_res = await _execute_mark_slot_called_out(
+            2,
+            "102",
+            "Morning",
+            "Alex",
+            is_excused=True,
+            incident_category="excused_sick",
+            notes="Doctor note",
+            auth_context=_MGR_CTX,
+        )
+        assert excused_sick_res.isExcused is True
+        assert excused_sick_res.incidentCategory == "excused_sick"
+
+        # 3. Excused without explicit category defaults to excused_other
+        excused_default_res = await _execute_mark_slot_called_out(
+            3,
+            "103",
+            "Afternoon",
+            "Taylor",
+            is_excused=True,
+            notes="Approved emergency",
+            auth_context=_MGR_CTX,
+        )
+        assert excused_default_res.isExcused is True
+        assert excused_default_res.incidentCategory == "excused_other"
+
+        # 4. Parity violations must raise ValueError before touching DB
+        with pytest.raises(ValueError, match="unexcused_callout"):
+            await _execute_mark_slot_called_out(
+                1,
+                "102",
+                "Morning",
+                "Alex",
+                is_excused=False,
+                incident_category="excused_sick",
+                auth_context=_MGR_CTX,
+            )
+        with pytest.raises(ValueError, match="excused"):
+            await _execute_mark_slot_called_out(
+                1,
+                "102",
+                "Morning",
+                "Alex",
+                is_excused=True,
+                incident_category="unexcused_callout",
+                auth_context=_MGR_CTX,
+            )
+        with pytest.raises(ValueError, match="excused"):
+            await _execute_mark_slot_called_out(
+                1,
+                "102",
+                "Morning",
+                "Alex",
+                is_excused=True,
+                incident_category="excused_tardy",
+                auth_context=_MGR_CTX,
+            )
+
+
+@pytest.mark.asyncio
+async def test_update_call_out_excused_one_click_toggle_and_grid_only_upsert(
+    async_db_engine: AsyncEngine,
+) -> None:
+    """Verifies row-locked 1-click excused toggle by ID and grid-only natural-key upsert fallback."""
+    session_factory = async_sessionmaker(
+        bind=async_db_engine, class_=AsyncSession, expire_on_commit=False
+    )
+
+    @asynccontextmanager
+    async def _db_ctx():
+        async with session_factory() as sess:
+            yield sess
+
+    async with session_factory() as seed_sess:
+        await _seed_basic_roster(seed_sess)
+        seed_sess.add(
+            ActiveScheduleMetadataORM(
+                id=1,
+                status="OPTIMAL",
+                grid_lookup_serialized={"1|102|Morning": "Alex"},
+                driver_lookup_serialized={},
+                saved_at=datetime.now(UTC),
+            )
+        )
+        await seed_sess.commit()
+
+    with (
+        patch.object(swap_routes_mod, "init_db", AsyncMock()),
+        patch.object(swap_routes_mod, "get_db_session", _db_ctx),
+    ):
+        created = await _execute_mark_slot_called_out(
+            1,
+            "102",
+            "Morning",
+            "Alex",
+            notes="Initial unexcused",
+            auth_context=_MGR_CTX,
+        )
+        assert created.isExcused is False
+        assert created.incidentCategory == "unexcused_callout"
+
+        # 1-click reclassify to excused_sick by ID
+        toggled_on = await swap_routes_mod._execute_update_call_out_excused(
+            created.id,
+            is_excused=True,
+            incident_category="excused_sick",
+            auth_context=_MGR_CTX,
+        )
+        assert toggled_on.id == created.id
+        assert toggled_on.isExcused is True
+        assert toggled_on.incidentCategory == "excused_sick"
+        assert toggled_on.notes == "Initial unexcused"
+
+        # 1-click reclassify back to unexcused via public wrapper
+        toggled_off = await swap_routes_mod.update_call_out_excused(
+            created.id,
+            is_excused=False,
+            auth_context=_MGR_CTX,
+        )
+        assert toggled_off.id == created.id
+        assert toggled_off.isExcused is False
+        assert toggled_off.incidentCategory == "unexcused_callout"
+
+        # Missing record_id raises LookupError
+        with pytest.raises(LookupError, match="999999"):
+            await swap_routes_mod._execute_update_call_out_excused(
+                999999,
+                is_excused=True,
+                incident_category="excused_other",
+                auth_context=_MGR_CTX,
+            )
+
+        # Grid-only call-out upsert fallback (id=None) materializes a new DB row cleanly
+        upserted = await swap_routes_mod._execute_update_call_out_excused(
+            None,
+            is_excused=True,
+            incident_category="excused_pto",
+            calendar_date="2026-10-28",
+            driver_name="Taylor",
+            vehicle_id="103",
+            shift="Afternoon",
+            day_idx=3,
+            day_label="Wed 28th",
+            week_of="2026-10-25",
+            notes="Grid-only call-out reclassified",
+            auth_context=_MGR_CTX,
+        )
+        assert upserted.id > 0
+        assert upserted.driver == "Taylor"
+        assert upserted.isExcused is True
+        assert upserted.incidentCategory == "excused_pto"
+
+        # Repeating natural-key upsert updates existing row without creating duplicate
+        updated_again = await swap_routes_mod._execute_update_call_out_excused(
+            None,
+            is_excused=False,
+            calendar_date="2026-10-28",
+            driver_name="taylor",
+            vehicle_id="103",
+            shift="Afternoon",
+            auth_context=_MGR_CTX,
+        )
+        assert updated_again.id == upserted.id
+        assert updated_again.isExcused is False
+        assert updated_again.incidentCategory == "unexcused_callout"
+
+    async with session_factory() as verify_sess:
+        all_rows = (await verify_sess.execute(select(CallOutRecordORM))).scalars().all()
+        assert len(all_rows) == 2

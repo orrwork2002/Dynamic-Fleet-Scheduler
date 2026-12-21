@@ -1305,3 +1305,135 @@ async def test_remove_driver_role_enforcement_and_pin_session_revocation(
             session=async_db_session,
         )
         assert other_reg.has_pin is True and other_reg.pin_version == 1
+
+
+@pytest.mark.parametrize(
+    ("role_label", "ctx", "expected_manager_allowed"),
+    [
+        ("none", None, False),
+        ("unauthenticated", _UNAUTH_CTX, False),
+        ("driver", _DRV_CTX, False),
+        ("manager", _MGR_CTX, True),
+    ],
+)
+@pytest.mark.asyncio
+async def test_callout_excused_mutations_and_driver_redaction_role_matrix(
+    role_label: str,
+    ctx: AuthContext | None,
+    expected_manager_allowed: bool,
+    async_db_engine: AsyncEngine,
+    fake_session_state: AttrDict,
+) -> None:
+    """
+    Verifies Task 5 RBAC & `D-003` redaction across `None`, Unauthenticated, Driver, and Manager:
+    - `_execute_mark_slot_called_out` and `_execute_update_call_out_excused` fail closed on `None`
+      and deny Unauthenticated/Driver even if `st.session_state` holds Manager flags.
+    - `_execute_list_call_out_records` denies Unauthenticated, returns only PIN-verified Driver's
+      own records with `isExcused=None` & `incidentCategory=None`, and returns full fields to Manager.
+    """
+    import src.swap_routes as sr_mod
+    from src.auth_store import ensure_app_passcode_seeded, set_driver_pin_if_unset
+
+    session_factory = async_sessionmaker(
+        bind=async_db_engine, class_=AsyncSession, expire_on_commit=False
+    )
+
+    @asynccontextmanager
+    async def _db_ctx():
+        async with session_factory() as sess:
+            yield sess
+
+    fleet, drivers, sys_params, cycle_dates, config, res = _make_baseline_bundle()
+    async with session_factory() as seed_sess:
+        await ensure_app_passcode_seeded("callout-rbac-gate", session=seed_sess)
+        await save_persistent_app_state(
+            fleet,
+            drivers,
+            sys_params,
+            cycle_dates,
+            config,
+            res,
+            session=seed_sess,
+            auth_context=_MGR_CTX,
+        )
+        await set_driver_pin_if_unset("Alex", "7391", session=seed_sess)
+        await seed_sess.commit()
+
+    # Poison session_state with manager flags to prove fail-closed when auth_context is None
+    fake_session_state["is_manager_mode"] = True
+    fake_session_state["manager_email"] = "fleet.manager@example.com"
+    fake_session_state["passcode_authenticated"] = True
+
+    with (
+        patch.object(st, "session_state", fake_session_state),
+        patch.object(sr_mod, "init_db", AsyncMock()),
+        patch.object(sr_mod, "get_db_session", _db_ctx),
+    ):
+        # Manager seeds one excused call-out for Alex and one unexcused call-out for Taylor
+        alex_co = await sr_mod._execute_mark_slot_called_out(
+            1,
+            "102",
+            "Morning",
+            "Alex",
+            is_excused=True,
+            incident_category="excused_sick",
+            notes="Medical note",
+            auth_context=_MGR_CTX,
+        )
+        await sr_mod._execute_mark_slot_called_out(
+            2,
+            "103",
+            "Morning",
+            "Taylor",
+            is_excused=False,
+            incident_category="unexcused_callout",
+            notes="Overslept",
+            auth_context=_MGR_CTX,
+        )
+
+        if expected_manager_allowed:
+            updated = await sr_mod._execute_update_call_out_excused(
+                alex_co.id,
+                is_excused=True,
+                incident_category="excused_pto",
+                auth_context=ctx,
+            )
+            assert updated.isExcused is True
+            assert updated.incidentCategory == "excused_pto"
+
+            mgr_records = await sr_mod._execute_list_call_out_records(auth_context=ctx)
+            assert len(mgr_records) == 2
+            by_drv = {r.driver: r for r in mgr_records}
+            assert by_drv["Alex"].isExcused is True
+            assert by_drv["Alex"].incidentCategory == "excused_pto"
+            assert by_drv["Taylor"].isExcused is False
+            assert by_drv["Taylor"].incidentCategory == "unexcused_callout"
+        else:
+            with pytest.raises(AuthorizationError):
+                await sr_mod._execute_mark_slot_called_out(
+                    3,
+                    "102",
+                    "Morning",
+                    "Alex",
+                    is_excused=True,
+                    incident_category="excused_sick",
+                    auth_context=ctx,
+                )
+            with pytest.raises(AuthorizationError):
+                await sr_mod._execute_update_call_out_excused(
+                    alex_co.id,
+                    is_excused=False,
+                    auth_context=ctx,
+                )
+
+            if role_label == "unauthenticated":
+                with pytest.raises(AuthorizationError):
+                    await sr_mod._execute_list_call_out_records(auth_context=ctx)
+            elif role_label == "driver":
+                drv_records = await sr_mod._execute_list_call_out_records(
+                    auth_context=ctx
+                )
+                assert len(drv_records) == 1
+                assert drv_records[0].driver == "Alex"
+                assert drv_records[0].isExcused is None
+                assert drv_records[0].incidentCategory is None

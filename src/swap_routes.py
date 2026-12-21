@@ -20,6 +20,7 @@ from sqlalchemy.orm.attributes import flag_modified
 
 from src.auth import (
     AuthContext,
+    AuthorizationError,
     require_driver_pin,
     require_manager,
     require_passcode,
@@ -71,6 +72,7 @@ from src.models import (
     _is_open_or_unassigned_cell,
     _normalize_crew_size,
     _normalize_shift_preserving_seat,
+    _ordinal,
     _parse_shift_and_seat,
     _shift_key_for_seat,
     generate_day_labels,
@@ -3224,6 +3226,54 @@ async def _execute_mark_slot_open(
         await session.commit()
 
 
+EXCUSED_CALLOUT_CATEGORIES: frozenset[str] = frozenset(
+    {"excused_sick", "excused_pto", "excused_other"}
+)
+UNEXCUSED_CALLOUT_CATEGORY: str = "unexcused_callout"
+VALID_CALLOUT_CATEGORIES: frozenset[str] = EXCUSED_CALLOUT_CATEGORIES | {
+    UNEXCUSED_CALLOUT_CATEGORY
+}
+
+
+def _require_explicit_manager_callout(
+    auth_context: AuthContext | None,
+) -> AuthContext:
+    """Fail-closed Dispatch Manager guard for call-out mutations (`D-003`)."""
+    if auth_context is None:
+        raise AuthorizationError(
+            "Explicit Dispatch Manager auth_context is required for call-out mutations."
+        )
+    return require_manager(auth_context)
+
+
+def _validate_callout_excused_category(
+    is_excused: bool,
+    incident_category: str | None = None,
+) -> tuple[bool, str]:
+    """Validates `is_excused` <-> `incident_category` parity matching `call_out_records` CHECK."""
+    if not isinstance(is_excused, bool):
+        raise TypeError(f"is_excused must be a bool, got {is_excused!r}.")
+    cleaned = str(incident_category or "").strip().lower()
+    if not cleaned:
+        return (
+            is_excused,
+            "excused_other" if is_excused else UNEXCUSED_CALLOUT_CATEGORY,
+        )
+    if not is_excused:
+        if cleaned != UNEXCUSED_CALLOUT_CATEGORY:
+            raise ValueError(
+                f"Unexcused call-out must use category '{UNEXCUSED_CALLOUT_CATEGORY}', "
+                f"got {cleaned!r}."
+            )
+        return (False, UNEXCUSED_CALLOUT_CATEGORY)
+    if cleaned not in EXCUSED_CALLOUT_CATEGORIES:
+        raise ValueError(
+            f"Excused call-out must use one of {sorted(EXCUSED_CALLOUT_CATEGORIES)}, "
+            f"got {cleaned!r}."
+        )
+    return (True, cleaned)
+
+
 class CallOutRecordResponse(BaseModel):
     """Serialized `CallOutRecordORM` representation for the UI and 60-Day Analytics tab."""
 
@@ -3236,6 +3286,8 @@ class CallOutRecordResponse(BaseModel):
     shift: str
     driver: str
     vacatedToOpen: bool
+    isExcused: bool | None = None
+    incidentCategory: str | None = None
     notes: str
     createdAt: str
 
@@ -3249,13 +3301,18 @@ async def _execute_mark_slot_called_out(
     vacate_to_open: bool = False,
     notes: str = "",
     *,
+    is_excused: bool = False,
+    incident_category: str | None = None,
     auth_context: AuthContext | None = None,
 ) -> CallOutRecordResponse:
     """
     Manager utility: Marks a scheduled shift as 'Called Out' for `driver_name` under row locks.
     Raises `LookupError` if a non-primary `block_week_of` is not found in stacked blocks.
     """
-    require_manager(auth_context)
+    _require_explicit_manager_callout(auth_context)
+    validated_excused, validated_category = _validate_callout_excused_category(
+        is_excused, incident_category
+    )
     await init_db()
     norm_drv = normalize_driver_name(driver_name)
     grid_cell_val = (
@@ -3329,6 +3386,8 @@ async def _execute_mark_slot_called_out(
         co_orm = (await session.execute(existing_co_stmt)).scalars().first()
         if co_orm is not None:
             co_orm.vacated_to_open = bool(vacate_to_open)
+            co_orm.is_excused = validated_excused
+            co_orm.incident_category = validated_category
             co_orm.notes = notes.strip() or co_orm.notes
             co_orm.created_at = now_utc
         else:
@@ -3341,6 +3400,8 @@ async def _execute_mark_slot_called_out(
                 shift=shift,
                 driver=norm_drv,
                 vacated_to_open=bool(vacate_to_open),
+                is_excused=validated_excused,
+                incident_category=validated_category,
                 notes=notes.strip(),
                 created_at=now_utc,
             )
@@ -3461,7 +3522,179 @@ async def _execute_list_call_out_records(
                 func.lower(CallOutRecordORM.driver) == ctx.driver_name.strip().lower()
             )
         rows = (await session.execute(stmt)).scalars().all()
-        return [CallOutRecordResponse(**r.to_dict()) for r in rows]
+        if ctx.is_manager:
+            return [CallOutRecordResponse(**r.to_dict()) for r in rows]
+        redacted_rows: list[CallOutRecordResponse] = []
+        for r in rows:
+            payload = r.to_dict()
+            payload["isExcused"] = None
+            payload["incidentCategory"] = None
+            redacted_rows.append(CallOutRecordResponse(**payload))
+        return redacted_rows
+
+
+async def _execute_update_call_out_excused(
+    record_id: int | None = None,
+    *,
+    is_excused: bool,
+    incident_category: str | None = None,
+    notes: str | None = None,
+    calendar_date: str | None = None,
+    driver_name: str | None = None,
+    vehicle_id: str | None = None,
+    shift: str | None = None,
+    day_idx: int | None = None,
+    day_label: str | None = None,
+    week_of: str | None = None,
+    vacated_to_open: bool = False,
+    session: AsyncSession | None = None,
+    auth_context: AuthContext | None = None,
+) -> CallOutRecordResponse:
+    """
+    Manager utility: Row-locked 1-click excused reclassification for `call_out_records`.
+
+    - When `record_id` is provided, locks and updates that row (raising `LookupError` if missing).
+    - When `record_id is None`, matches by natural key `(calendar_date, lower(driver), vehicle, shift)`
+      and upserts/materializes a `CallOutRecordORM` row cleanly for grid-only call-outs.
+    """
+    _require_explicit_manager_callout(auth_context)
+    validated_excused, validated_category = _validate_callout_excused_category(
+        is_excused, incident_category
+    )
+    if session is None:
+        await init_db()
+
+    async def _run(db: AsyncSession) -> CallOutRecordResponse:
+        now_utc = datetime.now(UTC)
+        if record_id is not None:
+            stmt = (
+                select(CallOutRecordORM)
+                .where(CallOutRecordORM.id == int(record_id))
+                .with_for_update()
+            )
+            co_orm = (await db.execute(stmt)).scalars().first()
+            if co_orm is None:
+                raise LookupError(f"Call-out record id={record_id} not found.")
+            co_orm.is_excused = validated_excused
+            co_orm.incident_category = validated_category
+            if notes is not None:
+                co_orm.notes = notes.strip()
+        else:
+            iso_clean = str(calendar_date or "").strip()[:10]
+            if not iso_clean:
+                raise ValueError("calendar_date is required when record_id is None.")
+            cal_dt = date.fromisoformat(iso_clean)
+            norm_drv = normalize_driver_name(str(driver_name or "")).strip()
+            clean_veh = str(vehicle_id or "").strip()
+            clean_shift = str(shift or "").strip()
+            if not (norm_drv and clean_veh and clean_shift):
+                raise ValueError(
+                    "driver_name, vehicle_id, and shift are required when record_id is None."
+                )
+
+            nat_stmt = (
+                select(CallOutRecordORM)
+                .where(
+                    and_(
+                        CallOutRecordORM.calendar_date == iso_clean,
+                        func.lower(CallOutRecordORM.driver) == norm_drv.lower(),
+                        CallOutRecordORM.vehicle == clean_veh,
+                        CallOutRecordORM.shift == clean_shift,
+                    )
+                )
+                .with_for_update()
+            )
+            co_orm = (await db.execute(nat_stmt)).scalars().first()
+            if co_orm is not None:
+                co_orm.is_excused = validated_excused
+                co_orm.incident_category = validated_category
+                if notes is not None:
+                    co_orm.notes = notes.strip()
+            else:
+                resolved_week_of = str(week_of or "").strip()
+                if not resolved_week_of:
+                    cd_orm = await db.get(CycleDateConfigORM, 1)
+                    resolved_week_of = (
+                        cd_orm.week1_start.isoformat()
+                        if cd_orm is not None
+                        else iso_clean
+                    )
+                if day_idx is not None:
+                    resolved_day_idx = int(day_idx)
+                else:
+                    try:
+                        wk_dt = date.fromisoformat(resolved_week_of[:10])
+                        resolved_day_idx = max(0, (cal_dt - wk_dt).days)
+                    except ValueError:
+                        resolved_day_idx = 0
+                resolved_day_label = (
+                    str(day_label or "").strip()
+                    or f"{cal_dt.strftime('%a')} {_ordinal(cal_dt.day)}"
+                )
+                co_orm = CallOutRecordORM(
+                    week_of=resolved_week_of,
+                    day_idx=resolved_day_idx,
+                    day_label=resolved_day_label,
+                    calendar_date=iso_clean,
+                    vehicle=clean_veh,
+                    shift=clean_shift,
+                    driver=norm_drv,
+                    vacated_to_open=bool(vacated_to_open),
+                    is_excused=validated_excused,
+                    incident_category=validated_category,
+                    notes=(notes or "").strip(),
+                    created_at=now_utc,
+                )
+                db.add(co_orm)
+
+        if session is None:
+            await db.commit()
+            await db.refresh(co_orm)
+        else:
+            await db.flush()
+            await db.refresh(co_orm)
+        return CallOutRecordResponse(**co_orm.to_dict())
+
+    if session is not None:
+        return await _run(session)
+    async with get_db_session() as new_session:
+        return await _run(new_session)
+
+
+async def update_call_out_excused(
+    record_id: int | None = None,
+    *,
+    is_excused: bool,
+    incident_category: str | None = None,
+    notes: str | None = None,
+    calendar_date: str | None = None,
+    driver_name: str | None = None,
+    vehicle_id: str | None = None,
+    shift: str | None = None,
+    day_idx: int | None = None,
+    day_label: str | None = None,
+    week_of: str | None = None,
+    vacated_to_open: bool = False,
+    session: AsyncSession | None = None,
+    auth_context: AuthContext | None = None,
+) -> CallOutRecordResponse:
+    """Public Manager-only wrapper for `_execute_update_call_out_excused`."""
+    return await _execute_update_call_out_excused(
+        record_id,
+        is_excused=is_excused,
+        incident_category=incident_category,
+        notes=notes,
+        calendar_date=calendar_date,
+        driver_name=driver_name,
+        vehicle_id=vehicle_id,
+        shift=shift,
+        day_idx=day_idx,
+        day_label=day_label,
+        week_of=week_of,
+        vacated_to_open=vacated_to_open,
+        session=session,
+        auth_context=auth_context,
+    )
 
 
 async def _execute_clear_call_out_record(
