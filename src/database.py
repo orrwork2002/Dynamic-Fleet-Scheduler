@@ -108,7 +108,9 @@ def normalize_database_url(raw_url: str) -> str:
     if not cleaned:
         raise DatabaseConfigurationError("Database URL cannot be empty.")
 
-    if not cleaned.startswith(("postgres://", "postgresql://", "postgresql+asyncpg://")):
+    if not cleaned.startswith(
+        ("postgres://", "postgresql://", "postgresql+asyncpg://")
+    ):
         return cleaned
 
     if cleaned.startswith("postgres://"):
@@ -130,7 +132,9 @@ def normalize_database_url(raw_url: str) -> str:
     query_params.pop("channel_binding", None)
 
     normalized_query = urlencode(query_params)
-    return urlunsplit((parts.scheme, parts.netloc, parts.path, normalized_query, parts.fragment))
+    return urlunsplit(
+        (parts.scheme, parts.netloc, parts.path, normalized_query, parts.fragment)
+    )
 
 
 def build_asyncpg_connect_args(database_url: str) -> tuple[str, dict[str, Any]]:
@@ -139,7 +143,9 @@ def build_asyncpg_connect_args(database_url: str) -> tuple[str, dict[str, Any]]:
     Preserves `ssl.create_default_context()` verification for Neon `verify-full`/`verify-ca`
     instead of downgrading TLS to unverified `ssl=require`, and fails closed on unknown modes.
     """
-    if not database_url.startswith(("postgres://", "postgresql://", "postgresql+asyncpg://")):
+    if not database_url.startswith(
+        ("postgres://", "postgresql://", "postgresql+asyncpg://")
+    ):
         return database_url, {}
 
     normalized = normalize_database_url(database_url)
@@ -161,7 +167,13 @@ def build_asyncpg_connect_args(database_url: str) -> tuple[str, dict[str, Any]]:
         connect_args["ssl"] = ssl_mode
 
     clean_url = urlunsplit(
-        (parts.scheme, parts.netloc, parts.path, urlencode(query_params), parts.fragment)
+        (
+            parts.scheme,
+            parts.netloc,
+            parts.path,
+            urlencode(query_params),
+            parts.fragment,
+        )
     )
     return clean_url, connect_args
 
@@ -188,8 +200,16 @@ def _resolve_neon_database_url() -> str:
                 raw_url = str(st.secrets["DATABASE_URL"]).strip()
             elif "neon" in st.secrets and "url" in st.secrets["neon"]:
                 raw_url = str(st.secrets["neon"]["url"]).strip()
-        except (ImportError, KeyError, FileNotFoundError, AttributeError, RuntimeError) as exc:
-            logger.debug("Streamlit secrets unavailable while resolving database URL: %s", exc)
+        except (
+            ImportError,
+            KeyError,
+            FileNotFoundError,
+            AttributeError,
+            RuntimeError,
+        ) as exc:
+            logger.debug(
+                "Streamlit secrets unavailable while resolving database URL: %s", exc
+            )
 
     if not raw_url:
         raise DatabaseConfigurationError(
@@ -207,7 +227,11 @@ def get_database_url() -> str:
 
 def _use_null_pool() -> bool:
     """Returns whether Neon PgBouncer-safe NullPool is enabled (default True)."""
-    return os.getenv("NEON_USE_NULL_POOL", "true").strip().lower() in ("1", "true", "yes")
+    return os.getenv("NEON_USE_NULL_POOL", "true").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
 
 
 USE_NULL_POOL: bool = _use_null_pool()
@@ -435,16 +459,31 @@ class SystemConstraintParamsORM(Base):
     __tablename__ = "system_constraint_params"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
-    max_shifts_per_driver_day: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
-    high_availability_threshold_days: Mapped[int] = mapped_column(Integer, nullable=False, default=6)
+    max_shifts_per_driver_day: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1
+    )
+    high_availability_threshold_days: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=6
+    )
     target_band_min: Mapped[int] = mapped_column(Integer, nullable=False, default=7)
     target_band_max: Mapped[int] = mapped_column(Integer, nullable=False, default=9)
-    fair_share_target_avg: Mapped[int] = mapped_column(Integer, nullable=False, default=8)
-    total_driver_headcount: Mapped[int] = mapped_column(Integer, nullable=False, default=18)
-    morning_drivers_headcount: Mapped[int] = mapped_column(Integer, nullable=False, default=9)
-    afternoon_drivers_headcount: Mapped[int] = mapped_column(Integer, nullable=False, default=9)
+    fair_share_target_avg: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=8
+    )
+    total_driver_headcount: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=18
+    )
+    morning_drivers_headcount: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=9
+    )
+    afternoon_drivers_headcount: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=9
+    )
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+        DateTime(timezone=True),
+        server_default=func.now(),
+        onupdate=func.now(),
+        nullable=False,
     )
 
     def to_domain(self) -> SystemConstraintParams:
@@ -460,7 +499,9 @@ class SystemConstraintParamsORM(Base):
         )
 
     @classmethod
-    def from_domain(cls, params: SystemConstraintParams, row_id: int = 1) -> SystemConstraintParamsORM:
+    def from_domain(
+        cls, params: SystemConstraintParams, row_id: int = 1
+    ) -> SystemConstraintParamsORM:
         return cls(
             id=row_id,
             max_shifts_per_driver_day=params.max_shifts_per_driver_day,
@@ -483,24 +524,57 @@ class SolverConfigORM(Base):
     __tablename__ = "solver_configs"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
-    time_limit_seconds: Mapped[float] = mapped_column(Float, nullable=False, default=15.0)
+    time_limit_seconds: Mapped[float] = mapped_column(
+        Float, nullable=False, default=15.0
+    )
     num_search_workers: Mapped[int] = mapped_column(Integer, nullable=False, default=8)
-    enforce_exact_weekly_targets: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
-    strict_shift_type: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
-    freeze_before_day_idx: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
-    preserve_existing_schedule: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
-    weight_2wk_variance: Mapped[int] = mapped_column(Integer, nullable=False, default=1200)
-    weight_weekly_split_variance: Mapped[int] = mapped_column(Integer, nullable=False, default=250)
-    weight_priority_boost_bonus: Mapped[int] = mapped_column(Integer, nullable=False, default=600)
-    weight_30d_equity_bonus: Mapped[int] = mapped_column(Integer, nullable=False, default=350)
-    weight_preferred_vehicle: Mapped[int] = mapped_column(Integer, nullable=False, default=12000)
-    weight_vehicle_consistency: Mapped[int] = mapped_column(Integer, nullable=False, default=400)
-    weight_consecutive_days: Mapped[int] = mapped_column(Integer, nullable=False, default=40)
-    weight_reference_similarity: Mapped[int] = mapped_column(Integer, nullable=False, default=10)
-    weight_day_work_change: Mapped[int] = mapped_column(Integer, nullable=False, default=450)
-    weight_unaffected_vehicle_change: Mapped[int] = mapped_column(Integer, nullable=False, default=1400)
+    enforce_exact_weekly_targets: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False
+    )
+    strict_shift_type: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True
+    )
+    freeze_before_day_idx: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0
+    )
+    preserve_existing_schedule: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True
+    )
+    weight_2wk_variance: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1200
+    )
+    weight_weekly_split_variance: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=250
+    )
+    weight_priority_boost_bonus: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=600
+    )
+    weight_30d_equity_bonus: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=350
+    )
+    weight_preferred_vehicle: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=12000
+    )
+    weight_vehicle_consistency: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=400
+    )
+    weight_consecutive_days: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=40
+    )
+    weight_reference_similarity: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=10
+    )
+    weight_day_work_change: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=450
+    )
+    weight_unaffected_vehicle_change: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1400
+    )
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+        DateTime(timezone=True),
+        server_default=func.now(),
+        onupdate=func.now(),
+        nullable=False,
     )
 
     def to_domain(self) -> SolverConfig:
@@ -555,10 +629,15 @@ class CycleDateConfigORM(Base):
     __tablename__ = "cycle_date_configs"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
-    week1_start: Mapped[date] = mapped_column(Date, nullable=False, default=date(2026, 10, 25))
+    week1_start: Mapped[date] = mapped_column(
+        Date, nullable=False, default=date(2026, 10, 25)
+    )
     cycle_length_days: Mapped[int] = mapped_column(Integer, nullable=False, default=14)
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+        DateTime(timezone=True),
+        server_default=func.now(),
+        onupdate=func.now(),
+        nullable=False,
     )
 
     def to_domain(self) -> CycleDateConfig:
@@ -587,7 +666,9 @@ class VehicleGroundedDayORM(Base):
 
     __tablename__ = "vehicle_grounded_days"
     __table_args__ = (
-        CheckConstraint("grounded_from_day_idx >= 0", name="ck_vehicle_grounded_day_idx_non_neg"),
+        CheckConstraint(
+            "grounded_from_day_idx >= 0", name="ck_vehicle_grounded_day_idx_non_neg"
+        ),
     )
 
     vehicle_id: Mapped[str] = mapped_column(
@@ -608,7 +689,9 @@ class VehicleSpecORM(Base):
 
     __tablename__ = "vehicle_specs"
     __table_args__ = (
-        CheckConstraint("status IN ('Active', 'Grounded')", name="ck_vehicle_specs_status"),
+        CheckConstraint(
+            "status IN ('Active', 'Grounded')", name="ck_vehicle_specs_status"
+        ),
         CheckConstraint("shifts_per_day >= 1", name="ck_vehicle_specs_shifts_per_day"),
     )
 
@@ -680,7 +763,10 @@ class DriverAvailableWeekdayORM(Base):
 
     __tablename__ = "driver_available_weekdays"
     __table_args__ = (
-        CheckConstraint("weekday_idx >= 0 AND weekday_idx <= 6", name="ck_driver_avail_weekday_range"),
+        CheckConstraint(
+            "weekday_idx >= 0 AND weekday_idx <= 6",
+            name="ck_driver_avail_weekday_range",
+        ),
     )
 
     driver_name: Mapped[str] = mapped_column(
@@ -725,7 +811,9 @@ class DriverPreferredVehicleORM(Base):
 
     __tablename__ = "driver_preferred_vehicles"
     __table_args__ = (
-        UniqueConstraint("driver_name", "preference_rank", name="uq_driver_pref_vehicle_rank"),
+        UniqueConstraint(
+            "driver_name", "preference_rank", name="uq_driver_pref_vehicle_rank"
+        ),
     )
 
     driver_name: Mapped[str] = mapped_column(
@@ -751,7 +839,9 @@ class DriverProfileORM(Base):
 
     __tablename__ = "driver_profiles"
     __table_args__ = (
-        CheckConstraint("shift_type IN ('Morning', 'Afternoon')", name="ck_driver_shift_type"),
+        CheckConstraint(
+            "shift_type IN ('Morning', 'Afternoon')", name="ck_driver_shift_type"
+        ),
         CheckConstraint("status IN ('Active', 'Inactive')", name="ck_driver_status"),
     )
 
@@ -764,12 +854,22 @@ class DriverProfileORM(Base):
     target_2wk: Mapped[int] = mapped_column(Integer, nullable=False, default=8)
     target_w1: Mapped[int] = mapped_column(Integer, nullable=False, default=4)
     target_w2: Mapped[int] = mapped_column(Integer, nullable=False, default=4)
-    require_consecutive_days: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
-    min_weekend_days_off: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
-    max_consecutive_days: Mapped[int] = mapped_column(Integer, nullable=False, default=5)
+    require_consecutive_days: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False
+    )
+    min_weekend_days_off: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0
+    )
+    max_consecutive_days: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=5
+    )
     priority_boost: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
-    previous_cycle_shifts: Mapped[int] = mapped_column(Integer, nullable=False, default=8)
-    last_30_days_shifts: Mapped[int] = mapped_column(Integer, nullable=False, default=16)
+    previous_cycle_shifts: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=8
+    )
+    last_30_days_shifts: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=16
+    )
     custom_notes: Mapped[str] = mapped_column(Text, nullable=False, default="")
     roster_order: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
 
@@ -800,13 +900,17 @@ class DriverProfileORM(Base):
         unavail_days = sorted(r.day_idx for r in self.unavailable_day_rows)
         pref_vehicles = [
             r.vehicle_id
-            for r in sorted(self.preferred_vehicle_rows, key=lambda x: x.preference_rank)
+            for r in sorted(
+                self.preferred_vehicle_rows, key=lambda x: x.preference_rank
+            )
         ]
         return DriverProfile(
             name=self.name,
             shift_type=self.shift_type,
             status=self.status,
-            avail_days_per_wk=len(avail_weekdays) if avail_weekdays else int(self.avail_days_per_wk),
+            avail_days_per_wk=len(avail_weekdays)
+            if avail_weekdays
+            else int(self.avail_days_per_wk),
             min_wkly=int(self.min_wkly),
             max_wkly=int(self.max_wkly),
             target_2wk=int(self.target_2wk),
@@ -831,7 +935,9 @@ class DriverProfileORM(Base):
         roster_order: int = 0,
         valid_vehicle_ids: set[str] | None = None,
     ) -> DriverProfileORM:
-        unique_weekdays = sorted({int(w) for w in prof.available_weekdays if 0 <= int(w) <= 6})
+        unique_weekdays = sorted(
+            {int(w) for w in prof.available_weekdays if 0 <= int(w) <= 6}
+        )
         unique_unavail = sorted({int(d) for d in prof.unavailable_days if int(d) >= 0})
 
         seen_vehs: set[str] = set()
@@ -888,7 +994,9 @@ class AssignmentRecordORM(Base):
 
     __tablename__ = "assignment_records"
     __table_args__ = (
-        UniqueConstraint("day_idx", "vehicle", "shift", name="uq_assignment_day_vehicle_shift"),
+        UniqueConstraint(
+            "day_idx", "vehicle", "shift", name="uq_assignment_day_vehicle_shift"
+        ),
         Index("ix_assignment_records_driver_day", "driver", "day_idx"),
     )
 
@@ -943,7 +1051,9 @@ class ActiveScheduleMetadataORM(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
     status: Mapped[str] = mapped_column(String(128), nullable=False, default="OPTIMAL")
     objective_value: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
-    solve_time_seconds: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    solve_time_seconds: Mapped[float] = mapped_column(
+        Float, nullable=False, default=0.0
+    )
     grid_lookup_serialized: Mapped[dict[str, str]] = mapped_column(
         JSONB, nullable=False, default=dict
     )
@@ -951,7 +1061,10 @@ class ActiveScheduleMetadataORM(Base):
         JSONB, nullable=False, default=dict
     )
     saved_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+        DateTime(timezone=True),
+        server_default=func.now(),
+        onupdate=func.now(),
+        nullable=False,
     )
 
 
@@ -1147,7 +1260,9 @@ class SwapRequest(Base):
         nullable=False,
         default=_pacific_today_iso,
     )
-    weekOf: Mapped[str] = mapped_column("week_of", String(32), nullable=False, default="")
+    weekOf: Mapped[str] = mapped_column(
+        "week_of", String(32), nullable=False, default=""
+    )
     driver1: Mapped[str] = mapped_column(String(64), nullable=False)
     driver2: Mapped[str] = mapped_column(String(64), nullable=False)
     driver1DayIdx: Mapped[int | None] = mapped_column(
@@ -1214,7 +1329,8 @@ class SwapRequest(Base):
         )
         if self.request_kind is not None:
             is_giveaway = (
-                self.openShiftRequestMode == "giveaway" or self.request_kind == "giveaway"
+                self.openShiftRequestMode == "giveaway"
+                or self.request_kind == "giveaway"
             )
         else:
             # Legacy pre-Task-8 giveaway rows store open_shift_request_mode='swap' with
@@ -1243,8 +1359,12 @@ class SwapRequest(Base):
             "driver2Vehicle": self.driver2Vehicle,
             "openShiftRequestMode": effective_mode,
             "requestKind": self.request_kind,
-            "ptoDayIndices": list(self.pto_day_indices) if self.pto_day_indices is not None else None,
-            "vacatedSlots": list(self.vacated_slots) if self.vacated_slots is not None else None,
+            "ptoDayIndices": list(self.pto_day_indices)
+            if self.pto_day_indices is not None
+            else None,
+            "vacatedSlots": list(self.vacated_slots)
+            if self.vacated_slots is not None
+            else None,
             "submittedByRole": self.submitted_by_role,
             "notes": self.notes or "",
             "status": self.status,
@@ -1253,6 +1373,8 @@ class SwapRequest(Base):
 
 # Alias for naming consistency with other ORM models
 SwapRequestORM = SwapRequest
+
+
 # ------------------------------------------------------------------------------
 # 2.9 CallOutRecordORM -> `call_out_records` (Persistent 60-Day Call-Out Ledger)
 # ------------------------------------------------------------------------------
@@ -1284,7 +1406,9 @@ class CallOutRecordORM(Base):
     vehicle: Mapped[str] = mapped_column(String(16), nullable=False)
     shift: Mapped[str] = mapped_column(String(32), nullable=False)
     driver: Mapped[str] = mapped_column(String(64), nullable=False)
-    vacated_to_open: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    vacated_to_open: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False
+    )
     notes: Mapped[str] = mapped_column(Text, nullable=False, default="")
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
@@ -1305,8 +1429,12 @@ class CallOutRecordORM(Base):
             "driver": self.driver,
             "vacatedToOpen": bool(self.vacated_to_open),
             "notes": self.notes or "",
-            "createdAt": self.created_at.strftime("%Y-%m-%d %H:%M:%S") if self.created_at else "",
+            "createdAt": self.created_at.strftime("%Y-%m-%d %H:%M:%S")
+            if self.created_at
+            else "",
         }
+
+
 # ------------------------------------------------------------------------------
 # 2.10 TardinessRecordORM -> `tardiness_records` (Internal 60-Day Tardiness Ledger)
 # ------------------------------------------------------------------------------
@@ -1356,7 +1484,9 @@ class TardinessRecordORM(Base):
             "shift": self.shift,
             "driver": self.driver,
             "notes": self.notes or "",
-            "createdAt": self.created_at.strftime("%Y-%m-%d %H:%M:%S") if self.created_at else "",
+            "createdAt": self.created_at.strftime("%Y-%m-%d %H:%M:%S")
+            if self.created_at
+            else "",
         }
 
 
@@ -1372,14 +1502,18 @@ class AppSecuritySettingsORM(Base):
     __tablename__ = "app_security_settings"
     __table_args__ = (
         CheckConstraint("id = 1", name="ck_app_security_settings_singleton"),
-        CheckConstraint("passcode_version >= 1", name="ck_app_security_passcode_version_pos"),
+        CheckConstraint(
+            "passcode_version >= 1", name="ck_app_security_passcode_version_pos"
+        ),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
     passcode_hash: Mapped[str] = mapped_column(String(256), nullable=False)
     passcode_salt: Mapped[str] = mapped_column(String(128), nullable=False, default="")
     passcode_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
-    updated_by: Mapped[str] = mapped_column(String(128), nullable=False, default="system")
+    updated_by: Mapped[str] = mapped_column(
+        String(128), nullable=False, default="system"
+    )
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         server_default=func.now(),
@@ -1449,8 +1583,12 @@ class EmailDispatchLogORM(Base):
     category: Mapped[str] = mapped_column(String(64), nullable=False, default="Alert")
     subject: Mapped[str] = mapped_column(String(255), nullable=False)
     recipients: Mapped[list[str]] = mapped_column(JSONB, nullable=False, default=list)
-    delivery_status: Mapped[str] = mapped_column(String(32), nullable=False, default="prepared")
-    delivery_summary: Mapped[str] = mapped_column(String(512), nullable=False, default="")
+    delivery_status: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="prepared"
+    )
+    delivery_summary: Mapped[str] = mapped_column(
+        String(512), nullable=False, default=""
+    )
     error_summary: Mapped[str | None] = mapped_column(String(512), nullable=True)
     body_preview: Mapped[str] = mapped_column(Text, nullable=False, default="")
     gmail_url: Mapped[str] = mapped_column(Text, nullable=False, default="")
@@ -1485,7 +1623,9 @@ _init_db_locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Loc
 async def init_db(target_engine: AsyncEngine | None = None) -> None:
     """Creates all relational tables and junction tables in PostgreSQL if they do not exist."""
     global _db_initialized
-    is_default_engine = target_engine is None or (engine is not None and target_engine is engine)
+    is_default_engine = target_engine is None or (
+        engine is not None and target_engine is engine
+    )
     if is_default_engine and _db_initialized:
         return
 
@@ -1505,6 +1645,7 @@ async def init_db(target_engine: AsyncEngine | None = None) -> None:
     else:
         async with active_engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
+
 
 # --- Merged via refactoring_blueprint.txt ---
 PRIMARY_ACTIVE_META_ID: int = 1

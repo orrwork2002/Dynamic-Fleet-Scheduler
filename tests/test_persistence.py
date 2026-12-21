@@ -118,13 +118,18 @@ async def test_save_and_load_persistent_app_state_round_trip_and_session_boundar
     sys_params = SystemConstraintParams()
     cycle_dates = CycleDateConfig()
     config = SolverConfig(freeze_before_day_idx=2)
-    sched_res = build_control_panel_baseline_result(fleet, drivers, sys_params, cycle_dates, config)
+    sched_res = build_control_panel_baseline_result(
+        fleet, drivers, sys_params, cycle_dates, config
+    )
 
-    with patch.object(
-        async_db_session, "commit", wraps=async_db_session.commit
-    ) as spy_commit, patch.object(
-        async_db_session, "flush", wraps=async_db_session.flush
-    ) as spy_flush:
+    with (
+        patch.object(
+            async_db_session, "commit", wraps=async_db_session.commit
+        ) as spy_commit,
+        patch.object(
+            async_db_session, "flush", wraps=async_db_session.flush
+        ) as spy_flush,
+    ):
         await save_persistent_app_state(
             fleet=fleet,
             drivers=drivers,
@@ -141,7 +146,9 @@ async def test_save_and_load_persistent_app_state_round_trip_and_session_boundar
 
     await async_db_session.commit()
 
-    loaded = await load_persistent_app_state(session=async_db_session, auth_context=_DRV_CTX)
+    loaded = await load_persistent_app_state(
+        session=async_db_session, auth_context=_DRV_CTX
+    )
     assert loaded is not None
     l_fleet, l_drivers, _l_sys, _l_dates, l_cfg, l_res = loaded
     assert len(l_fleet) == len(fleet)
@@ -159,7 +166,9 @@ async def test_load_persistent_app_state_and_init_session_state_read_error_safet
 ) -> None:
     """Verifies read errors raise in `load_persistent_app_state` and never trigger destructive DB overwrites in `_init_session_state`."""
     broken_session = MagicMock()
-    broken_session.execute = AsyncMock(side_effect=ConnectionError("Neon DB unreachable"))
+    broken_session.execute = AsyncMock(
+        side_effect=ConnectionError("Neon DB unreachable")
+    )
 
     with pytest.raises(ConnectionError):
         await load_persistent_app_state(session=broken_session, auth_context=_DRV_CTX)
@@ -218,12 +227,16 @@ async def test_archive_current_schedule_and_fairness_priority_boosts(
 
     await async_db_session.commit()
 
-    history = await load_schedule_history(session=async_db_session, auth_context=_MGR_CTX)
+    history = await load_schedule_history(
+        session=async_db_session, auth_context=_MGR_CTX
+    )
     assert len(history) >= 2  # Seed record + newly archived record
     assert any(h.cycle_label == "Cycle Nov 8 – Nov 21, 2026" for h in history)
 
     seed_rec = next(h for h in history if h.record_id == "cycle-2026-10-11")
-    boosted_drivers = apply_historical_priority_boosts(get_default_drivers(), seed_rec, all_records=history)
+    boosted_drivers = apply_historical_priority_boosts(
+        get_default_drivers(), seed_rec, all_records=history
+    )
     casey = next(d for d in boosted_drivers if d.name == "Casey")
     assert casey.priority_boost is True
 
@@ -270,7 +283,11 @@ async def test_history_and_state_loads_enforce_3_role_rbac(
         with pytest.raises(AuthorizationError):
             await load_schedule_history(session=async_db_session, auth_context=ctx)
         # Denied caller must NOT have triggered the empty-table seed write
-        seeded = (await async_db_session.execute(select(HistoricalCycleRecordORM))).scalars().all()
+        seeded = (
+            (await async_db_session.execute(select(HistoricalCycleRecordORM)))
+            .scalars()
+            .all()
+        )
         assert seeded == [], f"{role_label} must not trigger archive seeding"
 
 
@@ -290,7 +307,9 @@ async def test_archive_excludes_called_out_shifts_and_reload_preserves_called_ou
     sys_params = SystemConstraintParams()
     cycle_dates = CycleDateConfig()
     config = SolverConfig()
-    res = build_control_panel_baseline_result(fleet, drivers, sys_params, cycle_dates, config)
+    res = build_control_panel_baseline_result(
+        fleet, drivers, sys_params, cycle_dates, config
+    )
 
     # Set Alex to work day 0 and be called out on day 1; clear all other days for Alex
     alex_days = [t for (d, t) in list(res.driver_lookup.keys()) if d == "Alex"]
@@ -299,7 +318,9 @@ async def test_archive_excludes_called_out_shifts_and_reload_preserves_called_ou
     res.driver_lookup[("Alex", 0)] = ("Morning", "102")
     res.driver_lookup[("Alex", 1)] = ("CALLED OUT (Morning)", "102")
     res.grid_lookup[(1, "102", "Morning")] = "CALLED OUT: Alex"
-    res.assignments = [a for a in res.assignments if not (a.driver == "Alex" and a.day_idx == 1)]
+    res.assignments = [
+        a for a in res.assignments if not (a.driver == "Alex" and a.day_idx == 1)
+    ]
 
     # 1. Archive must count only 1 worked shift for Alex (excluding called-out day 1)
     rec = await archive_current_schedule(
@@ -323,11 +344,15 @@ async def test_archive_excludes_called_out_shifts_and_reload_preserves_called_ou
     )
     await async_db_session.commit()
 
-    meta1 = await async_db_session.get(ActiveScheduleMetadataORM, PRIMARY_ACTIVE_META_ID)
+    meta1 = await async_db_session.get(
+        ActiveScheduleMetadataORM, PRIMARY_ACTIVE_META_ID
+    )
     assert meta1 is not None
     assert meta1.driver_lookup_serialized["Alex|1"] == ["CALLED OUT (Morning)", "102"]
 
-    loaded = await load_persistent_app_state(session=async_db_session, auth_context=_DRV_CTX)
+    loaded = await load_persistent_app_state(
+        session=async_db_session, auth_context=_DRV_CTX
+    )
     assert loaded is not None
     _, _, _, _, _, reloaded_res = loaded
     assert len(reloaded_res.assignments) > 0
@@ -338,14 +363,18 @@ def test_requirements_txt_manifest_integrity() -> None:
     """Verifies `requirements.txt` and `pyproject.toml` runtime dependencies have valid syntax, no duplicates, and exact parity."""
     req_lines = [
         line.strip()
-        for line in (REPO_ROOT / "requirements.txt").read_text(encoding="utf-8").splitlines()
+        for line in (REPO_ROOT / "requirements.txt")
+        .read_text(encoding="utf-8")
+        .splitlines()
         if line.strip() and not line.strip().startswith("#")
     ]
     req_parsed = [Requirement(line) for line in req_lines]
     req_names = [r.name.lower() for r in req_parsed]
     assert len(req_names) == len(set(req_names))
 
-    pyproject_data = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    pyproject_data = tomllib.loads(
+        (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    )
     pyproject_deps = pyproject_data["project"]["dependencies"]
     py_parsed = [Requirement(dep) for dep in pyproject_deps]
     py_names = [r.name.lower() for r in py_parsed]
@@ -353,7 +382,10 @@ def test_requirements_txt_manifest_integrity() -> None:
 
     def _normalize(reqs: list[Requirement]) -> dict[str, tuple[tuple[str, ...], str]]:
         return {
-            r.name.lower(): (tuple(sorted(e.lower() for e in r.extras)), str(r.specifier))
+            r.name.lower(): (
+                tuple(sorted(e.lower() for e in r.extras)),
+                str(r.specifier),
+            )
             for r in reqs
         }
 
