@@ -35,3 +35,31 @@
 - **Cleared Track A Tip (`attendance`, `gemini-4-neon-medium`, `swarm-attendance-2eec797e`):** `4642dc15b45f5477f1d7f1f9b698f4e236e931d5` (1 verifier-directed correction; 7 owned files; frozen-contract diff empty; Task 6 Stage 2 & `_evidence.py check` PASS; 50/50 turns `ROUTING PASS`).
 - **Cleared Track B Tip (`solver`, `gemini-4-carbon-medium`, `swarm-solver-f6d38472`):** `24d44a333d17d0899b024e8cdaf5a90fd106eeef` (0 retries; 4 owned files; frozen-contract diff empty; Stage 1 & benchmark PASS; 39/39 turns `ROUTING PASS`).
 - **Verified By:** `@verifier` (`gemini-4-neon-xhigh`, 42/42 turns `ROUTING PASS`, board `#36`). Proceeding to sequential merge into `feat/driver-rankings-excused-attendance` and integrated Python Stage 2.
+
+### Wave 3 Complete — Parallel Excused Attendance & CP-SAT Rank Solver Join (Tasks 5–8)
+- **Models & Routing (`ROUTING PASS` verified in `#28`, `#36`, `#39`):**
+  - Track A (`attendance`, `gemini-4-neon-medium`, 50/50 turns, `workspace: share` `swarm-attendance-2eec797e`): Tasks 5–6
+  - Track B (`solver`, `gemini-4-carbon-medium`, 48/48 turns, `workspace: share` `swarm-solver-f6d38472`): Tasks 7–8
+  - Shared Verifier (`verifier`, `gemini-4-neon-xhigh`, read-only `workspace: inherit`): verified both tracks, empty frozen-contract diffs, disjoint ownership (`[]` overlap), and routing
+  - Coordinator (`gemini-4-neon-xhigh`): checkpointed tips, merged sequentially into `feat/driver-rankings-excused-attendance`, ran integrated Stage 2
+- **Parallelism & Retries (Verified Overlap):**
+  - Track A active work: `2026-12-21T14:13:59.767-08:00` → `14:31:00.503-08:00` (initial), `14:42:43.284-08:00` (1 verifier-directed correction removing local-collaborator stub in `tests/test_persistence.py`)
+  - Track B active work: `2026-12-21T14:15:02.828-08:00` → `14:40:34.800-08:00` (initial), `14:55:17.457-08:00` (1 integrated-Stage-2 correction scoping `_pin_deterministic_cp_sat` before unpinned 5.0s regression solve in `tests/test_solver.py`)
+  - **Measured Concurrent Overlap:** `14:15:02.828` to `14:31:00.503` = **15m 57.7s** of active simultaneous work in two distinct native `workspace: share` worktrees from base SHA `6684f64971980a2ef0e25d6b7392aeabcfdce4d7`.
+- **Track Tips, Commits & Per-Commit Stats (`+ins/-del`):**
+  - Track A Tip `4642dc15b45f`:
+    - `6c0701b44a20` — `style: format legacy swap routes and role tests` (`3 files, +1027/-356`, AST-identical)
+    - `f4419aeae8b3` — `feat(attendance): add excused call-out categories, 1-click toggle, and Driver redaction` (`3 files, +586/-2`)
+    - `8562ef0ddb3c` — `style: format legacy attendance service` (`1 file, +56/-18`, AST-identical)
+    - `cb15c4cf8c6e` — `feat(attendance): add excused tardies, daily quick-log, excused metrics, and archive snapshot unwrapping` (`4 files, +907/-11`)
+    - `4642dc15b45f` — `test(attendance): exercise real SQLite collaborators in excused rolling metrics test` (`1 file, +102/-79`)
+  - Track B Tip `d606f9589318`:
+    - `ba40d15b8574` — `style: format legacy mid-cycle freeze and tests` (`2 files, +75/-26`, AST-identical)
+    - `fea4f463f33d` — `feat(solver): add rank-prioritized Phases A-D target allocation to mid-cycle freeze` (`2 files, +642/-1`)
+    - `3cdcf56298d6` — `style: format legacy solver and tests` (`2 files, +445/-157`, AST-identical)
+    - `24d44a333d17` — `feat(solver): integrate hard floors, rank shift priority, and D-013a soft caps into CP-SAT` (`2 files, +1034/-55`)
+    - `d606f9589318` — `test(solver): scope deterministic CP-SAT context before unpinned rank-mode regression check` (`1 file, +26/-24`)
+  - Coordinator Checkpoint & Sequential Merge Commits: `04dbfee` (tip checkpoint), `142b20cbd1b2` (Track A + Track B initial merges), `21f36cbc06ad` (Track B fix merge — integrated code SHA).
+- **Integrated Verification & Gates (`21f36cbc06add29965ac27dd78e6770698e7dbd3`):**
+  - Python Stage 2 (`run_checks.py --full-suite --security --format-check` across all 21 changed Python targets): PASS (`585 passed, 15 skipped`, test count `553 → 600`; live PostgreSQL skipped/unverified per trial boundaries).
+  - `_evidence.py check` & `_receipt.py check --scoped`: PASS (21 changed source targets, clean working tree). Wave 3 worktrees retired cleanly; paused before Wave 4 (Tasks 9–20) per owner instruction.
