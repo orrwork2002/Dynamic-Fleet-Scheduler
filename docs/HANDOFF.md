@@ -21,3 +21,11 @@
   - `76483fd58348` — `style: format legacy migration tests` (`2 files, +1049/-332`, AST-identical)
   - `e7685acaf861` — `feat(migrations): add reversible Alembic 0004 for driver rankings and excused attendance` (`3 files, +1462/-23`)
 - **Verification & Gates:** Task 1 Red (`5 failed`) → Green Stage 1 (`15 passed`, 553 → 558); Task 2 Red (`4 failed`) → Python Stage 2 (`546 passed, 15 skipped`, 553 → 561, offline PG SQL + SQLite `0003→0004→0003→0004` backfill/reversibility verified; live PostgreSQL skipped/unverified per trial boundaries); `_evidence.py check` & `_receipt.py check --scoped` PASS.
+
+### Wave 2 Complete — Pure Ranking Engine, Manager-Only Async Ranking Store & Logout Purge (Tasks 3–4)
+- **Models & Routing:** Task 3 (`rank-neon`, `gemini-4-neon-medium`, 35/35 cumulative turns), Task 4 (`store-neon-hi`, `gemini-4-neon-high`, 23/23 turns), read-only verifier (`scope-carbon`, `gemini-4-carbon-medium`), coordinator (`gemini-4-neon-xhigh`) — all verified `ROUTING PASS`.
+- **Commits & Stats (`feat/driver-rankings-excused-attendance`, after Wave 1 handoff `084294f91b1f`):**
+  - `d485a495a96d` — `feat(ranking): implement pure weighted ranking engine, Two-Tier bounds, and safe CSV I/O` (`2 files, +1233/-0`)
+  - `3865d4118b8b` — `feat(ranking): add Manager-only async ranking store and logout session purge` (`5 files, +2796/-0`)
+- **Verification & Gates:** Task 3 Green Stage 1 (`10 passed`, 553 → 571, zero `streamlit`/DB imports); Task 4 Red (`1 failed` in `tests/test_auth.py`) → Python Stage 2 (`568 passed, 15 skipped`, 553 → 583; live PG skipped/unverified; RBAC allowed/denied across `None`/Unauthenticated/Driver/Manager, roster-reload `delete(DriverProfileORM)` survival, foreign-thread `_bg_loop` DB snapshot evaluation, dual logout purge); `_evidence.py check` & `_receipt.py check --scoped` PASS.
+- **Wave 3 Track A Follow-Up Note:** Unwrap `archive_map.get("snapshots")` (per `src/state_persistence.py:511,1017`) and verify real archive snapshots in Task 6 `compute_live_ranking_snapshots_db`.
