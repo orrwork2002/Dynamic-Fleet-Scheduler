@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import streamlit as st
@@ -33,6 +33,7 @@ from src.default_data import (
     get_default_fleet,
 )
 from src.mid_cycle_freeze import (
+    _build_ranking_snapshot_lookup,
     calendar_weekday_idx,
     compute_crew_aware_scaled_targets,
     extract_locked_cycle_state,
@@ -60,8 +61,10 @@ from src.models import (
     get_solver_num_workers_limit,
     is_synthetic_slot_status,
     is_worked_driver_lookup_entry,
+    normalize_driver_name,
     normalize_raw_shift,
 )
+from src.ranking_engine import DriverRankingSnapshot
 from src.serialization import _rebuild_assignments_and_lookups_from_grid
 
 OPEN_SHIFT_LABEL = "OPEN (Unfilled)"
@@ -168,6 +171,72 @@ def _coerce_solver_config_domain(
     return cfg.to_domain()
 
 
+def _compute_shift_rank_positions_and_bonuses(
+    drivers: Sequence[DriverProfile],
+    drv_fill_in: Mapping[str, bool],
+    snap_lookup: Mapping[str, DriverRankingSnapshot],
+    base_rank_weight: int,
+) -> tuple[dict[str, tuple[int, int]], dict[str, int]]:
+    """
+    Computes `(rank_pos_by_driver, rank_shift_bonus_by_driver)` per shift (`Morning`, `Afternoon`).
+    `rank_pos_by_driver[name] = (rank_pos, shift_count)` where `rank_pos` is `1..shift_count` (`1` = top rank).
+    `rank_shift_bonus_by_driver[name]` is strictly decreasing from `1..shift_count` when `base_rank_weight > 0`.
+    """
+    rank_pos_map: dict[str, tuple[int, int]] = {}
+    bonus_map: dict[str, int] = {}
+    clean_base = max(0, int(base_rank_weight))
+
+    for s in ("Morning", "Afternoon"):
+        shift_drivers = [
+            d
+            for d in drivers
+            if d.status.strip().lower() == "active"
+            and d.shift_type == s
+            and not drv_fill_in.get(d.name, False)
+        ]
+        if not shift_drivers:
+            continue
+
+        def _sort_key(drv_item: DriverProfile) -> tuple[int, int, int, float, str]:
+            snap = snap_lookup.get(
+                normalize_driver_name(drv_item.name).strip().lower()
+            ) or snap_lookup.get(drv_item.name.strip().lower())
+            if snap is not None:
+                return (
+                    0,
+                    int(snap.final_shift_rank),
+                    int(snap.tier),
+                    -float(snap.composite_score),
+                    drv_item.name.lower(),
+                )
+            return (
+                1,
+                0 if bool(drv_item.priority_boost) else 1,
+                -int(drv_item.avail_days_per_wk),
+                0.0,
+                drv_item.name.lower(),
+            )
+
+        ordered = sorted(shift_drivers, key=_sort_key)
+        n_s = len(ordered)
+        for pos, d_obj in enumerate(ordered, start=1):
+            rank_pos_map[d_obj.name] = (pos, n_s)
+
+        if clean_base <= 0:
+            for d_obj in ordered:
+                bonus_map[d_obj.name] = 0
+        else:
+            prev_b = 0
+            for pos in range(n_s, 0, -1):
+                d_obj = ordered[pos - 1]
+                raw_b = max(1, round(clean_base * (n_s - pos + 1) / n_s))
+                cur_b = max(prev_b + 1, raw_b)
+                bonus_map[d_obj.name] = cur_b
+                prev_b = cur_b
+
+    return rank_pos_map, bonus_map
+
+
 class FleetScheduleSolver:
     """
     Formulates and solves the 14-day, 7-vehicle, 18-driver scheduling problem via CP-SAT,
@@ -187,6 +256,7 @@ class FleetScheduleSolver:
         previous_assignments: Sequence[AssignmentRecordORM] | None = None,
         previous_metadata: ActiveScheduleMetadataORM | None = None,
         preceding_published_block: ScheduleResult | None = None,
+        ranking_snapshots: Mapping[str, DriverRankingSnapshot] | None = None,
     ):
         raw_fleet = (
             list(fleet)
@@ -226,6 +296,9 @@ class FleetScheduleSolver:
         self.config: SolverConfig = _coerce_solver_config_domain(raw_config)
         self.preceding_published_block: ScheduleResult | None = (
             preceding_published_block
+        )
+        self.ranking_snapshots: dict[str, DriverRankingSnapshot] | None = (
+            dict(ranking_snapshots) if ranking_snapshots is not None else None
         )
 
         # Store authoritative SQLAlchemy ORM instances
@@ -399,6 +472,7 @@ class FleetScheduleSolver:
         session: AsyncSession,
         previous_result: ScheduleResult | None = None,
         preceding_published_block: ScheduleResult | None = None,
+        ranking_snapshots: Mapping[str, DriverRankingSnapshot] | None = None,
     ) -> FleetScheduleSolver:
         """
         Loads all SQLAlchemy ORM models (`VehicleSpecORM`, `DriverProfileORM`,
@@ -447,6 +521,7 @@ class FleetScheduleSolver:
             previous_assignments=assign_orms if assign_orms else None,
             previous_metadata=meta_orm,
             preceding_published_block=preceding_published_block,
+            ranking_snapshots=ranking_snapshots,
         )
 
         meta5_orm = await session.get(ActiveScheduleMetadataORM, EMAIL_SETTINGS_META_ID)
@@ -630,7 +705,11 @@ class FleetScheduleSolver:
 
         return scaled
 
-    def solve(self, anchor_to_reference: bool = False) -> ScheduleResult:
+    def solve(
+        self,
+        anchor_to_reference: bool = False,
+        ranking_snapshots: Mapping[str, DriverRankingSnapshot] | None = None,
+    ) -> ScheduleResult:
         """
         OR-Tools CP-SAT Solver supporting selective 2-person vehicle crews (`Crew Size = 1 vs 2`),
         mid-cycle freeze lock enforcement (`d < freeze_before_day_idx`), cumulative 2-week & weekly
@@ -818,6 +897,29 @@ class FleetScheduleSolver:
             for v in fleet
         )
 
+        raw_snapshots = (
+            ranking_snapshots
+            if ranking_snapshots is not None
+            else getattr(self, "ranking_snapshots", None)
+        )
+        snap_lookup = (
+            _build_ranking_snapshot_lookup(raw_snapshots)
+            if (config.use_rank_priority_mode and raw_snapshots)
+            else {}
+        )
+        rank_mode_active = bool(config.use_rank_priority_mode and snap_lookup)
+        rank_pos_by_driver: dict[str, tuple[int, int]] = {}
+        rank_shift_bonus_by_driver: dict[str, int] = {}
+        if rank_mode_active:
+            rank_pos_by_driver, rank_shift_bonus_by_driver = (
+                _compute_shift_rank_positions_and_bonuses(
+                    drivers=drivers,
+                    drv_fill_in=drv_fill_in,
+                    snap_lookup=snap_lookup,
+                    base_rank_weight=int(config.weight_rank_priority_bonus),
+                )
+            )
+
         scaled_targets = compute_crew_aware_scaled_targets(
             fleet=fleet,
             drivers=drivers,
@@ -825,6 +927,8 @@ class FleetScheduleSolver:
             locked_state=locked_state,
             num_days=num_days,
             cycle_dates=cycle_dates,
+            ranking_snapshots=raw_snapshots if rank_mode_active else None,
+            use_rank_priority_mode=rank_mode_active,
         )
 
         model = cp_model.CpModel()
@@ -994,23 +1098,97 @@ class FleetScheduleSolver:
 
             eff_target_2wk, eff_target_w1, eff_target_w2 = scaled_targets[drv.name]
 
-            eff_max_w1 = max(int(drv.max_wkly), locked_w1, eff_target_w1)
-            eff_max_w2 = max(int(drv.max_wkly), locked_w2, eff_target_w2)
-            model.add(w1_sum <= min(7, eff_max_w1))
-            if num_days > 7:
-                model.add(w2_sum <= min(num_days - 7, eff_max_w2))
+            if rank_mode_active:
+                snap = snap_lookup.get(
+                    normalize_driver_name(drv.name).strip().lower()
+                ) or snap_lookup.get(drv.name.strip().lower())
+                base_max = max(0, int(drv.max_wkly))
+                base_min = min(base_max, max(0, int(drv.min_wkly)))
+                if snap is not None:
+                    drv_hard_min = max(0, min(base_max, int(snap.hard_min_wkly)))
+                    drv_eff_min = max(
+                        drv_hard_min, min(base_max, int(snap.eff_min_wkly))
+                    )
+                    drv_eff_max = max(
+                        drv_eff_min, min(base_max, int(snap.eff_max_wkly))
+                    )
+                else:
+                    drv_hard_min = max(0, min(base_min, int(drv.hard_min_wkly)))
+                    drv_eff_min = base_min
+                    drv_eff_max = base_max
 
-            # Softly enforce min_wkly (scaled by eff_target_w1 / eff_target_w2 when fleet is grounded)
-            eff_min_w1 = min(int(drv.min_wkly), eff_target_w1)
-            eff_min_w2 = min(int(drv.min_wkly), eff_target_w2)
-            if eff_min_w1 > 0:
-                short_w1 = model.new_int_var(0, 7, f"short_w1_d{d_idx}")
-                model.add(short_w1 >= eff_min_w1 - w1_sum)
-                obj_terms.append(short_w1 * (-35_000))
-            if num_days > 7 and eff_min_w2 > 0:
-                short_w2 = model.new_int_var(0, 7, f"short_w2_d{d_idx}")
-                model.add(short_w2 >= eff_min_w2 - w2_sum)
-                obj_terms.append(short_w2 * (-35_000))
+                # D-013a: Keep hard weekly ceiling at max(base_max_wkly, locked_w) to maximize vehicle utilization
+                hard_ceiling_w1 = max(base_max, locked_w1)
+                hard_ceiling_w2 = max(base_max, locked_w2)
+                model.add(w1_sum <= min(7, hard_ceiling_w1))
+                if num_days > 7:
+                    model.add(w2_sum <= min(num_days - 7, hard_ceiling_w2))
+
+                # D-013a: Strong soft Tier 2 eff_max_wkly cap (-180_000 default), strictly below weekend rest (-250_000)
+                w_tier2_excess = max(0, int(config.weight_tier2_soft_max_excess))
+                soft_max_w1 = max(drv_eff_max, locked_w1)
+                if w_tier2_excess > 0 and soft_max_w1 < min(7, hard_ceiling_w1):
+                    t2_ex_w1 = model.new_int_var(0, 7, f"t2_ex_w1_d{d_idx}")
+                    model.add(t2_ex_w1 >= w1_sum - soft_max_w1)
+                    obj_terms.append(t2_ex_w1 * (-w_tier2_excess))
+                if num_days > 7:
+                    soft_max_w2 = max(drv_eff_max, locked_w2)
+                    if w_tier2_excess > 0 and soft_max_w2 < min(
+                        num_days - 7, hard_ceiling_w2
+                    ):
+                        t2_ex_w2 = model.new_int_var(0, 7, f"t2_ex_w2_d{d_idx}")
+                        model.add(t2_ex_w2 >= w2_sum - soft_max_w2)
+                        obj_terms.append(t2_ex_w2 * (-w_tier2_excess))
+
+                # Per-driver Hard Floor protection (-80_000 default)
+                w_hard_floor = max(0, int(config.weight_hard_floor_shortfall))
+                hard_floor_w1 = min(drv_hard_min, min(7, hard_ceiling_w1))
+                if w_hard_floor > 0 and hard_floor_w1 > 0:
+                    floor_short_w1 = model.new_int_var(0, 7, f"floor_short_w1_d{d_idx}")
+                    model.add(floor_short_w1 >= hard_floor_w1 - w1_sum)
+                    obj_terms.append(floor_short_w1 * (-w_hard_floor))
+                if num_days > 7:
+                    hard_floor_w2 = min(
+                        drv_hard_min, min(num_days - 7, hard_ceiling_w2)
+                    )
+                    if w_hard_floor > 0 and hard_floor_w2 > 0:
+                        floor_short_w2 = model.new_int_var(
+                            0, 7, f"floor_short_w2_d{d_idx}"
+                        )
+                        model.add(floor_short_w2 >= hard_floor_w2 - w2_sum)
+                        obj_terms.append(floor_short_w2 * (-w_hard_floor))
+
+                # Soft eff_min_wkly protection (-35_000 default)
+                w_soft_min = max(0, int(config.weight_soft_min_shortfall))
+                soft_min_w1 = min(drv_eff_min, min(7, hard_ceiling_w1))
+                if w_soft_min > 0 and soft_min_w1 > 0:
+                    short_w1 = model.new_int_var(0, 7, f"short_w1_d{d_idx}")
+                    model.add(short_w1 >= soft_min_w1 - w1_sum)
+                    obj_terms.append(short_w1 * (-w_soft_min))
+                if num_days > 7:
+                    soft_min_w2 = min(drv_eff_min, min(num_days - 7, hard_ceiling_w2))
+                    if w_soft_min > 0 and soft_min_w2 > 0:
+                        short_w2 = model.new_int_var(0, 7, f"short_w2_d{d_idx}")
+                        model.add(short_w2 >= soft_min_w2 - w2_sum)
+                        obj_terms.append(short_w2 * (-w_soft_min))
+            else:
+                eff_max_w1 = max(int(drv.max_wkly), locked_w1, eff_target_w1)
+                eff_max_w2 = max(int(drv.max_wkly), locked_w2, eff_target_w2)
+                model.add(w1_sum <= min(7, eff_max_w1))
+                if num_days > 7:
+                    model.add(w2_sum <= min(num_days - 7, eff_max_w2))
+
+                # Softly enforce min_wkly (scaled by eff_target_w1 / eff_target_w2 when fleet is grounded)
+                eff_min_w1 = min(int(drv.min_wkly), eff_target_w1)
+                eff_min_w2 = min(int(drv.min_wkly), eff_target_w2)
+                if eff_min_w1 > 0:
+                    short_w1 = model.new_int_var(0, 7, f"short_w1_d{d_idx}")
+                    model.add(short_w1 >= eff_min_w1 - w1_sum)
+                    obj_terms.append(short_w1 * (-35_000))
+                if num_days > 7 and eff_min_w2 > 0:
+                    short_w2 = model.new_int_var(0, 7, f"short_w2_d{d_idx}")
+                    model.add(short_w2 >= eff_min_w2 - w2_sum)
+                    obj_terms.append(short_w2 * (-35_000))
 
             # Weekend Rest Guardrail across Freeze Boundary (calendar Sat/Sun from cycle_dates.week1_start)
             wknd_off_req = max(0, min(2, int(drv.min_weekend_days_off)))
@@ -1117,47 +1295,88 @@ class FleetScheduleSolver:
             dev_w2_sq = model.new_int_var(0, 49, f"devw2_sq_d{d_idx}")
             model.add_multiplication_equality(dev_w2_sq, [dev_w2, dev_w2])
 
-            boost_mult = 2 if drv.priority_boost else 1
-            sharp_mult = 4 if config.enforce_exact_weekly_targets else 1
-
-            w_2wk = (
-                max(4_500, int(config.weight_2wk_variance) * 4)
-                * boost_mult
-                * sharp_mult
-            )
-            w_wk_split = (
-                250_000
-                if config.enforce_exact_weekly_targets
-                else max(2_200, int(config.weight_weekly_split_variance) * 8)
-                * boost_mult
-            )
-
-            obj_terms.append(dev_2wk * (-w_2wk))
-            obj_terms.append(dev_2wk_sq * (-3_500 * sharp_mult))
-            obj_terms.append((dev_w1 + dev_w2) * (-w_wk_split))
-            obj_terms.append((dev_w1_sq + dev_w2_sq) * (-1_500))
-
-            # Priority Boost ⭐ & 30-Day Rolling Equity Tie-Breakers
-            if drv.priority_boost:
-                obj_terms.append(
-                    tot_sum * min(600, int(config.weight_priority_boost_bonus))
+            if rank_mode_active:
+                rank_pos, n_shift = rank_pos_by_driver.get(drv.name, (1, 1))
+                rank_frac = (n_shift - rank_pos) / max(1, n_shift - 1)
+                sharp_mult = 2 if config.enforce_exact_weekly_targets else 1
+                w_2wk = min(
+                    12_000,
+                    max(4_500, int(config.weight_2wk_variance) * 4) * sharp_mult,
                 )
-            equity_gap = max(0, max_30d - int(drv.last_30_days_shifts))
-            if equity_gap > 0:
-                obj_terms.append(
-                    tot_sum
-                    * min(
-                        500,
-                        equity_gap * max(10, int(config.weight_30d_equity_bonus) // 6),
+                w_wk_split = (
+                    12_000
+                    if config.enforce_exact_weekly_targets
+                    else min(
+                        8_000,
+                        max(2_200, int(config.weight_weekly_split_variance) * 8),
                     )
                 )
 
-            # Consecutive Working Days Preference
-            consec_weight = (
-                min(800, max(300, int(config.weight_consecutive_days) * 8))
-                if drv.require_consecutive_days
-                else min(150, int(config.weight_consecutive_days))
-            )
+                obj_terms.append(dev_2wk * (-w_2wk))
+                obj_terms.append(dev_2wk_sq * (-2_000 * sharp_mult))
+                obj_terms.append((dev_w1 + dev_w2) * (-w_wk_split))
+                obj_terms.append((dev_w1_sq + dev_w2_sq) * (-1_000))
+
+                rank_bonus = rank_shift_bonus_by_driver.get(drv.name, 0)
+                if rank_bonus > 0:
+                    obj_terms.append(tot_sum * rank_bonus)
+
+                base_consec_w = (
+                    min(800, max(300, int(config.weight_consecutive_days) * 8))
+                    if drv.require_consecutive_days
+                    else min(150, int(config.weight_consecutive_days))
+                )
+                consec_weight = (
+                    max(1, round(base_consec_w * (0.75 + 0.75 * rank_frac)))
+                    + (n_shift - rank_pos)
+                    if base_consec_w > 0
+                    else 0
+                )
+            else:
+                rank_pos, n_shift = (1, 1)
+                rank_frac = 0.0
+                boost_mult = 2 if drv.priority_boost else 1
+                sharp_mult = 4 if config.enforce_exact_weekly_targets else 1
+
+                w_2wk = (
+                    max(4_500, int(config.weight_2wk_variance) * 4)
+                    * boost_mult
+                    * sharp_mult
+                )
+                w_wk_split = (
+                    250_000
+                    if config.enforce_exact_weekly_targets
+                    else max(2_200, int(config.weight_weekly_split_variance) * 8)
+                    * boost_mult
+                )
+
+                obj_terms.append(dev_2wk * (-w_2wk))
+                obj_terms.append(dev_2wk_sq * (-3_500 * sharp_mult))
+                obj_terms.append((dev_w1 + dev_w2) * (-w_wk_split))
+                obj_terms.append((dev_w1_sq + dev_w2_sq) * (-1_500))
+
+                # Priority Boost ⭐ & 30-Day Rolling Equity Tie-Breakers
+                if drv.priority_boost:
+                    obj_terms.append(
+                        tot_sum * min(600, int(config.weight_priority_boost_bonus))
+                    )
+                equity_gap = max(0, max_30d - int(drv.last_30_days_shifts))
+                if equity_gap > 0:
+                    obj_terms.append(
+                        tot_sum
+                        * min(
+                            500,
+                            equity_gap
+                            * max(10, int(config.weight_30d_equity_bonus) // 6),
+                        )
+                    )
+
+                # Consecutive Working Days Preference
+                consec_weight = (
+                    min(800, max(300, int(config.weight_consecutive_days) * 8))
+                    if drv.require_consecutive_days
+                    else min(150, int(config.weight_consecutive_days))
+                )
             if consec_weight > 0:
                 for t in range(max(0, freeze_cutoff - 1), num_days - 1):
                     both_work = model.new_bool_var(f"adj_d{d_idx}_t{t}")
@@ -1194,7 +1413,14 @@ class FleetScheduleSolver:
                 pref_bonus = 0
                 if scaled_pref_top > 0 and v_id in active_pref_list:
                     rank_idx = active_pref_list.index(v_id)
-                    pref_bonus = max(1, scaled_pref_top // (rank_idx + 1))
+                    if rank_mode_active:
+                        choice_div = 1 if rank_idx == 0 else 4 * (rank_idx + 1)
+                        base_pref = max(1, scaled_pref_top // choice_div)
+                        pref_bonus = max(
+                            1, round(base_pref * (0.5 + 2.0 * rank_frac))
+                        ) + (n_shift - rank_pos)
+                    else:
+                        pref_bonus = max(1, scaled_pref_top // (rank_idx + 1))
 
                 qual_capacity_bonus = 0
                 if is_qual and any_two_person_active:
@@ -1774,6 +2000,7 @@ def solve_schedule(
     previous_result: ScheduleResult | None = None,
     anchor_to_reference: bool = False,
     preceding_published_block: ScheduleResult | None = None,
+    ranking_snapshots: Mapping[str, DriverRankingSnapshot] | None = None,
 ) -> ScheduleResult:
     """
     Pure, headless CP-SAT solver entrypoint decoupled from Streamlit UI state.
@@ -1789,4 +2016,5 @@ def solve_schedule(
         config=config if config is not None else SolverConfig(),
         previous_result=previous_result,
         preceding_published_block=preceding_published_block,
+        ranking_snapshots=ranking_snapshots,
     ).solve(anchor_to_reference=anchor_to_reference)
