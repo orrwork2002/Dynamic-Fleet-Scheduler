@@ -1004,3 +1004,342 @@ def test_live_edit_review_parses_real_email_delivery_status(
     assert expected_status in notice
     if expected_error_snippet is not None:
         assert expected_error_snippet in notice
+
+
+def test_attendance_quick_log_dialog_rbac_denies_none_unauth_and_driver(
+    isolated_session_state: _AttrDict,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A9: `attendance_quick_log_dialog` fails closed for None, Unauthenticated, and Driver roles."""
+    import src.ui.board_dialogs as bd_mod
+    from src.ui.interactive_board import InteractiveBoardAttendanceEvent
+
+    render_body = getattr(bd_mod, "_render_attendance_quick_log_body", None)
+    assert render_body is not None, "_render_attendance_quick_log_body must exist"
+    dialog_fn = getattr(bd_mod, "attendance_quick_log_dialog", None)
+    assert callable(dialog_fn), "attendance_quick_log_dialog must be callable"
+
+    res = _make_schedule()
+    ev = InteractiveBoardAttendanceEvent(
+        event_id=501,
+        block_id=res.cycle_dates.week1_start.isoformat(),
+        action="callout",
+        slot=BoardSlotRef(day_idx=0, vehicle_id="101", shift_key="Morning"),
+        driver_name="Alice",
+        iso_date="2026-07-05",
+        shift="Morning",
+    )
+
+    # 1. Explicit auth_context=None fails closed even if session_state has manager email
+    monkeypatch.setenv("DESIGNATED_MANAGER_EMAILS", "manager@example.com")
+    monkeypatch.setenv("MANAGER_PIN", "1234")
+    isolated_session_state[SESSION_PASSCODE_VERIFIED_KEY] = True
+    isolated_session_state[SESSION_PASSCODE_VERSION_KEY] = 1
+    isolated_session_state[SESSION_MANAGER_EMAIL_KEY] = "manager@example.com"
+    captured_none = _patch_basic_streamlit_ui(monkeypatch)
+    render_body(res, ev, key_prefix="ql_none", auth_context=None)
+    assert captured_none["error"]
+
+    # 2. Unauthenticated session fails closed
+    isolated_session_state.clear()
+    captured_unauth = _patch_basic_streamlit_ui(monkeypatch)
+    render_body(res, ev, key_prefix="ql_unauth")
+    assert captured_unauth["error"]
+
+    # 3. Driver session fails closed
+    isolated_session_state.clear()
+    isolated_session_state[SESSION_PASSCODE_VERIFIED_KEY] = True
+    isolated_session_state[SESSION_PASSCODE_VERSION_KEY] = 1
+    isolated_session_state[SESSION_DRIVER_NAME_KEY] = "Alice"
+    isolated_session_state[SESSION_DRIVER_PIN_VERSION_KEY] = 1
+    captured_drv = _patch_basic_streamlit_ui(monkeypatch)
+    render_body(res, ev, key_prefix="ql_drv")
+    assert captured_drv["error"]
+
+
+def test_attendance_quick_log_callout_persists_excused_and_sends_redacted_email(
+    isolated_session_state: _AttrDict,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A6/A9/D-003: Excused call-out persists via real DB and broadcasts strictly redacted open-shift email."""
+    import asyncio
+    from contextlib import asynccontextmanager
+
+    from sqlalchemy import select
+
+    import src.email_service as email_mod
+    import src.swap_routes as swap_mod
+    import src.ui.board_dialogs as bd_mod
+    from src.database import CallOutRecordORM
+    from src.ui.interactive_board import InteractiveBoardAttendanceEvent
+
+    render_body = getattr(bd_mod, "_render_attendance_quick_log_body", None)
+    assert render_body is not None, "_render_attendance_quick_log_body must exist"
+
+    monkeypatch.setenv("DESIGNATED_MANAGER_EMAILS", "manager@example.com")
+    monkeypatch.setenv("MANAGER_PIN", "1234")
+    isolated_session_state[SESSION_PASSCODE_VERIFIED_KEY] = True
+    isolated_session_state[SESSION_PASSCODE_VERSION_KEY] = 1
+    isolated_session_state[SESSION_MANAGER_EMAIL_KEY] = "manager@example.com"
+
+    res = _make_schedule()
+    # Add a Morning off-duty eligible driver so broadcast email has a real recipient
+    res.driver_profiles.append(
+        _make_driver("Cara", shift_type="Morning", two_person_qualified=True)
+    )
+    ev = InteractiveBoardAttendanceEvent(
+        event_id=502,
+        block_id=res.cycle_dates.week1_start.isoformat(),
+        action="callout",
+        slot=BoardSlotRef(day_idx=0, vehicle_id="101", shift_key="Morning"),
+        driver_name="Alice",
+        iso_date="2026-07-05",
+        shift="Morning",
+    )
+
+    # Real in-memory SQLite DB seeded with CycleDateConfigORM and ActiveScheduleMetadataORM
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    session_factory = async_sessionmaker(
+        engine, class_=AsyncSession, expire_on_commit=False
+    )
+
+    async def _seed_db() -> None:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        async with session_factory() as s:
+            s.add(
+                CycleDateConfigORM(
+                    id=1,
+                    week1_start=res.cycle_dates.week1_start,
+                    cycle_length_days=14,
+                )
+            )
+            s.add(SystemConstraintParamsORM(id=1))
+            s.add(SolverConfigORM(id=1))
+            for v in res.fleet:
+                s.add(VehicleSpecORM.from_domain(v))
+            for d in res.driver_profiles:
+                s.add(DriverProfileORM.from_domain(d))
+            s.add(
+                ActiveScheduleMetadataORM(
+                    id=PRIMARY_ACTIVE_META_ID,
+                    status="OPTIMAL",
+                    objective_value=0.0,
+                    solve_time_seconds=0.1,
+                    grid_lookup_serialized={
+                        f"{d_i}|{v_i}|{s_k}": val
+                        for (d_i, v_i, s_k), val in res.grid_lookup.items()
+                    },
+                    driver_lookup_serialized={
+                        f"{drv}|{d_i}": list(val)
+                        for (drv, d_i), val in res.driver_lookup.items()
+                    },
+                )
+            )
+            await s.commit()
+
+    loop = asyncio.new_event_loop()
+    loop.run_until_complete(_seed_db())
+
+    @asynccontextmanager
+    async def _test_db_session():
+        async with session_factory() as s:
+            try:
+                yield s
+                await s.commit()
+            except Exception:
+                await s.rollback()
+                raise
+
+    async def _noop_init() -> None:
+        return None
+
+    monkeypatch.setattr(swap_mod, "init_db", _noop_init)
+    monkeypatch.setattr(swap_mod, "get_db_session", _test_db_session)
+    monkeypatch.setattr(bd_mod, "run_async", lambda coro: loop.run_until_complete(coro))
+    monkeypatch.setattr(bd_mod, "_sync_session_schedule_from_db", lambda **_kw: None)
+
+    sent_emails: list[dict[str, Any]] = []
+
+    def _capture_smtp(
+        *, recipients: list[str], subject: str, body: str, **kw: Any
+    ) -> dict[str, Any]:
+        sent_emails.append({"recipients": recipients, "subject": subject, "body": body})
+        return {
+            "sent": True,
+            "mode": "sent",
+            "recipients": recipients,
+            "log_entry": {"delivery_status": "sent"},
+        }
+
+    # Mock only external SMTP delivery; keep real _notify_eligible_drivers_of_open_shift
+    monkeypatch.setattr(email_mod, "_send_hub_email_notification", _capture_smtp)
+
+    captured_ui = _patch_basic_streamlit_ui(
+        monkeypatch,
+        button_clicks={"_iboard_attendance_ql_co_submit_btn": True},
+        selectbox_value="Excused — Sick / Medical",
+        checkbox_value=True,
+        text_input_value="Doctor note: flu fever",
+    )
+    monkeypatch.setattr(
+        st,
+        "radio",
+        lambda label, options, **kw: (
+            "Excused — Sick / Medical"
+            if "Excused — Sick / Medical" in options
+            else options[0]
+        ),
+    )
+
+    try:
+        render_body(
+            res,
+            ev,
+            key_prefix="ql_co",
+            flash_notice_target="mgr_live",
+        )
+
+        async def _verify_db() -> list[CallOutRecordORM]:
+            async with session_factory() as s:
+                return list((await s.execute(select(CallOutRecordORM))).scalars().all())
+
+        rows = loop.run_until_complete(_verify_db())
+        assert len(rows) == 1
+        assert rows[0].driver == "Alice"
+        assert rows[0].is_excused is True
+        assert rows[0].incident_category == "excused_sick"
+        assert rows[0].vacated_to_open is True
+        assert "Doctor note" in rows[0].notes
+
+        # D-003 / Audit Coverage #7: Broadcast email MUST use redacted context, zero medical/excused/driver leaks
+        assert len(sent_emails) == 1
+        email_blob = f"{sent_emails[0]['subject']}\n{sent_emails[0]['body']}"
+        assert "Open Shift Coverage Needed" in email_blob
+        assert "Alice" not in email_blob
+        assert "Doctor note" not in email_blob
+        assert "flu" not in email_blob.lower()
+        assert "sick" not in email_blob.lower()
+        assert "excused" not in email_blob.lower()
+
+        assert captured_ui["rerun"] == ["rerun"]
+        notice = isolated_session_state[board_flash_notice_key("mgr_live")]
+        assert "Alice" in notice
+    finally:
+        loop.run_until_complete(engine.dispose())
+        loop.close()
+
+
+def test_attendance_quick_log_tardy_persists_excused_and_minutes_late(
+    isolated_session_state: _AttrDict,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A6: Tardy quick-log persists excused tardy + minutes late via real `attendance_service` DB."""
+    import asyncio
+    from contextlib import asynccontextmanager
+
+    from sqlalchemy import select
+
+    import src.attendance_service as att_mod
+    import src.ui.board_dialogs as bd_mod
+    from src.database import TardinessRecordORM
+    from src.ui.interactive_board import InteractiveBoardAttendanceEvent
+
+    render_body = getattr(bd_mod, "_render_attendance_quick_log_body", None)
+    assert render_body is not None, "_render_attendance_quick_log_body must exist"
+
+    monkeypatch.setenv("DESIGNATED_MANAGER_EMAILS", "manager@example.com")
+    monkeypatch.setenv("MANAGER_PIN", "1234")
+    isolated_session_state[SESSION_PASSCODE_VERIFIED_KEY] = True
+    isolated_session_state[SESSION_PASSCODE_VERSION_KEY] = 1
+    isolated_session_state[SESSION_MANAGER_EMAIL_KEY] = "manager@example.com"
+
+    res = _make_schedule()
+    ev = InteractiveBoardAttendanceEvent(
+        event_id=503,
+        block_id=res.cycle_dates.week1_start.isoformat(),
+        action="tardy",
+        slot=BoardSlotRef(day_idx=0, vehicle_id="101", shift_key="Morning"),
+        driver_name="Alice",
+        iso_date="2026-07-05",
+        shift="Morning",
+    )
+
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    session_factory = async_sessionmaker(
+        engine, class_=AsyncSession, expire_on_commit=False
+    )
+
+    async def _seed_db() -> None:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        async with session_factory() as s:
+            s.add(
+                CycleDateConfigORM(
+                    id=1,
+                    week1_start=res.cycle_dates.week1_start,
+                    cycle_length_days=14,
+                )
+            )
+            await s.commit()
+
+    loop = asyncio.new_event_loop()
+    loop.run_until_complete(_seed_db())
+
+    @asynccontextmanager
+    async def _test_db_session():
+        async with session_factory() as s:
+            try:
+                yield s
+                await s.commit()
+            except Exception:
+                await s.rollback()
+                raise
+
+    async def _noop_init() -> None:
+        return None
+
+    monkeypatch.setattr(att_mod, "init_db", _noop_init)
+    monkeypatch.setattr(att_mod, "get_db_session", _test_db_session)
+    monkeypatch.setattr(bd_mod, "run_async", lambda coro: loop.run_until_complete(coro))
+
+    captured_ui = _patch_basic_streamlit_ui(
+        monkeypatch,
+        button_clicks={"_iboard_attendance_ql_td_submit_btn": True},
+        text_input_value="Highway accident detour",
+    )
+    monkeypatch.setattr(
+        st,
+        "radio",
+        lambda label, options, **kw: (
+            "Excused Tardy" if "Excused Tardy" in options else options[0]
+        ),
+    )
+    monkeypatch.setattr(st, "number_input", lambda *a, **kw: 15)
+
+    try:
+        render_body(
+            res,
+            ev,
+            key_prefix="ql_td",
+            flash_notice_target="mgr_live",
+        )
+
+        async def _verify_db() -> list[TardinessRecordORM]:
+            async with session_factory() as s:
+                return list(
+                    (await s.execute(select(TardinessRecordORM))).scalars().all()
+                )
+
+        rows = loop.run_until_complete(_verify_db())
+        assert len(rows) == 1
+        assert rows[0].driver == "Alice"
+        assert rows[0].is_excused is True
+        assert rows[0].incident_category == "excused_tardy"
+        assert "15 min late" in rows[0].notes
+        assert "Highway accident detour" in rows[0].notes
+        assert captured_ui["rerun"] == ["rerun"]
+        assert "Alice" in isolated_session_state[board_flash_notice_key("mgr_live")]
+    finally:
+        loop.run_until_complete(engine.dispose())
+        loop.close()

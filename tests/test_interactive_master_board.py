@@ -1331,3 +1331,146 @@ def test_master_board_emits_explicit_edit_target_for_draft_and_live(
         ("manager_edit", "draft", True),
         ("manager_edit", "live", True),
     ]
+
+
+def test_manager_live_edit_off_renders_interactive_board_with_quick_log_and_dispatches_dialog(
+    isolated_session_state: _AttrDict,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A6: Manager Live Master Board with Edit Mode OFF mounts `read_only` with `canQuickLogAttendance=True`."""
+    import src.ui.master_board as mb_mod
+    from src.ui.interactive_board import InteractiveBoardAttendanceEvent
+
+    monkeypatch.setenv("DESIGNATED_MANAGER_EMAILS", "manager@example.com")
+    monkeypatch.setenv("MANAGER_PIN", "1234")
+    isolated_session_state[SESSION_PASSCODE_VERIFIED_KEY] = True
+    isolated_session_state[SESSION_PASSCODE_VERSION_KEY] = 1
+    isolated_session_state[SESSION_MANAGER_EMAIL_KEY] = "manager@example.com"
+
+    res = _make_schedule(date(2026, 7, 5))
+    att_event = InteractiveBoardAttendanceEvent(
+        event_id=701,
+        block_id=res.cycle_dates.week1_start.isoformat(),
+        action="callout",
+        slot=BoardSlotRef(day_idx=0, vehicle_id="101", shift_key="Morning"),
+        driver_name="Alice",
+        iso_date="2026-07-05",
+        shift="Morning",
+    )
+
+    _patch_master_board_st(monkeypatch, toggle_value=False)
+    seen_payloads: list[dict[str, Any]] = []
+
+    def _fake_render(payload: dict[str, Any], **_kw: Any) -> Any:
+        seen_payloads.append(payload)
+        return att_event
+
+    dialog_spy = MagicMock()
+    monkeypatch.setattr(mb_mod, "render_interactive_board", _fake_render)
+    assert hasattr(mb_mod, "attendance_quick_log_dialog"), (
+        "master_board must import attendance_quick_log_dialog"
+    )
+    monkeypatch.setattr(mb_mod, "attendance_quick_log_dialog", dialog_spy)
+
+    _render_master_schedule_section(
+        res,
+        key_prefix="mgr_live_ro",
+        board_mode="manager_live_edit",
+    )
+
+    assert len(seen_payloads) == 1
+    assert seen_payloads[0]["boardMode"] == "read_only"
+    assert seen_payloads[0]["canQuickLogAttendance"] is True
+    dialog_spy.assert_called_once()
+    assert dialog_spy.call_args.args[1] == att_event
+
+
+def test_stacked_live_blocks_single_dialog_guard_for_attendance_and_past_stays_readonly(
+    isolated_session_state: _AttrDict,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A6/A9: Stacked Live blocks enforce single-dialog guard; Draft/Driver/Past keep `canQuickLogAttendance=False`."""
+    import src.ui.master_board as mb_mod
+    from src.ui.interactive_board import InteractiveBoardAttendanceEvent
+
+    monkeypatch.setenv("DESIGNATED_MANAGER_EMAILS", "manager@example.com")
+    monkeypatch.setenv("MANAGER_PIN", "1234")
+    isolated_session_state[SESSION_PASSCODE_VERIFIED_KEY] = True
+    isolated_session_state[SESSION_PASSCODE_VERSION_KEY] = 1
+    isolated_session_state[SESSION_MANAGER_EMAIL_KEY] = "manager@example.com"
+
+    res_b1 = _make_schedule(date(2026, 7, 5))
+    res_b2 = _make_schedule(date(2026, 7, 19))
+    b1_id = res_b1.cycle_dates.week1_start.isoformat()
+    b2_id = res_b2.cycle_dates.week1_start.isoformat()
+    blocks = [(b1_id, "Primary", res_b1, True), (b2_id, "Stacked", res_b2, False)]
+
+    ev1 = InteractiveBoardAttendanceEvent(
+        event_id=801,
+        block_id=b1_id,
+        action="callout",
+        slot=BoardSlotRef(day_idx=0, vehicle_id="101", shift_key="Morning"),
+        driver_name="Alice",
+        iso_date="2026-07-05",
+        shift="Morning",
+    )
+    ev2 = InteractiveBoardAttendanceEvent(
+        event_id=802,
+        block_id=b2_id,
+        action="tardy",
+        slot=BoardSlotRef(day_idx=0, vehicle_id="101", shift_key="Morning"),
+        driver_name="Alice",
+        iso_date="2026-07-19",
+        shift="Morning",
+    )
+
+    _patch_master_board_st(monkeypatch, toggle_value=False)
+    seen_flags: list[tuple[str, bool]] = []
+
+    def _fake_render(payload: dict[str, Any], **_kw: Any) -> Any:
+        seen_flags.append(
+            (str(payload["blockId"]), bool(payload.get("canQuickLogAttendance")))
+        )
+        return ev1 if payload["blockId"] == b1_id else ev2
+
+    dialog_spy = MagicMock()
+    monkeypatch.setattr(mb_mod, "render_interactive_board", _fake_render)
+    assert hasattr(mb_mod, "attendance_quick_log_dialog"), (
+        "master_board must import attendance_quick_log_dialog"
+    )
+    monkeypatch.setattr(mb_mod, "attendance_quick_log_dialog", dialog_spy)
+
+    _render_master_schedule_section(
+        res_b1,
+        published_blocks=blocks,
+        key_prefix="mgr_stacked_att",
+        board_mode="manager_live_edit",
+    )
+
+    assert seen_flags == [(b1_id, True), (b2_id, True)]
+    # Single-dialog guard: at most one dialog per Streamlit rerun even if two blocks emitted events
+    assert dialog_spy.call_count == 1
+
+    # Draft Sandbox must NEVER enable canQuickLogAttendance
+    draft_flags: list[bool] = []
+    monkeypatch.setattr(
+        mb_mod,
+        "render_interactive_board",
+        lambda payload, **_kw: (
+            draft_flags.append(bool(payload.get("canQuickLogAttendance"))),
+            None,
+        )[1],
+    )
+    _render_master_schedule_section(
+        res_b1,
+        key_prefix="mgr_draft_no_ql",
+        board_mode="manager_draft_edit",
+        version_token="draft-tok-1",
+    )
+    assert draft_flags == [False]
+
+    # Past Schedules (default read_only) never mounts interactive component
+    past_spy = MagicMock(return_value=None)
+    monkeypatch.setattr(mb_mod, "render_interactive_board", past_spy)
+    _render_master_schedule_section(res_b1, key_prefix="past_no_ql")
+    past_spy.assert_not_called()

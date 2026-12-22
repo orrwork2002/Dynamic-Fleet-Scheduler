@@ -10,6 +10,11 @@ import pandas as pd
 import streamlit as st
 from sqlalchemy.exc import SQLAlchemyError
 
+from src.attendance_service import (
+    EXCUSED_TARDY_CATEGORY,
+    UNEXCUSED_TARDY_CATEGORY,
+    _db_record_tardiness,
+)
 from src.auth import (
     AuthContext,
     AuthorizationError,
@@ -30,6 +35,7 @@ from src.board_actions import (
 from src.database import DatabaseConfigurationError
 from src.email_service import (
     _get_driver_email_map,
+    _notify_eligible_drivers_of_open_shift,
     _notify_on_new_driver_request,
     _send_hub_email_notification,
 )
@@ -41,8 +47,13 @@ from src.models import (
     normalize_driver_name,
 )
 from src.schedule_diff import ScheduleDiffReport
-from src.swap_routes import SwapConflictError
+from src.swap_routes import (
+    UNEXCUSED_CALLOUT_CATEGORY,
+    SwapConflictError,
+    _execute_mark_slot_called_out,
+)
 from src.ui.individual_schedule import _render_driver_pin_gate
+from src.ui.interactive_board import InteractiveBoardAttendanceEvent
 from src.ui.swap_portal_tab import (
     _check_swap_submission_rate_limit,
     _record_swap_submission,
@@ -53,9 +64,32 @@ logger = logging.getLogger(__name__)
 
 PENDING_PICKUP_EVENT_KEY: str = "_iboard_pending_pickup"
 PENDING_LIVE_EDIT_KEY: str = "_iboard_pending_live_edit"
+PENDING_ATTENDANCE_EVENT_KEY: str = "_iboard_pending_attendance"
 BOARD_FLASH_NOTICE_KEY: str = "_iboard_flash_notice"
 PICKUP_CONFLICT_KEY_PREFIX: str = "_iboard_pickup_conflict"
 LIVE_EDIT_CONFLICT_KEY_PREFIX: str = "_iboard_live_edit_conflict"
+ATTENDANCE_ERROR_KEY_PREFIX: str = "_iboard_attendance_error"
+
+# D-003 / Audit Coverage #7: Redacted broadcast reason (zero medical/excused/driver attribution)
+REDACTED_OPEN_SHIFT_BROADCAST_CONTEXT: str = "Open Shift Coverage Needed"
+
+_UNSET_AUTH_CONTEXT: object = object()
+
+_CALLOUT_CLASSIFICATION_OPTIONS: dict[str, tuple[bool, str]] = {
+    "Unexcused Call-Out": (False, UNEXCUSED_CALLOUT_CATEGORY),
+    "Excused — Sick / Medical": (True, "excused_sick"),
+    "Excused — PTO / Approved Leave": (True, "excused_pto"),
+    "Excused — Other Approved": (True, "excused_other"),
+}
+
+_TARDY_CLASSIFICATION_OPTIONS: dict[str, tuple[bool, str]] = {
+    "Unexcused Tardy": (False, UNEXCUSED_TARDY_CATEGORY),
+    "Excused Tardy": (True, EXCUSED_TARDY_CATEGORY),
+}
+
+
+def _attendance_error_key(key_prefix: str) -> str:
+    return f"{ATTENDANCE_ERROR_KEY_PREFIX}::{key_prefix}"
 
 
 def _pickup_conflict_key(key_prefix: str) -> str:
@@ -594,6 +628,326 @@ def _render_live_edit_review_body(
             st.rerun()
 
 
+def _render_attendance_quick_log_body(
+    block_result: ScheduleResult,
+    event: InteractiveBoardAttendanceEvent,
+    *,
+    published_blocks: list[tuple[str, str, ScheduleResult, bool]] | None = None,
+    key_prefix: str = "iboard",
+    flash_notice_target: str | None = None,
+    auth_context: AuthContext | None | object = _UNSET_AUTH_CONTEXT,
+) -> None:
+    """
+    Renders the Manager-only Live Master Board attendance quick-log workflow (`A6`/`A9`).
+    Enforces server-side `require_manager`, `db_read_error` lockout, excused/unexcused
+    classification parity, and `D-003` redacted open-shift broadcast emails.
+    """
+    if auth_context is _UNSET_AUTH_CONTEXT:
+        resolved_auth: AuthContext | None = get_current_auth_context()
+    elif isinstance(auth_context, AuthContext):
+        resolved_auth = auth_context
+    else:
+        resolved_auth = None
+
+    try:
+        if resolved_auth is None:
+            raise AuthorizationError("Dispatch Manager authentication is required.")
+        auth_ctx = require_manager(resolved_auth)
+    except AuthorizationError as exc:
+        st.error(str(exc))
+        return
+
+    db_degraded = bool(st.session_state.get("db_read_error", False))
+    if db_degraded:
+        st.error(
+            "Database is currently in read-only degraded mode. "
+            "Attendance quick-log is disabled until connectivity is restored."
+        )
+        return
+
+    # Consume pending attendance state on open so ×/Escape dismissal never reopens.
+    st.session_state.pop(PENDING_ATTENDANCE_EVENT_KEY, None)
+    error_key = _attendance_error_key(key_prefix)
+    widget_prefix = f"_iboard_attendance_{key_prefix}"
+
+    day_labels = block_result.cycle_dates.day_labels
+    if 0 <= event.slot.day_idx < len(day_labels):
+        _, wk_num, day_lbl, iso_dt = day_labels[event.slot.day_idx]
+    else:
+        wk_num, day_lbl, iso_dt = (
+            (event.slot.day_idx // 7) + 1,
+            f"Day {event.slot.day_idx}",
+            event.iso_date,
+        )
+
+    clean_driver = normalize_driver_name(event.driver_name)
+    action_heading = (
+        "Log Call-Out / Absence" if event.action == "callout" else "Log Tardy"
+    )
+    st.markdown(
+        f"**{action_heading}** — **{clean_driver}** • {day_lbl} (Week {wk_num}, `{iso_dt}`) • "
+        f"**Van {event.slot.vehicle_id}** • `{event.slot.shift_key}`"
+    )
+
+    if event.action == "callout":
+        class_labels = list(_CALLOUT_CLASSIFICATION_OPTIONS.keys())
+        selected_class = str(
+            st.radio(
+                "Absence Classification:",
+                options=class_labels,
+                key=f"{widget_prefix}_class",
+            )
+            or class_labels[0]
+        )
+        is_excused, incident_category = _CALLOUT_CLASSIFICATION_OPTIONS.get(
+            selected_class, (False, UNEXCUSED_CALLOUT_CATEGORY)
+        )
+        vacate_to_open = bool(
+            st.checkbox(
+                "Vacate slot to ★ OPEN SHIFT (allow drivers to claim)",
+                value=False,
+                key=f"{widget_prefix}_vacate_chk",
+            )
+        )
+        broadcast_open = bool(
+            st.checkbox(
+                "📧 Broadcast Open Shift Alert email to eligible drivers",
+                value=False,
+                disabled=not vacate_to_open,
+                key=f"{widget_prefix}_broadcast_chk",
+            )
+        )
+        notes = str(
+            st.text_input(
+                "Manager Notes (internal only — never included in driver emails):",
+                value="",
+                max_chars=240,
+                key=f"{widget_prefix}_notes",
+            )
+            or ""
+        )
+
+        btn_col1, btn_col2 = st.columns(2)
+        with btn_col1:
+            submit_clicked = st.button(
+                "✅ Log Call-Out",
+                type="primary",
+                width="stretch",
+                disabled=db_degraded,
+                key=f"{widget_prefix}_submit_btn",
+            )
+        with btn_col2:
+            cancel_clicked = st.button(
+                "Cancel",
+                width="stretch",
+                key=f"{widget_prefix}_cancel_btn",
+            )
+
+        if cancel_clicked:
+            st.session_state.pop(error_key, None)
+            st.session_state.pop(PENDING_ATTENDANCE_EVENT_KEY, None)
+            st.rerun()
+            return
+
+        if submit_clicked:
+            try:
+                run_async(
+                    _execute_mark_slot_called_out(
+                        day_idx=event.slot.day_idx,
+                        vehicle_id=event.slot.vehicle_id,
+                        shift=event.slot.shift_key,
+                        driver_name=clean_driver,
+                        block_week_of=event.block_id,
+                        vacate_to_open=vacate_to_open,
+                        notes=notes,
+                        is_excused=is_excused,
+                        incident_category=incident_category,
+                        auth_context=auth_ctx,
+                    )
+                )
+            except AuthorizationError as exc:
+                st.error(str(exc))
+                return
+            except (LookupError, ValueError) as exc:
+                st.session_state[error_key] = str(exc)
+            except (
+                SQLAlchemyError,
+                DatabaseConfigurationError,
+                OSError,
+                TimeoutError,
+                RuntimeError,
+            ):
+                logger.exception(
+                    "Failed to log quick call-out for %s on %s.",
+                    clean_driver,
+                    iso_dt,
+                )
+                st.error("Unable to log call-out right now. Please try again.")
+                return
+            else:
+                email_note = ""
+                if vacate_to_open and broadcast_open:
+                    try:
+                        email_res = _notify_eligible_drivers_of_open_shift(
+                            block_result,
+                            day_idx=event.slot.day_idx,
+                            vehicle_id=event.slot.vehicle_id,
+                            raw_shift=event.slot.shift_key,
+                            reason_context=REDACTED_OPEN_SHIFT_BROADCAST_CONTEXT,
+                            blocks_list=published_blocks,
+                            auth_context=auth_ctx,
+                        )
+                        log_entry = email_res.get("log_entry")
+                        raw_status = (
+                            log_entry.get("delivery_status")
+                            if isinstance(log_entry, dict)
+                            else None
+                        ) or email_res.get("mode", "prepared")
+                        email_note = f" Open-shift broadcast status: `{raw_status}`."
+                    except (
+                        OSError,
+                        TimeoutError,
+                        RuntimeError,
+                        ValueError,
+                        SQLAlchemyError,
+                    ):
+                        logger.exception(
+                            "Failed to broadcast open-shift alert after quick call-out."
+                        )
+                        email_note = (
+                            " (Call-out saved, but open-shift broadcast email failed.)"
+                        )
+
+                _sync_session_schedule_from_db(auth_context=auth_ctx)
+                st.session_state.pop(error_key, None)
+                st.session_state.pop(PENDING_ATTENDANCE_EVENT_KEY, None)
+                vacate_note = " and vacated to ★ OPEN SHIFT" if vacate_to_open else ""
+                st.session_state[
+                    board_flash_notice_key(flash_notice_target or key_prefix)
+                ] = (
+                    f"Logged **{selected_class}** for **{clean_driver}** "
+                    f"({day_lbl}, Van {event.slot.vehicle_id} {event.slot.shift_key}){vacate_note}.{email_note}"
+                )
+                st.rerun()
+                return
+    else:
+        tardy_labels = list(_TARDY_CLASSIFICATION_OPTIONS.keys())
+        selected_tardy_class = str(
+            st.radio(
+                "Tardiness Classification:",
+                options=tardy_labels,
+                key=f"{widget_prefix}_class",
+            )
+            or tardy_labels[0]
+        )
+        is_excused_tardy, tardy_category = _TARDY_CLASSIFICATION_OPTIONS.get(
+            selected_tardy_class, (False, UNEXCUSED_TARDY_CATEGORY)
+        )
+        minutes_late = int(
+            st.number_input(
+                "Minutes Late (optional):",
+                min_value=0,
+                max_value=480,
+                value=10,
+                step=5,
+                key=f"{widget_prefix}_mins_late",
+            )
+        )
+        notes = str(
+            st.text_input(
+                "Manager Notes (internal only):",
+                value="",
+                max_chars=240,
+                key=f"{widget_prefix}_notes",
+            )
+            or ""
+        )
+        clean_notes = notes.strip()
+        if minutes_late > 0:
+            combined_notes = (
+                f"{minutes_late} min late — {clean_notes}"
+                if clean_notes
+                else f"{minutes_late} min late"
+            )
+        else:
+            combined_notes = clean_notes
+
+        btn_col1, btn_col2 = st.columns(2)
+        with btn_col1:
+            submit_clicked = st.button(
+                "✅ Log Tardy",
+                type="primary",
+                width="stretch",
+                disabled=db_degraded,
+                key=f"{widget_prefix}_submit_btn",
+            )
+        with btn_col2:
+            cancel_clicked = st.button(
+                "Cancel",
+                width="stretch",
+                key=f"{widget_prefix}_cancel_btn",
+            )
+
+        if cancel_clicked:
+            st.session_state.pop(error_key, None)
+            st.session_state.pop(PENDING_ATTENDANCE_EVENT_KEY, None)
+            st.rerun()
+            return
+
+        if submit_clicked:
+            try:
+                run_async(
+                    _db_record_tardiness(
+                        calendar_date_iso=iso_dt or event.iso_date,
+                        driver_name=clean_driver,
+                        vehicle_id=event.slot.vehicle_id,
+                        shift_key=event.slot.shift_key,
+                        day_idx=event.slot.day_idx,
+                        day_label=day_lbl,
+                        week_of=event.block_id,
+                        notes=combined_notes,
+                        is_excused=is_excused_tardy,
+                        incident_category=tardy_category,
+                        auth_context=auth_ctx,
+                    )
+                )
+            except AuthorizationError as exc:
+                st.error(str(exc))
+                return
+            except ValueError as exc:
+                st.session_state[error_key] = str(exc)
+            except (
+                SQLAlchemyError,
+                DatabaseConfigurationError,
+                OSError,
+                TimeoutError,
+                RuntimeError,
+            ):
+                logger.exception(
+                    "Failed to log quick tardy for %s on %s.",
+                    clean_driver,
+                    iso_dt,
+                )
+                st.error("Unable to log tardiness right now. Please try again.")
+                return
+            else:
+                st.session_state.pop(error_key, None)
+                st.session_state.pop(PENDING_ATTENDANCE_EVENT_KEY, None)
+                late_suffix = f" ({minutes_late} min late)" if minutes_late > 0 else ""
+                st.session_state[
+                    board_flash_notice_key(flash_notice_target or key_prefix)
+                ] = (
+                    f"Logged **{selected_tardy_class}**{late_suffix} for **{clean_driver}** "
+                    f"({day_lbl}, Van {event.slot.vehicle_id} {event.slot.shift_key})."
+                )
+                st.rerun()
+                return
+
+    err_msg = st.session_state.get(error_key)
+    if isinstance(err_msg, str) and err_msg.strip():
+        st.error(err_msg)
+
+
 @st.dialog("★ Pick Up Open Shift")
 def open_shift_pickup_dialog(
     result: ScheduleResult,
@@ -636,18 +990,43 @@ def live_edit_review_dialog(
     )
 
 
+@st.dialog("📋 Quick-Log Attendance Incident")
+def attendance_quick_log_dialog(
+    block_result: ScheduleResult,
+    event: InteractiveBoardAttendanceEvent,
+    *,
+    published_blocks: list[tuple[str, str, ScheduleResult, bool]] | None = None,
+    key_prefix: str = "iboard",
+    flash_notice_target: str | None = None,
+) -> None:
+    """Modal dialog for Manager-only Live Master Board attendance quick-log (`A6`/`A9`)."""
+    _render_attendance_quick_log_body(
+        block_result,
+        event,
+        published_blocks=published_blocks,
+        key_prefix=key_prefix,
+        flash_notice_target=flash_notice_target,
+    )
+
+
 __all__ = [
+    "ATTENDANCE_ERROR_KEY_PREFIX",
     "BOARD_FLASH_NOTICE_KEY",
     "LIVE_EDIT_CONFLICT_KEY_PREFIX",
+    "PENDING_ATTENDANCE_EVENT_KEY",
     "PENDING_LIVE_EDIT_KEY",
     "PENDING_PICKUP_EVENT_KEY",
     "PICKUP_CONFLICT_KEY_PREFIX",
+    "REDACTED_OPEN_SHIFT_BROADCAST_CONTEXT",
+    "_attendance_error_key",
     "_live_edit_conflict_key",
     "_notify_affected_drivers_of_live_edits",
     "_pickup_conflict_key",
+    "_render_attendance_quick_log_body",
     "_render_live_edit_review_body",
     "_render_open_shift_pickup_body",
     "_resolve_active_roster_names",
+    "attendance_quick_log_dialog",
     "board_flash_notice_key",
     "live_edit_review_dialog",
     "open_shift_pickup_dialog",
