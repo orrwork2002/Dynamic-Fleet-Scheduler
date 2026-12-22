@@ -63,3 +63,10 @@
 - **Integrated Verification & Gates (`21f36cbc06add29965ac27dd78e6770698e7dbd3`):**
   - Python Stage 2 (`run_checks.py --full-suite --security --format-check` across all 21 changed Python targets): PASS (`585 passed, 15 skipped`, test count `553 → 600`; live PostgreSQL skipped/unverified per trial boundaries).
   - `_evidence.py check` & `_receipt.py check --scoped`: PASS (21 changed source targets, clean working tree). Wave 3 worktrees retired cleanly; paused before Wave 4 (Tasks 9–20) per owner instruction.
+
+### Wave 4 Complete — Persistence, Serialization, Excel Import & `_bg_loop`-Safe Solve Wiring (Task 9)
+- **Models & Routing:** Task 9 (`persist-neon`, `gemini-4-neon-medium`, 31/31 turns), read-only verifier (`audit-carbon`, `gemini-4-carbon-medium`, 5/5 turns), coordinator (`gemini-4-neon-xhigh`) — all verified `ROUTING PASS` (`#47`). Time limit explicitly waived by owner prior to Wave 4 resume.
+- **Commits & Stats (`feat/driver-rankings-excused-attendance`, after Wave 3 handoff `76d2d20ea44c`):**
+  - `eb35a9b48ab5` — `style: format legacy serialization and excel modules` (`4 files, +517/-151`, AST-identical)
+  - `b17d625c6b58` — `feat(persistence): propagate hard_min_wkly, rank config, and live DB ranking snapshots across persistence, serialization, stack builds, and Excel import` (`7 files, +921/-9`)
+- **Verification & Gates:** Red TDD (`5 failed, 70 passed`) → Python Stage 2 (`run_checks.py --full-suite --security --format-check`, 28 targets: `590 passed, 15 skipped`, test count `553 → 605`; live PG skipped/unverified; thread-isolated `_bg_loop` DB ranking load verified under `_ForbiddenSessionState`); `_evidence.py check` & `_receipt.py check --scoped` PASS (27 changed source targets, clean tree).
