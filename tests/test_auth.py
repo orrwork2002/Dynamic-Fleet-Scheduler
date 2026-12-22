@@ -1386,3 +1386,65 @@ def test_logout_and_clear_manager_state_purge_ranking_and_quick_log_keys(
             f"{key} was not purged by _clear_manager_only_session_state()"
         )
     assert clear_state["fleet"] == ["102"]
+
+
+def test_logout_and_clear_manager_state_purge_daily_quick_log_and_excused_keys(
+    fake_session_state: AttrDict,
+) -> None:
+    """Both `logout_manager` and `_clear_manager_only_session_state` scrub Daily Quick-Log, excused-classification, and rank-toggle widget keys."""
+    from src.schedule_manager import _clear_manager_only_session_state
+
+    manager_widget_keys = (
+        "qlog_class_2026-10-25_101_Morning_Alex",
+        "qlog_vacate_2026-10-25_101_Morning_Alex",
+        "btn_qlog_callout_2026-10-25_101_Morning_Alex",
+        "btn_qlog_tardy_2026-10-25_101_Morning_Alex",
+        "stats_daily_quick_log_date",
+        "stats_log_callout_category",
+        "stats_log_tardy_category",
+        "stats_log_driver_select",
+        "stats_log_notes_input",
+        "stats_sched_date_sel_Alex",
+        "stats_cal_date_picker_Alex",
+        "stats_van_override_Alex_2026-10-25",
+        "callout_stats_reclassify_select",
+        "callout_stats_reclassify_cat",
+        "callout_stats_window_days",
+        "callout_stats_include_future",
+        "callout_stats_sort_mode",
+        "btn_reclassify_excused_toggle",
+        "sidebar_use_rank_priority_mode",
+        "draft_use_rank_priority_chk",
+        "_iboard_attendance_error::primary_master",
+        "_iboard_attendance_primary_master_class",
+        "_iboard_attendance_primary_master_notes",
+    )
+
+    # 1. `logout_manager()` scrubs all manager quick-log / excused / rank-toggle keys
+    fake_session_state[SESSION_MANAGER_EMAIL_KEY] = "ops.lead@example.com"
+    fake_session_state["fleet"] = ["101"]
+    for key in manager_widget_keys:
+        fake_session_state[key] = f"sensitive-{key}"
+
+    logout_manager(session_state=fake_session_state)
+
+    assert fake_session_state[SESSION_MANAGER_EMAIL_KEY] is None
+    for key in manager_widget_keys:
+        assert key not in fake_session_state, (
+            f"{key} was not purged by logout_manager()"
+        )
+    assert fake_session_state["fleet"] == ["101"]
+
+    # 2. `_clear_manager_only_session_state()` scrubs the exact same keys
+    clear_state = AttrDict({"fleet": ["102"]})
+    for key in manager_widget_keys:
+        clear_state[key] = f"sensitive-{key}"
+
+    with patch.object(st, "session_state", clear_state):
+        _clear_manager_only_session_state()
+
+    for key in manager_widget_keys:
+        assert key not in clear_state, (
+            f"{key} was not purged by _clear_manager_only_session_state()"
+        )
+    assert clear_state["fleet"] == ["102"]

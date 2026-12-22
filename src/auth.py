@@ -88,6 +88,12 @@ MANAGER_RANKING_SESSION_KEYS: tuple[str, ...] = (
     "_iboard_attendance_dialog_state",
     "quick_log_attendance_state",
     "daily_quick_log_state",
+    "stats_daily_quick_log_date",
+    "stats_log_callout_category",
+    "stats_log_tardy_category",
+    "btn_reclassify_excused_toggle",
+    "sidebar_use_rank_priority_mode",
+    "draft_use_rank_priority_chk",
 )
 
 MANAGER_RANKING_SESSION_KEY_PREFIXES: tuple[str, ...] = (
@@ -98,6 +104,15 @@ MANAGER_RANKING_SESSION_KEY_PREFIXES: tuple[str, ...] = (
     "quick_log_",
     "_quick_log_",
     "daily_quick_log_",
+    "qlog_",
+    "btn_qlog_",
+    "stats_daily_quick_log_",
+    "stats_log_",
+    "stats_sched_date_sel_",
+    "stats_cal_date_picker_",
+    "stats_van_override_",
+    "callout_stats_reclassify_",
+    "callout_stats_",
 )
 
 MAX_FAILED_ATTEMPTS_BEFORE_LOCKOUT: int = 5
