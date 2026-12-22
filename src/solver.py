@@ -71,6 +71,127 @@ OPEN_SHIFT_LABEL = "OPEN (Unfilled)"
 logger = logging.getLogger(__name__)
 
 
+def _solve_rank_priority_lexicographic(
+    model: cp_model.CpModel,
+    *,
+    unfilled_vars: Sequence[cp_model.IntVar],
+    wknd_slack_vars: Sequence[cp_model.IntVar],
+    lower_terms: Sequence[Any],
+    hint_vars: Sequence[cp_model.IntVar],
+    total_time_budget: float,
+    effective_workers: int,
+) -> tuple[int, cp_model.CpSolver]:
+    """Enforces D-013a schedule-wide priority via staged lexicographic CP-SAT optimization.
+
+    Priority 1: Minimize total unfilled vehicle seats (`sum(unfilled_vars)`).
+    Priority 2: Subject to achieved coverage, minimize total missed weekend rest
+        (`sum(wknd_slack_vars)`).
+    Priority 3: Subject to hard upper bounds on both higher priorities, maximize
+        lower-priority terms (Tier 2 soft cap, hard floor, soft min, targets, rank,
+        consecutive days, preferred vehicles, and minimal perturbation).
+
+    Because coverage and weekend rest are locked as hard constraints before Stage 3,
+    no combination of lower-priority weights across the schedule can ever overturn
+    either higher priority. Any non-optimal or timed-out stage sets `all_optimal=False`
+    so the solver returns `FEASIBLE` (never falsely `OPTIMAL`) while preserving the
+    best higher-priority incumbent.
+    """
+    t_start = time.perf_counter()
+
+    def _remaining() -> float:
+        return max(0.0, total_time_budget - (time.perf_counter() - t_start))
+
+    def _apply_hints(src_solver: cp_model.CpSolver) -> None:
+        model.clear_hints()
+        for var in hint_vars:
+            model.add_hint(var, src_solver.Value(var))
+
+    best_solver: cp_model.CpSolver | None = None
+    all_optimal = True
+
+    # Stage 1: Minimize unfilled vehicle seats (Coverage first)
+    if unfilled_vars:
+        model.minimize(sum(unfilled_vars))
+        solver1 = cp_model.CpSolver()
+        solver1.parameters.max_time_in_seconds = max(0.25, total_time_budget * 0.3)
+        solver1.parameters.num_search_workers = effective_workers
+        status1 = int(solver1.Solve(model))
+        if status1 not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+            return status1, solver1
+        best_solver = solver1
+        all_optimal = status1 == cp_model.OPTIMAL
+        best_unfilled = round(solver1.ObjectiveValue())
+        model.add(sum(unfilled_vars) <= best_unfilled)
+
+    # Stage 2: Minimize missed weekend rest subject to locked coverage
+    if wknd_slack_vars:
+        stage1_wknd = (
+            sum(best_solver.Value(var) for var in wknd_slack_vars)
+            if best_solver is not None
+            else None
+        )
+        if stage1_wknd == 0:
+            # Non-negative slack vars already at exact global minimum 0.
+            model.add(sum(wknd_slack_vars) == 0)
+        elif best_solver is None or _remaining() > 0.05:
+            if best_solver is not None:
+                _apply_hints(best_solver)
+            model.minimize(sum(wknd_slack_vars))
+            solver2 = cp_model.CpSolver()
+            rem_s2 = _remaining() if best_solver is not None else total_time_budget
+            solver2.parameters.max_time_in_seconds = max(0.25, rem_s2 * 0.45)
+            solver2.parameters.num_search_workers = effective_workers
+            status2 = int(solver2.Solve(model))
+            if status2 in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+                best_solver = solver2
+                all_optimal = all_optimal and (status2 == cp_model.OPTIMAL)
+                best_wknd = round(solver2.ObjectiveValue())
+                model.add(sum(wknd_slack_vars) <= best_wknd)
+            elif best_solver is None:
+                return status2, solver2
+            else:
+                all_optimal = False
+                if stage1_wknd is not None:
+                    model.add(sum(wknd_slack_vars) <= stage1_wknd)
+        else:
+            all_optimal = False
+            if stage1_wknd is not None:
+                model.add(sum(wknd_slack_vars) <= stage1_wknd)
+
+    # Stage 3: Optimize Tier 2 cap, hard floors, soft mins, targets, rank & tie-breakers
+    if lower_terms and (best_solver is None or _remaining() > 0.05):
+        if best_solver is not None:
+            _apply_hints(best_solver)
+        model.maximize(sum(lower_terms))
+        solver3 = cp_model.CpSolver()
+        rem_s3 = _remaining() if best_solver is not None else total_time_budget
+        solver3.parameters.max_time_in_seconds = max(0.25, rem_s3)
+        solver3.parameters.num_search_workers = effective_workers
+        status3 = int(solver3.Solve(model))
+        if status3 in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+            best_solver = solver3
+            all_optimal = all_optimal and (status3 == cp_model.OPTIMAL)
+        elif best_solver is None:
+            return status3, solver3
+        else:
+            all_optimal = False
+    elif lower_terms and best_solver is not None:
+        all_optimal = False
+
+    if best_solver is None:
+        # Degenerate empty-objective model: run once to check feasibility.
+        fallback_solver = cp_model.CpSolver()
+        fallback_solver.parameters.max_time_in_seconds = total_time_budget
+        fallback_solver.parameters.num_search_workers = effective_workers
+        fallback_status = int(fallback_solver.Solve(model))
+        return fallback_status, fallback_solver
+
+    return (
+        int(cp_model.OPTIMAL) if all_optimal else int(cp_model.FEASIBLE),
+        best_solver,
+    )
+
+
 def _coerce_vehicle_orm(
     v: VehicleSpecORM | VehicleSpec, idx: int = 0
 ) -> VehicleSpecORM:
@@ -1059,9 +1180,11 @@ class FleetScheduleSolver:
 
         # 3. Cumulative Shift Accounting, Consecutive-Day & Weekend Guardrails, and Equity Objectives
         obj_terms: list[Any] = []
+        wknd_slack_vars: list[cp_model.IntVar] = []
 
-        for u_var in unfilled.values():
-            obj_terms.append(u_var * (-10_000_000))
+        if not rank_mode_active:
+            for u_var in unfilled.values():
+                obj_terms.append(u_var * (-10_000_000))
 
         max_30d = max(
             (
@@ -1209,7 +1332,10 @@ class FleetScheduleSolver:
                         sum(work[(d_idx, t)] for t in w1_wknd_days) - max_wknd_work
                         <= w1_wknd_slk
                     )
-                    obj_terms.append(w1_wknd_slk * (-250_000))
+                    if rank_mode_active:
+                        wknd_slack_vars.append(w1_wknd_slk)
+                    else:
+                        obj_terms.append(w1_wknd_slk * (-250_000))
                 if num_days > 7:
                     w2_wknd_days = [
                         t
@@ -1226,7 +1352,10 @@ class FleetScheduleSolver:
                             sum(work[(d_idx, t)] for t in w2_wknd_days) - max_wknd_work
                             <= w2_wknd_slk
                         )
-                        obj_terms.append(w2_wknd_slk * (-250_000))
+                        if rank_mode_active:
+                            wknd_slack_vars.append(w2_wknd_slk)
+                        else:
+                            obj_terms.append(w2_wknd_slk * (-250_000))
 
             # Hard Consecutive-Days Guardrail (<= MAX_CONSECUTIVE_DAYS_LIMIT = 6) across Freeze & Cycle Boundaries
             consec_cap = max(
@@ -1493,16 +1622,32 @@ class FleetScheduleSolver:
                                             * weight_ref
                                         )
 
-        model.maximize(sum(obj_terms))
-
         total_time_budget = max(1.0, float(config.time_limit_seconds))
-        cp_solver = cp_model.CpSolver()
-        cp_solver.parameters.max_time_in_seconds = total_time_budget
         worker_limit = get_solver_num_workers_limit()
         effective_workers = max(1, min(int(config.num_search_workers), worker_limit))
-        cp_solver.parameters.num_search_workers = effective_workers
 
-        solve_status = cp_solver.Solve(model)
+        if rank_mode_active:
+            hint_vars = [
+                *x.values(),
+                *work.values(),
+                *unfilled.values(),
+                *wknd_slack_vars,
+            ]
+            solve_status, cp_solver = _solve_rank_priority_lexicographic(
+                model,
+                unfilled_vars=list(unfilled.values()),
+                wknd_slack_vars=wknd_slack_vars,
+                lower_terms=obj_terms,
+                hint_vars=hint_vars,
+                total_time_budget=total_time_budget,
+                effective_workers=effective_workers,
+            )
+        else:
+            model.maximize(sum(obj_terms))
+            cp_solver = cp_model.CpSolver()
+            cp_solver.parameters.max_time_in_seconds = total_time_budget
+            cp_solver.parameters.num_search_workers = effective_workers
+            solve_status = int(cp_solver.Solve(model))
         elapsed = time.perf_counter() - t0
 
         if solve_status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
@@ -1929,10 +2074,13 @@ class FleetScheduleSolver:
                                 )
                                 unfilled_count -= 1
                                 break
+                    pass1_open_offset = (
+                        0 if rank_mode_active else len(pass1_open_slots) * 10_000_000
+                    )
                     final_objective = (
                         float(cp_solver.ObjectiveValue())
                         + float(cp_solver2.ObjectiveValue())
-                        + (len(pass1_open_slots) * 10_000_000)
+                        + pass1_open_offset
                     )
                 elif pass2_status in (cp_model.INFEASIBLE, cp_model.MODEL_INVALID):
                     logger.warning(

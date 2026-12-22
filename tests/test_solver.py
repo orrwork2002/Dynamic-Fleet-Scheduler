@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from copy import deepcopy
-from datetime import date
+from datetime import date, timedelta
 
 import pytest
 from ortools.sat.python import cp_model
@@ -43,7 +43,11 @@ from src.models import (
     VehicleSpec,
     is_worked_driver_lookup_entry,
 )
-from src.ranking_engine import DriverRankingSnapshot
+from src.ranking_engine import (
+    DriverAttendanceSummary,
+    DriverRankingSnapshot,
+    evaluate_driver_rankings,
+)
 from src.solver import FleetScheduleSolver, solve_schedule
 
 
@@ -2318,3 +2322,197 @@ def test_solver_legacy_fair_share_parity_when_disabled_or_snapshots_omitted(
     assert len(res_rank_on.assignments) == 140
     assert res_rank_on.solve_time_seconds < 15.0
     assert res_rank_on.grid_lookup != res_legacy_none.grid_lookup
+
+
+@pytest.mark.parametrize("strict", [False, True], ids=["ordinary", "strict"])
+@pytest.mark.parametrize(
+    ("tier2_c", "floor_a", "c_can_work_saturday"),
+    [
+        pytest.param(False, 2, True, id="all-tier1"),
+        pytest.param(True, 2, True, id="weekend-vs-tier2"),
+        pytest.param(True, 3, True, id="weekend-vs-tier2-and-floor"),
+        pytest.param(True, 2, False, id="coverage-must-win"),
+    ],
+)
+def test_solver_d013a_weekend_rest_beats_combined_tier2_floor_and_strict_targets(
+    strict: bool,
+    tier2_c: bool,
+    floor_a: int,
+    c_can_work_saturday: bool,
+) -> None:
+    """Proves D-013a hierarchy schedule-wide: Coverage > Weekend Rest > Tier 2 cap + Hard Floor + Soft Min + Strict Targets."""
+    start = date(2027, 1, 4)  # Monday
+    cd = CycleDateConfig(week1_start=start, cycle_length_days=14)
+    shifts = ("Morning", "Afternoon")
+    drivers: list[DriverProfile] = []
+    attendance: dict[str, DriverAttendanceSummary] = {}
+    for shift in shifts:
+        for key, days, min_w, floor_w in (
+            ("A", [1, 2, 3, 6], 3, floor_a),
+            ("B", [3, 4], 2, 2),
+            ("C", [0, 5, 6] if c_can_work_saturday else [0, 5], 2, 2),
+        ):
+            name = f"{key}{shift[0]}"
+            drivers.append(
+                DriverProfile(
+                    name=name,
+                    shift_type=shift,
+                    status="Active",
+                    available_weekdays=days,
+                    avail_days_per_wk=len(days),
+                    min_weekend_days_off=0 if key == "C" else 2,
+                    min_wkly=min_w,
+                    hard_min_wkly=floor_w,
+                    max_wkly=len(days),
+                    target_w1=min_w,
+                    target_w2=min_w,
+                    target_2wk=2 * min_w,
+                )
+            )
+            attendance[name] = DriverAttendanceSummary(
+                driver_name=name,
+                total_scheduled_shifts=10,
+                unexcused_callouts=4 if (tier2_c and key == "C") else 0,
+            )
+
+    snapshots = evaluate_driver_rankings(drivers, attendance_by_driver=attendance)
+    res = FleetScheduleSolver(
+        fleet=[
+            VehicleSpec(
+                vehicle_id="101", status="Active", shifts_per_day=2, crew_size=1
+            )
+        ],
+        drivers=drivers,
+        system_params=SystemConstraintParams(
+            total_driver_headcount=6,
+            morning_drivers_headcount=3,
+            afternoon_drivers_headcount=3,
+        ),
+        cycle_dates=cd,
+        config=SolverConfig(
+            use_rank_priority_mode=True,
+            enforce_exact_weekly_targets=strict,
+            num_search_workers=1,
+            time_limit_seconds=10.0,
+        ),
+        ranking_snapshots=snapshots,
+    ).solve()
+
+    assert res.status == "OPTIMAL"
+    assert len(res.assignments) == 28
+    expected_prefix = "C" if c_can_work_saturday else "A"
+    sat_assignments: dict[str, str] = {}
+    for day in range(14):
+        cal_day = start + timedelta(days=day)
+        if cal_day.weekday() == 5:
+            for shift in shifts:
+                assigned = res.grid_lookup.get((day, "101", shift))
+                assert assigned is not None
+                sat_assignments[f"{cal_day.isoformat()} {shift}"] = assigned[0]
+    assert len(sat_assignments) == 4
+    assert all(val == expected_prefix for val in sat_assignments.values()), (
+        f"Expected {expected_prefix} on all Saturdays, got {sat_assignments}"
+    )
+
+
+def test_solver_d013a_extreme_weights_staged_fallback_preserves_hierarchy() -> None:
+    """When extreme caller weights exceed single-objective magnitude bounds, staged lexicographic optimization preserves Coverage > Weekend Rest > Tier 2 cap."""
+    start = date(2027, 1, 4)
+    cd = CycleDateConfig(week1_start=start, cycle_length_days=14)
+    shifts = ("Morning", "Afternoon")
+
+    def _run_case(*, c_can_work_saturday: bool) -> ScheduleResult:
+        drivers: list[DriverProfile] = []
+        attendance: dict[str, DriverAttendanceSummary] = {}
+        for shift in shifts:
+            for key, days, min_w, floor_w in (
+                ("A", [1, 2, 3, 6], 3, 3),
+                ("B", [3, 4], 2, 2),
+                ("C", [0, 5, 6] if c_can_work_saturday else [0, 5], 2, 2),
+            ):
+                name = f"{key}{shift[0]}"
+                drivers.append(
+                    DriverProfile(
+                        name=name,
+                        shift_type=shift,
+                        status="Active",
+                        available_weekdays=days,
+                        avail_days_per_wk=len(days),
+                        min_weekend_days_off=0 if key == "C" else 2,
+                        min_wkly=min_w,
+                        hard_min_wkly=floor_w,
+                        max_wkly=len(days),
+                        target_w1=min_w,
+                        target_w2=min_w,
+                        target_2wk=2 * min_w,
+                    )
+                )
+                attendance[name] = DriverAttendanceSummary(
+                    driver_name=name,
+                    total_scheduled_shifts=10,
+                    unexcused_callouts=4 if key == "C" else 0,
+                )
+        snapshots = evaluate_driver_rankings(drivers, attendance_by_driver=attendance)
+        return FleetScheduleSolver(
+            fleet=[
+                VehicleSpec(
+                    vehicle_id="101", status="Active", shifts_per_day=2, crew_size=1
+                )
+            ],
+            drivers=drivers,
+            system_params=SystemConstraintParams(
+                total_driver_headcount=6,
+                morning_drivers_headcount=3,
+                afternoon_drivers_headcount=3,
+            ),
+            cycle_dates=cd,
+            config=SolverConfig(
+                use_rank_priority_mode=True,
+                enforce_exact_weekly_targets=True,
+                weight_tier2_soft_max_excess=10**11,
+                weight_hard_floor_shortfall=10**10,
+                num_search_workers=1,
+                time_limit_seconds=10.0,
+            ),
+            ranking_snapshots=snapshots,
+        ).solve()
+
+    res_rest = _run_case(c_can_work_saturday=True)
+    assert res_rest.status == "OPTIMAL"
+    assert len(res_rest.assignments) == 28
+    for day in (5, 12):
+        for shift in shifts:
+            assert res_rest.grid_lookup[(day, "101", shift)].startswith("C")
+
+    res_cov = _run_case(c_can_work_saturday=False)
+    assert res_cov.status == "OPTIMAL"
+    assert len(res_cov.assignments) == 28
+    for day in (5, 12):
+        for shift in shifts:
+            assert res_cov.grid_lookup[(day, "101", shift)].startswith("A")
+
+
+def test_solver_d013a_staged_timeout_propagates_feasible_status_and_preserves_higher_priorities() -> (
+    None
+):
+    """Explicit timeout handling: if Stage 3 does not prove optimality, status stays FEASIBLE while Coverage and Weekend Rest remain locked."""
+    model = cp_model.CpModel()
+    unfilled_v = model.new_bool_var("u0")
+    wknd_v = model.new_bool_var("w0")
+    work_v = model.new_bool_var("x0")
+    model.add(work_v + unfilled_v == 1)
+    model.add(wknd_v == 0)
+
+    # Zero remaining time forces Stage 3 to be skipped after Stage 1 succeeds -> must return FEASIBLE, not OPTIMAL.
+    status, solved = solver_mod._solve_rank_priority_lexicographic(
+        model,
+        unfilled_vars=[unfilled_v],
+        wknd_slack_vars=[wknd_v],
+        lower_terms=[work_v * 100],
+        hint_vars=[work_v, unfilled_v, wknd_v],
+        total_time_budget=0.0,
+        effective_workers=1,
+    )
+    assert status == cp_model.FEASIBLE
+    assert solved.Value(unfilled_v) == 0
+    assert solved.Value(wknd_v) == 0
