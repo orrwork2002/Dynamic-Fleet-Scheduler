@@ -342,6 +342,10 @@ def test_rankings_tab_actions_fail_closed_for_non_managers(
         rt_mod._clear_rank_override_action(
             "Alice", auth_context=auth_ctx, session_factory=sf
         )
+    with pytest.raises(AuthorizationError):
+        rt_mod._apply_proposed_metrics_action(
+            [metric], auth_context=auth_ctx, session_factory=sf
+        )
 
 
 @pytest.mark.parametrize(
@@ -768,6 +772,8 @@ def test_rankings_tab_widget_keys_purged_on_manager_logout() -> None:
     st.session_state["ranking_tier1_preset"] = "95%"
     st.session_state["ranking_override_reason"] = "Confidential trainer note"
     st.session_state["ranking_csv_uploader"] = b"secret"
+    st.session_state["ranking_preview_proposed_cfg"] = True
+    st.session_state["ranking_btn_apply_proposed_preset"] = False
     st.session_state["authenticated_manager_email"] = "mgr@example.com"
 
     logout_manager(session_state=st.session_state)
@@ -782,7 +788,145 @@ def test_leaderboard_df_matches_engine_order() -> None:
     pm_df = rt_mod._build_shift_leaderboard_df(snaps, "Afternoon")
     assert list(am_df["Final Rank"]) == [1, 2]
     assert list(pm_df["Driver"]) == ["Cara"]
+    assert "Performance Score" in am_df.columns
+    assert "Composite Score" not in am_df.columns
+    assert "Weighted Breakdown" in am_df.columns
     assert date.today() is not None
+
+
+def test_rankings_tab_breakdown_and_read_only_proposed_preview(
+    monkeypatch: pytest.MonkeyPatch,
+    async_db_engine: Any,
+) -> None:
+    """Verifies Performance Score terminology, metric contribution breakdown, read-only proposed preview without DB writes, and explicit opt-in apply preserving custom stats."""
+    sf = _make_session_factory(async_db_engine)
+    mgr = _mgr_ctx()
+
+    # Seed legacy weights + an extra custom metric with driver stats
+    rt_mod._save_ranking_metrics_action(
+        [
+            RankingMetricSpec(
+                metric_key=BUILTIN_METRIC_ATTENDANCE_RELIABILITY,
+                display_name="Attendance Reliability %",
+                weight=50.0,
+                is_builtin=True,
+                is_active=True,
+                display_order=1,
+            ),
+            RankingMetricSpec(
+                metric_key="on_time_pct",
+                display_name="On-Time Arrival %",
+                weight=25.0,
+                is_builtin=True,
+                is_active=True,
+                display_order=2,
+            ),
+            RankingMetricSpec(
+                metric_key="available_days_per_wk",
+                display_name="Available Days / Wk",
+                weight=25.0,
+                is_builtin=True,
+                is_active=True,
+                display_order=3,
+            ),
+            RankingMetricSpec(
+                metric_key="legacy_custom",
+                display_name="Legacy Custom",
+                weight=20.0,
+                is_builtin=False,
+                is_active=True,
+                display_order=4,
+            ),
+        ],
+        auth_context=mgr,
+        session_factory=sf,
+    )
+    asyncio.run(
+        rt_mod.bulk_upsert_driver_ranking_values(
+            {("Alice", "legacy_custom"): 91.0, ("Bob", "legacy_custom"): 73.0},
+            auth_context=mgr,
+            session_factory=sf,
+        )
+    )
+
+    # Toggle read-only proposed preview ON without clicking apply
+    rec_preview = _install_fake_widgets(
+        monkeypatch,
+        inputs={"ranking_preview_proposed_cfg": True},
+    )
+    rt_mod._render_rankings_tab(auth_context=mgr, session_factory=sf)
+    assert rec_preview["errors"] == []
+
+    # Metrics editor shows Role column distinguishing Tier Gate vs Performance Metric
+    metrics_editor_df = rec_preview["data_editors"]["ranking_metrics_editor"]
+    assert "Role" in metrics_editor_df.columns
+    att_role = metrics_editor_df.loc[
+        metrics_editor_df["Metric Key"] == BUILTIN_METRIC_ATTENDANCE_RELIABILITY, "Role"
+    ].iloc[0]
+    assert "Tier Gate" in str(att_role)
+
+    # Leaderboards use Performance Score + Weighted Breakdown; Breakdown + Preview tables render cleanly
+    am_lb = rec_preview["dataframes"][0]
+    assert "Performance Score" in am_lb.columns
+    assert "Composite Score" not in am_lb.columns
+    assert "Weighted Breakdown" in am_lb.columns
+
+    am_bd = rec_preview["dataframes"][2]
+    assert {"Metric", "Weighted Points", "Effective Weight %", "Status"}.issubset(
+        am_bd.columns
+    )
+    assert any("Tier Priority Gate" in str(s) for s in am_bd["Status"])
+
+    am_preview = rec_preview["dataframes"][4]
+    assert {
+        "Current Rank",
+        "Proposed Rank",
+        "Rank Δ",
+        "Current Perf Score",
+        "Proposed Perf Score",
+        "Score Δ",
+    }.issubset(am_preview.columns)
+
+    # Preview MUST NOT overwrite persisted weights in DB
+    metrics_before_apply = {
+        m.metric_key: m
+        for m in asyncio.run(
+            list_ranking_metrics(
+                auth_context=mgr, seed_defaults=False, session_factory=sf
+            )
+        )
+    }
+    assert metrics_before_apply["available_days_per_wk"].weight == 25.0
+    assert metrics_before_apply["available_days_per_wk"].is_active is True
+    assert "shifts_finished_early" not in metrics_before_apply
+
+    # Explicit opt-in apply updates weights to 50/30/20 AND preserves legacy_custom + its values
+    rec_apply = _install_fake_widgets(
+        monkeypatch,
+        button_clicks={"ranking_btn_apply_proposed_preset": True},
+    )
+    rt_mod._render_rankings_tab(auth_context=mgr, session_factory=sf)
+    assert rec_apply["errors"] == []
+    assert any("50/30/20" in s for s in rec_apply["successes"])
+
+    metrics_after_apply = {
+        m.metric_key: m
+        for m in asyncio.run(
+            list_ranking_metrics(
+                auth_context=mgr, seed_defaults=False, session_factory=sf
+            )
+        )
+    }
+    assert metrics_after_apply["shifts_finished_early"].weight == 50.0
+    assert metrics_after_apply["on_time_pct"].weight == 30.0
+    assert metrics_after_apply["speed_percentage"].weight == 20.0
+    assert metrics_after_apply["available_days_per_wk"].is_active is False
+    assert metrics_after_apply["legacy_custom"].is_active is False
+    preserved_vals = asyncio.run(
+        list_driver_ranking_values(auth_context=mgr, session_factory=sf)
+    )
+    assert preserved_vals[("Alice", "legacy_custom")] == 91.0
+    assert preserved_vals[("Bob", "legacy_custom")] == 73.0
 
 
 def test_rankings_tab_bundle_uses_single_session_and_rerun_memo_deduplicates_previews(

@@ -1570,7 +1570,7 @@ def test_control_panel_hard_floor_save_clamping_and_rank_preview_columns(
 
     assert "Hard Floor" in rendered_df.columns
     assert "Hard Floor" not in disabled_cols
-    for ro_col in ("Shift Rank", "Tier", "Eff Min–Max"):
+    for ro_col in ("Shift Rank", "Tier", "Performance Score", "Eff Min–Max"):
         assert ro_col in rendered_df.columns
         assert ro_col in disabled_cols
 
@@ -1578,8 +1578,10 @@ def test_control_panel_hard_floor_save_clamping_and_rank_preview_columns(
     bob_row = rendered_df[rendered_df["Driver Name"] == "Bob"].iloc[0]
     assert "#1" in str(alice_row["Shift Rank"])
     assert "Tier 1" in str(alice_row["Tier"])
+    assert str(alice_row["Performance Score"]) == "95.0"
     assert str(alice_row["Eff Min–Max"]) == "2–3"
     assert "Tier 2" in str(bob_row["Tier"])
+    assert str(bob_row["Performance Score"]) == "80.0"
     assert str(bob_row["Eff Min–Max"]) == "2–4"
 
     assert len(persist_calls) == 1

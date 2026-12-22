@@ -2147,13 +2147,14 @@ def test_availability_rules_hard_floor_clamping_and_rank_preview_columns(
 
     assert "Hard Floor" in rendered_df.columns
     assert "Hard Floor" not in disabled_cols
-    for ro_col in ("Shift Rank", "Tier", "Eff Min–Max"):
+    for ro_col in ("Shift Rank", "Tier", "Performance Score", "Eff Min–Max"):
         assert ro_col in rendered_df.columns
         assert ro_col in disabled_cols
 
     alice_row = rendered_df[rendered_df["Driver Name"] == "Alice"].iloc[0]
     assert "#1" in str(alice_row["Shift Rank"])
     assert "Tier 1" in str(alice_row["Tier"])
+    assert str(alice_row["Performance Score"]) == "96.0"
     assert str(alice_row["Eff Min–Max"]) == "3–5"
 
     assert len(persist_calls) == 1
@@ -2200,6 +2201,7 @@ def test_availability_rules_degrades_gracefully_when_rankings_unavailable(
     rendered_df = st_rules.data_editor_calls["rules_matrix_editor"]["df"]
     assert all(str(v) == "—" for v in rendered_df["Shift Rank"])
     assert all(str(v) == "—" for v in rendered_df["Tier"])
+    assert all(str(v) == "—" for v in rendered_df["Performance Score"])
     assert all(str(v) == "—" for v in rendered_df["Eff Min–Max"])
 
 
