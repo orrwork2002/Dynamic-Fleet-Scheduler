@@ -84,6 +84,7 @@ from src.ranking_store import (
     list_driver_ranking_values,
     list_ranking_metrics,
     load_db_attendance_summaries,
+    load_rankings_bundle_db,
     seed_default_ranking_metrics,
     update_ranking_policy,
     upsert_driver_rank_override,
@@ -1658,3 +1659,178 @@ async def test_seeding_upgrades_untouched_legacy_defaults_and_preserves_custom_w
         assert all(m.metric_key != "speed_percentage" for m in reseeded)
     finally:
         await fresh_engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_read_only_paths_match_post_upgrade_scores_on_untouched_legacy_db_and_respect_custom_direction_or_norm(
+    async_db_engine: AsyncEngine,
+) -> None:
+    """Read-only solves/previews on untouched legacy 50/25/25 DBs match post-upgrade 50/30/20 scores, while customized direction/normalization is preserved."""
+    session_factory = async_sessionmaker(
+        bind=async_db_engine, class_=AsyncSession, expire_on_commit=False
+    )
+
+    legacy_default_specs = [
+        RankingMetricSpec(
+            metric_key=BUILTIN_METRIC_ATTENDANCE_RELIABILITY,
+            display_name="Attendance Reliability %",
+            weight=50.0,
+            direction=DIRECTION_HIGHER_IS_BETTER,
+            normalization_mode=NORM_MODE_PERCENT_0_100,
+            is_builtin=True,
+            is_active=True,
+            display_order=1,
+        ),
+        RankingMetricSpec(
+            metric_key=BUILTIN_METRIC_ON_TIME,
+            display_name="On-Time Arrival %",
+            weight=25.0,
+            direction=DIRECTION_HIGHER_IS_BETTER,
+            normalization_mode=NORM_MODE_PERCENT_0_100,
+            is_builtin=True,
+            is_active=True,
+            display_order=2,
+        ),
+        RankingMetricSpec(
+            metric_key=BUILTIN_METRIC_AVAIL_DAYS,
+            display_name="Available Days / Wk",
+            weight=25.0,
+            direction=DIRECTION_HIGHER_IS_BETTER,
+            normalization_mode=NORM_MODE_FLEET_MINMAX,
+            is_builtin=True,
+            is_active=True,
+            display_order=3,
+        ),
+    ]
+    for spec in legacy_default_specs:
+        await upsert_ranking_metric(
+            spec, auth_context=_MGR_CTX, session_factory=session_factory
+        )
+
+    drivers = [
+        _make_driver("Alice", shift_type="Morning", avail_days=3),
+        _make_driver("Bob", shift_type="Morning", avail_days=5),
+    ]
+    attendance = {
+        "Alice": DriverAttendanceSummary("Alice", total_scheduled_shifts=20),
+        "Bob": DriverAttendanceSummary(
+            "Bob", total_scheduled_shifts=20, unexcused_tardies=2
+        ),  # 90% on-time, 95% reliability -> Tier 1
+    }
+
+    # 1. Read-only compute_live_ranking_snapshots_db BEFORE opening Rankings tab
+    snaps_before_open = await compute_live_ranking_snapshots_db(
+        None,
+        drivers,
+        auth_context=_MGR_CTX,
+        attendance_by_driver=attendance,
+        session_factory=session_factory,
+    )
+    assert snaps_before_open["Alice"].final_shift_rank == 1
+    assert snaps_before_open["Alice"].performance_score == pytest.approx(100.0)
+    assert snaps_before_open["Bob"].final_shift_rank == 2
+    assert snaps_before_open["Bob"].performance_score == pytest.approx(90.0)
+
+    # Read-only load_rankings_bundle_db(seed_defaults=False) also uses 50/30/20 in memory without mutating DB
+    (
+        _pol_ro,
+        metrics_ro,
+        _vals_ro,
+        _ovs_ro,
+        _att_ro,
+        snaps_ro,
+    ) = await load_rankings_bundle_db(
+        drivers,
+        auth_context=_MGR_CTX,
+        seed_defaults=False,
+        session_factory=session_factory,
+    )
+    assert len(metrics_ro) == 5
+    metrics_ro_by_key = {m.metric_key: m for m in metrics_ro}
+    assert metrics_ro_by_key[BUILTIN_METRIC_AVAIL_DAYS].is_active is False
+    assert metrics_ro_by_key[BUILTIN_METRIC_AVAIL_DAYS].weight == 0.0
+
+    # Confirm neither read-only call mutated persisted DB rows
+    raw_before = await list_ranking_metrics(
+        auth_context=_MGR_CTX, seed_defaults=False, session_factory=session_factory
+    )
+    assert len(raw_before) == 3
+
+    # 2. Opening Rankings tab (seed_defaults=True) upgrades DB and yields identical snapshots
+    _, _, _, _, _, snaps_bundle_after = await load_rankings_bundle_db(
+        drivers,
+        auth_context=_MGR_CTX,
+        seed_defaults=True,
+        session_factory=session_factory,
+    )
+    assert snaps_ro == snaps_bundle_after
+    snaps_after_open = await compute_live_ranking_snapshots_db(
+        None,
+        drivers,
+        auth_context=_MGR_CTX,
+        attendance_by_driver=attendance,
+        session_factory=session_factory,
+    )
+    assert snaps_before_open == snaps_after_open
+
+    # 3. Legacy 50/25/25 weights with customized direction or normalization_mode MUST NOT be treated as untouched
+    for label, avail_dir, avail_norm in (
+        ("custom_direction", DIRECTION_LOWER_IS_BETTER, NORM_MODE_FLEET_MINMAX),
+        ("custom_norm_mode", DIRECTION_HIGHER_IS_BETTER, NORM_MODE_PERCENT_0_100),
+    ):
+        custom_engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+        try:
+            async with custom_engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+            custom_sf = async_sessionmaker(
+                bind=custom_engine, class_=AsyncSession, expire_on_commit=False
+            )
+            customized_legacy = [
+                legacy_default_specs[0],
+                legacy_default_specs[1],
+                RankingMetricSpec(
+                    metric_key=BUILTIN_METRIC_AVAIL_DAYS,
+                    display_name="Available Days / Wk",
+                    weight=25.0,
+                    direction=avail_dir,
+                    normalization_mode=avail_norm,
+                    is_builtin=True,
+                    is_active=True,
+                    display_order=3,
+                ),
+            ]
+            for spec in customized_legacy:
+                await upsert_ranking_metric(
+                    spec, auth_context=_MGR_CTX, session_factory=custom_sf
+                )
+
+            # Read-only path keeps the customized metric instead of substituting 50/30/20
+            _, ro_metrics, _, _, _, _ = await load_rankings_bundle_db(
+                drivers,
+                auth_context=_MGR_CTX,
+                seed_defaults=False,
+                session_factory=custom_sf,
+            )
+            assert len(ro_metrics) == 3, label
+            ro_avail = next(
+                m for m in ro_metrics if m.metric_key == BUILTIN_METRIC_AVAIL_DAYS
+            )
+            assert ro_avail.direction == avail_dir
+            assert ro_avail.normalization_mode == avail_norm
+            assert ro_avail.is_active is True
+            assert ro_avail.weight == 25.0
+
+            # Seed path also preserves customized direction/normalization_mode
+            seeded_custom = await seed_default_ranking_metrics(
+                auth_context=_MGR_CTX, session_factory=custom_sf
+            )
+            assert len(seeded_custom) == 3, label
+            seeded_avail = next(
+                m for m in seeded_custom if m.metric_key == BUILTIN_METRIC_AVAIL_DAYS
+            )
+            assert seeded_avail.direction == avail_dir
+            assert seeded_avail.normalization_mode == avail_norm
+            assert seeded_avail.is_active is True
+            assert seeded_avail.weight == 25.0
+        finally:
+            await custom_engine.dispose()

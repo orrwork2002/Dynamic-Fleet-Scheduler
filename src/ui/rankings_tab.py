@@ -67,6 +67,7 @@ _UNSET_AUTH_CONTEXT = object()
 _DIRECTION_OPTIONS: list[str] = [DIRECTION_HIGHER_IS_BETTER, DIRECTION_LOWER_IS_BETTER]
 _NORM_MODE_OPTIONS: list[str] = [NORM_MODE_FLEET_MINMAX, NORM_MODE_PERCENT_0_100]
 _CUSTOM_METRIC_KEY_RE = re.compile(r"^[a-zA-Z0-9_]+$")
+_METRICS_FLASH_INFO_KEY: str = "ranking_metrics_flash_info"
 
 _CONTRIBUTION_STATUS_LABELS: dict[str, str] = {
     "scored": "Scored",
@@ -837,6 +838,9 @@ def _render_rankings_tab(
         "tie-breaking. Built-in metrics cannot be deleted; add or configure custom metrics "
         "(e.g., `shifts_finished_early`, `speed_percentage`, `safety_score`) as needed."
     )
+    metrics_flash_info = st.session_state.pop(_METRICS_FLASH_INFO_KEY, None)
+    if isinstance(metrics_flash_info, str) and metrics_flash_info.strip():
+        st.info(metrics_flash_info)
     metric_rows = [
         {
             "Metric Key": m.metric_key,
@@ -897,10 +901,19 @@ def _render_rankings_tab(
                 if pd.isna(raw_weight) or isinstance(raw_weight, bool):
                     raise ValueError(f"Weight for metric {m_key!r} must be a number.")
                 weight_val = float(raw_weight)
+                if not math.isfinite(weight_val) or weight_val < 0.0:
+                    raise ValueError(
+                        f"Weight for metric {m_key!r} must be a non-negative finite number."
+                    )
                 raw_order = mrow["Order"]
                 if pd.isna(raw_order) or isinstance(raw_order, bool):
                     raise ValueError(f"Order for metric {m_key!r} must be an integer.")
-                order_val = int(raw_order)
+                order_float = float(raw_order)
+                if not math.isfinite(order_float) or not order_float.is_integer():
+                    raise ValueError(
+                        f"Order for metric {m_key!r} must be a finite integer."
+                    )
+                order_val = int(order_float)
                 raw_dir = mrow["Direction"]
                 dir_val = "" if pd.isna(raw_dir) else str(raw_dir).strip()
                 raw_norm = mrow["Normalization"]
@@ -928,13 +941,21 @@ def _render_rankings_tab(
                 updated_specs, auth_context=ctx, session_factory=session_factory
             )
             if att_gate_normalized:
-                st.info(
-                    "`attendance_reliability_pct` governs Stage 1 Tier Priority and tie-breaking "
-                    "only, so it was saved as Inactive (weight 0)."
+                st.session_state[_METRICS_FLASH_INFO_KEY] = (
+                    "`attendance_reliability_pct` governs Stage 1 Tier Priority and "
+                    "tie-breaking only, so it was saved as Inactive (weight 0)."
                 )
+            else:
+                st.session_state.pop(_METRICS_FLASH_INFO_KEY, None)
             st.success("Saved ranking metric weights and definitions.")
             st.rerun()
-        except (AuthorizationError, TypeError, ValueError, RuntimeError) as exc:
+        except (
+            AuthorizationError,
+            OverflowError,
+            TypeError,
+            ValueError,
+            RuntimeError,
+        ) as exc:
             st.error(f"Could not save metric definitions: {exc}")
         except (SQLAlchemyError, DatabaseConfigurationError, OSError, TimeoutError):
             logger.exception("Failed to save ranking metric definitions.")

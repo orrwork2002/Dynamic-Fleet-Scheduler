@@ -53,6 +53,9 @@ from src.ranking_engine import (
     BUILTIN_METRIC_AVAIL_DAYS,
     BUILTIN_METRIC_KEYS,
     BUILTIN_METRIC_ON_TIME,
+    DIRECTION_HIGHER_IS_BETTER,
+    NORM_MODE_FLEET_MINMAX,
+    NORM_MODE_PERCENT_0_100,
     DriverAttendanceSummary,
     DriverRankingSnapshot,
     DriverRankOverride,
@@ -405,7 +408,7 @@ async def update_ranking_policy(
 
 
 def _is_untouched_legacy_default_metrics(
-    existing_by_key: Mapping[str, RankingMetricDefinitionORM],
+    existing_by_key: Mapping[str, RankingMetricDefinitionORM | RankingMetricSpec],
 ) -> bool:
     """Returns True iff `ranking_metric_definitions` holds only the untouched pre-hierarchical 50/25/25 defaults."""
     if set(existing_by_key.keys()) != BUILTIN_METRIC_KEYS:
@@ -416,11 +419,28 @@ def _is_untouched_legacy_default_metrics(
     return (
         bool(att.is_active)
         and math.isclose(float(att.weight), 50.0, abs_tol=1e-9)
+        and att.direction == DIRECTION_HIGHER_IS_BETTER
+        and att.normalization_mode == NORM_MODE_PERCENT_0_100
         and bool(ot.is_active)
         and math.isclose(float(ot.weight), 25.0, abs_tol=1e-9)
+        and ot.direction == DIRECTION_HIGHER_IS_BETTER
+        and ot.normalization_mode == NORM_MODE_PERCENT_0_100
         and bool(avail.is_active)
         and math.isclose(float(avail.weight), 25.0, abs_tol=1e-9)
+        and avail.direction == DIRECTION_HIGHER_IS_BETTER
+        and avail.normalization_mode == NORM_MODE_FLEET_MINMAX
     )
+
+
+def _resolve_read_only_metrics(
+    metrics: list[RankingMetricSpec],
+) -> list[RankingMetricSpec]:
+    """Substitutes default 50/30/20 metrics in memory for unseeded or untouched legacy 50/25/25 DBs."""
+    if not metrics or _is_untouched_legacy_default_metrics(
+        {m.metric_key: m for m in metrics}
+    ):
+        return get_default_ranking_metrics()
+    return metrics
 
 
 async def _execute_seed_default_ranking_metrics(
@@ -1572,11 +1592,11 @@ async def compute_live_ranking_snapshots_db(
                 db, auth_context=ctx, seed_if_missing=False
             )
         )
-        metrics = await _execute_list_ranking_metrics(
-            db, auth_context=ctx, seed_defaults=False
+        metrics = _resolve_read_only_metrics(
+            await _execute_list_ranking_metrics(
+                db, auth_context=ctx, seed_defaults=False
+            )
         )
-        if not metrics:
-            metrics = get_default_ranking_metrics()
         custom_values = await _execute_list_driver_ranking_values(db, auth_context=ctx)
         overrides = await _execute_list_driver_rank_overrides(db, auth_context=ctx)
         attendance = (
@@ -1661,11 +1681,11 @@ async def load_rankings_bundle_db(
         policy = await _execute_get_ranking_policy(
             db, auth_context=ctx, seed_if_missing=seed_defaults
         )
-        metrics = await _execute_list_ranking_metrics(
-            db, auth_context=ctx, seed_defaults=seed_defaults
+        metrics = _resolve_read_only_metrics(
+            await _execute_list_ranking_metrics(
+                db, auth_context=ctx, seed_defaults=seed_defaults
+            )
         )
-        if not metrics:
-            metrics = get_default_ranking_metrics()
         custom_values = await _execute_list_driver_ranking_values(db, auth_context=ctx)
         overrides = await _execute_list_driver_rank_overrides(db, auth_context=ctx)
         attendance = await _load_db_attendance_summaries(

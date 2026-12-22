@@ -1170,7 +1170,8 @@ def test_rankings_tab_metrics_save_guards_and_alias_matrix_round_trip(
     rt_mod._render_rankings_tab(auth_context=mgr, session_factory=sf)
     assert rec_init["errors"] == []
 
-    # 1. Attempting to enable/weight attendance_reliability_pct via editor normalizes to Inactive/0 with info notice
+    # 1. Attempting to enable/weight attendance_reliability_pct via editor normalizes to Inactive/0
+    #    and persists a one-shot flash notice across st.rerun() (cleared on display and on logout)
     editor_df = rec_init["data_editors"]["ranking_metrics_editor"].copy()
     att_mask = editor_df["Metric Key"] == BUILTIN_METRIC_ATTENDANCE_RELIABILITY
     editor_df.loc[att_mask, "Active"] = True
@@ -1182,7 +1183,24 @@ def test_rankings_tab_metrics_save_guards_and_alias_matrix_round_trip(
     )
     rt_mod._render_rankings_tab(auth_context=mgr, session_factory=sf)
     assert rec_att["errors"] == []
-    assert any("Stage 1 Tier Priority" in msg for msg in rec_att["infos"])
+    assert rec_att["rerun_count"] == 1
+    assert "Stage 1 Tier Priority" in str(
+        st.session_state.get("ranking_metrics_flash_info", "")
+    )
+    # Next rerun displays the flash notice once above the editor and consumes it
+    rec_att_rerun = _install_fake_widgets(monkeypatch)
+    rt_mod._render_rankings_tab(auth_context=mgr, session_factory=sf)
+    assert rec_att_rerun["errors"] == []
+    assert any("Stage 1 Tier Priority" in msg for msg in rec_att_rerun["infos"])
+    assert "ranking_metrics_flash_info" not in st.session_state
+    # Subsequent render does not repeat the consumed notice
+    rec_att_third = _install_fake_widgets(monkeypatch)
+    rt_mod._render_rankings_tab(auth_context=mgr, session_factory=sf)
+    assert not any("Stage 1 Tier Priority" in msg for msg in rec_att_third["infos"])
+    # Logout purges any pending flash notice (`ranking_` prefix)
+    st.session_state["ranking_metrics_flash_info"] = "pending notice"
+    logout_manager(session_state=st.session_state)
+    assert "ranking_metrics_flash_info" not in st.session_state
     saved_att = next(
         m
         for m in asyncio.run(
@@ -1195,7 +1213,8 @@ def test_rankings_tab_metrics_save_guards_and_alias_matrix_round_trip(
     assert saved_att.is_active is False
     assert saved_att.weight == 0.0
 
-    # 2. Null Display Name / Weight in metrics editor surfaces clean error (never saves "None" or crashes with TypeError)
+    # 2. Null/non-finite Display Name, Weight, or Order in metrics editor surfaces clean error
+    #    (never saves "None" or crashes with TypeError/OverflowError)
     bad_editor = editor_df.copy()
     bad_editor["Weight"] = bad_editor["Weight"].astype(object)
     bad_editor.loc[bad_editor["Metric Key"] == "on_time_pct", "Weight"] = None
@@ -1206,6 +1225,34 @@ def test_rankings_tab_metrics_save_guards_and_alias_matrix_round_trip(
     )
     rt_mod._render_rankings_tab(auth_context=mgr, session_factory=sf)
     assert any("Weight" in e for e in rec_bad_w["errors"])
+
+    for bad_att_weight in (float("inf"), -5.0):
+        bad_att_weight_editor = editor_df.copy()
+        bad_att_weight_editor.loc[att_mask, "Weight"] = bad_att_weight
+        rec_bad_att_w = _install_fake_widgets(
+            monkeypatch,
+            button_clicks={"ranking_btn_save_metrics": True},
+            edited_overrides={"ranking_metrics_editor": bad_att_weight_editor},
+        )
+        rt_mod._render_rankings_tab(auth_context=mgr, session_factory=sf)
+        assert any("non-negative finite" in e.lower() for e in rec_bad_att_w["errors"])
+
+    for bad_order in (float("inf"), float("-inf"), 1.5, 10**400):
+        bad_order_editor = editor_df.copy()
+        bad_order_editor["Order"] = bad_order_editor["Order"].astype(object)
+        bad_order_editor.loc[
+            bad_order_editor["Metric Key"] == "on_time_pct", "Order"
+        ] = bad_order
+        rec_bad_order = _install_fake_widgets(
+            monkeypatch,
+            button_clicks={"ranking_btn_save_metrics": True},
+            edited_overrides={"ranking_metrics_editor": bad_order_editor},
+        )
+        rt_mod._render_rankings_tab(auth_context=mgr, session_factory=sf)
+        assert any(
+            "could not save metric definitions" in e.lower()
+            for e in rec_bad_order["errors"]
+        )
 
     bad_name_editor = editor_df.copy()
     bad_name_editor.loc[
