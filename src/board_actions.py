@@ -310,6 +310,7 @@ def build_board_payload(
     auth_context: AuthContext | None,
     board_mode: BoardMode = "read_only",
     edit_target: BoardEditTarget | None = None,
+    allow_quick_log_attendance: bool = False,
     week_filter: int = 0,
     week_offset: int = 0,
     highlight_driver: str = "ALL",
@@ -531,10 +532,18 @@ def build_board_payload(
         if board_mode == "manager_edit"
         else None
     )
+    can_quick_log_attendance = bool(
+        allow_quick_log_attendance
+        and is_manager
+        and not db_read_error
+        and board_mode in ("read_only", "manager_edit")
+        and edit_target != "draft"
+    )
 
     return {
         "boardMode": board_mode,
         "editTarget": resolved_edit_target,
+        "canQuickLogAttendance": can_quick_log_attendance,
         "blockId": resolved_block_id,
         "blockLabel": resolved_block_label,
         "isPrimary": bool(is_primary),
@@ -558,6 +567,7 @@ async def build_board_payload_verified(
     auth_context: AuthContext | None,
     board_mode: BoardMode = "read_only",
     edit_target: BoardEditTarget | None = None,
+    allow_quick_log_attendance: bool = False,
     week_filter: int = 0,
     week_offset: int = 0,
     highlight_driver: str = "ALL",
@@ -585,6 +595,7 @@ async def build_board_payload_verified(
         auth_context=verified_ctx,
         board_mode=board_mode,
         edit_target=edit_target,
+        allow_quick_log_attendance=allow_quick_log_attendance,
         week_filter=week_filter,
         week_offset=week_offset,
         highlight_driver=highlight_driver,
