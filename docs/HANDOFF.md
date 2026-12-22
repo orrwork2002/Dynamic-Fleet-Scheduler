@@ -78,3 +78,21 @@
   - `3f7896223291` — Task 11 `canQuickLogAttendance` payload gate & `InteractiveBoardAttendanceEvent` parser (`4 files, +407/-4`, zero `streamlit` in `src/board_actions.py`)
   - `3a24434fcebe` — Task 12 Manager-only `attendance_quick_log_dialog` (redacted open-shift emails) & Live Master Board dispatch (`4 files, +897/-2`)
 - **Verification & Gates:** Task 11 Red (`4 failed`) → Stage 1 (`33 passed`); Task 12 Red (`5 failed`) → Stage 1 (`34 passed`); Dual-Stack Stage 2 at `3a24434fcebe`: Python (`599 passed, 15 skipped`, 35 targets, test count `553 → 614`), TypeScript (`run_ts_checks.py --full-suite --security --build`: `24 passed, 0 skipped`, 4 targets; `npm run format:check` PASS; `git diff --exit-code src/ui/interactive_board/frontend/build/` PASS; note `--audit` flagged only pre-existing untouched devDependency advisory `parse5`/`jsdom` `GHSA-wp8c-jm64-5g84`); `_evidence.py check` (Python + TS) & `_receipt.py check --scoped` (39 targets) PASS.
+
+### Wave 6 Complete — Manager UI Tabs, Draft Comparison Visual Clarity & Non-Mocked E2E Suite (Tasks 13–19)
+- **Models & Routing:** Tasks 13–14 (`ui-rank-hel`, `gemini-helium-high`, 44/44 turns), Tasks 15–16 (`ui-ops-hel`, `gemini-helium-high`, 47/47 turns), Tasks 17–18 (`ui-draft-hel`, `gemini-helium-high`, 29/29 turns), Task 19 (`e2e-neon`, `gemini-4-neon-medium`, 43/43 turns), read-only verifier (`audit-carbon`, `gemini-4-carbon-medium`), coordinator (`gemini-4-neon-xhigh`) — all verified `ROUTING PASS` (`#63`).
+- **Commits & Stats (`feat/driver-rankings-excused-attendance`, after Wave 5 handoff `ee3157d2aae6`):**
+  - `45af17d75e59` — Task 13 Manager-only `🏆 Driver Rankings & Priority` tab & tests (`2 files, +1910/-0`)
+  - `b52ff852f9c1` — `style: format legacy sidebar, components, and UI tests` (`5 files, +846/-245`, AST-identical)
+  - `5a82325c9de4` — Task 14 `app.py` Rankings tab routing, Sidebar toggle/revision token & Add Driver `hard_min_wkly` (`6 files, +270/-0`)
+  - `e59dc9543f2c` — `style: format legacy attendance, control panel, and availability UI files` (`4 files, +335/-105`, AST-identical)
+  - `9eda176a6f47` — Task 15 Attendance Daily Quick-Log, excused KPIs & 1-click Excused toggle (`2 files, +1030/-77`)
+  - `800f39ad9c3e` — Task 16 Control Panel & Availability Rules Hard Floor, rank previews & solver snapshots (`4 files, +627/-6`)
+  - `bac3aa7d99db` — Task 17 Draft Sandbox Hard Floor, rank previews & A/B solve toggle (`2 files, +493/-0`)
+  - `b371ef742a34` — `style: format legacy schedule diff tests` (`1 file, +33/-9`, AST-identical)
+  - `1c6b8b35c545` — Task 18 Draft comparison blue Worked vs dashed slate OFF, Removed strikethrough & legend (`2 files, +281/-34`)
+  - `9967dc21a78d` — Task 19 non-mocked E2E scenario suite (`tests/test_ranking_e2e_scenarios.py`, 5 scenarios) & `docs/DECISIONS.md` `D-013` notes sync (`2 files, +1325/-1`)
+- **Verification & Gates (`9967dc21a78decee6277e3dcb3a714d8d51f1aef`):**
+  - Python Stage 2 (`run_checks.py --full-suite --security --format-check`, all 51 branch-changed `.py` files): PASS (`638 passed, 15 skipped`, test count `553 → 653`; live PostgreSQL skipped/unverified).
+  - TypeScript Stage 2 (`run_ts_checks.py --full-suite --security --build`, 4 targets): PASS (`24 passed, 0 skipped`; `npm run format:check` PASS; `git diff --exit-code src/ui/interactive_board/frontend/build/` PASS; `--audit` flagged only untouched pre-existing devDependency advisory `parse5`/`jsdom` `GHSA-wp8c-jm64-5g84`).
+  - `_evidence.py check` (Python 51 + TS 4) & `_receipt.py check --scoped` (55 targets, clean tree) PASS. Proceeding to Wave 7 / Task 20 blind read-only Carbon Medium adversarial code review.
