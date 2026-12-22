@@ -40,6 +40,7 @@ from src.schedule_manager import (
     _add_or_update_stacked_schedule_block,
     _apply_imported_excel_schedule,
     _get_published_schedule_blocks,
+    _load_live_ranking_snapshots_for_solve_async,
     _reconcile_driver_profiles_with_active_roster,
     _refresh_session_cache_from_db,
     _resolve_grounded_from_day_idx,
@@ -90,6 +91,7 @@ def _compute_schedule_revision_token(res: ScheduleResult) -> str:
             str(d.status),
             int(d.avail_days_per_wk),
             int(d.min_wkly),
+            int(d.hard_min_wkly),
             int(d.max_wkly),
             int(d.target_2wk),
             int(d.target_w1),
@@ -124,6 +126,7 @@ def _compute_schedule_revision_token(res: ScheduleResult) -> str:
         "cycle_length_days": int(res.cycle_dates.cycle_length_days),
         "status": str(res.status),
         "freeze_before_day_idx": int(res.config.freeze_before_day_idx),
+        "use_rank_priority_mode": bool(res.config.use_rank_priority_mode),
         "grid": grid_items,
         "driver_lookup": driver_lookup_items,
         "fleet": fleet_items,
@@ -362,6 +365,16 @@ def render_sidebar(
                     "using 30-day rolling shift history."
                 ),
             )
+            use_rank_priority_mode = st.checkbox(
+                "Rank-Prioritized Shift Allocation",
+                value=bool(st.session_state.config.use_rank_priority_mode),
+                key="sidebar_use_rank_priority_mode",
+                help=(
+                    "When enabled (and Ranking Policy is ON in 🏆 Driver Rankings & Priority), "
+                    "solves protect Hard Floors, apply Two-Tier reliability bounds, and award "
+                    "surplus/preferred shifts by shift rank (`D-013c`)."
+                ),
+            )
             anchor_ref = st.checkbox(
                 "Anchor Tie-Breaker to Reference Rotation", value=False
             )
@@ -461,6 +474,7 @@ def render_sidebar(
                             "time_limit_seconds": float(time_limit),
                             "enforce_exact_weekly_targets": bool(strict_weekly),
                             "preserve_existing_schedule": bool(preserve_existing),
+                            "use_rank_priority_mode": bool(use_rank_priority_mode),
                             "freeze_before_day_idx": int(selected_freeze_idx),
                         }
                     )
@@ -500,6 +514,16 @@ def render_sidebar(
                                 base_for_draft.cycle_dates,
                                 published_blocks,
                             )
+                            draft_ranking_snapshots = (
+                                run_async(
+                                    _load_live_ranking_snapshots_for_solve_async(
+                                        base_for_draft.driver_profiles,
+                                        auth_context=auth_ctx,
+                                    )
+                                )
+                                if bool(updated_cfg.use_rank_priority_mode)
+                                else None
+                            )
                             solver = FleetScheduleSolver(
                                 fleet=base_for_draft.fleet,
                                 drivers=base_for_draft.driver_profiles,
@@ -510,6 +534,7 @@ def render_sidebar(
                                 if preserve_existing
                                 else None,
                                 preceding_published_block=preceding_blk,
+                                ranking_snapshots=draft_ranking_snapshots,
                             )
                             solved_draft = solver.solve(anchor_to_reference=anchor_ref)
                             solved_draft.status = f"DRAFT — {solved_draft.status}"

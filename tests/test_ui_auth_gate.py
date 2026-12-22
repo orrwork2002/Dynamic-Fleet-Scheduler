@@ -431,6 +431,7 @@ def test_manager_renders_manager_tabs_and_surfaces_db_read_error_banner(
     draft_mock = MagicMock()
     past_mock = MagicMock()
     swap_mock = MagicMock()
+    rankings_mock = MagicMock()
 
     monkeypatch.setattr(app_module, "_init_session_state", _fake_init_degraded)
     monkeypatch.setattr(app_module, "_inject_custom_ui_styles", MagicMock())
@@ -447,6 +448,7 @@ def test_manager_renders_manager_tabs_and_surfaces_db_read_error_banner(
     monkeypatch.setattr(app_module, "_render_past_schedules_tab", past_mock)
     monkeypatch.setattr(app_module, "_render_shift_swap_portal_tab", swap_mock)
     monkeypatch.setattr(app_module, "_render_callout_stats_tab", MagicMock())
+    monkeypatch.setattr(app_module, "_render_rankings_tab", rankings_mock)
 
     app_module.main()
 
@@ -455,6 +457,70 @@ def test_manager_renders_manager_tabs_and_surfaces_db_read_error_banner(
     draft_mock.assert_called_once()
     past_mock.assert_called_once()
     swap_mock.assert_called_once_with(is_manager=True)
+    rankings_mock.assert_called_once()
+
+
+def test_rankings_tab_never_renders_for_drivers_or_unauthenticated(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`🏆 Driver Rankings & Priority` must never appear for Drivers or Unauthenticated callers."""
+    # Unauthenticated
+    _install_fake_streamlit_widgets(monkeypatch)
+    seen_tab_labels: list[list[str]] = []
+    monkeypatch.setattr(
+        st,
+        "tabs",
+        lambda labels: (
+            seen_tab_labels.append(list(labels)) or [_DummyCtx() for _ in labels]
+        ),
+    )
+    rankings_mock = MagicMock()
+    monkeypatch.setattr(
+        app_module, "_render_rankings_tab", rankings_mock, raising=False
+    )
+    app_module.main()
+    assert seen_tab_labels == []
+    rankings_mock.assert_not_called()
+
+    # Passcode-verified Driver
+    _install_fake_streamlit_widgets(monkeypatch)
+    seen_tab_labels.clear()
+    monkeypatch.setattr(
+        st,
+        "tabs",
+        lambda labels: (
+            seen_tab_labels.append(list(labels)) or [_DummyCtx() for _ in labels]
+        ),
+    )
+    st.session_state[SESSION_PASSCODE_VERIFIED_KEY] = True
+    st.session_state[SESSION_PASSCODE_VERSION_KEY] = 2
+    sample = _make_sample_schedule()
+
+    async def _fake_verify_ok(*_a: Any, **_kw: Any) -> AuthContext:
+        return AuthContext.driver(passcode_version=2)
+
+    monkeypatch.setattr(app_module, "verify_session_passcode_current", _fake_verify_ok)
+    monkeypatch.setattr(
+        app_module,
+        "_init_session_state",
+        lambda: st.session_state.update(
+            {"schedule_result": sample, "db_read_error": False}
+        ),
+    )
+    monkeypatch.setattr(app_module, "_inject_custom_ui_styles", MagicMock())
+    monkeypatch.setattr(app_module, "_render_top_hub_banner", MagicMock())
+    monkeypatch.setattr(app_module, "render_sidebar", MagicMock())
+    monkeypatch.setattr(app_module, "_get_published_schedule_blocks", list)
+    monkeypatch.setattr(app_module, "_render_master_schedule_section", MagicMock())
+    monkeypatch.setattr(
+        app_module, "_render_individual_driver_schedule_view", MagicMock()
+    )
+    monkeypatch.setattr(app_module, "_render_shift_swap_portal_tab", MagicMock())
+
+    app_module.main()
+    assert len(seen_tab_labels) == 1
+    assert not any("Rankings" in lbl for lbl in seen_tab_labels[0])
+    rankings_mock.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -604,6 +670,11 @@ def test_sidebar_draft_solve_attaches_only_immediately_preceding_block(
     monkeypatch.setattr(
         sidebar_mod, "_save_draft_bundle_to_db", MagicMock(return_value=None)
     )
+    monkeypatch.setattr(
+        sidebar_mod,
+        "_load_live_ranking_snapshots_for_solve_async",
+        lambda *_a, **_kw: None,
+    )
     monkeypatch.setattr(sidebar_mod, "run_async", lambda value: value)
     monkeypatch.setattr(sidebar_mod, "_refresh_session_cache_from_db", MagicMock())
     monkeypatch.setattr(
@@ -629,6 +700,76 @@ def test_sidebar_revision_token_changes_when_grid_changes() -> None:
     assert sidebar_mod._compute_schedule_revision_token(
         res1
     ) != sidebar_mod._compute_schedule_revision_token(res2)
+
+
+@pytest.mark.parametrize("use_rank_mode", [True, False])
+def test_sidebar_rank_priority_toggle_wires_draft_snapshots(
+    monkeypatch: pytest.MonkeyPatch,
+    use_rank_mode: bool,
+) -> None:
+    """Sidebar Rank-Prioritized toggle updates config and forwards live snapshots only when ON."""
+    from src.ranking_engine import evaluate_driver_rankings
+
+    _install_fake_streamlit_widgets(
+        monkeypatch,
+        button_clicks={"🚀 Solve Schedule": True},
+        checkbox_values={"sidebar_use_rank_priority_mode": use_rank_mode},
+    )
+    monkeypatch.setattr(
+        st,
+        "radio",
+        lambda _l, options, **kw: (
+            "draft" if kw.get("key") == "sidebar_solve_target_radio" else options[0]
+        ),
+    )
+    monkeypatch.setattr(st, "rerun", MagicMock())
+
+    draft_base = _make_sample_schedule(week1_start=date(2027, 1, 3))
+    expected_snaps = evaluate_driver_rankings(draft_base.driver_profiles)
+    st.session_state[SESSION_MANAGER_EMAIL_KEY] = "mgr@example.com"
+    st.session_state["cycle_dates"] = draft_base.cycle_dates
+    st.session_state["schedule_result"] = draft_base
+    st.session_state["config"] = draft_base.config
+    st.session_state["fleet"] = draft_base.fleet
+    st.session_state["drivers"] = draft_base.driver_profiles
+    st.session_state["draft_payload"] = None
+    st.session_state["db_read_error"] = False
+
+    solver_kwargs: list[dict[str, Any]] = []
+
+    class _FakeSolver:
+        def __init__(self, **kwargs: Any) -> None:
+            solver_kwargs.append(kwargs)
+
+        def solve(self, anchor_to_reference: bool = False) -> ScheduleResult:
+            return _make_sample_schedule(week1_start=date(2027, 1, 3))
+
+    monkeypatch.setattr(sidebar_mod, "FleetScheduleSolver", _FakeSolver)
+    monkeypatch.setattr(
+        sidebar_mod, "_save_draft_bundle_to_db", MagicMock(return_value=None)
+    )
+    monkeypatch.setattr(
+        sidebar_mod,
+        "_load_live_ranking_snapshots_for_solve_async",
+        lambda *_a, **_kw: expected_snaps,
+        raising=False,
+    )
+    monkeypatch.setattr(sidebar_mod, "run_async", lambda value: value)
+    monkeypatch.setattr(sidebar_mod, "_refresh_session_cache_from_db", MagicMock())
+    monkeypatch.setattr(
+        sidebar_mod,
+        "_cached_export_schedule_excel",
+        lambda _tok, _res, **_kw: b"xlsx-bytes",
+    )
+
+    sidebar_mod.render_sidebar(cd=draft_base.cycle_dates, published_blocks=[])
+
+    assert len(solver_kwargs) == 1
+    assert solver_kwargs[0]["config"].use_rank_priority_mode is use_rank_mode
+    if use_rank_mode:
+        assert solver_kwargs[0]["ranking_snapshots"] == expected_snaps
+    else:
+        assert solver_kwargs[0]["ranking_snapshots"] is None
 
 
 # ---------------------------------------------------------------------------

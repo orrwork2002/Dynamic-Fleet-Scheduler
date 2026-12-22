@@ -1323,3 +1323,84 @@ async def test_activate_schedule_reconciles_against_authoritative_db_roster_and_
             .all()
         ]
         assert db_names2 == ["Jordan", "Morgan"]
+
+
+@pytest.mark.parametrize(
+    ("is_fill_in", "selected_weekdays", "expected_min", "expected_hard"),
+    [
+        (True, ["Sun", "Mon", "Tue", "Wed", "Thu"], 0, 0),
+        (False, ["Sun"], 1, 1),
+        (False, ["Sun", "Mon", "Tue", "Wed", "Thu"], 3, 2),
+    ],
+)
+def test_add_driver_sets_clamped_hard_min_wkly(
+    monkeypatch: pytest.MonkeyPatch,
+    is_fill_in: bool,
+    selected_weekdays: list[str],
+    expected_min: int,
+    expected_hard: int,
+) -> None:
+    """Add Driver in `components.py` clamps `hard_min_wkly` to `[0, min_wkly]`."""
+    from src.ui import components as comp_mod
+
+    state, _ = _build_fixture_state()
+    state["db_read_error"] = False
+    mgr_ctx = AuthContext.manager("fleet.manager@example.com", passcode_version=1)
+    added_profiles: list[DriverProfile] = []
+
+    class _AddDriverSt(_FakeStreamlit):
+        def expander(self, *_a: Any, **_kw: Any) -> _DummyCtx:
+            return _DummyCtx()
+
+        def tabs(self, labels: list[str]) -> list[_DummyCtx]:
+            return [_DummyCtx() for _ in labels]
+
+        def text_input(self, _label: str, value: str = "", **kw: Any) -> str:
+            if kw.get("key") == "add_drv_name_t14":
+                return "New Driver"
+            return value
+
+        def selectbox(self, _label: str, options: list[Any], **_kw: Any) -> Any:
+            return options[0]
+
+        def checkbox(self, _label: str, value: bool = False, **kw: Any) -> bool:
+            if kw.get("key") == "add_drv_fill_in_t14":
+                return is_fill_in
+            return value
+
+        def multiselect(
+            self, _label: str, options: list[Any], default: Any = None, **kw: Any
+        ) -> list[Any]:
+            if kw.get("key") == "add_drv_wkdays_t14":
+                return list(selected_weekdays)
+            return list(default or [])
+
+        def dataframe(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+        def write(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+    fake_st = _AddDriverSt(
+        state, button_clicks={"Add Driver to Roster & Persist to PostgreSQL": True}
+    )
+
+    async def _capture_add(prof: DriverProfile, _email: str, **_kw: Any) -> None:
+        added_profiles.append(prof)
+
+    monkeypatch.setattr(comp_mod, "st", fake_st)
+    monkeypatch.setattr(comp_mod, "get_current_auth_context", lambda: mgr_ctx)
+    monkeypatch.setattr(comp_mod, "_add_new_driver_to_roster_db", _capture_add)
+    monkeypatch.setattr(comp_mod, "_get_driver_email_map", dict)
+    monkeypatch.setattr(
+        comp_mod, "run_async", lambda coro: __import__("asyncio").run(coro)
+    )
+    monkeypatch.setattr(comp_mod, "_refresh_session_cache_from_db", lambda **_kw: None)
+
+    comp_mod._render_driver_roster_add_remove_email_manager("t14")
+
+    assert fake_st.errors == []
+    assert len(added_profiles) == 1
+    assert added_profiles[0].min_wkly == expected_min
+    assert added_profiles[0].hard_min_wkly == expected_hard
+    assert 0 <= added_profiles[0].hard_min_wkly <= added_profiles[0].min_wkly

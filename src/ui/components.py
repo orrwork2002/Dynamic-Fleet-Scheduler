@@ -221,6 +221,9 @@ def _render_driver_roster_add_remove_email_manager(key_suffix: str) -> None:
                         eff_min_wkly = (
                             0 if is_new_fill_in else min(3, len(avail_indices))
                         )
+                        eff_hard_min_wkly = (
+                            0 if is_new_fill_in else max(0, min(2, eff_min_wkly))
+                        )
                         eff_priority_boost = (
                             False if is_new_fill_in else bool(new_d_boost)
                         )
@@ -237,6 +240,7 @@ def _render_driver_roster_add_remove_email_manager(key_suffix: str) -> None:
                                     status="Active",
                                     avail_days_per_wk=len(avail_indices),
                                     min_wkly=eff_min_wkly,
+                                    hard_min_wkly=eff_hard_min_wkly,
                                     max_wkly=min(int(new_d_maxwk), len(avail_indices)),
                                     target_2wk=t2,
                                     target_w1=w1_t,

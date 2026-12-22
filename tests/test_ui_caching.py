@@ -270,6 +270,20 @@ def test_sidebar_and_past_schedule_revision_tokens_invalidate_on_metadata_and_dr
     )
 
 
+def test_sidebar_revision_token_invalidates_on_hard_min_wkly_and_rank_mode() -> None:
+    """Changing `hard_min_wkly` or `use_rank_priority_mode` must bust sidebar cache key."""
+    base = _make_schedule()
+    base_tok = sidebar_mod._compute_schedule_revision_token(base)
+
+    hard_changed = _make_schedule()
+    hard_changed.driver_profiles[0].hard_min_wkly = 1
+    assert sidebar_mod._compute_schedule_revision_token(hard_changed) != base_tok
+
+    mode_changed = _make_schedule()
+    mode_changed.config.use_rank_priority_mode = False
+    assert sidebar_mod._compute_schedule_revision_token(mode_changed) != base_tok
+
+
 # ---------------------------------------------------------------------------
 # Manager-Only Role Enforcement (Allowed + Denied per Role)
 # ---------------------------------------------------------------------------
