@@ -78,6 +78,8 @@ class _FakeStreamlit:
         radio_values: dict[str, Any] | None = None,
         multiselect_values: dict[str, list[str]] | None = None,
         text_input_values: dict[str, str] | None = None,
+        date_input_values: dict[str, date] | None = None,
+        checkbox_values: dict[str, bool] | None = None,
         button_clicks: dict[str, bool] | None = None,
     ) -> None:
         self.session_state = session_state
@@ -85,12 +87,16 @@ class _FakeStreamlit:
         self.radio_values = radio_values or {}
         self.multiselect_values = multiselect_values or {}
         self.text_input_values = text_input_values or {}
+        self.date_input_values = date_input_values or {}
         self.button_clicks = button_clicks or {}
         self.errors: list[str] = []
         self.warnings: list[str] = []
         self.successes: list[str] = []
         self.infos: list[str] = []
         self.captions: list[str] = []
+        self.markdown_calls: list[str] = []
+        self.expander_calls: list[dict[str, Any]] = []
+        self.dataframe_calls: list[pd.DataFrame] = []
         self.rerun_count = 0
         self.data_editor_calls: dict[str, dict[str, Any]] = {}
         self.selectbox_calls: list[dict[str, Any]] = []
@@ -98,13 +104,13 @@ class _FakeStreamlit:
         self.checkbox_calls: list[dict[str, Any]] = []
         self.date_input_calls: list[dict[str, Any]] = []
         self.button_calls: list[dict[str, Any]] = []
-        self.checkbox_values: dict[str, bool] = {}
+        self.checkbox_values: dict[str, bool] = dict(checkbox_values or {})
 
     def subheader(self, _msg: str, **_kwargs: Any) -> None:
         pass
 
-    def markdown(self, _msg: str, **_kwargs: Any) -> None:
-        pass
+    def markdown(self, msg: str, **_kwargs: Any) -> None:
+        self.markdown_calls.append(msg)
 
     def caption(self, msg: str, **_kwargs: Any) -> None:
         self.captions.append(msg)
@@ -140,7 +146,10 @@ class _FakeStreamlit:
     def container(self, **_kwargs: Any) -> _DummyCtx:
         return _DummyCtx()
 
-    def expander(self, _label: str, **_kwargs: Any) -> _DummyCtx:
+    def expander(self, label: str, **kwargs: Any) -> _DummyCtx:
+        self.expander_calls.append(
+            {"label": label, "expanded": bool(kwargs.get("expanded", False))}
+        )
         return _DummyCtx()
 
     def tabs(self, labels: list[str]) -> list[_DummyCtx]:
@@ -179,10 +188,10 @@ class _FakeStreamlit:
         return default
 
     def date_input(self, label: str, value: date, **kwargs: Any) -> date:
-        self.date_input_calls.append(
-            {"label": label, "value": value, "key": kwargs.get("key")}
-        )
-        return value
+        key = str(kwargs.get("key", ""))
+        chosen = self.date_input_values.get(key, value)
+        self.date_input_calls.append({"label": label, "value": chosen, "key": key})
+        return chosen
 
     def text_input(self, _label: str, **kwargs: Any) -> str:
         key = str(kwargs.get("key", ""))
@@ -212,8 +221,9 @@ class _FakeStreamlit:
         }
         return df.copy()
 
-    def dataframe(self, _df: Any, **_kwargs: Any) -> None:
-        pass
+    def dataframe(self, df: Any, **_kwargs: Any) -> None:
+        if isinstance(df, pd.DataFrame):
+            self.dataframe_calls.append(df.copy())
 
     def bar_chart(self, _df: Any, **_kwargs: Any) -> None:
         pass
@@ -1550,3 +1560,507 @@ def test_callout_stats_open_shift_notify_passes_active_roster(
     stats_mod._render_callout_stats_tab()
     assert len(notify_calls) == 1
     assert notify_calls[0]["kwargs"]["active_roster"] == list(state["drivers"])
+
+
+def _seed_sqlite_schedule_db(
+    db_path: Any,
+    res: ScheduleResult,
+) -> tuple[Any, Any]:
+    """Creates a file-backed async SQLite engine with schema and live schedule rows."""
+    from sqlalchemy.ext.asyncio import (
+        AsyncSession,
+        async_sessionmaker,
+        create_async_engine,
+    )
+
+    from src.database import (
+        PRIMARY_ACTIVE_META_ID,
+        ActiveScheduleMetadataORM,
+        AssignmentRecordORM,
+        Base,
+        CycleDateConfigORM,
+        DriverProfileORM,
+        SolverConfigORM,
+        SystemConstraintParamsORM,
+        VehicleSpecORM,
+    )
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}", future=True)
+    maker = async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)
+
+    async def _seed() -> None:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        async with maker() as db:
+            db.add(
+                CycleDateConfigORM(
+                    id=1,
+                    week1_start=res.cycle_dates.week1_start,
+                    cycle_length_days=res.cycle_dates.cycle_length_days,
+                )
+            )
+            db.add(SystemConstraintParamsORM(id=1))
+            db.add(SolverConfigORM(id=1))
+            db.add(
+                ActiveScheduleMetadataORM(
+                    id=PRIMARY_ACTIVE_META_ID,
+                    status=res.status,
+                    objective_value=0.0,
+                    solve_time_seconds=0.0,
+                    grid_lookup_serialized={
+                        f"{day_idx}|{veh_id}|{shf_key}": drv
+                        for (day_idx, veh_id, shf_key), drv in res.grid_lookup.items()
+                    },
+                    driver_lookup_serialized={
+                        f"{drv}|{day_idx}": [val[0], val[1]]
+                        for (drv, day_idx), val in res.driver_lookup.items()
+                    },
+                )
+            )
+            for v in res.fleet:
+                db.add(VehicleSpecORM.from_domain(v))
+            for d in res.driver_profiles:
+                db.add(DriverProfileORM.from_domain(d))
+            day_map = {d[0]: d for d in res.cycle_dates.day_labels}
+            for (day_idx, veh_id, shf_key), drv in res.grid_lookup.items():
+                if not drv or drv.upper().startswith(
+                    ("OPEN", "GROUNDED", "CALLED OUT")
+                ):
+                    continue
+                _, wk_num, day_lbl, iso_dt = day_map[day_idx]
+                db.add(
+                    AssignmentRecordORM(
+                        day_idx=day_idx,
+                        week_num=wk_num,
+                        day_label=day_lbl,
+                        calendar_date=iso_dt,
+                        vehicle=veh_id,
+                        shift=shf_key,
+                        driver=drv,
+                    )
+                )
+            await db.commit()
+
+    asyncio.run(_seed())
+    return engine, maker
+
+
+def test_callout_stats_daily_quick_log_excused_callout_redacted_email_and_tardy(
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Task 15: Daily Quick-Log persists excused call-out (redacted email) & excused tardy to real SQLite."""
+    from contextlib import asynccontextmanager
+
+    from sqlalchemy import select
+
+    from src import attendance_service as att_mod
+    from src import swap_routes as swap_mod
+    from src.database import CallOutRecordORM, TardinessRecordORM
+
+    state, res = _build_fixture_state(week1_start=date(2026, 10, 25))
+    # Ensure Alice & Bob are scheduled on 2026-10-29 (day_idx=4)
+    res.grid_lookup[(4, "101", "Morning")] = "Alice"
+    res.grid_lookup[(4, "101", "Afternoon")] = "Bob"
+
+    db_file = tmp_path / "qlog.db"
+    engine, maker = _seed_sqlite_schedule_db(db_file, res)
+
+    async def _noop_init() -> None:
+        return None
+
+    @asynccontextmanager
+    async def _fake_session() -> Any:
+        async with maker() as s:
+            yield s
+
+    monkeypatch.setattr(swap_mod, "init_db", _noop_init)
+    monkeypatch.setattr(swap_mod, "get_db_session", _fake_session)
+    monkeypatch.setattr(att_mod, "init_db", _noop_init)
+    monkeypatch.setattr(att_mod, "get_db_session", _fake_session)
+
+    mgr_ctx = AuthContext.manager("fleet.manager@example.com", passcode_version=1)
+    monkeypatch.setattr(stats_mod, "get_current_auth_context", lambda: mgr_ctx)
+    monkeypatch.setattr(stats_mod, "get_hub_today", lambda: date(2026, 10, 29))
+    monkeypatch.setattr(stats_mod, "run_async", lambda coro: asyncio.run(coro))
+    monkeypatch.setattr(att_mod, "run_async", lambda coro: asyncio.run(coro))
+    monkeypatch.setattr(stats_mod, "_refresh_session_cache_from_db", lambda **_k: None)
+    monkeypatch.setattr(
+        stats_mod,
+        "_get_published_schedule_blocks",
+        lambda: [("2026-10-25", "Primary", res, True)],
+    )
+    monkeypatch.setattr(
+        att_mod,
+        "_get_published_schedule_blocks",
+        lambda: [("2026-10-25", "Primary", res, True)],
+    )
+    monkeypatch.setattr(stats_mod, "st", _FakeStreamlit(state))
+    monkeypatch.setattr(att_mod, "st", _FakeStreamlit(state))
+
+    notify_calls: list[dict[str, Any]] = []
+
+    def _fake_notify(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        notify_calls.append({"args": args, "kwargs": kwargs})
+        return {"eligible_drivers": [], "recipients": []}
+
+    monkeypatch.setattr(
+        stats_mod, "_notify_eligible_drivers_of_open_shift", _fake_notify
+    )
+
+    alice_row_key = "2026-10-29_Alice_101_Morning"
+    bob_row_key = "2026-10-29_Bob_101_Afternoon"
+
+    # Step 1: Log Excused Sick Call-Out (vacate to open) for Alice via Daily Quick-Log
+    st_co = _FakeStreamlit(
+        state,
+        date_input_values={"stats_daily_quick_log_date": date(2026, 10, 29)},
+        selectbox_values={f"qlog_class_{alice_row_key}": "Excused — Sick / Medical"},
+        checkbox_values={f"qlog_vacate_{alice_row_key}": True},
+        button_clicks={f"btn_qlog_callout_{alice_row_key}": True},
+    )
+    monkeypatch.setattr(stats_mod, "st", st_co)
+    monkeypatch.setattr(att_mod, "st", st_co)
+    stats_mod._render_callout_stats_tab()
+
+    assert st_co.errors == []
+    assert len(notify_calls) == 1
+    reason_ctx = str(notify_calls[0]["kwargs"]["reason_context"])
+    assert reason_ctx == "Open Shift Coverage Needed"
+    assert "alice" not in reason_ctx.lower()
+    assert "sick" not in reason_ctx.lower()
+    assert "excused" not in reason_ctx.lower()
+    assert notify_calls[0]["kwargs"]["active_roster"] == list(state["drivers"])
+
+    # Step 2: Log Excused Tardy for Bob via Daily Quick-Log
+    st_td = _FakeStreamlit(
+        state,
+        date_input_values={"stats_daily_quick_log_date": date(2026, 10, 29)},
+        selectbox_values={
+            f"qlog_class_{bob_row_key}": "Excused — PTO / Approved Leave"
+        },
+        button_clicks={f"btn_qlog_tardy_{bob_row_key}": True},
+    )
+    monkeypatch.setattr(stats_mod, "st", st_td)
+    monkeypatch.setattr(att_mod, "st", st_td)
+    stats_mod._render_callout_stats_tab()
+    assert st_td.errors == []
+
+    async def _verify_rows() -> tuple[list[Any], list[Any]]:
+        async with maker() as s:
+            cos = (await s.execute(select(CallOutRecordORM))).scalars().all()
+            tds = (await s.execute(select(TardinessRecordORM))).scalars().all()
+            return list(cos), list(tds)
+
+    try:
+        cos, tds = asyncio.run(_verify_rows())
+    finally:
+        asyncio.run(engine.dispose())
+
+    assert len(cos) == 1
+    assert cos[0].driver == "Alice"
+    assert cos[0].is_excused is True
+    assert cos[0].incident_category == "excused_sick"
+    assert cos[0].vacated_to_open is True
+
+    assert len(tds) == 1
+    assert tds[0].driver == "Bob"
+    assert tds[0].is_excused is True
+    assert tds[0].incident_category == "excused_tardy"
+
+
+def test_callout_stats_adhoc_expander_excused_category_and_redacted_broadcast(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Task 15: Ad-hoc single-driver form lives in an expander, offers excused categories, and redacts email."""
+    state, res = _build_fixture_state()
+    mgr_ctx = AuthContext.manager("fleet.manager@example.com", passcode_version=1)
+    sched_entries = [
+        {
+            "calendar_date": "2026-10-29",
+            "day_idx": 4,
+            "day_label": "Thu 29th",
+            "week_of": "2026-10-25",
+            "vehicle": "101",
+            "shift_key": "Morning",
+            "base_shift": "Morning",
+            "source_label": "Primary",
+            "is_live": True,
+            "status_tag": "🟢 Scheduled",
+            "block_res": res,
+        },
+    ]
+    empty_metrics = {
+        "window_days": 60,
+        "start_cutoff": "2026-09-01",
+        "end_cutoff": "2026-10-29",
+        "fleet_co_pct": 0.0,
+        "fleet_callouts": 0,
+        "fleet_unexcused_callouts": 0,
+        "fleet_excused_callouts": 0,
+        "fleet_scheduled": 10,
+        "fleet_effective_scheduled": 10,
+        "fleet_td_pct": 0.0,
+        "fleet_tardies": 0,
+        "fleet_unexcused_tardies": 0,
+        "fleet_excused_tardies": 0,
+        "fleet_worked": 10,
+        "fleet_ontime_pct": 100.0,
+        "fleet_rel_pct": 100.0,
+        "morning_callouts": 0,
+        "morning_tardies": 0,
+        "afternoon_callouts": 0,
+        "afternoon_tardies": 0,
+        "driver_rows": [],
+        "callout_events": [],
+        "tardy_events": [],
+        "combined_events": [],
+    }
+    captured_co: list[dict[str, Any]] = []
+    notify_calls: list[dict[str, Any]] = []
+
+    async def _fake_callout(**kw: Any) -> Any:
+        captured_co.append(kw)
+        return type(
+            "CalloutRec",
+            (),
+            {"calendarDate": "2026-10-29", "notes": kw.get("notes", "")},
+        )()
+
+    def _fake_notify(*_a: Any, **kw: Any) -> dict[str, Any]:
+        notify_calls.append(kw)
+        return {"eligible_drivers": [], "recipients": []}
+
+    st_stats = _FakeStreamlit(
+        state,
+        radio_values={
+            "stats_log_date_mode": "scheduled_list",
+            "stats_log_incident_mode": "callout_vacate",
+        },
+        selectbox_values={
+            "stats_log_callout_category": "Excused — PTO / Approved Leave"
+        },
+        button_clicks={"btn_stats_submit_incident": True},
+    )
+    monkeypatch.setattr(stats_mod, "st", st_stats)
+    monkeypatch.setattr(stats_mod, "get_current_auth_context", lambda: mgr_ctx)
+    monkeypatch.setattr(
+        stats_mod,
+        "_collect_all_schedule_blocks_for_analytics",
+        lambda **_k: [("Primary", res, True)],
+    )
+    monkeypatch.setattr(
+        stats_mod, "_compute_rolling_callout_metrics", lambda **_k: empty_metrics
+    )
+    monkeypatch.setattr(
+        stats_mod, "_get_driver_scheduled_dates_list", lambda *_a, **_k: sched_entries
+    )
+    monkeypatch.setattr(stats_mod, "_find_driver_shift_on_date", lambda *_a, **_k: None)
+    monkeypatch.setattr(stats_mod, "get_hub_today", lambda: date(2026, 10, 29))
+    monkeypatch.setattr(stats_mod, "_execute_mark_slot_called_out", _fake_callout)
+    monkeypatch.setattr(
+        stats_mod, "_notify_eligible_drivers_of_open_shift", _fake_notify
+    )
+    monkeypatch.setattr(
+        stats_mod,
+        "_get_published_schedule_blocks",
+        lambda: [("2026-10-25", "Primary", res, True)],
+    )
+    monkeypatch.setattr(stats_mod, "_refresh_session_cache_from_db", lambda **_k: None)
+    monkeypatch.setattr(stats_mod, "run_async", lambda coro: asyncio.run(coro))
+
+    stats_mod._render_callout_stats_tab()
+
+    assert any("ad-hoc" in e["label"].lower() for e in st_stats.expander_calls)
+    assert len(captured_co) == 1
+    assert captured_co[0]["is_excused"] is True
+    assert captured_co[0]["incident_category"] == "excused_pto"
+    assert len(notify_calls) == 1
+    assert notify_calls[0]["reason_context"] == "Open Shift Coverage Needed"
+    assert "alice" not in notify_calls[0]["reason_context"].lower()
+    assert "pto" not in notify_calls[0]["reason_context"].lower()
+
+
+def test_callout_stats_one_click_excused_toggle_grid_only_upsert_and_tardy(
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Task 15: 1-click toggle upserts grid-only call-out (`id=None`) and toggles tardy excused status in SQLite."""
+    from contextlib import asynccontextmanager
+
+    from sqlalchemy import select
+
+    from src import attendance_service as att_mod
+    from src import swap_routes as swap_mod
+    from src.database import CallOutRecordORM, TardinessRecordORM
+    from src.models import _format_called_out_cell
+
+    state, res = _build_fixture_state(week1_start=date(2026, 10, 25))
+    # Grid-only call-out for Alice (no DB row in CallOutRecordORM yet!)
+    res.grid_lookup[(1, "101", "Morning")] = _format_called_out_cell("Alice")
+    res.grid_lookup[(2, "101", "Afternoon")] = "Bob"
+
+    db_file = tmp_path / "toggle.db"
+    engine, maker = _seed_sqlite_schedule_db(db_file, res)
+
+    async def _noop_init() -> None:
+        return None
+
+    @asynccontextmanager
+    async def _fake_session() -> Any:
+        async with maker() as s:
+            yield s
+
+    monkeypatch.setattr(swap_mod, "init_db", _noop_init)
+    monkeypatch.setattr(swap_mod, "get_db_session", _fake_session)
+    monkeypatch.setattr(att_mod, "init_db", _noop_init)
+    monkeypatch.setattr(att_mod, "get_db_session", _fake_session)
+
+    mgr_ctx = AuthContext.manager("fleet.manager@example.com", passcode_version=1)
+    # Seed one unexcused tardy for Bob on 2026-10-27
+    asyncio.run(
+        att_mod._db_record_tardiness(
+            calendar_date_iso="2026-10-27",
+            driver_name="Bob",
+            vehicle_id="101",
+            shift_key="Afternoon",
+            day_idx=2,
+            day_label="Tue 27th",
+            week_of="2026-10-25",
+            notes="5 mins late",
+            is_excused=False,
+            auth_context=mgr_ctx,
+        )
+    )
+
+    monkeypatch.setattr(stats_mod, "get_current_auth_context", lambda: mgr_ctx)
+    monkeypatch.setattr(stats_mod, "get_hub_today", lambda: date(2026, 10, 29))
+    monkeypatch.setattr(stats_mod, "run_async", lambda coro: asyncio.run(coro))
+    monkeypatch.setattr(att_mod, "run_async", lambda coro: asyncio.run(coro))
+    monkeypatch.setattr(stats_mod, "_refresh_session_cache_from_db", lambda **_k: None)
+    monkeypatch.setattr(
+        stats_mod,
+        "_get_published_schedule_blocks",
+        lambda: [("2026-10-25", "Primary", res, True)],
+    )
+    monkeypatch.setattr(
+        att_mod,
+        "_get_published_schedule_blocks",
+        lambda: [("2026-10-25", "Primary", res, True)],
+    )
+
+    # First render to discover combined_events indices
+    st_probe = _FakeStreamlit(state)
+    monkeypatch.setattr(stats_mod, "st", st_probe)
+    monkeypatch.setattr(att_mod, "st", st_probe)
+    stats_mod._render_callout_stats_tab()
+    reclass_sel = next(
+        c
+        for c in st_probe.selectbox_calls
+        if c["key"] == "callout_stats_reclassify_select"
+    )
+    fmt = reclass_sel["format_func"]
+    co_idx = next(i for i in reclass_sel["options"] if "Alice" in fmt(i))
+    td_idx = next(i for i in reclass_sel["options"] if "Bob" in fmt(i))
+
+    # Step 1: Mark grid-only call-out (Alice, id=None) as Excused PTO
+    st_co_exc = _FakeStreamlit(
+        state,
+        selectbox_values={
+            "callout_stats_reclassify_select": co_idx,
+            "callout_stats_reclassify_cat": "Excused — PTO / Approved Leave",
+        },
+        button_clicks={"btn_reclassify_excused_toggle": True},
+    )
+    monkeypatch.setattr(stats_mod, "st", st_co_exc)
+    monkeypatch.setattr(att_mod, "st", st_co_exc)
+    stats_mod._render_callout_stats_tab()
+    assert st_co_exc.errors == []
+
+    # Step 2: Mark Bob's tardy as Excused
+    st_td_exc = _FakeStreamlit(
+        state,
+        selectbox_values={"callout_stats_reclassify_select": td_idx},
+        button_clicks={"btn_reclassify_excused_toggle": True},
+    )
+    monkeypatch.setattr(stats_mod, "st", st_td_exc)
+    monkeypatch.setattr(att_mod, "st", st_td_exc)
+    stats_mod._render_callout_stats_tab()
+    assert st_td_exc.errors == []
+
+    async def _verify_rows() -> tuple[list[Any], list[Any]]:
+        async with maker() as s:
+            cos = (await s.execute(select(CallOutRecordORM))).scalars().all()
+            tds = (await s.execute(select(TardinessRecordORM))).scalars().all()
+            return list(cos), list(tds)
+
+    try:
+        cos, tds = asyncio.run(_verify_rows())
+    finally:
+        asyncio.run(engine.dispose())
+
+    assert len(cos) == 1
+    assert cos[0].driver == "Alice"
+    assert cos[0].is_excused is True
+    assert cos[0].incident_category == "excused_pto"
+
+    assert len(tds) == 1
+    assert tds[0].driver == "Bob"
+    assert tds[0].is_excused is True
+    assert tds[0].incident_category == "excused_tardy"
+
+
+def test_callout_stats_unexcused_vs_excused_kpis_display(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Task 15: KPI ribbon clearly distinguishes Unexcused vs. Excused counts."""
+    state, res = _build_fixture_state()
+    mgr_ctx = AuthContext.manager("fleet.manager@example.com", passcode_version=1)
+    metrics_with_excused = {
+        "window_days": 60,
+        "start_cutoff": "2026-09-01",
+        "end_cutoff": "2026-10-29",
+        "fleet_co_pct": 10.0,
+        "fleet_callouts": 3,
+        "fleet_unexcused_callouts": 1,
+        "fleet_excused_callouts": 2,
+        "fleet_scheduled": 12,
+        "fleet_effective_scheduled": 10,
+        "fleet_td_pct": 11.1,
+        "fleet_tardies": 2,
+        "fleet_unexcused_tardies": 1,
+        "fleet_excused_tardies": 1,
+        "fleet_worked": 9,
+        "fleet_ontime_pct": 88.9,
+        "fleet_rel_pct": 90.0,
+        "morning_callouts": 2,
+        "morning_tardies": 1,
+        "afternoon_callouts": 1,
+        "afternoon_tardies": 1,
+        "driver_rows": [],
+        "callout_events": [],
+        "tardy_events": [],
+        "combined_events": [],
+    }
+    st_kpi = _FakeStreamlit(state)
+    monkeypatch.setattr(stats_mod, "st", st_kpi)
+    monkeypatch.setattr(stats_mod, "get_current_auth_context", lambda: mgr_ctx)
+    monkeypatch.setattr(
+        stats_mod,
+        "_collect_all_schedule_blocks_for_analytics",
+        lambda **_k: [("Primary", res, True)],
+    )
+    monkeypatch.setattr(
+        stats_mod, "_compute_rolling_callout_metrics", lambda **_k: metrics_with_excused
+    )
+    monkeypatch.setattr(
+        stats_mod, "_get_driver_scheduled_dates_list", lambda *_a, **_k: []
+    )
+    monkeypatch.setattr(stats_mod, "_find_driver_shift_on_date", lambda *_a, **_k: None)
+    monkeypatch.setattr(stats_mod, "get_hub_today", lambda: date(2026, 10, 29))
+
+    stats_mod._render_callout_stats_tab()
+    kpi_html = "\n".join(st_kpi.markdown_calls)
+    assert "1 Unexcused" in kpi_html
+    assert "2 Excused" in kpi_html
+    assert "1 Excused" in kpi_html
