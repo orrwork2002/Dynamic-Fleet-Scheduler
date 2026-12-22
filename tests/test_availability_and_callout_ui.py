@@ -2064,3 +2064,140 @@ def test_callout_stats_unexcused_vs_excused_kpis_display(
     assert "1 Unexcused" in kpi_html
     assert "2 Excused" in kpi_html
     assert "1 Excused" in kpi_html
+
+
+def test_availability_rules_hard_floor_clamping_and_rank_preview_columns(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Task 16: Availability Rules exposes editable Hard Floor (clamped <= min_wkly) and read-only rank previews."""
+    from src.ranking_engine import DriverRankingSnapshot
+
+    state, _ = _build_fixture_state()
+    mgr_ctx = AuthContext.manager("fleet.manager@example.com", passcode_version=1)
+    snapshots = {
+        "Alice": DriverRankingSnapshot(
+            driver_name="Alice",
+            shift_type="Morning",
+            is_fill_in=False,
+            tier=1,
+            in_grace_period=False,
+            effective_scheduled_shifts=8,
+            unexcused_callouts=0,
+            excused_callouts=0,
+            unexcused_tardies=0,
+            excused_tardies=0,
+            attendance_reliability_pct=100.0,
+            on_time_pct=100.0,
+            available_days_per_wk=5,
+            composite_score=96.0,
+            computed_shift_rank=1,
+            final_shift_rank=1,
+            is_manually_overridden=False,
+            manual_rank=None,
+            override_reason="",
+            base_min_wkly=3,
+            base_max_wkly=5,
+            hard_min_wkly=2,
+            eff_min_wkly=3,
+            eff_max_wkly=5,
+        ),
+    }
+
+    async def _fake_load_snaps(*_a: Any, **_kw: Any) -> dict[str, Any]:
+        return snapshots
+
+    class _OverrideRulesSt(_FakeStreamlit):
+        def data_editor(self, df: pd.DataFrame, **kwargs: Any) -> pd.DataFrame:
+            key = str(kwargs.get("key", ""))
+            self.data_editor_calls[key] = {
+                "df": df.copy(),
+                "column_config": kwargs.get("column_config", {}),
+                "disabled": list(kwargs.get("disabled", [])),
+            }
+            out = df.copy()
+            if key == "rules_matrix_editor" and "Hard Floor" in out.columns:
+                out.loc[out["Driver Name"] == "Alice", "Hard Floor"] = 9
+                out.loc[out["Driver Name"] == "Bob", "Hard Floor"] = 1
+            return out
+
+    persist_calls: list[dict[str, Any]] = []
+    st_rules = _OverrideRulesSt(
+        state,
+        button_clicks={"Save Availability & Rules (Persist to Database)": True},
+    )
+    monkeypatch.setattr(rules_mod, "st", st_rules)
+    monkeypatch.setattr(rules_mod, "get_current_auth_context", lambda: mgr_ctx)
+    monkeypatch.setattr(
+        rules_mod, "_render_driver_roster_add_remove_email_manager", lambda **_k: None
+    )
+    monkeypatch.setattr(
+        rules_mod, "_load_live_ranking_snapshots_for_solve_async", _fake_load_snaps
+    )
+    monkeypatch.setattr(rules_mod, "run_async", lambda coro: asyncio.run(coro))
+    monkeypatch.setattr(
+        rules_mod, "_persist_and_sync_state", lambda **kw: persist_calls.append(kw)
+    )
+
+    rules_mod._render_availability_rules_tab()
+
+    assert st_rules.errors == []
+    ed_call = st_rules.data_editor_calls["rules_matrix_editor"]
+    rendered_df = ed_call["df"]
+    disabled_cols = set(ed_call["disabled"])
+
+    assert "Hard Floor" in rendered_df.columns
+    assert "Hard Floor" not in disabled_cols
+    for ro_col in ("Shift Rank", "Tier", "Eff Min–Max"):
+        assert ro_col in rendered_df.columns
+        assert ro_col in disabled_cols
+
+    alice_row = rendered_df[rendered_df["Driver Name"] == "Alice"].iloc[0]
+    assert "#1" in str(alice_row["Shift Rank"])
+    assert "Tier 1" in str(alice_row["Tier"])
+    assert str(alice_row["Eff Min–Max"]) == "3–5"
+
+    assert len(persist_calls) == 1
+    saved_map = {d.name: d for d in persist_calls[0]["driver_updates"]}
+    assert saved_map["Alice"].hard_min_wkly == saved_map["Alice"].min_wkly
+    assert saved_map["Bob"].hard_min_wkly == 1
+
+
+def test_availability_rules_degrades_gracefully_when_rankings_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Task 16: Availability Rules renders cleanly with '—' previews if ranking snapshots fail to load."""
+    from src.database import DatabaseConfigurationError
+
+    state, _ = _build_fixture_state()
+    mgr_ctx = AuthContext.manager("fleet.manager@example.com", passcode_version=1)
+
+    async def _fail_load(*_a: Any, **_kw: Any) -> dict[str, Any]:
+        raise DatabaseConfigurationError("ranking DB offline")
+
+    class _RecordingSt(_FakeStreamlit):
+        def data_editor(self, df: pd.DataFrame, **kwargs: Any) -> pd.DataFrame:
+            key = str(kwargs.get("key", ""))
+            self.data_editor_calls[key] = {
+                "df": df.copy(),
+                "column_config": kwargs.get("column_config", {}),
+                "disabled": list(kwargs.get("disabled", [])),
+            }
+            return df.copy()
+
+    st_rules = _RecordingSt(state)
+    monkeypatch.setattr(rules_mod, "st", st_rules)
+    monkeypatch.setattr(rules_mod, "get_current_auth_context", lambda: mgr_ctx)
+    monkeypatch.setattr(
+        rules_mod, "_render_driver_roster_add_remove_email_manager", lambda **_k: None
+    )
+    monkeypatch.setattr(
+        rules_mod, "_load_live_ranking_snapshots_for_solve_async", _fail_load
+    )
+    monkeypatch.setattr(rules_mod, "run_async", lambda coro: asyncio.run(coro))
+
+    rules_mod._render_availability_rules_tab()
+    assert st_rules.errors == []
+    rendered_df = st_rules.data_editor_calls["rules_matrix_editor"]["df"]
+    assert all(str(v) == "—" for v in rendered_df["Shift Rank"])
+    assert all(str(v) == "—" for v in rendered_df["Tier"])
+    assert all(str(v) == "—" for v in rendered_df["Eff Min–Max"])

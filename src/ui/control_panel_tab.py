@@ -1,11 +1,19 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
 
 import pandas as pd
 import streamlit as st
+from sqlalchemy.exc import SQLAlchemyError
 
-from src.auth import AuthorizationError, get_current_auth_context, require_manager
+from src.auth import (
+    AuthContext,
+    AuthorizationError,
+    get_current_auth_context,
+    require_manager,
+)
+from src.database import DatabaseConfigurationError
 from src.email_service import _get_driver_email_map
 from src.history_store import run_async
 from src.mid_cycle_freeze import find_immediately_preceding_published_block
@@ -24,10 +32,12 @@ from src.models import (
     _set_vehicle_crew_size_attr,
     is_worked_driver_lookup_entry,
 )
+from src.ranking_engine import DriverRankingSnapshot
 from src.schedule_manager import (
     _add_or_update_stacked_schedule_block,
     _find_stack_window_conflict,
     _get_published_schedule_blocks,
+    _load_live_ranking_snapshots_for_solve_async,
     _refresh_session_cache_from_db,
     _resolve_grounded_from_day_idx,
 )
@@ -42,8 +52,48 @@ from src.ui.components import (
     _render_driver_roster_add_remove_email_manager,
     _render_published_blocks_manager_card,
 )
+from src.ui.rankings_tab import _clamp_hard_min_wkly
 
 logger = logging.getLogger(__name__)
+
+
+def _load_ranking_snapshots_safe(
+    drivers: Sequence[DriverProfile],
+    *,
+    auth_context: AuthContext,
+    db_degraded: bool,
+) -> dict[str, DriverRankingSnapshot] | None:
+    """Loads live ranking snapshots for previews/solves, degrading gracefully if unavailable."""
+    if db_degraded:
+        return None
+    try:
+        return run_async(
+            _load_live_ranking_snapshots_for_solve_async(
+                drivers, auth_context=auth_context
+            )
+        )
+    except (
+        SQLAlchemyError,
+        DatabaseConfigurationError,
+        OSError,
+        TimeoutError,
+        RuntimeError,
+    ) as exc:
+        logger.warning("Ranking snapshots unavailable in Control Panel: %s", exc)
+        return None
+
+
+def _format_rank_preview(snap: DriverRankingSnapshot | None) -> tuple[str, str, str]:
+    """Formats read-only `(Shift Rank, Tier, Eff Min–Max)` preview strings."""
+    if snap is None:
+        return ("—", "—", "—")
+    pin_suffix = " 📌" if snap.is_manually_overridden else ""
+    grace_suffix = " (Grace)" if snap.in_grace_period else ""
+    return (
+        f"#{snap.final_shift_rank}{pin_suffix}",
+        f"Tier {snap.tier}{grace_suffix}",
+        f"{snap.eff_min_wkly}–{snap.eff_max_wkly}",
+    )
 
 
 def _clamp_weekly_bounds(
@@ -172,6 +222,14 @@ def _render_control_panel_tab(
     )
     _render_driver_roster_add_remove_email_manager(key_suffix="cp_tab")
     driver_email_map = _get_driver_email_map()
+    preview_snapshots = (
+        _load_ranking_snapshots_safe(
+            list(st.session_state.drivers),
+            auth_context=auth_ctx,
+            db_degraded=db_degraded,
+        )
+        or {}
+    )
     horizon_days = max(1, int(cd.cycle_length_days))
     w1_end = min(7, horizon_days)
     am_drivers = [d for d in st.session_state.drivers if d.shift_type == "Morning"]
@@ -190,6 +248,9 @@ def _render_control_panel_tab(
         )
         tot_act = w1 + w2
         var = tot_act - prof.target_2wk
+        rank_lbl, tier_lbl, eff_bounds_lbl = _format_rank_preview(
+            preview_snapshots.get(prof.name)
+        )
         cp_driver_rows.append(
             {
                 "Driver Name": prof.name,
@@ -204,6 +265,10 @@ def _render_control_panel_tab(
                 "Last 30d Shifts": int(prof.last_30_days_shifts),
                 "Avail Days/Wk": len(prof.available_weekdays),
                 "Available Weekdays": prof.available_weekdays_label,
+                "Shift Rank": rank_lbl,
+                "Tier": tier_lbl,
+                "Eff Min–Max": eff_bounds_lbl,
+                "Hard Floor": int(prof.hard_min_wkly),
                 "Min Wkly": int(prof.min_wkly),
                 "Max Wkly": int(prof.max_wkly),
                 "2-Wk Target": int(prof.target_2wk),
@@ -228,6 +293,9 @@ def _render_control_panel_tab(
             "Driver Name",
             "Avail Days/Wk",
             "Available Weekdays",
+            "Shift Rank",
+            "Tier",
+            "Eff Min–Max",
             "W1 Actual",
             "W2 Actual",
             "Total Actual",
@@ -254,6 +322,13 @@ def _render_control_panel_tab(
             "Priority Boost ⭐": st.column_config.CheckboxColumn("Priority Boost ⭐"),
             "Last 30d Shifts": st.column_config.NumberColumn(
                 "Last 30d Shifts", min_value=0, max_value=31, step=1
+            ),
+            "Hard Floor": st.column_config.NumberColumn(
+                "Hard Floor",
+                min_value=0,
+                max_value=7,
+                step=1,
+                help="Minimum weekly shifts protected for this driver even in Tier 2 (clamped <= Min Wkly).",
             ),
         },
         key="cp_drivers_editor",
@@ -340,6 +415,10 @@ def _render_control_panel_tab(
                 int(r["Max Wkly"]),
                 avail_count,
             )
+            clamped_hard_min = _clamp_hard_min_wkly(
+                r.get("Hard Floor", old_d.hard_min_wkly),
+                clamped_min,
+            )
             new_drivers.append(
                 _set_driver_fill_in_attr(
                     _set_driver_qualified_attr(
@@ -350,6 +429,7 @@ def _render_control_panel_tab(
                             avail_days_per_wk=avail_count,
                             min_wkly=clamped_min,
                             max_wkly=clamped_max,
+                            hard_min_wkly=clamped_hard_min,
                             target_2wk=int(r["2-Wk Target"]),
                             target_w1=int(r["W1 Target"]),
                             target_w2=int(r["W2 Target"]),
@@ -402,6 +482,15 @@ def _render_control_panel_tab(
                 preceding_block = find_immediately_preceding_published_block(
                     stack_cd, published_now
                 )
+                stack_ranking_snapshots = (
+                    _load_ranking_snapshots_safe(
+                        new_drivers,
+                        auth_context=auth_ctx,
+                        db_degraded=db_degraded,
+                    )
+                    if bool(st.session_state.config.use_rank_priority_mode)
+                    else None
+                )
                 stack_solver = FleetScheduleSolver(
                     fleet=new_fleet,
                     drivers=new_drivers,
@@ -410,6 +499,7 @@ def _render_control_panel_tab(
                     config=st.session_state.config,
                     previous_result=None,
                     preceding_published_block=preceding_block,
+                    ranking_snapshots=stack_ranking_snapshots,
                 )
                 solved_stk = stack_solver.solve(anchor_to_reference=anchor_ref)
                 stacked_out = _add_or_update_stacked_schedule_block(
@@ -427,6 +517,15 @@ def _render_control_panel_tab(
                 preceding_block = find_immediately_preceding_published_block(
                     new_cycle_dates, published_now
                 )
+                draft_ranking_snapshots = (
+                    _load_ranking_snapshots_safe(
+                        new_drivers,
+                        auth_context=auth_ctx,
+                        db_degraded=db_degraded,
+                    )
+                    if bool(st.session_state.config.use_rank_priority_mode)
+                    else None
+                )
                 draft_solver = FleetScheduleSolver(
                     fleet=new_fleet,
                     drivers=new_drivers,
@@ -435,6 +534,7 @@ def _render_control_panel_tab(
                     config=st.session_state.config,
                     previous_result=None,
                     preceding_published_block=preceding_block,
+                    ranking_snapshots=draft_ranking_snapshots,
                 )
                 solved_d = draft_solver.solve(anchor_to_reference=anchor_ref)
                 solved_d.status = f"DRAFT — {solved_d.status}"

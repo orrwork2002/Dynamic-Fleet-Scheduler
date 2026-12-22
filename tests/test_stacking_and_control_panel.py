@@ -589,10 +589,22 @@ def test_control_panel_delegates_stack_conflict_to_schedule_manager_and_catches_
     monkeypatch.setattr(
         cp_mod, "_get_driver_email_map", lambda: {"Al": "al@example.com"}
     )
+
+    async def _noop_save_settings(**_kw: Any) -> None:
+        return None
+
+    async def _empty_snaps(*_a: Any, **_kw: Any) -> None:
+        return None
+
     monkeypatch.setattr(
-        cp_mod, "_save_email_settings_and_log_to_db", lambda **_kw: None
+        cp_mod, "_save_email_settings_and_log_to_db", _noop_save_settings
     )
-    monkeypatch.setattr(cp_mod, "run_async", lambda coro: coro)
+    monkeypatch.setattr(
+        cp_mod, "_load_live_ranking_snapshots_for_solve_async", _empty_snaps
+    )
+    monkeypatch.setattr(
+        cp_mod, "run_async", lambda coro: __import__("asyncio").run(coro)
+    )
     monkeypatch.setattr(
         cp_mod,
         "_get_published_schedule_blocks",
@@ -1404,3 +1416,297 @@ def test_add_driver_sets_clamped_hard_min_wkly(
     assert added_profiles[0].min_wkly == expected_min
     assert added_profiles[0].hard_min_wkly == expected_hard
     assert 0 <= added_profiles[0].hard_min_wkly <= added_profiles[0].min_wkly
+
+
+def _make_sample_ranking_snapshots() -> dict[str, Any]:
+    from src.ranking_engine import DriverRankingSnapshot
+
+    return {
+        "Alice": DriverRankingSnapshot(
+            driver_name="Alice",
+            shift_type="Morning",
+            is_fill_in=False,
+            tier=1,
+            in_grace_period=False,
+            effective_scheduled_shifts=10,
+            unexcused_callouts=0,
+            excused_callouts=1,
+            unexcused_tardies=0,
+            excused_tardies=0,
+            attendance_reliability_pct=100.0,
+            on_time_pct=100.0,
+            available_days_per_wk=3,
+            composite_score=95.0,
+            computed_shift_rank=1,
+            final_shift_rank=1,
+            is_manually_overridden=True,
+            manual_rank=1,
+            override_reason="Senior lead",
+            base_min_wkly=2,
+            base_max_wkly=3,
+            hard_min_wkly=1,
+            eff_min_wkly=2,
+            eff_max_wkly=3,
+        ),
+        "Bob": DriverRankingSnapshot(
+            driver_name="Bob",
+            shift_type="Afternoon",
+            is_fill_in=False,
+            tier=2,
+            in_grace_period=False,
+            effective_scheduled_shifts=10,
+            unexcused_callouts=1,
+            excused_callouts=0,
+            unexcused_tardies=0,
+            excused_tardies=0,
+            attendance_reliability_pct=90.0,
+            on_time_pct=100.0,
+            available_days_per_wk=5,
+            composite_score=80.0,
+            computed_shift_rank=1,
+            final_shift_rank=1,
+            is_manually_overridden=False,
+            manual_rank=None,
+            override_reason="",
+            base_min_wkly=3,
+            base_max_wkly=5,
+            hard_min_wkly=1,
+            eff_min_wkly=2,
+            eff_max_wkly=4,
+        ),
+    }
+
+
+def test_control_panel_hard_floor_save_clamping_and_rank_preview_columns(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Task 16: Control Panel exposes editable Hard Floor (clamped <= min_wkly) and read-only rank preview columns."""
+    import asyncio
+
+    state, _ = _build_fixture_state()
+    mgr_ctx = AuthContext.manager("fleet.manager@example.com", passcode_version=1)
+    snapshots = _make_sample_ranking_snapshots()
+
+    async def _fake_load_snaps(*_a: Any, **_kw: Any) -> dict[str, Any]:
+        return snapshots
+
+    edited_df = pd.DataFrame(
+        [
+            {
+                "Driver Name": "Alice",
+                "Email Address": "alice@example.com",
+                "Shift Type": "Morning",
+                "Status": "Active",
+                "2-Person Qualified 👥": True,
+                "Fill-In 🔄": False,
+                "Priority Boost ⭐": False,
+                "Last 30d Shifts": 10,
+                "Avail Days/Wk": 3,
+                "Available Weekdays": "Sun, Mon, Tue",
+                "Hard Floor": 5,  # Exceeds min_wkly (3) -> clamped to 3
+                "Min Wkly": 3,
+                "Max Wkly": 3,
+                "2-Wk Target": 6,
+                "W1 Target": 3,
+                "W2 Target": 3,
+            },
+            {
+                "Driver Name": "Bob",
+                "Email Address": "bob@example.com",
+                "Shift Type": "Afternoon",
+                "Status": "Active",
+                "2-Person Qualified 👥": False,
+                "Fill-In 🔄": False,
+                "Priority Boost ⭐": False,
+                "Last 30d Shifts": 12,
+                "Avail Days/Wk": 5,
+                "Available Weekdays": "Sun, Mon, Tue, Wed, Thu",
+                "Hard Floor": 1,  # Valid <= min_wkly (4)
+                "Min Wkly": 4,
+                "Max Wkly": 5,
+                "2-Wk Target": 8,
+                "W1 Target": 4,
+                "W2 Target": 4,
+            },
+        ]
+    )
+
+    fake_st = _FakeStreamlit(
+        state,
+        button_clicks={"Save Control Panel Changes": True},
+        edited_drivers_override=edited_df,
+    )
+    persist_calls: list[dict[str, Any]] = []
+
+    async def _noop_save_settings(**_kw: Any) -> None:
+        return None
+
+    monkeypatch.setattr(cp_mod, "st", fake_st)
+    monkeypatch.setattr(cp_mod, "get_current_auth_context", lambda: mgr_ctx)
+    monkeypatch.setattr(
+        cp_mod, "_render_published_blocks_manager_card", lambda **_k: None
+    )
+    monkeypatch.setattr(
+        cp_mod, "_render_driver_roster_add_remove_email_manager", lambda **_k: None
+    )
+    monkeypatch.setattr(cp_mod, "_get_driver_email_map", dict)
+    monkeypatch.setattr(
+        cp_mod, "_save_email_settings_and_log_to_db", _noop_save_settings
+    )
+    monkeypatch.setattr(
+        cp_mod, "_load_live_ranking_snapshots_for_solve_async", _fake_load_snaps
+    )
+    monkeypatch.setattr(cp_mod, "run_async", lambda coro: asyncio.run(coro))
+    monkeypatch.setattr(
+        cp_mod, "_persist_and_sync_state", lambda **kw: persist_calls.append(kw)
+    )
+
+    cp_mod._render_control_panel_tab()
+
+    assert fake_st.errors == []
+    editor_call = fake_st.data_editor_calls["cp_drivers_editor"]
+    rendered_df = editor_call["df"]
+    disabled_cols = set(editor_call["disabled"])
+
+    assert "Hard Floor" in rendered_df.columns
+    assert "Hard Floor" not in disabled_cols
+    for ro_col in ("Shift Rank", "Tier", "Eff Min–Max"):
+        assert ro_col in rendered_df.columns
+        assert ro_col in disabled_cols
+
+    alice_row = rendered_df[rendered_df["Driver Name"] == "Alice"].iloc[0]
+    bob_row = rendered_df[rendered_df["Driver Name"] == "Bob"].iloc[0]
+    assert "#1" in str(alice_row["Shift Rank"])
+    assert "Tier 1" in str(alice_row["Tier"])
+    assert str(alice_row["Eff Min–Max"]) == "2–3"
+    assert "Tier 2" in str(bob_row["Tier"])
+    assert str(bob_row["Eff Min–Max"]) == "2–4"
+
+    assert len(persist_calls) == 1
+    saved_drivers = {d.name: d for d in persist_calls[0]["driver_updates"]}
+    assert saved_drivers["Alice"].hard_min_wkly == 3
+    assert saved_drivers["Bob"].hard_min_wkly == 1
+
+
+def test_control_panel_forwards_ranking_snapshots_to_stack_and_draft_solves(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Task 16: Both Control Panel stack & draft solves forward ranking_snapshots respecting D-013c."""
+    import asyncio
+
+    existing_start = date(2026, 10, 25)
+    next_start = date(2026, 11, 8)
+    state, prev_res = _build_fixture_state(week1_start=existing_start)
+    mgr_ctx = AuthContext.manager("fleet.manager@example.com", passcode_version=1)
+    snapshots = _make_sample_ranking_snapshots()
+    loader_calls: list[bool] = []
+    loader_return: dict[str, Any] | None = snapshots
+
+    async def _fake_load_snaps(*_a: Any, **_kw: Any) -> dict[str, Any] | None:
+        loader_calls.append(True)
+        return loader_return
+
+    solver_inits: list[dict[str, Any]] = []
+
+    class _CaptureSolver:
+        def __init__(self, **kwargs: Any) -> None:
+            solver_inits.append(kwargs)
+            self._cd = kwargs["cycle_dates"]
+
+        def solve(self, anchor_to_reference: bool = False) -> ScheduleResult:
+            return ScheduleResult(
+                status="OPTIMAL",
+                objective_value=0.0,
+                solve_time_seconds=0.01,
+                fleet=state.fleet,
+                system_params=state.system_params,
+                cycle_dates=self._cd,
+                driver_profiles=state.drivers,
+                assignments=[],
+                grid_lookup={},
+                driver_lookup={},
+                config=state.config,
+            )
+
+    async def _noop_async(*_a: Any, **_kw: Any) -> None:
+        return None
+
+    monkeypatch.setattr(cp_mod, "get_current_auth_context", lambda: mgr_ctx)
+    monkeypatch.setattr(
+        cp_mod, "_render_published_blocks_manager_card", lambda **_k: None
+    )
+    monkeypatch.setattr(
+        cp_mod, "_render_driver_roster_add_remove_email_manager", lambda **_k: None
+    )
+    monkeypatch.setattr(cp_mod, "_get_driver_email_map", dict)
+    monkeypatch.setattr(
+        cp_mod,
+        "_get_published_schedule_blocks",
+        lambda: [(existing_start.isoformat(), "Primary", prev_res, True)],
+    )
+    monkeypatch.setattr(cp_mod, "_save_email_settings_and_log_to_db", _noop_async)
+    monkeypatch.setattr(cp_mod, "_save_draft_bundle_to_db", _noop_async)
+    monkeypatch.setattr(cp_mod, "_refresh_session_cache_from_db", lambda **_k: None)
+    monkeypatch.setattr(
+        cp_mod, "_load_live_ranking_snapshots_for_solve_async", _fake_load_snaps
+    )
+    monkeypatch.setattr(cp_mod, "run_async", lambda coro: asyncio.run(coro))
+    monkeypatch.setattr(cp_mod, "FleetScheduleSolver", _CaptureSolver)
+    monkeypatch.setattr(
+        cp_mod, "_add_or_update_stacked_schedule_block", lambda res, **_kw: res
+    )
+
+    # 1. Stack solve with use_rank_priority_mode=True & policy enabled -> forwards snapshots
+    state["config"] = SolverConfig(use_rank_priority_mode=True)
+    loader_return = snapshots
+    solver_inits.clear()
+    st_stack_on = _FakeStreamlit(
+        state,
+        picked_start_date=next_start,
+        button_clicks={"Solve & Stack on Top of Current Schedule": True},
+    )
+    monkeypatch.setattr(cp_mod, "st", st_stack_on)
+    cp_mod._render_control_panel_tab()
+    assert st_stack_on.errors == []
+    assert len(solver_inits) == 1
+    assert solver_inits[0]["ranking_snapshots"] == snapshots
+
+    # 2. Draft solve with use_rank_priority_mode=True & policy enabled -> forwards snapshots
+    solver_inits.clear()
+    st_draft_on = _FakeStreamlit(
+        state,
+        picked_start_date=next_start,
+        button_clicks={"Solve into Draft Sandbox (Private)": True},
+    )
+    monkeypatch.setattr(cp_mod, "st", st_draft_on)
+    cp_mod._render_control_panel_tab()
+    assert st_draft_on.errors == []
+    assert len(solver_inits) == 1
+    assert solver_inits[0]["ranking_snapshots"] == snapshots
+
+    # 3. Draft solve with policy disabled (loader returns None per D-013c) -> passes None
+    loader_return = None
+    solver_inits.clear()
+    st_draft_pol_off = _FakeStreamlit(
+        state,
+        picked_start_date=next_start,
+        button_clicks={"Solve into Draft Sandbox (Private)": True},
+    )
+    monkeypatch.setattr(cp_mod, "st", st_draft_pol_off)
+    cp_mod._render_control_panel_tab()
+    assert len(solver_inits) == 1
+    assert solver_inits[0]["ranking_snapshots"] is None
+
+    # 4. Stack solve with use_rank_priority_mode=False -> passes None without using snapshots
+    state["config"] = SolverConfig(use_rank_priority_mode=False)
+    loader_return = snapshots
+    solver_inits.clear()
+    st_stack_off = _FakeStreamlit(
+        state,
+        picked_start_date=next_start,
+        button_clicks={"Solve & Stack on Top of Current Schedule": True},
+    )
+    monkeypatch.setattr(cp_mod, "st", st_stack_off)
+    cp_mod._render_control_panel_tab()
+    assert len(solver_inits) == 1
+    assert solver_inits[0]["ranking_snapshots"] is None
