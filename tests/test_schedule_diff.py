@@ -42,7 +42,9 @@ from src.ui.draft_sandbox_tab import (
 )
 
 
-def _make_driver(name: str, shift_type: str = "Morning", two_person_qualified: bool = True) -> DriverProfile:
+def _make_driver(
+    name: str, shift_type: str = "Morning", two_person_qualified: bool = True
+) -> DriverProfile:
     return DriverProfile(
         name=name,
         shift_type=shift_type,
@@ -83,9 +85,17 @@ def _build_pair_of_schedules() -> tuple[ScheduleResult, ScheduleResult]:
         (0, "101", "Morning"): "Alice",  # unchanged
         (0, "101", "Afternoon"): "Cara",  # reassigned -> Dan
         (0, "102", "Morning"): "Bob",  # removed -> OPEN
-        (0, "102", f"Morning{SEAT_2_SUFFIX}"): OPEN_SHIFT_LABEL,  # added -> Alice (Seat 2)
+        (
+            0,
+            "102",
+            f"Morning{SEAT_2_SUFFIX}",
+        ): OPEN_SHIFT_LABEL,  # added -> Alice (Seat 2)
         (0, "102", "Afternoon"): "Dan",  # grounded -> GROUNDED
-        (0, "102", f"Afternoon{SEAT_2_SUFFIX}"): "Cara",  # called_out -> CALLED OUT: Cara
+        (
+            0,
+            "102",
+            f"Afternoon{SEAT_2_SUFFIX}",
+        ): "Cara",  # called_out -> CALLED OUT: Cara
         # Day 1
         (1, "101", "Morning"): "GROUNDED",  # opened -> OPEN
         (1, "101", "Afternoon"): OPEN_SHIFT_LABEL,  # unchanged (OPEN)
@@ -110,7 +120,11 @@ def _build_pair_of_schedules() -> tuple[ScheduleResult, ScheduleResult]:
         (0, "102", "Morning"): OPEN_SHIFT_LABEL,  # removed
         (0, "102", f"Morning{SEAT_2_SUFFIX}"): "Alice",  # added (Seat 2)
         (0, "102", "Afternoon"): "GROUNDED",  # grounded
-        (0, "102", f"Afternoon{SEAT_2_SUFFIX}"): "CALLED OUT: Cara",  # called_out (Seat 2)
+        (
+            0,
+            "102",
+            f"Afternoon{SEAT_2_SUFFIX}",
+        ): "CALLED OUT: Cara",  # called_out (Seat 2)
         # Day 1
         (1, "101", "Morning"): OPEN_SHIFT_LABEL,  # opened
         (1, "101", "Afternoon"): OPEN_SHIFT_LABEL,  # unchanged
@@ -192,7 +206,9 @@ def test_schedule_diff_module_has_zero_streamlit_imports() -> None:
         ("CALLED OUT: Bob", OPEN_SHIFT_LABEL, "opened"),
     ],
 )
-def test_classify_slot_change_variants(ref_val: str, draft_val: str, expected: str) -> None:
+def test_classify_slot_change_variants(
+    ref_val: str, draft_val: str, expected: str
+) -> None:
     assert classify_slot_change(ref_val, draft_val) == expected
 
 
@@ -316,11 +332,15 @@ def test_draft_comparison_view_allows_authenticated_manager(
     monkeypatch.setattr(
         st,
         "columns",
-        lambda spec: [_DummyCtx() for _ in range(spec if isinstance(spec, int) else len(spec))],
+        lambda spec: [
+            _DummyCtx() for _ in range(spec if isinstance(spec, int) else len(spec))
+        ],
     )
     monkeypatch.setattr(st, "selectbox", lambda label, options, **kwargs: options[0])
     monkeypatch.setattr(st, "checkbox", lambda label, value=False, **kwargs: value)
-    monkeypatch.setattr(st, "dataframe", lambda data, **kwargs: rendered_dfs.append(data))
+    monkeypatch.setattr(
+        st, "dataframe", lambda data, **kwargs: rendered_dfs.append(data)
+    )
 
     ref_res, draft_res = _build_pair_of_schedules()
     report = _render_draft_comparison_section(draft_res, [("Primary Active", ref_res)])
@@ -412,7 +432,9 @@ def test_draft_comparison_per_driver_ui_renders_cards_and_table_for_manager_only
     monkeypatch.setattr(
         st,
         "columns",
-        lambda spec: [_DummyCtx() for _ in range(spec if isinstance(spec, int) else len(spec))],
+        lambda spec: [
+            _DummyCtx() for _ in range(spec if isinstance(spec, int) else len(spec))
+        ],
     )
     monkeypatch.setattr(
         st,
@@ -424,7 +446,9 @@ def test_draft_comparison_per_driver_ui_renders_cards_and_table_for_manager_only
         ),
     )
     monkeypatch.setattr(st, "checkbox", lambda label, value=False, **kwargs: value)
-    monkeypatch.setattr(st, "dataframe", lambda data, **kwargs: rendered_dfs.append(data))
+    monkeypatch.setattr(
+        st, "dataframe", lambda data, **kwargs: rendered_dfs.append(data)
+    )
 
     ref_res, draft_res = _build_pair_of_schedules()
     report = _render_draft_comparison_section(draft_res, [("Primary Active", ref_res)])
