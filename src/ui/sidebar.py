@@ -40,6 +40,7 @@ from src.schedule_manager import (
     _add_or_update_stacked_schedule_block,
     _apply_imported_excel_schedule,
     _get_published_schedule_blocks,
+    _load_live_ranking_snapshots_for_solve_async,
     _reconcile_driver_profiles_with_active_roster,
     _refresh_session_cache_from_db,
     _resolve_grounded_from_day_idx,
@@ -67,8 +68,7 @@ _PRESERVED_AUTH_SESSION_KEYS: tuple[str, ...] = (
 def _compute_schedule_revision_token(res: ScheduleResult) -> str:
     """Computes a deterministic revision token for revision-keyed Excel export caching."""
     grid_items = sorted(
-        (int(t), str(v), str(s), str(val))
-        for (t, v, s), val in res.grid_lookup.items()
+        (int(t), str(v), str(s), str(val)) for (t, v, s), val in res.grid_lookup.items()
     )
     driver_lookup_items = sorted(
         (str(drv), int(t), str(shf), str(veh))
@@ -91,6 +91,7 @@ def _compute_schedule_revision_token(res: ScheduleResult) -> str:
             str(d.status),
             int(d.avail_days_per_wk),
             int(d.min_wkly),
+            int(d.hard_min_wkly),
             int(d.max_wkly),
             int(d.target_2wk),
             int(d.target_w1),
@@ -125,6 +126,7 @@ def _compute_schedule_revision_token(res: ScheduleResult) -> str:
         "cycle_length_days": int(res.cycle_dates.cycle_length_days),
         "status": str(res.status),
         "freeze_before_day_idx": int(res.config.freeze_before_day_idx),
+        "use_rank_priority_mode": bool(res.config.use_rank_priority_mode),
         "grid": grid_items,
         "driver_lookup": driver_lookup_items,
         "fleet": fleet_items,
@@ -177,8 +179,12 @@ def render_sidebar(
     with st.sidebar:
         st.subheader("🔐 Role & Access Control")
         if is_manager:
-            st.success(f"Unlocked as Manager:\n**{st.session_state.authenticated_manager_email}**")
-            if st.button("🔒 Lock Manager Mode (Switch to Driver View)", width="stretch"):
+            st.success(
+                f"Unlocked as Manager:\n**{st.session_state.authenticated_manager_email}**"
+            )
+            if st.button(
+                "🔒 Lock Manager Mode (Switch to Driver View)", width="stretch"
+            ):
                 logout_manager()
                 st.rerun()
         else:
@@ -276,13 +282,17 @@ def render_sidebar(
                                 TimeoutError,
                                 RuntimeError,
                             ):
-                                logger.exception("Failed to rotate shared app passcode.")
+                                logger.exception(
+                                    "Failed to rotate shared app passcode."
+                                )
                                 st.error(
                                     "Unable to rotate the shared passcode right now. Please try again."
                                 )
 
                 st.divider()
-                roster_names = sorted(d.name for d in st.session_state.get("drivers", []))
+                roster_names = sorted(
+                    d.name for d in st.session_state.get("drivers", [])
+                )
                 if roster_names:
                     reset_drv = st.selectbox(
                         "Reset Driver Personal PIN:",
@@ -309,9 +319,19 @@ def render_sidebar(
                             )
                         except (ValueError, AuthorizationError) as exc:
                             st.error(str(exc))
-                        except (SQLAlchemyError, DatabaseConfigurationError, OSError, TimeoutError, RuntimeError):
-                            logger.exception("Failed to reset Driver PIN for %s.", reset_drv)
-                            st.error("Unable to reset Driver PIN right now. Please try again.")
+                        except (
+                            SQLAlchemyError,
+                            DatabaseConfigurationError,
+                            OSError,
+                            TimeoutError,
+                            RuntimeError,
+                        ):
+                            logger.exception(
+                                "Failed to reset Driver PIN for %s.", reset_drv
+                            )
+                            st.error(
+                                "Unable to reset Driver PIN right now. Please try again."
+                            )
 
             st.divider()
             st.header("⚙️ OR-Tools CP-SAT Controls")
@@ -343,6 +363,16 @@ def render_sidebar(
                     "When enabled, keeps unaffected drivers on their currently assigned vehicles "
                     "and days, only redistributing shifts needed to balance grounded vehicles "
                     "using 30-day rolling shift history."
+                ),
+            )
+            use_rank_priority_mode = st.checkbox(
+                "Rank-Prioritized Shift Allocation",
+                value=bool(st.session_state.config.use_rank_priority_mode),
+                key="sidebar_use_rank_priority_mode",
+                help=(
+                    "When enabled (and Ranking Policy is ON in 🏆 Driver Rankings & Priority), "
+                    "solves protect Hard Floors, apply Two-Tier reliability bounds, and award "
+                    "surplus/preferred shifts by shift rank (`D-013c`)."
                 ),
             )
             anchor_ref = st.checkbox(
@@ -419,7 +449,9 @@ def render_sidebar(
                     RuntimeError,
                 ):
                     logger.exception("Failed to save mid-cycle effective freeze date.")
-                    st.error("Unable to save the effective freeze date right now. Please try again.")
+                    st.error(
+                        "Unable to save the effective freeze date right now. Please try again."
+                    )
 
             confirm_factory_reset = st.checkbox(
                 "Confirm Factory Reset (resets primary active cycle only)",
@@ -442,6 +474,7 @@ def render_sidebar(
                             "time_limit_seconds": float(time_limit),
                             "enforce_exact_weekly_targets": bool(strict_weekly),
                             "preserve_existing_schedule": bool(preserve_existing),
+                            "use_rank_priority_mode": bool(use_rank_priority_mode),
                             "freeze_before_day_idx": int(selected_freeze_idx),
                         }
                     )
@@ -453,15 +486,19 @@ def render_sidebar(
                                 if cur_draft_raw is not None
                                 else deepcopy(st.session_state.schedule_result)
                             )
-                            active_roster_now = list(st.session_state.get("drivers") or [])
+                            active_roster_now = list(
+                                st.session_state.get("drivers") or []
+                            )
                             if active_roster_now:
-                                base_for_draft.driver_profiles = _reconcile_driver_profiles_with_active_roster(
-                                    base_for_draft,
-                                    active_roster_now,
-                                    preserve_active_roster_profiles=False,
+                                base_for_draft.driver_profiles = (
+                                    _reconcile_driver_profiles_with_active_roster(
+                                        base_for_draft,
+                                        active_roster_now,
+                                        preserve_active_roster_profiles=False,
+                                    )
                                 )
-                                base_for_draft.system_params.total_driver_headcount = len(
-                                    base_for_draft.driver_profiles
+                                base_for_draft.system_params.total_driver_headcount = (
+                                    len(base_for_draft.driver_profiles)
                                 )
                                 base_for_draft.system_params.morning_drivers_headcount = sum(
                                     1
@@ -477,14 +514,27 @@ def render_sidebar(
                                 base_for_draft.cycle_dates,
                                 published_blocks,
                             )
+                            draft_ranking_snapshots = (
+                                run_async(
+                                    _load_live_ranking_snapshots_for_solve_async(
+                                        base_for_draft.driver_profiles,
+                                        auth_context=auth_ctx,
+                                    )
+                                )
+                                if bool(updated_cfg.use_rank_priority_mode)
+                                else None
+                            )
                             solver = FleetScheduleSolver(
                                 fleet=base_for_draft.fleet,
                                 drivers=base_for_draft.driver_profiles,
                                 system_params=base_for_draft.system_params,
                                 cycle_dates=base_for_draft.cycle_dates,
                                 config=updated_cfg,
-                                previous_result=base_for_draft if preserve_existing else None,
+                                previous_result=base_for_draft
+                                if preserve_existing
+                                else None,
                                 preceding_published_block=preceding_blk,
+                                ranking_snapshots=draft_ranking_snapshots,
                             )
                             solved_draft = solver.solve(anchor_to_reference=anchor_ref)
                             solved_draft.status = f"DRAFT — {solved_draft.status}"
@@ -518,7 +568,9 @@ def render_sidebar(
                                     "available drivers on every day to cover all Active vehicles."
                                 )
                             else:
-                                st.success(f"Solved ({res_solve.status}) & saved to PostgreSQL!")
+                                st.success(
+                                    f"Solved ({res_solve.status}) & saved to PostgreSQL!"
+                                )
                                 st.rerun()
                     except AuthorizationError as exc:
                         st.error(str(exc))
@@ -531,7 +583,9 @@ def render_sidebar(
                         RuntimeError,
                     ):
                         logger.exception("Sidebar schedule solve failed.")
-                        st.error("Unable to complete schedule solve right now. Check logs for details.")
+                        st.error(
+                            "Unable to complete schedule solve right now. Check logs for details."
+                        )
 
             with col2:
                 if st.button(
@@ -553,9 +607,17 @@ def render_sidebar(
                         st.rerun()
                     except AuthorizationError as exc:
                         st.error(str(exc))
-                    except (SQLAlchemyError, DatabaseConfigurationError, OSError, TimeoutError, RuntimeError):
+                    except (
+                        SQLAlchemyError,
+                        DatabaseConfigurationError,
+                        OSError,
+                        TimeoutError,
+                        RuntimeError,
+                    ):
                         logger.exception("Factory reset failed.")
-                        st.error("Factory Reset could not be completed due to a database error.")
+                        st.error(
+                            "Factory Reset could not be completed due to a database error."
+                        )
 
             st.divider()
             st.subheader("📥 Import Edited Excel Schedule (.xlsx)")
@@ -600,7 +662,9 @@ def render_sidebar(
                     )
                     imp_label = f"Cycle: {imported_res.cycle_dates.window_summary}"
                     if import_dest == "draft":
-                        imported_res.status = f"DRAFT (Imported from {uploaded_xlsx.name})"
+                        imported_res.status = (
+                            f"DRAFT (Imported from {uploaded_xlsx.name})"
+                        )
                         run_async(
                             _save_draft_bundle_to_db(
                                 _serialize_schedule_result(
@@ -612,7 +676,9 @@ def render_sidebar(
                             )
                         )
                         _refresh_session_cache_from_db(auth_context=auth_ctx)
-                        st.success(f"Loaded `{uploaded_xlsx.name}` into the 🧪 Draft Sandbox!")
+                        st.success(
+                            f"Loaded `{uploaded_xlsx.name}` into the 🧪 Draft Sandbox!"
+                        )
                     elif import_dest == "stack":
                         try:
                             _add_or_update_stacked_schedule_block(
@@ -624,7 +690,9 @@ def render_sidebar(
                         except ValueError as exc:
                             st.error(str(exc))
                         else:
-                            st.success(f"Stacked `{uploaded_xlsx.name}` ({imp_label}) onto the live schedule!")
+                            st.success(
+                                f"Stacked `{uploaded_xlsx.name}` ({imp_label}) onto the live schedule!"
+                            )
                             st.rerun()
                     else:
                         _apply_imported_excel_schedule(
@@ -646,9 +714,17 @@ def render_sidebar(
                         st.rerun()
                 except (ValueError, AuthorizationError) as exc:
                     st.error(f"Could not import Excel file: {exc}")
-                except (SQLAlchemyError, DatabaseConfigurationError, OSError, TimeoutError, RuntimeError):
+                except (
+                    SQLAlchemyError,
+                    DatabaseConfigurationError,
+                    OSError,
+                    TimeoutError,
+                    RuntimeError,
+                ):
                     logger.exception("Sidebar Excel import failed.")
-                    st.error("Could not import the Excel workbook. Verify the file format and try again.")
+                    st.error(
+                        "Could not import the Excel workbook. Verify the file format and try again."
+                    )
 
             st.divider()
             st.subheader("💾 Save to Past Schedule Archive")
@@ -694,7 +770,9 @@ def render_sidebar(
                     RuntimeError,
                 ):
                     logger.exception("Failed to archive schedule from sidebar.")
-                    st.error("Could not save the schedule archive right now. Please try again.")
+                    st.error(
+                        "Could not save the schedule archive right now. Please try again."
+                    )
             st.divider()
         else:
             anchor_ref = False
@@ -756,7 +834,9 @@ def render_sidebar(
                 dl_fname = "Fleet_Hub_Driver_Master_and_Individual_Schedules.xlsx"
 
             rev_token = _compute_schedule_revision_token(dl_res)
-            excel_bytes = _cached_export_schedule_excel(rev_token, dl_res, auth_context=auth_ctx)
+            excel_bytes = _cached_export_schedule_excel(
+                rev_token, dl_res, auth_context=auth_ctx
+            )
             st.download_button(
                 label="⬇️ Download Fleet Hub Schedule (.xlsx)",
                 data=excel_bytes,

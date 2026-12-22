@@ -52,9 +52,15 @@ def _count_open_slots(result: ScheduleResult) -> int:
                 if not v_spec.is_active_on_day(day_idx):
                     continue
                 c_size = _get_vehicle_crew_size(v_spec, result=result)
-                seat_keys = [shift, f"{shift}{SEAT_2_SUFFIX}"] if c_size == 2 else [shift]
+                seat_keys = (
+                    [shift, f"{shift}{SEAT_2_SUFFIX}"] if c_size == 2 else [shift]
+                )
                 for s_key in seat_keys:
-                    occ = str(result.grid_lookup.get((day_idx, v_spec.vehicle_id, s_key), "OPEN (Unfilled)")).strip()
+                    occ = str(
+                        result.grid_lookup.get(
+                            (day_idx, v_spec.vehicle_id, s_key), "OPEN (Unfilled)"
+                        )
+                    ).strip()
                     if occ != "GROUNDED" and _is_open_or_unassigned_cell(occ):
                         count += 1
     return count
@@ -69,12 +75,16 @@ def _render_driver_roster_add_remove_email_manager(key_suffix: str) -> None:
     """
     auth_ctx = get_current_auth_context()
     if not auth_ctx.is_manager:
-        st.error("Dispatch Manager authorization is required to manage the driver roster.")
+        st.error(
+            "Dispatch Manager authorization is required to manage the driver roster."
+        )
         return
 
     db_degraded = bool(st.session_state.get("db_read_error", False))
 
-    with st.expander("👥 Add / Remove Drivers & Edit Driver Email Directory", expanded=False):
+    with st.expander(
+        "👥 Add / Remove Drivers & Edit Driver Email Directory", expanded=False
+    ):
         r_tab_add, r_tab_remove, r_tab_emails = st.tabs(
             [
                 "➕ Add New Driver to Roster",
@@ -88,7 +98,9 @@ def _render_driver_roster_add_remove_email_manager(key_suffix: str) -> None:
                 "Add a new driver to the Fleet Hub roster. They will immediately appear in the "
                 "Control Panel, Solver, Individual Schedules, and Shift Swap Portal."
             )
-            a_c1, a_c2, a_c3, a_c4, a_c4b, a_c4c = st.columns([1.1, 1.3, 0.9, 0.8, 0.9, 0.85])
+            a_c1, a_c2, a_c3, a_c4, a_c4b, a_c4c = st.columns(
+                [1.1, 1.3, 0.9, 0.8, 0.9, 0.85]
+            )
             with a_c1:
                 new_d_name = st.text_input(
                     "New Driver Name:",
@@ -128,7 +140,15 @@ def _render_driver_roster_add_remove_email_manager(key_suffix: str) -> None:
                 )
 
             a_c5, a_c6, a_c7, a_c8 = st.columns([1.5, 1.2, 0.8, 0.8])
-            day_name_to_idx = {"Sun": 0, "Mon": 1, "Tue": 2, "Wed": 3, "Thu": 4, "Fri": 5, "Sat": 6}
+            day_name_to_idx = {
+                "Sun": 0,
+                "Mon": 1,
+                "Tue": 2,
+                "Wed": 3,
+                "Thu": 4,
+                "Fri": 5,
+                "Sat": 6,
+            }
             with a_c5:
                 new_d_wkdays = st.multiselect(
                     "Available Days of Week (Sun–Sat):",
@@ -141,9 +161,13 @@ def _render_driver_roster_add_remove_email_manager(key_suffix: str) -> None:
                 if st.session_state.get("schedule_result") is not None
                 else []
             )
-            live_vehicle_ids = [v.vehicle_id for v in live_fleet if str(v.vehicle_id).strip()]
+            live_vehicle_ids = [
+                v.vehicle_id for v in live_fleet if str(v.vehicle_id).strip()
+            ]
             active_vehicle_ids = [
-                v.vehicle_id for v in live_fleet if v.is_active and str(v.vehicle_id).strip()
+                v.vehicle_id
+                for v in live_fleet
+                if v.is_active and str(v.vehicle_id).strip()
             ]
             default_pref_vehs = (
                 [active_vehicle_ids[0]]
@@ -194,10 +218,20 @@ def _render_driver_roster_add_remove_email_manager(key_suffix: str) -> None:
                         t2 = 0 if is_new_fill_in else int(new_d_target2wk)
                         w1_t = 0 if is_new_fill_in else (t2 + 1) // 2
                         w2_t = 0 if is_new_fill_in else t2 // 2
-                        eff_min_wkly = 0 if is_new_fill_in else min(3, len(avail_indices))
-                        eff_priority_boost = False if is_new_fill_in else bool(new_d_boost)
+                        eff_min_wkly = (
+                            0 if is_new_fill_in else min(3, len(avail_indices))
+                        )
+                        eff_hard_min_wkly = (
+                            0 if is_new_fill_in else max(0, min(2, eff_min_wkly))
+                        )
+                        eff_priority_boost = (
+                            False if is_new_fill_in else bool(new_d_boost)
+                        )
                         slug = re.sub(r"[^a-z0-9]", "", clean_name.lower())
-                        final_email = new_d_email.strip() or f"{slug}@{get_default_driver_email_domain()}"
+                        final_email = (
+                            new_d_email.strip()
+                            or f"{slug}@{get_default_driver_email_domain()}"
+                        )
                         new_prof = _set_driver_fill_in_attr(
                             _set_driver_qualified_attr(
                                 DriverProfile(
@@ -206,11 +240,13 @@ def _render_driver_roster_add_remove_email_manager(key_suffix: str) -> None:
                                     status="Active",
                                     avail_days_per_wk=len(avail_indices),
                                     min_wkly=eff_min_wkly,
+                                    hard_min_wkly=eff_hard_min_wkly,
                                     max_wkly=min(int(new_d_maxwk), len(avail_indices)),
                                     target_2wk=t2,
                                     target_w1=w1_t,
                                     target_w2=w2_t,
-                                    preferred_vehicles=list(new_d_prefs) or list(default_pref_vehs),
+                                    preferred_vehicles=list(new_d_prefs)
+                                    or list(default_pref_vehs),
                                     available_weekdays=avail_indices,
                                     unavailable_days=[],
                                     require_consecutive_days=False,
@@ -240,9 +276,19 @@ def _render_driver_roster_add_remove_email_manager(key_suffix: str) -> None:
                         st.rerun()
                     except (AuthorizationError, ValueError) as exc:
                         st.error(f"Could not add driver: {exc}")
-                    except (SQLAlchemyError, DatabaseConfigurationError, OSError, TimeoutError, RuntimeError):
-                        logger.exception("Failed to add new driver %s to roster.", clean_name)
-                        st.error("Unable to add driver due to a database error. Please try again.")
+                    except (
+                        SQLAlchemyError,
+                        DatabaseConfigurationError,
+                        OSError,
+                        TimeoutError,
+                        RuntimeError,
+                    ):
+                        logger.exception(
+                            "Failed to add new driver %s to roster.", clean_name
+                        )
+                        st.error(
+                            "Unable to add driver due to a database error. Please try again."
+                        )
 
         with r_tab_remove:
             st.caption(
@@ -275,7 +321,9 @@ def _render_driver_roster_add_remove_email_manager(key_suffix: str) -> None:
                     key=f"btn_rem_drv_{key_suffix}",
                 ):
                     if len(cur_driver_names) <= 1:
-                        st.error("Cannot remove the last remaining driver on the roster.")
+                        st.error(
+                            "Cannot remove the last remaining driver on the roster."
+                        )
                     else:
                         try:
                             kept_cnt = run_async(
@@ -293,9 +341,19 @@ def _render_driver_roster_add_remove_email_manager(key_suffix: str) -> None:
                             st.rerun()
                         except (AuthorizationError, ValueError, LookupError) as exc:
                             st.error(f"Could not remove driver: {exc}")
-                        except (SQLAlchemyError, DatabaseConfigurationError, OSError, TimeoutError, RuntimeError):
-                            logger.exception("Failed to remove driver %s from roster.", drv_to_remove)
-                            st.error("Unable to remove driver due to a database error. Please try again.")
+                        except (
+                            SQLAlchemyError,
+                            DatabaseConfigurationError,
+                            OSError,
+                            TimeoutError,
+                            RuntimeError,
+                        ):
+                            logger.exception(
+                                "Failed to remove driver %s from roster.", drv_to_remove
+                            )
+                            st.error(
+                                "Unable to remove driver due to a database error. Please try again."
+                            )
 
         with r_tab_emails:
             st.caption(
@@ -326,7 +384,9 @@ def _render_driver_roster_add_remove_email_manager(key_suffix: str) -> None:
             ):
                 updated_emails = dict(cur_email_map)
                 for _, row in edited_email_df.iterrows():
-                    updated_emails[str(row["Driver Name"])] = str(row["Email Address"]).strip()
+                    updated_emails[str(row["Driver Name"])] = str(
+                        row["Email Address"]
+                    ).strip()
                 try:
                     run_async(
                         _save_email_settings_and_log_to_db(
@@ -339,16 +399,26 @@ def _render_driver_roster_add_remove_email_manager(key_suffix: str) -> None:
                     st.rerun()
                 except (AuthorizationError, ValueError) as exc:
                     st.error(str(exc))
-                except (SQLAlchemyError, DatabaseConfigurationError, OSError, TimeoutError, RuntimeError):
+                except (
+                    SQLAlchemyError,
+                    DatabaseConfigurationError,
+                    OSError,
+                    TimeoutError,
+                    RuntimeError,
+                ):
                     logger.exception("Failed to save driver email directory.")
-                    st.error("Unable to save driver email directory due to a database error. Please try again.")
+                    st.error(
+                        "Unable to save driver email directory due to a database error. Please try again."
+                    )
 
 
 def _render_published_blocks_manager_card(key_suffix: str) -> None:
     """Renders an always-visible manager control bar showing all currently published 2-week schedule blocks."""
     auth_ctx = get_current_auth_context()
     if not auth_ctx.is_manager:
-        st.error("Dispatch Manager authorization is required to manage published schedule blocks.")
+        st.error(
+            "Dispatch Manager authorization is required to manage published schedule blocks."
+        )
         return
 
     db_degraded = bool(st.session_state.get("db_read_error", False))
@@ -366,7 +436,9 @@ def _render_published_blocks_manager_card(key_suffix: str) -> None:
             b_rows.append(
                 {
                     "Block #": f"Block {idx}",
-                    "Role": "🟢 Primary Active Schedule" if is_prim else "➕ Stacked Active Block",
+                    "Role": "🟢 Primary Active Schedule"
+                    if is_prim
+                    else "➕ Stacked Active Block",
                     "2-Week Window": b_res.cycle_dates.window_summary,
                     "Week 1 Start": b_id,
                     "Assigned Shifts": len(b_res.assignments),
@@ -401,7 +473,9 @@ def _render_published_blocks_manager_card(key_suffix: str) -> None:
                         published_blocks=published,
                         auth_context=auth_ctx,
                     )
-                    new_stk_res.status = new_stk_res.status.replace("DRAFT — ", "").replace("DRAFT ", "")
+                    new_stk_res.status = new_stk_res.status.replace(
+                        "DRAFT — ", ""
+                    ).replace("DRAFT ", "")
                     stacked_out = _add_or_update_stacked_schedule_block(
                         new_stk_res,
                         block_label=f"Cycle: {new_stk_res.cycle_dates.window_summary}",
@@ -415,9 +489,17 @@ def _render_published_blocks_manager_card(key_suffix: str) -> None:
                     st.rerun()
                 except (AuthorizationError, ValueError) as exc:
                     st.error(str(exc))
-                except (SQLAlchemyError, DatabaseConfigurationError, OSError, TimeoutError, RuntimeError):
+                except (
+                    SQLAlchemyError,
+                    DatabaseConfigurationError,
+                    OSError,
+                    TimeoutError,
+                    RuntimeError,
+                ):
                     logger.exception("Failed to generate and stack next 2-week block.")
-                    st.error("Unable to generate and stack the next block right now. Please try again.")
+                    st.error(
+                        "Unable to generate and stack the next block right now. Please try again."
+                    )
 
         stacked_only = [b for b in published if not b[3]]
         if stacked_only:
@@ -427,7 +509,9 @@ def _render_published_blocks_manager_card(key_suffix: str) -> None:
                 sel_stk_id = st.selectbox(
                     "Select Stacked Block to Manage:",
                     options=list(stacked_map.keys()),
-                    format_func=lambda k: f"{stacked_map[k][2].cycle_dates.window_summary} ({k})",
+                    format_func=lambda k: (
+                        f"{stacked_map[k][2].cycle_dates.window_summary} ({k})"
+                    ),
                     key=f"stk_mgr_select_{key_suffix}",
                 )
             with m_col2:
@@ -456,9 +540,19 @@ def _render_published_blocks_manager_card(key_suffix: str) -> None:
                         st.rerun()
                     except (AuthorizationError, ValueError) as exc:
                         st.error(str(exc))
-                    except (SQLAlchemyError, DatabaseConfigurationError, OSError, TimeoutError, RuntimeError):
-                        logger.exception("Failed to promote stacked block %s.", sel_stk_id)
-                        st.error("Unable to promote the stacked block right now. Please try again.")
+                    except (
+                        SQLAlchemyError,
+                        DatabaseConfigurationError,
+                        OSError,
+                        TimeoutError,
+                        RuntimeError,
+                    ):
+                        logger.exception(
+                            "Failed to promote stacked block %s.", sel_stk_id
+                        )
+                        st.error(
+                            "Unable to promote the stacked block right now. Please try again."
+                        )
             with m_col3:
                 st.write("")
                 st.write("")
@@ -472,25 +566,41 @@ def _render_published_blocks_manager_card(key_suffix: str) -> None:
                         target_res = deepcopy(stacked_map[sel_stk_id][2])
                         active_roster_now = list(st.session_state.get("drivers") or [])
                         if active_roster_now:
-                            target_res.driver_profiles = _reconcile_driver_profiles_with_active_roster(
-                                target_res,
-                                active_roster_now,
-                                preserve_active_roster_profiles=False,
+                            target_res.driver_profiles = (
+                                _reconcile_driver_profiles_with_active_roster(
+                                    target_res,
+                                    active_roster_now,
+                                    preserve_active_roster_profiles=False,
+                                )
                             )
                         payload = _serialize_schedule_result(
                             target_res,
                             block_label=f"Draft: {target_res.cycle_dates.window_summary}",
                             notes="Copied from stacked block for editing",
                         )
-                        run_async(_save_draft_bundle_to_db(payload, auth_context=auth_ctx))
+                        run_async(
+                            _save_draft_bundle_to_db(payload, auth_context=auth_ctx)
+                        )
                         _refresh_session_cache_from_db(auth_context=auth_ctx)
-                        st.success(f"Loaded **{target_res.cycle_dates.window_summary}** into the Draft Sandbox!")
+                        st.success(
+                            f"Loaded **{target_res.cycle_dates.window_summary}** into the Draft Sandbox!"
+                        )
                         st.rerun()
                     except (AuthorizationError, ValueError) as exc:
                         st.error(str(exc))
-                    except (SQLAlchemyError, DatabaseConfigurationError, OSError, TimeoutError, RuntimeError):
-                        logger.exception("Failed to copy stacked block %s into Draft.", sel_stk_id)
-                        st.error("Unable to copy the stacked block into Draft right now. Please try again.")
+                    except (
+                        SQLAlchemyError,
+                        DatabaseConfigurationError,
+                        OSError,
+                        TimeoutError,
+                        RuntimeError,
+                    ):
+                        logger.exception(
+                            "Failed to copy stacked block %s into Draft.", sel_stk_id
+                        )
+                        st.error(
+                            "Unable to copy the stacked block into Draft right now. Please try again."
+                        )
             with m_col4:
                 st.write("")
                 st.write("")
@@ -501,11 +611,25 @@ def _render_published_blocks_manager_card(key_suffix: str) -> None:
                     key=f"btn_remove_stk_{key_suffix}",
                 ):
                     try:
-                        _remove_stacked_schedule_block(sel_stk_id, auth_context=auth_ctx)
-                        st.info(f"Unpublished stacked block `{sel_stk_id}` from Driver View.")
+                        _remove_stacked_schedule_block(
+                            sel_stk_id, auth_context=auth_ctx
+                        )
+                        st.info(
+                            f"Unpublished stacked block `{sel_stk_id}` from Driver View."
+                        )
                         st.rerun()
                     except (AuthorizationError, ValueError) as exc:
                         st.error(str(exc))
-                    except (SQLAlchemyError, DatabaseConfigurationError, OSError, TimeoutError, RuntimeError):
-                        logger.exception("Failed to unpublish stacked block %s.", sel_stk_id)
-                        st.error("Unable to unpublish the stacked block right now. Please try again.")
+                    except (
+                        SQLAlchemyError,
+                        DatabaseConfigurationError,
+                        OSError,
+                        TimeoutError,
+                        RuntimeError,
+                    ):
+                        logger.exception(
+                            "Failed to unpublish stacked block %s.", sel_stk_id
+                        )
+                        st.error(
+                            "Unable to unpublish the stacked block right now. Please try again."
+                        )

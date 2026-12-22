@@ -1,0 +1,1147 @@
+"""Manager-only `Driver Rankings & Priority` Streamlit UI tab (`A2`, `A3`, `A7`, `A9`).
+
+Enforces fail-closed server-side `require_manager(auth_context)` on every loader and write
+action, locks out all mutations when `db_read_error` is active, and prefixes all widget/session
+keys with `ranking_` so `purge_manager_ranking_session_keys()` clears them on Manager logout
+(`D-003`, `D-013`).
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+import re
+from collections.abc import Iterable, Mapping, Sequence
+from copy import deepcopy
+from typing import Any
+
+import pandas as pd
+import streamlit as st
+from sqlalchemy.exc import SQLAlchemyError
+
+from src.auth import (
+    AuthContext,
+    AuthorizationError,
+    get_current_auth_context,
+    require_manager,
+)
+from src.database import DatabaseConfigurationError
+from src.history_store import run_async
+from src.models import DriverProfile, normalize_driver_name
+from src.ranking_engine import (
+    BUILTIN_METRIC_KEYS,
+    DIRECTION_HIGHER_IS_BETTER,
+    DIRECTION_LOWER_IS_BETTER,
+    NORM_MODE_FLEET_MINMAX,
+    NORM_MODE_PERCENT_0_100,
+    TIER1_THRESHOLD_PRESETS,
+    CsvStatsImportResult,
+    DriverAttendanceSummary,
+    DriverRankingSnapshot,
+    DriverRankOverride,
+    RankingMetricSpec,
+    RankingPolicyConfig,
+    evaluate_driver_rankings,
+    export_ranking_stats_csv,
+    get_default_builtin_metrics,
+    parse_ranking_stats_csv,
+)
+from src.ranking_store import (
+    SessionFactory,
+    apply_driver_ranking_value_changes,
+    bulk_upsert_driver_ranking_values,
+    bulk_upsert_ranking_metrics,
+    delete_driver_rank_override,
+    delete_ranking_metric,
+    load_rankings_bundle_db,
+    update_ranking_policy,
+    upsert_driver_rank_override,
+)
+from src.state_persistence import _persist_and_sync_state
+
+logger = logging.getLogger(__name__)
+
+_UNSET_AUTH_CONTEXT = object()
+_DIRECTION_OPTIONS: list[str] = [DIRECTION_HIGHER_IS_BETTER, DIRECTION_LOWER_IS_BETTER]
+_NORM_MODE_OPTIONS: list[str] = [NORM_MODE_FLEET_MINMAX, NORM_MODE_PERCENT_0_100]
+_CUSTOM_METRIC_KEY_RE = re.compile(r"^[a-zA-Z0-9_]+$")
+
+__all__ = [
+    "_acknowledge_legacy_review_action",
+    "_build_driver_matrix_df",
+    "_build_shift_leaderboard_df",
+    "_clamp_hard_min_wkly",
+    "_clear_rank_override_action",
+    "_delete_ranking_metric_action",
+    "_import_ranking_csv_action",
+    "_load_rankings_tab_bundle",
+    "_render_rankings_tab",
+    "_save_driver_matrix_action",
+    "_save_rank_override_action",
+    "_save_ranking_metrics_action",
+    "_save_ranking_policy_action",
+]
+
+
+def _require_rankings_manager(
+    auth_context: AuthContext | None | object = _UNSET_AUTH_CONTEXT,
+) -> AuthContext:
+    """Fails closed for `None`, Unauthenticated, and Driver callers."""
+    if auth_context is _UNSET_AUTH_CONTEXT:
+        resolved: AuthContext | None = get_current_auth_context()
+    elif isinstance(auth_context, AuthContext):
+        resolved = auth_context
+    else:
+        resolved = None
+    if resolved is None:
+        raise AuthorizationError(
+            "Dispatch Manager authorization is required for Driver Rankings."
+        )
+    return require_manager(resolved)
+
+
+def _ensure_not_db_degraded() -> None:
+    if bool(st.session_state.get("db_read_error", False)):
+        raise RuntimeError(
+            "Database is currently in read-only degraded mode. "
+            "Ranking changes are disabled until connectivity is restored."
+        )
+
+
+def _clamp_hard_min_wkly(raw_hard_min: object, min_wkly: int) -> int:
+    """Clamps `hard_min_wkly` strictly into `[0, max(0, min_wkly)]`."""
+    safe_min = max(0, int(min_wkly))
+    if raw_hard_min is None or isinstance(raw_hard_min, bool):
+        return max(0, min(2, safe_min))
+    try:
+        numeric = float(str(raw_hard_min))
+    except (TypeError, ValueError):
+        return max(0, min(2, safe_min))
+    if not math.isfinite(numeric):
+        return max(0, min(2, safe_min))
+    return max(0, min(round(numeric), safe_min))
+
+
+def _ranking_rerun_cache_key(
+    drivers: Sequence[DriverProfile],
+    auth_context: AuthContext,
+) -> tuple[Any, ...]:
+    """Builds a fingerprint key for sharing preview snapshots across tabs within one `app.py` rerun."""
+    return (
+        auth_context.role,
+        auth_context.manager_email,
+        tuple(
+            (
+                d.name,
+                d.shift_type,
+                d.status,
+                int(d.min_wkly),
+                int(d.max_wkly),
+                int(d.hard_min_wkly),
+                int(d.avail_days_per_wk),
+                tuple(sorted(d.available_weekdays)),
+                bool(d.is_fill_in),
+            )
+            for d in drivers
+        ),
+    )
+
+
+def _clear_ranking_rerun_memo() -> None:
+    """Clears the current rerun's preview memo after any ranking mutation."""
+    memo = st.session_state.get("_ranking_rerun_memo")
+    if isinstance(memo, dict):
+        memo.clear()
+
+
+def _load_rankings_tab_bundle(
+    drivers: Sequence[DriverProfile],
+    *,
+    auth_context: AuthContext | None | object = _UNSET_AUTH_CONTEXT,
+    session_factory: SessionFactory | None = None,
+    db_degraded: bool = False,
+) -> tuple[
+    RankingPolicyConfig,
+    list[RankingMetricSpec],
+    dict[tuple[str, str], float],
+    list[DriverRankOverride],
+    dict[str, DriverAttendanceSummary],
+    dict[str, DriverRankingSnapshot],
+]:
+    """Loads persisted ranking inputs and computes live per-shift snapshots in one DB session."""
+    ctx = _require_rankings_manager(auth_context)
+    if db_degraded:
+        policy = RankingPolicyConfig()
+        metrics = get_default_builtin_metrics()
+        custom_values: dict[tuple[str, str], float] = {}
+        overrides: list[DriverRankOverride] = []
+        attendance: dict[str, DriverAttendanceSummary] = {}
+        snapshots = evaluate_driver_rankings(
+            drivers,
+            policy=policy,
+            metrics=metrics,
+            attendance_by_driver=attendance,
+            custom_values=custom_values,
+            overrides=overrides,
+        )
+        return policy, metrics, custom_values, overrides, attendance, snapshots
+
+    return run_async(
+        load_rankings_bundle_db(
+            drivers,
+            auth_context=ctx,
+            seed_defaults=True,
+            session_factory=session_factory,
+        )
+    )
+
+
+def _save_ranking_policy_action(
+    policy: RankingPolicyConfig,
+    *,
+    auth_context: AuthContext | None | object = _UNSET_AUTH_CONTEXT,
+    session_factory: SessionFactory | None = None,
+) -> RankingPolicyConfig:
+    ctx = _require_rankings_manager(auth_context)
+    _ensure_not_db_degraded()
+    validated = RankingPolicyConfig(
+        enabled=policy.enabled,
+        tier1_reliability_threshold=policy.tier1_reliability_threshold,
+        tier2_floor_reliability_pct=policy.tier2_floor_reliability_pct,
+        tardy_weight=policy.tardy_weight,
+        lookback_days=policy.lookback_days,
+        min_scheduled_shifts_for_tier2=policy.min_scheduled_shifts_for_tier2,
+        legacy_review_acknowledged=policy.legacy_review_acknowledged,
+    )
+    saved_policy = run_async(
+        update_ranking_policy(
+            validated, auth_context=ctx, session_factory=session_factory
+        )
+    )
+    _clear_ranking_rerun_memo()
+    return saved_policy
+
+
+def _acknowledge_legacy_review_action(
+    current_policy: RankingPolicyConfig,
+    *,
+    auth_context: AuthContext | None | object = _UNSET_AUTH_CONTEXT,
+    session_factory: SessionFactory | None = None,
+) -> RankingPolicyConfig:
+    ctx = _require_rankings_manager(auth_context)
+    _ensure_not_db_degraded()
+    updated = RankingPolicyConfig(
+        enabled=current_policy.enabled,
+        tier1_reliability_threshold=current_policy.tier1_reliability_threshold,
+        tier2_floor_reliability_pct=current_policy.tier2_floor_reliability_pct,
+        tardy_weight=current_policy.tardy_weight,
+        lookback_days=current_policy.lookback_days,
+        min_scheduled_shifts_for_tier2=current_policy.min_scheduled_shifts_for_tier2,
+        legacy_review_acknowledged=True,
+    )
+    saved_policy = run_async(
+        update_ranking_policy(
+            updated, auth_context=ctx, session_factory=session_factory
+        )
+    )
+    _clear_ranking_rerun_memo()
+    return saved_policy
+
+
+def _save_ranking_metrics_action(
+    specs: Iterable[RankingMetricSpec],
+    *,
+    auth_context: AuthContext | None | object = _UNSET_AUTH_CONTEXT,
+    session_factory: SessionFactory | None = None,
+) -> list[RankingMetricSpec]:
+    ctx = _require_rankings_manager(auth_context)
+    _ensure_not_db_degraded()
+    saved = run_async(
+        bulk_upsert_ranking_metrics(
+            list(specs), auth_context=ctx, session_factory=session_factory
+        )
+    )
+    _clear_ranking_rerun_memo()
+    return saved
+
+
+def _delete_ranking_metric_action(
+    metric_key: str,
+    *,
+    auth_context: AuthContext | None | object = _UNSET_AUTH_CONTEXT,
+    session_factory: SessionFactory | None = None,
+) -> bool:
+    ctx = _require_rankings_manager(auth_context)
+    _ensure_not_db_degraded()
+    clean_key = str(metric_key or "").strip()
+    if clean_key in BUILTIN_METRIC_KEYS:
+        raise ValueError(f"Built-in ranking metric {clean_key!r} cannot be deleted.")
+    deleted = run_async(
+        delete_ranking_metric(
+            clean_key, auth_context=ctx, session_factory=session_factory
+        )
+    )
+    _clear_ranking_rerun_memo()
+    return deleted
+
+
+def _build_driver_matrix_df(
+    drivers: Sequence[DriverProfile],
+    custom_metrics: Sequence[RankingMetricSpec],
+    custom_values: Mapping[tuple[str, str], float],
+) -> pd.DataFrame:
+    """Builds the editable Driver Custom-Stat & Hard Floor matrix dataframe."""
+    val_lookup = {
+        (normalize_driver_name(drv).lower(), key.strip()): float(val)
+        for (drv, key), val in custom_values.items()
+    }
+    rows: list[dict[str, Any]] = []
+    for drv in drivers:
+        row: dict[str, Any] = {
+            "Driver Name": drv.name,
+            "Shift": drv.shift_type,
+            "Avail Days": int(
+                len(drv.available_weekdays)
+                if drv.available_weekdays
+                else max(0, int(drv.avail_days_per_wk))
+            ),
+            "Min Wkly": int(drv.min_wkly),
+            "Max Wkly": int(drv.max_wkly),
+            "Hard Floor": _clamp_hard_min_wkly(drv.hard_min_wkly, drv.min_wkly),
+        }
+        for metric in custom_metrics:
+            row[metric.metric_key] = val_lookup.get(
+                (drv.name.lower(), metric.metric_key)
+            )
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+
+def _save_driver_matrix_action(
+    edited_df: pd.DataFrame,
+    drivers: Sequence[DriverProfile],
+    custom_metrics: Sequence[RankingMetricSpec],
+    existing_custom_values: Mapping[tuple[str, str], float],
+    *,
+    auth_context: AuthContext | None | object = _UNSET_AUTH_CONTEXT,
+    session_factory: SessionFactory | None = None,
+    persist_drivers: bool = True,
+) -> tuple[list[DriverProfile], dict[tuple[str, str], float]]:
+    """Clamps Hard Floors and persists driver profiles + custom ranking metric values."""
+    ctx = _require_rankings_manager(auth_context)
+    _ensure_not_db_degraded()
+
+    existing_lower = {
+        (normalize_driver_name(drv).lower(), key.strip()): (drv, float(val))
+        for (drv, key), val in existing_custom_values.items()
+    }
+    driver_by_lower = {d.name.lower(): d for d in drivers}
+    custom_keys = [m.metric_key for m in custom_metrics if not m.is_builtin]
+
+    updated_drivers: list[DriverProfile] = [deepcopy(d) for d in drivers]
+    updated_by_lower = {d.name.lower(): d for d in updated_drivers}
+    drivers_changed = False
+
+    upserts: dict[tuple[str, str], float] = {}
+    deletes: list[tuple[str, str]] = []
+
+    for _, row in edited_df.iterrows():
+        raw_name = row.get("Driver Name")
+        drv_name = normalize_driver_name(
+            "" if raw_name is None else str(raw_name)
+        ).strip()
+        if not drv_name:
+            continue
+        drv_lower = drv_name.lower()
+        orig_drv = driver_by_lower.get(drv_lower)
+        if orig_drv is not None and "Hard Floor" in edited_df.columns:
+            clamped_hard = _clamp_hard_min_wkly(
+                row.get("Hard Floor"), orig_drv.min_wkly
+            )
+            target_drv = updated_by_lower[drv_lower]
+            if clamped_hard != int(target_drv.hard_min_wkly):
+                target_drv.hard_min_wkly = clamped_hard
+                drivers_changed = True
+
+        for metric_key in custom_keys:
+            if metric_key not in edited_df.columns:
+                continue
+            raw_cell = row.get(metric_key)
+            is_blank = raw_cell is None or (
+                isinstance(raw_cell, float) and math.isnan(raw_cell)
+            )
+            if not is_blank and isinstance(raw_cell, str) and not raw_cell.strip():
+                is_blank = True
+            if is_blank:
+                if (drv_lower, metric_key) in existing_lower:
+                    deletes.append((drv_name, metric_key))
+                continue
+            if isinstance(raw_cell, bool):
+                raise TypeError(
+                    f"Metric '{metric_key}' for driver '{drv_name}' must be a finite number."
+                )
+            try:
+                num_val = float(raw_cell)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"Invalid numeric value {raw_cell!r} for driver '{drv_name}', "
+                    f"metric '{metric_key}'."
+                ) from exc
+            if not math.isfinite(num_val):
+                raise ValueError(
+                    f"Non-finite numeric value {raw_cell!r} for driver '{drv_name}', "
+                    f"metric '{metric_key}'."
+                )
+            upserts[(drv_name, metric_key)] = num_val
+
+    persisted_values: dict[tuple[str, str], float] = {}
+    if persist_drivers and drivers_changed:
+        # Commit Hard Floor roster edits and custom metric upserts/deletes in one transaction
+        _persist_and_sync_state(
+            re_solve=False,
+            driver_updates=updated_drivers,
+            ranking_value_upserts=upserts or None,
+            ranking_value_deletes=deletes or None,
+            auth_context=ctx,
+            session_factory=session_factory,
+        )
+        persisted_values = dict(upserts)
+        _clear_ranking_rerun_memo()
+    elif upserts or deletes:
+        persisted_values = run_async(
+            apply_driver_ranking_value_changes(
+                upserts, deletes, auth_context=ctx, session_factory=session_factory
+            )
+        )
+        _clear_ranking_rerun_memo()
+
+    return updated_drivers, persisted_values
+
+
+def _import_ranking_csv_action(
+    raw_csv: str | bytes,
+    *,
+    custom_metrics: Sequence[RankingMetricSpec],
+    auth_context: AuthContext | None | object = _UNSET_AUTH_CONTEXT,
+    session_factory: SessionFactory | None = None,
+) -> CsvStatsImportResult:
+    """Safely parses and atomically persists custom driver ranking values from CSV."""
+    ctx = _require_rankings_manager(auth_context)
+    _ensure_not_db_degraded()
+    allowed_keys = [m.metric_key for m in custom_metrics if not m.is_builtin]
+    if not allowed_keys:
+        raise ValueError(
+            "Add at least one custom ranking metric before importing a CSV file."
+        )
+    parsed = parse_ranking_stats_csv(raw_csv, allowed_metric_keys=allowed_keys)
+    if parsed.values:
+        run_async(
+            bulk_upsert_driver_ranking_values(
+                parsed.values,
+                auth_context=ctx,
+                session_factory=session_factory,
+            )
+        )
+        _clear_ranking_rerun_memo()
+    return parsed
+
+
+def _save_rank_override_action(
+    driver_name: str,
+    manual_rank: int,
+    override_reason: str,
+    *,
+    auth_context: AuthContext | None | object = _UNSET_AUTH_CONTEXT,
+    session_factory: SessionFactory | None = None,
+) -> DriverRankOverride:
+    ctx = _require_rankings_manager(auth_context)
+    _ensure_not_db_degraded()
+    clean_reason = str(override_reason or "").strip()
+    if not clean_reason:
+        raise ValueError(
+            "A non-empty override reason is required to pin a driver's shift rank."
+        )
+    saved = run_async(
+        upsert_driver_rank_override(
+            driver_name,
+            int(manual_rank),
+            clean_reason,
+            auth_context=ctx,
+            session_factory=session_factory,
+        )
+    )
+    _clear_ranking_rerun_memo()
+    return saved
+
+
+def _clear_rank_override_action(
+    driver_name: str,
+    *,
+    auth_context: AuthContext | None | object = _UNSET_AUTH_CONTEXT,
+    session_factory: SessionFactory | None = None,
+) -> bool:
+    ctx = _require_rankings_manager(auth_context)
+    _ensure_not_db_degraded()
+    cleared = run_async(
+        delete_driver_rank_override(
+            driver_name,
+            auth_context=ctx,
+            session_factory=session_factory,
+        )
+    )
+    _clear_ranking_rerun_memo()
+    return cleared
+
+
+def _build_shift_leaderboard_df(
+    snapshots: Mapping[str, DriverRankingSnapshot],
+    shift_type: str,
+) -> pd.DataFrame:
+    """Formats sorted per-shift leaderboard rows for Morning or Afternoon."""
+    shift_snaps = sorted(
+        (s for s in snapshots.values() if s.shift_type == shift_type),
+        key=lambda s: (s.final_shift_rank, s.driver_name.lower()),
+    )
+    rows: list[dict[str, Any]] = []
+    for snap in shift_snaps:
+        if snap.tier == 1 and snap.in_grace_period:
+            tier_label = "Tier 1 (Grace)"
+        elif snap.tier == 1:
+            tier_label = "Tier 1"
+        else:
+            tier_label = "Tier 2"
+        override_badge = (
+            f"📌 #{snap.manual_rank}: {snap.override_reason}"
+            if snap.is_manually_overridden
+            else ""
+        )
+        rows.append(
+            {
+                "Final Rank": int(snap.final_shift_rank),
+                "Computed Rank": int(snap.computed_shift_rank),
+                "Driver": snap.driver_name,
+                "Composite Score": round(float(snap.composite_score), 2),
+                "Tier": tier_label,
+                "Reliability %": f"{snap.attendance_reliability_pct:.1f}%",
+                "Eff Sched": int(snap.effective_scheduled_shifts),
+                "Eff Min–Max": f"{snap.eff_min_wkly}–{snap.eff_max_wkly}",
+                "Hard Floor": int(snap.hard_min_wkly),
+                "Override": override_badge,
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def _render_rankings_tab(
+    *,
+    auth_context: AuthContext | None | object = _UNSET_AUTH_CONTEXT,
+    session_factory: SessionFactory | None = None,
+) -> None:
+    """Renders the Manager-only `🏆 Driver Rankings & Priority` tab."""
+    try:
+        ctx = _require_rankings_manager(auth_context)
+    except AuthorizationError:
+        st.error(
+            "Dispatch Manager authorization is required to view or manage Driver Rankings."
+        )
+        return
+
+    db_degraded = bool(st.session_state.get("db_read_error", False))
+    if db_degraded:
+        st.warning(
+            "Database connection is currently degraded. Ranking edits, CSV imports, and "
+            "manual overrides are temporarily disabled."
+        )
+
+    drivers: list[DriverProfile] = list(st.session_state.get("drivers") or [])
+    st.subheader("🏆 Driver Rankings & Priority")
+    st.caption(
+        "Manager-only weighted ranking model, Two-Tier attendance reliability bounds, custom "
+        "performance metrics, per-driver Hard Floors, and deterministic manual shift-rank pins. "
+        "Ranking scores and override notes are never exposed to drivers or `.ics` exports."
+    )
+
+    try:
+        policy, metrics, custom_values, overrides, _attendance, snapshots = (
+            _load_rankings_tab_bundle(
+                drivers,
+                auth_context=ctx,
+                session_factory=session_factory,
+                db_degraded=db_degraded,
+            )
+        )
+    except AuthorizationError:
+        st.error(
+            "Dispatch Manager authorization is required to view or manage Driver Rankings."
+        )
+        return
+    except (
+        SQLAlchemyError,
+        DatabaseConfigurationError,
+        OSError,
+        TimeoutError,
+        RuntimeError,
+        ValueError,
+    ):
+        logger.exception("Failed to load ranking data for Rankings tab.")
+        st.error(
+            "Unable to load driver ranking settings from PostgreSQL right now. "
+            "Please try again shortly."
+        )
+        return
+
+    # ------------------------------------------------------------------
+    # 1. D-013c Legacy Reclassification Banner
+    # ------------------------------------------------------------------
+    if not policy.legacy_review_acknowledged:
+        b_col1, b_col2 = st.columns([3.2, 1.0])
+        with b_col1:
+            st.warning(
+                "Review Legacy Attendance Records (`D-013c`): Pre-migration call-outs and "
+                "tardies default to unexcused (`is_excused=False`). Review and reclassify any "
+                "excused absences in the **📊 Call-Out & Reliability Stats** tab before relying "
+                "on Tier 2 reliability bounds."
+            )
+        with b_col2:
+            if st.button(
+                "✅ Acknowledge Legacy Review",
+                key="ranking_btn_ack_legacy",
+                width="stretch",
+                disabled=db_degraded,
+            ):
+                try:
+                    _acknowledge_legacy_review_action(
+                        policy, auth_context=ctx, session_factory=session_factory
+                    )
+                    st.success("Legacy attendance review acknowledged.")
+                    st.rerun()
+                except (AuthorizationError, ValueError, RuntimeError) as exc:
+                    st.error(str(exc))
+                except (
+                    SQLAlchemyError,
+                    DatabaseConfigurationError,
+                    OSError,
+                    TimeoutError,
+                ):
+                    logger.exception("Failed to acknowledge legacy ranking review.")
+                    st.error("Unable to save acknowledgement right now.")
+
+    # ------------------------------------------------------------------
+    # 2. Two-Tier Attendance Reliability Policy Bar
+    # ------------------------------------------------------------------
+    st.markdown("### 1. Two-Tier Attendance Reliability Policy")
+    p_c1, p_c2, p_c3, p_c4, p_c5, p_c6 = st.columns([1.0, 1.15, 1.0, 0.9, 0.85, 0.85])
+    with p_c1:
+        policy_enabled = bool(
+            st.checkbox(
+                "Enable Ranking Policy",
+                value=bool(policy.enabled),
+                key="ranking_policy_enabled",
+                help=(
+                    "When OFF, solves use Legacy Fair-Share even if the sidebar "
+                    "Rank-Prioritized toggle is ON (`D-013c`)."
+                ),
+            )
+        )
+    preset_labels = [f"{int(p)}%" for p in TIER1_THRESHOLD_PRESETS]
+    default_preset_idx = (
+        preset_labels.index(f"{int(policy.tier1_reliability_threshold)}%")
+        if f"{int(policy.tier1_reliability_threshold)}%" in preset_labels
+        else 1
+    )
+    with p_c2:
+        preset_choice = st.radio(
+            "Tier 1 Threshold Preset:",
+            options=preset_labels,
+            index=default_preset_idx,
+            horizontal=True,
+            key="ranking_tier1_preset",
+        )
+    preset_value = float(str(preset_choice).rstrip("%"))
+    with p_c3:
+        tier2_floor = float(
+            st.number_input(
+                "Tier 2 Floor Reliability %",
+                min_value=0.0,
+                max_value=99.9,
+                value=float(policy.tier2_floor_reliability_pct),
+                step=5.0,
+                key="ranking_tier2_floor",
+            )
+        )
+    with p_c4:
+        min_grace_shifts = int(
+            st.number_input(
+                "Grace Period Shifts",
+                min_value=0,
+                max_value=60,
+                value=int(policy.min_scheduled_shifts_for_tier2),
+                step=1,
+                key="ranking_min_grace_shifts",
+            )
+        )
+    with p_c5:
+        tardy_weight = float(
+            st.number_input(
+                "Tardy Penalty Weight",
+                min_value=0.0,
+                max_value=5.0,
+                value=float(policy.tardy_weight),
+                step=0.1,
+                key="ranking_tardy_weight",
+            )
+        )
+    with p_c6:
+        lookback_days = int(
+            st.number_input(
+                "Lookback Days",
+                min_value=1,
+                max_value=365,
+                value=int(policy.lookback_days),
+                step=5,
+                key="ranking_lookback_days",
+            )
+        )
+
+    if st.button(
+        "💾 Save Reliability Policy",
+        type="primary",
+        key="ranking_btn_save_policy",
+        disabled=db_degraded,
+    ):
+        try:
+            new_policy = RankingPolicyConfig(
+                enabled=policy_enabled,
+                tier1_reliability_threshold=preset_value,
+                tier2_floor_reliability_pct=tier2_floor,
+                tardy_weight=tardy_weight,
+                lookback_days=lookback_days,
+                min_scheduled_shifts_for_tier2=min_grace_shifts,
+                legacy_review_acknowledged=policy.legacy_review_acknowledged,
+            )
+            _save_ranking_policy_action(
+                new_policy, auth_context=ctx, session_factory=session_factory
+            )
+            st.success("Saved Two-Tier reliability policy to PostgreSQL.")
+            st.rerun()
+        except (AuthorizationError, ValueError, RuntimeError) as exc:
+            st.error(f"Could not save reliability policy: {exc}")
+        except (SQLAlchemyError, DatabaseConfigurationError, OSError, TimeoutError):
+            logger.exception("Failed to save ranking policy.")
+            st.error("Unable to save reliability policy right now.")
+
+    st.divider()
+
+    # ------------------------------------------------------------------
+    # 3. Weighted Stats Editor (Built-In + Custom Metrics)
+    # ------------------------------------------------------------------
+    st.markdown("### 2. Weighted Ranking Stats")
+    st.caption(
+        "Built-in metrics are protected and cannot be deleted. Add custom numeric metrics "
+        "(e.g., `on_time_delivery_pct`, `safety_score`) to weight alongside attendance."
+    )
+    metric_rows = [
+        {
+            "Metric Key": m.metric_key,
+            "Display Name": m.display_name,
+            "Built-In": bool(m.is_builtin),
+            "Active": bool(m.is_active),
+            "Weight": float(m.weight),
+            "Direction": m.direction,
+            "Normalization": m.normalization_mode,
+            "Order": int(m.display_order),
+        }
+        for m in metrics
+    ]
+    edited_metrics_df = st.data_editor(
+        pd.DataFrame(metric_rows),
+        width="stretch",
+        hide_index=True,
+        disabled=["Metric Key", "Built-In"],
+        column_config={
+            "Direction": st.column_config.SelectboxColumn(
+                "Direction", options=_DIRECTION_OPTIONS, required=True
+            ),
+            "Normalization": st.column_config.SelectboxColumn(
+                "Normalization", options=_NORM_MODE_OPTIONS, required=True
+            ),
+            "Weight": st.column_config.NumberColumn(
+                "Weight", min_value=0.0, step=5.0, required=True
+            ),
+            "Order": st.column_config.NumberColumn(
+                "Order", min_value=0, step=1, required=True
+            ),
+        },
+        key="ranking_metrics_editor",
+    )
+    if st.button(
+        "💾 Save Metric Definitions",
+        key="ranking_btn_save_metrics",
+        disabled=db_degraded,
+    ):
+        try:
+            updated_specs: list[RankingMetricSpec] = []
+            for _, mrow in edited_metrics_df.iterrows():
+                m_key = str(mrow["Metric Key"]).strip()
+                updated_specs.append(
+                    RankingMetricSpec(
+                        metric_key=m_key,
+                        display_name=str(mrow["Display Name"]).strip(),
+                        weight=float(mrow["Weight"]),
+                        direction=str(mrow["Direction"]).strip(),
+                        normalization_mode=str(mrow["Normalization"]).strip(),
+                        is_builtin=(m_key in BUILTIN_METRIC_KEYS)
+                        or bool(mrow["Built-In"]),
+                        is_active=bool(mrow["Active"]),
+                        display_order=int(mrow["Order"]),
+                    )
+                )
+            _save_ranking_metrics_action(
+                updated_specs, auth_context=ctx, session_factory=session_factory
+            )
+            st.success("Saved ranking metric weights and definitions.")
+            st.rerun()
+        except (AuthorizationError, ValueError, RuntimeError) as exc:
+            st.error(f"Could not save metric definitions: {exc}")
+        except (SQLAlchemyError, DatabaseConfigurationError, OSError, TimeoutError):
+            logger.exception("Failed to save ranking metric definitions.")
+            st.error("Unable to save metric definitions right now.")
+
+    custom_metrics = [m for m in metrics if not m.is_builtin]
+    with st.expander("➕ Add / Delete Custom Metric", expanded=False):
+        mc1, mc2, mc3, mc4, mc5 = st.columns([1.1, 1.3, 0.8, 1.0, 1.0])
+        with mc1:
+            new_m_key = st.text_input(
+                "Metric Key (snake_case):",
+                placeholder="e.g., safety_score",
+                key="ranking_add_metric_key",
+            )
+        with mc2:
+            new_m_name = st.text_input(
+                "Display Name:",
+                placeholder="e.g., Safety Score",
+                key="ranking_add_metric_name",
+            )
+        with mc3:
+            new_m_weight = float(
+                st.number_input(
+                    "Weight:",
+                    min_value=0.0,
+                    value=10.0,
+                    step=5.0,
+                    key="ranking_add_metric_weight",
+                )
+            )
+        with mc4:
+            new_m_dir = str(
+                st.selectbox(
+                    "Direction:",
+                    options=_DIRECTION_OPTIONS,
+                    key="ranking_add_metric_direction",
+                )
+            )
+        with mc5:
+            new_m_norm = str(
+                st.selectbox(
+                    "Normalization:",
+                    options=_NORM_MODE_OPTIONS,
+                    key="ranking_add_metric_norm",
+                )
+            )
+        if st.button(
+            "➕ Add Custom Metric",
+            key="ranking_btn_add_metric",
+            disabled=db_degraded,
+        ):
+            clean_key = str(new_m_key or "").strip()
+            if not clean_key or not _CUSTOM_METRIC_KEY_RE.match(clean_key):
+                st.error(
+                    "Metric key must be non-empty and contain only letters, digits, or underscores."
+                )
+            elif clean_key in BUILTIN_METRIC_KEYS:
+                st.error(f"Metric key {clean_key!r} is reserved for a built-in metric.")
+            else:
+                try:
+                    new_spec = RankingMetricSpec(
+                        metric_key=clean_key,
+                        display_name=(new_m_name or clean_key).strip(),
+                        weight=new_m_weight,
+                        direction=new_m_dir,
+                        normalization_mode=new_m_norm,
+                        is_builtin=False,
+                        is_active=True,
+                        display_order=len(metrics) + 1,
+                    )
+                    _save_ranking_metrics_action(
+                        [new_spec], auth_context=ctx, session_factory=session_factory
+                    )
+                    st.success(f"Added custom metric `{clean_key}`.")
+                    st.rerun()
+                except (AuthorizationError, ValueError, RuntimeError) as exc:
+                    st.error(f"Could not add custom metric: {exc}")
+                except (
+                    SQLAlchemyError,
+                    DatabaseConfigurationError,
+                    OSError,
+                    TimeoutError,
+                ):
+                    logger.exception("Failed to add custom metric %s.", clean_key)
+                    st.error("Unable to add custom metric right now.")
+
+        if custom_metrics:
+            d_col1, d_col2 = st.columns([2.0, 1.0])
+            with d_col1:
+                del_key = str(
+                    st.selectbox(
+                        "Select Custom Metric to Delete:",
+                        options=[m.metric_key for m in custom_metrics],
+                        key="ranking_delete_metric_select",
+                    )
+                )
+            with d_col2:
+                if st.button(
+                    "🗑️ Delete Custom Metric",
+                    key="ranking_btn_delete_metric",
+                    width="stretch",
+                    disabled=db_degraded,
+                ):
+                    try:
+                        deleted = _delete_ranking_metric_action(
+                            del_key, auth_context=ctx, session_factory=session_factory
+                        )
+                        if deleted:
+                            st.success(f"Deleted custom metric `{del_key}`.")
+                        else:
+                            st.info(f"Custom metric `{del_key}` was already removed.")
+                        st.rerun()
+                    except (AuthorizationError, ValueError, RuntimeError) as exc:
+                        st.error(f"Could not delete custom metric: {exc}")
+                    except (
+                        SQLAlchemyError,
+                        DatabaseConfigurationError,
+                        OSError,
+                        TimeoutError,
+                    ):
+                        logger.exception("Failed to delete custom metric %s.", del_key)
+                        st.error("Unable to delete custom metric right now.")
+
+    st.divider()
+
+    # ------------------------------------------------------------------
+    # 4. Driver Custom-Stat & Hard Floor Matrix + Safe CSV I/O
+    # ------------------------------------------------------------------
+    st.markdown("### 3. Driver Custom Stats, Hard Floors & CSV Import/Export")
+    st.caption(
+        "`Hard Floor` (`hard_min_wkly`) is strictly clamped to `0 <= Hard Floor <= Min Wkly`. "
+        "Blank custom-metric cells are imputed using the fleet median."
+    )
+    matrix_df = _build_driver_matrix_df(drivers, custom_metrics, custom_values)
+    matrix_col_cfg: dict[str, Any] = {
+        "Hard Floor": st.column_config.NumberColumn(
+            "Hard Floor", min_value=0, max_value=7, step=1, required=True
+        )
+    }
+    edited_matrix_df = st.data_editor(
+        matrix_df,
+        width="stretch",
+        hide_index=True,
+        disabled=["Driver Name", "Shift", "Avail Days", "Min Wkly", "Max Wkly"],
+        column_config=matrix_col_cfg,
+        key="ranking_driver_matrix_editor",
+    )
+    if st.button(
+        "💾 Save Driver Stats & Hard Floors",
+        type="primary",
+        key="ranking_btn_save_matrix",
+        disabled=db_degraded,
+    ):
+        try:
+            _save_driver_matrix_action(
+                edited_matrix_df,
+                drivers,
+                custom_metrics,
+                custom_values,
+                auth_context=ctx,
+                session_factory=session_factory,
+            )
+            st.success("Saved custom ranking values and clamped Hard Floors.")
+            st.rerun()
+        except (AuthorizationError, TypeError, ValueError, RuntimeError) as exc:
+            st.error(f"Could not save driver stats matrix: {exc}")
+        except (SQLAlchemyError, DatabaseConfigurationError, OSError, TimeoutError):
+            logger.exception("Failed to save driver stats & hard floors.")
+            st.error("Unable to save driver stats matrix right now.")
+
+    csv_col1, csv_col2 = st.columns([1.0, 1.4])
+    with csv_col1:
+        csv_template = export_ranking_stats_csv(drivers, custom_metrics, custom_values)
+        st.download_button(
+            label="⬇️ Download Custom Stats CSV Template",
+            data=csv_template.encode("utf-8"),
+            file_name="driver_ranking_stats.csv",
+            mime="text/csv",
+            key="ranking_csv_download_btn",
+            width="stretch",
+        )
+        if not custom_metrics:
+            st.caption(
+                "Add a custom metric above before uploading custom stat values via CSV."
+            )
+    with csv_col2:
+        uploaded_csv = st.file_uploader(
+            "Upload Custom Stats CSV:",
+            type=["csv"],
+            key="ranking_csv_uploader",
+        )
+        if uploaded_csv is not None and st.button(
+            "📥 Import Custom Stats CSV",
+            key="ranking_btn_import_csv",
+            disabled=db_degraded,
+        ):
+            try:
+                parsed_res = _import_ranking_csv_action(
+                    uploaded_csv.getvalue(),
+                    custom_metrics=custom_metrics,
+                    auth_context=ctx,
+                    session_factory=session_factory,
+                )
+                st.success(
+                    f"Imported {len(parsed_res.values)} stat value(s) across "
+                    f"{parsed_res.row_count} driver row(s)."
+                )
+                st.rerun()
+            except (AuthorizationError, ValueError, RuntimeError) as exc:
+                st.error(f"CSV import failed: {exc}")
+            except (SQLAlchemyError, DatabaseConfigurationError, OSError, TimeoutError):
+                logger.exception("Failed to import ranking stats CSV.")
+                st.error("Unable to import CSV values right now.")
+
+    st.divider()
+
+    # ------------------------------------------------------------------
+    # 5. Live Morning & Afternoon Leaderboards
+    # ------------------------------------------------------------------
+    st.markdown("### 4. Live Per-Shift Leaderboards")
+    lb_am, lb_pm = st.tabs(["🌅 Morning Shift", "🌆 Afternoon Shift"])
+    with lb_am:
+        am_df = _build_shift_leaderboard_df(snapshots, "Morning")
+        if am_df.empty:
+            st.info("No Morning shift drivers found.")
+        else:
+            st.dataframe(am_df, width="stretch", hide_index=True)
+    with lb_pm:
+        pm_df = _build_shift_leaderboard_df(snapshots, "Afternoon")
+        if pm_df.empty:
+            st.info("No Afternoon shift drivers found.")
+        else:
+            st.dataframe(pm_df, width="stretch", hide_index=True)
+
+    st.divider()
+
+    # ------------------------------------------------------------------
+    # 6. Inline Manual Rank Override Editor (`D-013c`)
+    # ------------------------------------------------------------------
+    st.markdown("### 5. Manual Rank Overrides (`D-013c`)")
+    st.caption(
+        "Manual rank overrides pin **`final_shift_rank` only** — they do not alter a "
+        "driver's reliability **Tier** or Tier 2 **Effective Min–Max** bounds."
+    )
+    driver_names = sorted(d.name for d in drivers)
+    if driver_names:
+        o_c1, o_c2, o_c3, o_c4 = st.columns([1.2, 0.7, 1.8, 1.1])
+        with o_c1:
+            ov_driver = str(
+                st.selectbox(
+                    "Driver:",
+                    options=driver_names,
+                    key="ranking_override_driver",
+                )
+            )
+        with o_c2:
+            ov_rank = int(
+                st.number_input(
+                    "Pinned Rank (#):",
+                    min_value=1,
+                    max_value=max(1, len(drivers)),
+                    value=1,
+                    step=1,
+                    key="ranking_override_rank",
+                )
+            )
+        with o_c3:
+            ov_reason = str(
+                st.text_input(
+                    "Override Reason (Required):",
+                    placeholder="e.g., Senior trainer route continuity",
+                    key="ranking_override_reason",
+                )
+                or ""
+            )
+        with o_c4:
+            if st.button(
+                "📌 Save Rank Override",
+                type="primary",
+                key="ranking_btn_save_override",
+                width="stretch",
+                disabled=db_degraded,
+            ):
+                try:
+                    _save_rank_override_action(
+                        ov_driver,
+                        ov_rank,
+                        ov_reason,
+                        auth_context=ctx,
+                        session_factory=session_factory,
+                    )
+                    st.success(f"Pinned {ov_driver} to rank #{ov_rank}.")
+                    st.rerun()
+                except (AuthorizationError, ValueError, RuntimeError) as exc:
+                    st.error(f"Could not save rank override: {exc}")
+                except (
+                    SQLAlchemyError,
+                    DatabaseConfigurationError,
+                    OSError,
+                    TimeoutError,
+                ):
+                    logger.exception("Failed to save manual rank override.")
+                    st.error("Unable to save rank override right now.")
+
+            if st.button(
+                "🗑️ Clear Override",
+                key="ranking_btn_clear_override",
+                width="stretch",
+                disabled=db_degraded,
+            ):
+                try:
+                    removed = _clear_rank_override_action(
+                        ov_driver, auth_context=ctx, session_factory=session_factory
+                    )
+                    if removed:
+                        st.success(f"Cleared manual rank override for {ov_driver}.")
+                    else:
+                        st.info(f"No manual rank override set for {ov_driver}.")
+                    st.rerun()
+                except (AuthorizationError, ValueError, RuntimeError) as exc:
+                    st.error(f"Could not clear rank override: {exc}")
+                except (
+                    SQLAlchemyError,
+                    DatabaseConfigurationError,
+                    OSError,
+                    TimeoutError,
+                ):
+                    logger.exception("Failed to clear manual rank override.")
+                    st.error("Unable to clear rank override right now.")
+
+    if overrides:
+        ov_df = pd.DataFrame(
+            [
+                {
+                    "Driver": ov.driver_name,
+                    "Pinned Rank": int(ov.manual_rank),
+                    "Reason": ov.override_reason,
+                    "Updated By": ov.updated_by,
+                }
+                for ov in overrides
+            ]
+        )
+        st.dataframe(ov_df, width="stretch", hide_index=True)

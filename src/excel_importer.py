@@ -92,7 +92,9 @@ def _validate_xlsx_bytes(
             actual_uncompressed = 0
             for info in infos:
                 if info.file_size < 0:
-                    raise ValueError("Invalid negative uncompressed size in Excel archive.")
+                    raise ValueError(
+                        "Invalid negative uncompressed size in Excel archive."
+                    )
                 declared_uncompressed += info.file_size
                 if declared_uncompressed > max_uncompressed_bytes:
                     raise ValueError(
@@ -113,7 +115,9 @@ def _validate_xlsx_bytes(
                                 f"({max_uncompressed_bytes} bytes)."
                             )
     except (zipfile.BadZipFile, zlib.error) as exc:
-        raise ValueError("Invalid .xlsx archive: file is not a valid ZIP workbook.") from exc
+        raise ValueError(
+            "Invalid .xlsx archive: file is not a valid ZIP workbook."
+        ) from exc
 
 
 def _validate_workbook_dimensions(
@@ -146,23 +150,33 @@ def import_control_panel_csv(
     """
     if isinstance(csv_source, Path):
         if csv_source.stat().st_size > max_upload_bytes:
-            raise ValueError(f"CSV file exceeds maximum allowed size ({max_upload_bytes} bytes).")
+            raise ValueError(
+                f"CSV file exceeds maximum allowed size ({max_upload_bytes} bytes)."
+            )
         with csv_source.open("rb") as fh:
             raw_bytes = fh.read(max_upload_bytes + 1)
         if len(raw_bytes) > max_upload_bytes:
-            raise ValueError(f"CSV file exceeds maximum allowed size ({max_upload_bytes} bytes).")
+            raise ValueError(
+                f"CSV file exceeds maximum allowed size ({max_upload_bytes} bytes)."
+            )
         text = raw_bytes.decode("utf-8-sig")
     elif isinstance(csv_source, bytes):
         if len(csv_source) > max_upload_bytes:
-            raise ValueError(f"CSV upload exceeds maximum allowed size ({max_upload_bytes} bytes).")
+            raise ValueError(
+                f"CSV upload exceeds maximum allowed size ({max_upload_bytes} bytes)."
+            )
         text = csv_source.decode("utf-8-sig")
     elif isinstance(csv_source, io.StringIO):
         text = csv_source.getvalue()
         if len(text.encode("utf-8")) > max_upload_bytes:
-            raise ValueError(f"CSV upload exceeds maximum allowed size ({max_upload_bytes} bytes).")
+            raise ValueError(
+                f"CSV upload exceeds maximum allowed size ({max_upload_bytes} bytes)."
+            )
     elif isinstance(csv_source, str):
         if len(csv_source.encode("utf-8")) > max_upload_bytes:
-            raise ValueError(f"CSV text exceeds maximum allowed size ({max_upload_bytes} bytes).")
+            raise ValueError(
+                f"CSV text exceeds maximum allowed size ({max_upload_bytes} bytes)."
+            )
         text = csv_source
     else:
         raise TypeError(f"Unsupported csv_source type: {type(csv_source).__name__}")
@@ -177,6 +191,7 @@ def import_control_panel_csv(
     drivers: list[DriverProfile] = []
 
     mode = None
+    csv_hard_min_col: int | None = None
     for row in reader:
         if not any(cell.strip() for cell in row):
             continue
@@ -186,18 +201,39 @@ def import_control_panel_csv(
             continue
         elif first_cell.startswith("4. Driver Roster"):
             mode = "drivers"
+            csv_hard_min_col = None
             continue
-        elif first_cell in ("Vehicle ID", "Driver Name", "Total Required Shifts", "Total Scheduled Shifts"):
+        elif first_cell == "Driver Name":
+            csv_hard_min_col = None
+            for col_i, raw_hdr in enumerate(row):
+                hdr_norm = raw_hdr.strip().lower().replace("_", " ")
+                if "hard" in hdr_norm and ("floor" in hdr_norm or "min" in hdr_norm):
+                    csv_hard_min_col = col_i
+                    break
+            continue
+        elif first_cell in (
+            "Vehicle ID",
+            "Total Required Shifts",
+            "Total Scheduled Shifts",
+        ):
             continue
 
         if mode == "fleet" and first_cell.isdigit():
             v_id = first_cell
             raw_status = row[1].strip() if len(row) > 1 else ""
             status = "Active" if raw_status.lower() == "active" else "Grounded"
-            shifts_day = int(row[2].strip()) if len(row) > 2 and row[2].strip().isdigit() else 2
-            fleet.append(VehicleSpec(vehicle_id=v_id, status=status, shifts_per_day=shifts_day))
+            shifts_day = (
+                int(row[2].strip()) if len(row) > 2 and row[2].strip().isdigit() else 2
+            )
+            fleet.append(
+                VehicleSpec(vehicle_id=v_id, status=status, shifts_per_day=shifts_day)
+            )
 
-        elif mode == "drivers" and len(row) >= 9 and row[1].strip() in ("Morning", "Afternoon"):
+        elif (
+            mode == "drivers"
+            and len(row) >= 9
+            and row[1].strip() in ("Morning", "Afternoon")
+        ):
             name = first_cell
             shift_type = row[1].strip()
             status = row[2].strip() or "Active"
@@ -209,6 +245,21 @@ def import_control_panel_csv(
             w2_target = int(row[8].strip())
 
             base = default_driver_map.get(name)
+            parsed_hard_min: int | None = None
+            if csv_hard_min_col is not None and len(row) > csv_hard_min_col:
+                raw_hm = row[csv_hard_min_col].strip()
+                if raw_hm:
+                    try:
+                        parsed_hard_min = int(float(raw_hm))
+                    except ValueError:
+                        parsed_hard_min = None
+            if parsed_hard_min is not None:
+                hard_min_val = max(0, min(parsed_hard_min, max(0, min_wk)))
+            elif base is not None:
+                hard_min_val = max(0, min(int(base.hard_min_wkly), max(0, min_wk)))
+            else:
+                hard_min_val = max(0, min(2, max(0, min_wk)))
+
             drivers.append(
                 DriverProfile(
                     name=name,
@@ -221,9 +272,13 @@ def import_control_panel_csv(
                     target_w1=w1_target,
                     target_w2=w2_target,
                     preferred_vehicles=base.preferred_vehicles if base else [],
-                    available_weekdays=base.available_weekdays if base else list(range(avail_days)),
+                    available_weekdays=base.available_weekdays
+                    if base
+                    else list(range(avail_days)),
                     unavailable_days=base.unavailable_days if base else [],
-                    require_consecutive_days=base.require_consecutive_days if base else False,
+                    require_consecutive_days=base.require_consecutive_days
+                    if base
+                    else False,
                     min_weekend_days_off=base.min_weekend_days_off if base else 0,
                     priority_boost=base.priority_boost if base else False,
                     previous_cycle_shifts=base.previous_cycle_shifts if base else 8,
@@ -231,6 +286,7 @@ def import_control_panel_csv(
                     custom_notes=base.custom_notes if base else "",
                     two_person_qualified=base.two_person_qualified if base else False,
                     is_fill_in=base.is_fill_in if base else False,
+                    hard_min_wkly=hard_min_val,
                 )
             )
 
@@ -340,7 +396,9 @@ def _clean_driver_cell(
             if len(candidates) == 1:
                 return ("ASSIGNED", candidates[0])
 
-    raise ValueError(f"Unknown driver {aliased!r} in uploaded schedule is not on the active roster.")
+    raise ValueError(
+        f"Unknown driver {aliased!r} in uploaded schedule is not on the active roster."
+    )
 
 
 def _parse_excel_date_token(raw_val: object, reference_year: int) -> date | None:
@@ -419,7 +477,9 @@ def _extract_b1_anchored_sheet(
     - Rows 2+, Column B: Dates (`10-Nov`, `11-Nov`, ...).
     Returns `(cell_map, detected_crew_sizes, parsed_dates)`.
     """
-    valid_vids = list(dict.fromkeys([v.vehicle_id for v in fleet] + TARGET_VEHICLE_ORDER))
+    valid_vids = list(
+        dict.fromkeys([v.vehicle_id for v in fleet] + TARGET_VEHICLE_ORDER)
+    )
 
     # Group contiguous columns in Row 1 (starting at Column C = 3) by vehicle_id
     vehicle_col_groups: list[tuple[str, list[int]]] = []
@@ -427,7 +487,11 @@ def _extract_b1_anchored_sheet(
         hdr_val = ws.cell(row=1, column=col_idx).value
         vid = _extract_vehicle_id_token(hdr_val, valid_vids)
         if vid is not None:
-            if vehicle_col_groups and vehicle_col_groups[-1][0] == vid and len(vehicle_col_groups[-1][1]) < 4:
+            if (
+                vehicle_col_groups
+                and vehicle_col_groups[-1][0] == vid
+                and len(vehicle_col_groups[-1][1]) < 4
+            ):
                 vehicle_col_groups[-1][1].append(col_idx)
             else:
                 vehicle_col_groups.append((vid, [col_idx]))
@@ -468,7 +532,11 @@ def _extract_b1_anchored_sheet(
             raw_scan = ws.cell(row=scan_row, column=2).value
             if _parse_excel_date_token(raw_scan, ref_year) is None:
                 leap_probe = _parse_excel_date_token(raw_scan, 2024)
-                if leap_probe is not None and leap_probe.month == 2 and leap_probe.day == 29:
+                if (
+                    leap_probe is not None
+                    and leap_probe.month == 2
+                    and leap_probe.day == 29
+                ):
                     while not calendar.isleap(ref_year):
                         ref_year += 1
                     break
@@ -542,7 +610,9 @@ def import_schedule_from_excel(
         max_upload_bytes=max_upload_bytes,
         max_uncompressed_bytes=max_uncompressed_bytes,
     )
-    wb_ro = openpyxl.load_workbook(io.BytesIO(raw_bytes), read_only=True, data_only=True)
+    wb_ro = openpyxl.load_workbook(
+        io.BytesIO(raw_bytes), read_only=True, data_only=True
+    )
     try:
         _validate_workbook_dimensions(wb_ro, max_rows=max_rows, max_cols=max_cols)
     finally:
@@ -583,6 +653,7 @@ def import_schedule_from_excel(
             custom_notes=d.custom_notes,
             two_person_qualified=d.two_person_qualified,
             is_fill_in=d.is_fill_in,
+            hard_min_wkly=d.hard_min_wkly,
         )
         for d in (base_drivers or get_default_drivers())
     ]
@@ -624,7 +695,11 @@ def import_schedule_from_excel(
                 )
                 control_panel_defined_start = True
             except (ValueError, TypeError) as exc:
-                logger.warning("Ignoring unparseable Control_Panel week1_start %r: %s", raw_start, exc)
+                logger.warning(
+                    "Ignoring unparseable Control_Panel week1_start %r: %s",
+                    raw_start,
+                    exc,
+                )
 
         fleet_by_id = {v.vehicle_id: v for v in fleet}
         cp_fleet_order: list[VehicleSpec] = []
@@ -637,14 +712,24 @@ def import_schedule_from_excel(
                 break
             st_cell = ws_cp.cell(row=r_idx, column=2).value
             shf_cell = ws_cp.cell(row=r_idx, column=3).value
-            status_val = "Active" if str(st_cell or "Active").strip().lower() == "active" else "Grounded"
-            shifts_val = int(str(shf_cell).strip()) if str(shf_cell or "").strip().isdigit() else 2
+            status_val = (
+                "Active"
+                if str(st_cell or "Active").strip().lower() == "active"
+                else "Grounded"
+            )
+            shifts_val = (
+                int(str(shf_cell).strip())
+                if str(shf_cell or "").strip().isdigit()
+                else 2
+            )
             if vid_str in fleet_by_id:
                 v_obj = fleet_by_id[vid_str]
                 v_obj.status = status_val
                 v_obj.shifts_per_day = shifts_val
             else:
-                v_obj = VehicleSpec(vehicle_id=vid_str, status=status_val, shifts_per_day=shifts_val)
+                v_obj = VehicleSpec(
+                    vehicle_id=vid_str, status=status_val, shifts_per_day=shifts_val
+                )
             cp_fleet_order.append(v_obj)
         if cp_fleet_order:
             fleet = cp_fleet_order
@@ -655,6 +740,18 @@ def import_schedule_from_excel(
             hdr_val = str(ws_cp.cell(row=r_scan, column=1).value or "").strip().lower()
             if hdr_val == "driver name":
                 driver_header_row = r_scan
+                break
+
+        hard_min_col: int | None = None
+        for c_scan in range(1, (ws_cp.max_column or 0) + 1):
+            c_hdr = (
+                str(ws_cp.cell(row=driver_header_row, column=c_scan).value or "")
+                .strip()
+                .lower()
+                .replace("_", " ")
+            )
+            if "hard" in c_hdr and ("floor" in c_hdr or "min" in c_hdr):
+                hard_min_col = c_scan
                 break
 
         drv_by_name = {d.name.lower(): d for d in drivers}
@@ -670,12 +767,30 @@ def import_schedule_from_excel(
                 min_w = ws_cp.cell(row=r_idx, column=5).value
                 max_w = ws_cp.cell(row=r_idx, column=6).value
                 t_2wk = ws_cp.cell(row=r_idx, column=7).value
-                if isinstance(min_w, (int, float)):
-                    prof.min_wkly = int(min_w)
-                if isinstance(max_w, (int, float)):
-                    prof.max_wkly = int(max_w)
-                if isinstance(t_2wk, (int, float)):
-                    prof.target_2wk = int(t_2wk)
+                if isinstance(min_w, (int, float)) and not isinstance(min_w, bool):
+                    prof.min_wkly = max(0, int(min_w))
+                if isinstance(max_w, (int, float)) and not isinstance(max_w, bool):
+                    prof.max_wkly = max(0, int(max_w))
+                if isinstance(t_2wk, (int, float)) and not isinstance(t_2wk, bool):
+                    prof.target_2wk = max(0, int(t_2wk))
+                parsed_hm: int | None = None
+                if hard_min_col is not None:
+                    raw_hm = ws_cp.cell(row=r_idx, column=hard_min_col).value
+                    if isinstance(raw_hm, (int, float)) and not isinstance(
+                        raw_hm, bool
+                    ):
+                        parsed_hm = int(raw_hm)
+                    elif isinstance(raw_hm, str) and raw_hm.strip():
+                        try:
+                            parsed_hm = int(float(raw_hm.strip()))
+                        except ValueError:
+                            parsed_hm = None
+                effective_hm = (
+                    parsed_hm if parsed_hm is not None else int(prof.hard_min_wkly)
+                )
+                prof.hard_min_wkly = max(
+                    0, min(effective_hm, max(0, int(prof.min_wkly)))
+                )
             else:
                 # Register preserved former schedule drivers listed on Control_Panel
                 _register_preserved_driver(d_name_val)
@@ -691,12 +806,16 @@ def import_schedule_from_excel(
 
     active_lower = {d.name.strip().lower() for d in drivers}
     preserved_names = {
-        low: canon for low, canon in workbook_preserved_names.items() if low not in active_lower
+        low: canon
+        for low, canon in workbook_preserved_names.items()
+        if low not in active_lower
     }
     canonical_names, first_name_map = _build_driver_lookup_maps(
         drivers, preserved_names=preserved_names
     )
-    valid_vids = list(dict.fromkeys([v.vehicle_id for v in fleet] + TARGET_VEHICLE_ORDER))
+    valid_vids = list(
+        dict.fromkeys([v.vehicle_id for v in fleet] + TARGET_VEHICLE_ORDER)
+    )
 
     def _extract_legacy_block_from_sheet(
         ws, start_row: int, day_offset: int
@@ -725,7 +844,11 @@ def import_schedule_from_excel(
                     am_raw, "Morning", canonical_names, first_name_map, preserved_names
                 )
                 block_data[(day_idx, v_id, "Afternoon")] = _clean_driver_cell(
-                    pm_raw, "Afternoon", canonical_names, first_name_map, preserved_names
+                    pm_raw,
+                    "Afternoon",
+                    canonical_names,
+                    first_name_map,
+                    preserved_names,
                 )
         return block_data
 
@@ -751,7 +874,9 @@ def import_schedule_from_excel(
             if p_dates and not parsed_sheet_dates:
                 parsed_sheet_dates = p_dates
         else:
-            weekly_cells.update(_extract_legacy_block_from_sheet(ws_w1, start_row=1, day_offset=0))
+            weekly_cells.update(
+                _extract_legacy_block_from_sheet(ws_w1, start_row=1, day_offset=0)
+            )
 
     if "Week 2 Master" in wb.sheetnames:
         ws_w2 = wb["Week 2 Master"]
@@ -769,7 +894,9 @@ def import_schedule_from_excel(
             weekly_cells.update(b_data)
             detected_crew_sizes.update(c_sizes)
         else:
-            weekly_cells.update(_extract_legacy_block_from_sheet(ws_w2, start_row=1, day_offset=7))
+            weekly_cells.update(
+                _extract_legacy_block_from_sheet(ws_w2, start_row=1, day_offset=7)
+            )
 
     two_week_cells: dict[tuple[int, str, str], tuple[str, str]] = {}
     if "2-Week Master Schedule" in wb.sheetnames:
@@ -790,7 +917,9 @@ def import_schedule_from_excel(
             if p_dates:
                 parsed_sheet_dates = p_dates
         else:
-            two_week_cells.update(_extract_legacy_block_from_sheet(ws_2wk, start_row=1, day_offset=0))
+            two_week_cells.update(
+                _extract_legacy_block_from_sheet(ws_2wk, start_row=1, day_offset=0)
+            )
             w2_header_row = 17
             for r_scan in range(15, 22):
                 val = str(ws_2wk.cell(row=r_scan, column=1).value or "").strip()
@@ -798,7 +927,9 @@ def import_schedule_from_excel(
                     w2_header_row = r_scan
                     break
             two_week_cells.update(
-                _extract_legacy_block_from_sheet(ws_2wk, start_row=w2_header_row, day_offset=7)
+                _extract_legacy_block_from_sheet(
+                    ws_2wk, start_row=w2_header_row, day_offset=7
+                )
             )
 
     # Support standalone external workbooks where neither '2-Week Master Schedule' nor 'Week 1 Master' is named
@@ -842,7 +973,9 @@ def import_schedule_from_excel(
                 v_obj = VehicleSpec(vehicle_id=vid, status="Active", shifts_per_day=2)
             else:
                 continue
-            _set_vehicle_crew_size_attr(v_obj, detected_crew_sizes.get(vid, v_obj.crew_size))
+            _set_vehicle_crew_size_attr(
+                v_obj, detected_crew_sizes.get(vid, v_obj.crew_size)
+            )
             rebuilt_fleet.append(v_obj)
             seen_vids.add(vid)
         for v_obj in fleet:
@@ -854,7 +987,9 @@ def import_schedule_from_excel(
                 seen_vids.add(v_obj.vehicle_id)
         for vid, c_sz in detected_crew_sizes.items():
             if vid not in seen_vids:
-                v_obj = VehicleSpec(vehicle_id=vid, status="Active", shifts_per_day=2, crew_size=c_sz)
+                v_obj = VehicleSpec(
+                    vehicle_id=vid, status="Active", shifts_per_day=2, crew_size=c_sz
+                )
                 rebuilt_fleet.append(v_obj)
                 seen_vids.add(vid)
         if rebuilt_fleet:
@@ -889,13 +1024,20 @@ def import_schedule_from_excel(
             v_id = v_spec.vehicle_id
             crew_sz = detected_crew_sizes.get(v_id, v_spec.crew_size)
             shift_keys = (
-                ["Morning", f"Morning{SEAT_2_SUFFIX}", "Afternoon", f"Afternoon{SEAT_2_SUFFIX}"]
+                [
+                    "Morning",
+                    f"Morning{SEAT_2_SUFFIX}",
+                    "Afternoon",
+                    f"Afternoon{SEAT_2_SUFFIX}",
+                ]
                 if crew_sz >= 2
                 else ["Morning", "Afternoon"]
             )
             for shf_key in shift_keys:
                 base_shf = "Morning" if shf_key.startswith("Morning") else "Afternoon"
-                state, drv_name = merged_cells.get((day_idx, v_id, shf_key), ("OPEN", "OPEN (Unfilled)"))
+                state, drv_name = merged_cells.get(
+                    (day_idx, v_id, shf_key), ("OPEN", "OPEN (Unfilled)")
+                )
                 if state == "GROUNDED":
                     grid_lookup[(day_idx, v_id, shf_key)] = "GROUNDED"
                 elif state == "OPEN":
@@ -905,12 +1047,19 @@ def import_schedule_from_excel(
                     co_drv = _extract_called_out_driver(drv_name)
                     if co_drv:
                         _ensure_import_driver_lookup(co_drv)
-                        existing_entry = driver_lookup.get((co_drv, day_idx), ("OFF", "—"))
+                        existing_entry = driver_lookup.get(
+                            (co_drv, day_idx), ("OFF", "—")
+                        )
                         if not is_worked_driver_lookup_entry(existing_entry):
-                            driver_lookup[(co_drv, day_idx)] = (f"CALLED OUT ({base_shf})", v_id)
+                            driver_lookup[(co_drv, day_idx)] = (
+                                f"CALLED OUT ({base_shf})",
+                                v_id,
+                            )
                 else:
                     _ensure_import_driver_lookup(drv_name)
-                    existing_entry = driver_lookup.get((drv_name, day_idx), ("OFF", "—"))
+                    existing_entry = driver_lookup.get(
+                        (drv_name, day_idx), ("OFF", "—")
+                    )
                     if is_worked_driver_lookup_entry(existing_entry):
                         raise ValueError(
                             f"Double-booking detected in uploaded schedule: driver {drv_name!r} "
@@ -935,21 +1084,31 @@ def import_schedule_from_excel(
         v_id = v_spec.vehicle_id
         crew_sz = detected_crew_sizes.get(v_id, v_spec.crew_size)
         shift_keys = (
-            ["Morning", f"Morning{SEAT_2_SUFFIX}", "Afternoon", f"Afternoon{SEAT_2_SUFFIX}"]
+            [
+                "Morning",
+                f"Morning{SEAT_2_SUFFIX}",
+                "Afternoon",
+                f"Afternoon{SEAT_2_SUFFIX}",
+            ]
             if crew_sz >= 2
             else ["Morning", "Afternoon"]
         )
         active_days = [
             t
             for t in range(cycle_dates.cycle_length_days)
-            if any(grid_lookup.get((t, v_id, s)) not in ("GROUNDED", None) for s in shift_keys)
+            if any(
+                grid_lookup.get((t, v_id, s)) not in ("GROUNDED", None)
+                for s in shift_keys
+            )
         ]
         if not active_days:
             v_spec.status = "Grounded"
             v_spec.grounded_from_day_idx = None
         elif len(active_days) < cycle_dates.cycle_length_days:
             last_act = max(active_days)
-            if last_act < cycle_dates.cycle_length_days - 1 and active_days == list(range(last_act + 1)):
+            if last_act < cycle_dates.cycle_length_days - 1 and active_days == list(
+                range(last_act + 1)
+            ):
                 v_spec.status = "Grounded"
                 v_spec.grounded_from_day_idx = last_act + 1
             else:

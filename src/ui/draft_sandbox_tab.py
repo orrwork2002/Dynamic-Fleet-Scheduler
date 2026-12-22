@@ -57,6 +57,7 @@ from src.models import (
     is_worked_driver_lookup_entry,
     normalize_driver_name,
 )
+from src.ranking_engine import DriverRankingSnapshot
 from src.schedule_diff import (
     DriverScheduleComparison,
     ScheduleDiffReport,
@@ -67,6 +68,7 @@ from src.schedule_manager import (
     _activate_schedule_result_as_primary,
     _add_or_update_stacked_schedule_block,
     _get_published_schedule_blocks,
+    _load_live_ranking_snapshots_for_solve_async,
     _reconcile_driver_profiles_with_active_roster,
     _refresh_session_cache_from_db,
     build_next_block_schedule_for_stack,
@@ -82,9 +84,11 @@ from src.ui.board_dialogs import board_flash_notice_key
 from src.ui.components import (
     _render_published_blocks_manager_card,
 )
+from src.ui.control_panel_tab import _format_rank_preview
 from src.ui.individual_schedule import _render_individual_driver_schedule_view
 from src.ui.interactive_board import InteractiveBoardSaveEvent
 from src.ui.master_board import _render_master_schedule_section
+from src.ui.rankings_tab import _clamp_hard_min_wkly, _ranking_rerun_cache_key
 from src.ui.sidebar import _compute_schedule_revision_token
 
 logger = logging.getLogger(__name__)
@@ -285,6 +289,44 @@ def _default_grounding_day_label(
     return FULL_CYCLE_GROUNDING_OPTION
 
 
+def _load_ranking_snapshots_safe(
+    drivers: Sequence[DriverProfile],
+    *,
+    auth_context: AuthContext,
+    db_degraded: bool,
+    use_rerun_cache: bool = True,
+) -> dict[str, DriverRankingSnapshot] | None:
+    """Loads live ranking snapshots for Draft previews/solves, degrading gracefully if unavailable."""
+    if db_degraded:
+        return None
+    memo = st.session_state.get("_ranking_rerun_memo") if use_rerun_cache else None
+    cache_key = (
+        _ranking_rerun_cache_key(drivers, auth_context)
+        if isinstance(memo, dict)
+        else None
+    )
+    if isinstance(memo, dict) and cache_key in memo:
+        return memo[cache_key]
+    try:
+        result = run_async(
+            _load_live_ranking_snapshots_for_solve_async(
+                drivers, auth_context=auth_context
+            )
+        )
+        if isinstance(memo, dict) and cache_key is not None:
+            memo[cache_key] = result
+        return result
+    except (
+        SQLAlchemyError,
+        DatabaseConfigurationError,
+        OSError,
+        TimeoutError,
+        RuntimeError,
+    ) as exc:
+        logger.warning("Ranking snapshots unavailable in Draft Sandbox: %s", exc)
+        return None
+
+
 def _build_draft_driver_editor_column_config() -> dict[str, Any]:
     """Returns `st.data_editor` column configuration enforcing a Morning/Afternoon Shift dropdown."""
     return {
@@ -299,6 +341,13 @@ def _build_draft_driver_editor_column_config() -> dict[str, Any]:
         ),
         "Min Wknd Off": st.column_config.NumberColumn(
             "Min Wknd Off", min_value=0, max_value=2, step=1
+        ),
+        "Hard Floor": st.column_config.NumberColumn(
+            "Hard Floor",
+            min_value=0,
+            max_value=7,
+            step=1,
+            help="Minimum weekly shifts protected for this driver even in Tier 2 (clamped <= Min Wkly).",
         ),
         "Min Wkly": st.column_config.NumberColumn(
             "Min Wkly", min_value=0, max_value=7, step=1
@@ -535,6 +584,98 @@ def _build_driver_comparison_dataframe(
     )
 
 
+def _render_driver_comparison_legend_html() -> str:
+    """Renders a compact inline color legend for individual driver comparison cards and tables."""
+    items: tuple[tuple[str, str, str, str, str], ...] = (
+        (
+            "Worked (Same)",
+            "1px solid #3b82f6",
+            "rgba(59, 130, 246, 0.22)",
+            "#dbeafe",
+            "",
+        ),
+        (
+            "OFF",
+            "1px dashed rgba(148, 163, 184, 0.50)",
+            "rgba(15, 23, 42, 0.45)",
+            "#94a3b8",
+            "",
+        ),
+        ("Added", "1px solid #10b981", "rgba(16, 185, 129, 0.20)", "#d1fae5", ""),
+        (
+            "Removed",
+            "1px solid #f43f5e",
+            "rgba(244, 63, 94, 0.20)",
+            "#ffe4e6",
+            "text-decoration:line-through;",
+        ),
+        ("Changed", "1px solid #f59e0b", "rgba(245, 158, 11, 0.20)", "#fef3c7", ""),
+        ("Called Out", "1px solid #ef4444", "rgba(239, 68, 68, 0.24)", "#fecaca", ""),
+    )
+    chips = [
+        (
+            f"<span style='display:inline-flex; align-items:center; gap:0.3rem; "
+            f"border:{border}; background:{bg}; color:{txt_color}; "
+            "border-radius:999px; padding:0.15rem 0.55rem; font-size:0.72rem; "
+            f"font-weight:600; {extra}'>{html.escape(label)}</span>"
+        )
+        for label, border, bg, txt_color, extra in items
+    ]
+    return (
+        "<div style='display:flex; flex-wrap:wrap; align-items:center; gap:0.4rem; "
+        "margin:0.35rem 0 0.55rem 0;'>"
+        "<span style='font-size:0.72rem; color:#94a3b8; font-weight:600; margin-right:0.15rem;'>Legend:</span>"
+        + "".join(chips)
+        + "</div>"
+    )
+
+
+def _style_driver_comparison_row(row: pd.Series) -> list[str]:
+    """Styles one row of the individual driver comparison DataFrame with Worked vs. OFF contrast and Removed strikethrough."""
+    chg = str(row.get("Change", "")).strip().lower()
+    col_names = list(row.index)
+    if chg == "added":
+        base = "background-color: rgba(16, 185, 129, 0.22); color: #d1fae5;"
+        return [
+            f"{base} border-left: 3px solid #10b981;" if i == 0 else base
+            for i in range(len(col_names))
+        ]
+    if chg == "removed":
+        base = "background-color: rgba(244, 63, 94, 0.20); color: #ffe4e6;"
+        styles: list[str] = []
+        for i, col in enumerate(col_names):
+            cell_style = f"{base} border-left: 3px solid #f43f5e;" if i == 0 else base
+            if str(col) == "Previous / Published":
+                cell_style = f"{cell_style} text-decoration: line-through;"
+            styles.append(cell_style)
+        return styles
+    if chg == "changed van / shift":
+        base = "background-color: rgba(245, 158, 11, 0.20); color: #fef3c7;"
+        return [
+            f"{base} border-left: 3px solid #f59e0b;" if i == 0 else base
+            for i in range(len(col_names))
+        ]
+    if chg == "called out":
+        base = "background-color: rgba(239, 68, 68, 0.28); color: #fecaca;"
+        return [
+            f"{base} border-left: 3px solid #ef4444;" if i == 0 else base
+            for i in range(len(col_names))
+        ]
+
+    draft_txt = str(row.get("Draft", "")).strip().upper()
+    if draft_txt and draft_txt != "OFF" and not draft_txt.startswith("CALLED OUT"):
+        base = "background-color: rgba(59, 130, 246, 0.22); color: #dbeafe;"
+        return [
+            f"{base} border-left: 3px solid #3b82f6;" if i == 0 else base
+            for i in range(len(col_names))
+        ]
+    return [
+        "background-color: rgba(15, 23, 42, 0.45); color: #94a3b8; "
+        "border: 1px dashed rgba(148, 163, 184, 0.40);"
+        for _ in col_names
+    ]
+
+
 def _render_driver_comparison_cards_html(
     comparison: DriverScheduleComparison,
     *,
@@ -545,16 +686,38 @@ def _render_driver_comparison_cards_html(
     Renders stacked 2-week visual calendar comparison cards (Previous / Published vs. Draft)
     for one driver, escaping all dynamic fields.
     """
-    kind_styles: dict[str, tuple[str, str, str]] = {
-        "unchanged": (
-            "rgba(148, 163, 184, 0.25)",
-            "rgba(30, 41, 59, 0.55)",
-            "Unchanged",
+    kind_styles: dict[str, tuple[str, str, str, str]] = {
+        "worked_same": (
+            "1px solid #3b82f6",
+            "rgba(59, 130, 246, 0.18)",
+            "Worked (Same)",
+            "#93c5fd",
         ),
-        "added": ("#10b981", "rgba(16, 185, 129, 0.16)", "Added"),
-        "removed": ("#f43f5e", "rgba(244, 63, 94, 0.16)", "Removed"),
-        "changed_vehicle_or_shift": ("#f59e0b", "rgba(245, 158, 11, 0.16)", "Changed"),
-        "called_out": ("#ef4444", "rgba(239, 68, 68, 0.20)", "Called Out"),
+        "off": (
+            "1px dashed rgba(148, 163, 184, 0.42)",
+            "rgba(15, 23, 42, 0.45)",
+            "OFF",
+            "#94a3b8",
+        ),
+        "added": ("1px solid #10b981", "rgba(16, 185, 129, 0.16)", "Added", "#6ee7b7"),
+        "removed": (
+            "1px solid #f43f5e",
+            "rgba(244, 63, 94, 0.16)",
+            "Removed",
+            "#fda4af",
+        ),
+        "changed_vehicle_or_shift": (
+            "1px solid #f59e0b",
+            "rgba(245, 158, 11, 0.16)",
+            "Changed",
+            "#fcd34d",
+        ),
+        "called_out": (
+            "1px solid #ef4444",
+            "rgba(239, 68, 68, 0.20)",
+            "Called Out",
+            "#fca5a5",
+        ),
     }
 
     weeks: dict[int, list[Any]] = {}
@@ -564,11 +727,12 @@ def _render_driver_comparison_cards_html(
     blocks_html: list[str] = [
         (
             "<div style='margin-top:0.5rem; margin-bottom:0.75rem;'>"
-            f"<div style='font-size:0.85rem; color:#94a3b8; margin-bottom:0.4rem;'>"
+            f"<div style='font-size:0.85rem; color:#94a3b8; margin-bottom:0.25rem;'>"
             f"<strong>{html.escape(comparison.driver_name)}</strong> ({html.escape(comparison.shift_type)}) — "
             f"Previous/Published: <strong>{html.escape(reference_label)}</strong> vs. "
             f"Draft: <strong>{html.escape(draft_label)}</strong>"
             "</div>"
+            f"{_render_driver_comparison_legend_html()}"
         )
     ]
 
@@ -581,9 +745,27 @@ def _render_driver_comparison_cards_html(
             "gap:0.45rem; overflow-x:auto; margin-bottom:0.5rem;'>"
         )
         for day in wk_days:
-            border_c, bg_c, badge_txt = kind_styles.get(
-                day.kind,
-                ("rgba(148, 163, 184, 0.25)", "rgba(30, 41, 59, 0.55)", "Updated"),
+            if day.kind == "unchanged":
+                draft_shift_up = str(day.draft_shift or "").strip().upper()
+                visual_key = (
+                    "worked_same"
+                    if (
+                        draft_shift_up
+                        and draft_shift_up != "OFF"
+                        and not draft_shift_up.startswith("CALLED OUT")
+                    )
+                    else "off"
+                )
+            else:
+                visual_key = day.kind
+            border_css, bg_c, badge_txt, badge_color = kind_styles.get(
+                visual_key,
+                (
+                    "1px dashed rgba(148, 163, 184, 0.35)",
+                    "rgba(30, 41, 59, 0.50)",
+                    "Updated",
+                    "#94a3b8",
+                ),
             )
             prev_disp = html.escape(
                 _format_driver_day_slot(day.reference_shift, day.reference_vehicle)
@@ -591,15 +773,24 @@ def _render_driver_comparison_cards_html(
             draft_disp = html.escape(
                 _format_driver_day_slot(day.draft_shift, day.draft_vehicle)
             )
+            if visual_key == "removed":
+                prev_html = (
+                    f"<span style='text-decoration:line-through; color:#fda4af;'>"
+                    f"{prev_disp}</span>"
+                )
+            else:
+                prev_html = prev_disp
+            title_color = "#94a3b8" if visual_key == "off" else "#f8fafc"
+            draft_color = "#94a3b8" if visual_key == "off" else "#f8fafc"
             blocks_html.append(
-                f"<div style='border:1px solid {border_c}; background:{bg_c}; "
+                f"<div style='border:{border_css}; background:{bg_c}; "
                 "border-radius:8px; padding:0.45rem 0.5rem; font-size:0.78rem;'>"
-                f"<div style='font-weight:700; color:#f8fafc;'>{html.escape(day.day_label)}</div>"
-                f"<div style='font-size:0.70rem; color:#94a3b8; margin-bottom:0.3rem;'>"
+                f"<div style='font-weight:700; color:{title_color};'>{html.escape(day.day_label)}</div>"
+                f"<div style='font-size:0.70rem; color:{badge_color}; margin-bottom:0.3rem; font-weight:600;'>"
                 f"{html.escape(day.iso_date)} • {html.escape(badge_txt)}</div>"
                 "<div style='font-size:0.72rem; color:#cbd5e1;'>"
-                f"<span style='color:#94a3b8;'>Prev:</span> {prev_disp}</div>"
-                "<div style='font-size:0.74rem; font-weight:600; color:#f8fafc; margin-top:0.15rem;'>"
+                f"<span style='color:#94a3b8;'>Prev:</span> {prev_html}</div>"
+                f"<div style='font-size:0.74rem; font-weight:600; color:{draft_color}; margin-top:0.15rem;'>"
                 f"<span style='color:#94a3b8; font-weight:400;'>Draft:</span> {draft_disp}</div>"
                 "</div>"
             )
@@ -748,23 +939,8 @@ def _render_draft_comparison_section(
         )
 
         drv_df = _build_driver_comparison_dataframe(drv_cmp)
-
-        def _style_driver_cmp_row(row: pd.Series) -> list[str]:
-            chg = str(row.get("Change", "")).lower()
-            if chg == "added":
-                bg = "background-color: rgba(16, 185, 129, 0.22); color: #d1fae5;"
-            elif chg == "removed":
-                bg = "background-color: rgba(244, 63, 94, 0.20); color: #ffe4e6;"
-            elif chg == "changed van / shift":
-                bg = "background-color: rgba(245, 158, 11, 0.20); color: #fef3c7;"
-            elif chg == "called out":
-                bg = "background-color: rgba(239, 68, 68, 0.28); color: #fecaca;"
-            else:
-                bg = ""
-            return [bg] * len(row)
-
         st.dataframe(
-            drv_df.style.apply(_style_driver_cmp_row, axis=1),
+            drv_df.style.apply(_style_driver_comparison_row, axis=1),
             width="stretch",
             hide_index=True,
         )
@@ -1778,6 +1954,16 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
                 or (sel_freeze_cutoff > 0),
                 key="draft_preserve_chk",
             )
+            draft_use_rank_priority = st.checkbox(
+                "Rank-Prioritized Shift Allocation (Draft A/B Toggle)",
+                value=bool(draft_res.config.use_rank_priority_mode),
+                key="draft_use_rank_priority_chk",
+                help=(
+                    "ON: Solve this Draft using live DB driver rankings, Two-Tier reliability "
+                    "bounds, and Hard Floors (when Ranking Policy is enabled in 🏆 Driver Rankings & Priority). "
+                    "OFF: Solve in Legacy Fair-Share mode for side-by-side A/B comparison (`D-013c`)."
+                ),
+            )
 
         with sc1:
             g_day_options = _build_grounding_day_options(preview_draft_cd)
@@ -1853,12 +2039,27 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
             freeze_cutoff=int(sel_freeze_cutoff),
             lock_source=preview_lock_src,
         )
+        preview_snapshots = (
+            _load_ranking_snapshots_safe(
+                list(draft_res.driver_profiles),
+                auth_context=auth_ctx,
+                db_degraded=db_degraded,
+            )
+            or {}
+        )
         preview_scaled_targets = compute_crew_aware_scaled_targets(
             fleet=preview_fleet_specs,
             drivers=draft_res.driver_profiles,
             veh_crew_sizes=preview_crew_map,
             locked_state=preview_locked_state,
             num_days=preview_cycle_len,
+            cycle_dates=preview_draft_cd,
+            ranking_snapshots=(
+                preview_snapshots
+                if (draft_use_rank_priority and preview_snapshots)
+                else None
+            ),
+            use_rank_priority_mode=bool(draft_use_rank_priority and preview_snapshots),
         )
 
         st.markdown(
@@ -1877,6 +2078,9 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
             )
             eff_2wk_t, _, _ = preview_scaled_targets.get(
                 d.name, (int(d.target_2wk), int(d.target_w1), int(d.target_w2))
+            )
+            rank_lbl, tier_lbl, eff_bounds_lbl = _format_rank_preview(
+                preview_snapshots.get(d.name)
             )
             draft_drv_rows.append(
                 {
@@ -1897,6 +2101,10 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
                     "Sat": 6 in avail_s,
                     "Consecutive": bool(d.require_consecutive_days),
                     "Min Wknd Off": int(d.min_weekend_days_off),
+                    "Shift Rank": rank_lbl,
+                    "Tier": tier_lbl,
+                    "Eff Min–Max": eff_bounds_lbl,
+                    "Hard Floor": int(d.hard_min_wkly),
                     "Min Wkly": int(d.min_wkly),
                     "Max Wkly": int(d.max_wkly),
                     "2-Wk Target": int(d.target_2wk),
@@ -1915,6 +2123,9 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
             height=520,
             disabled=[
                 "Driver Name",
+                "Shift Rank",
+                "Tier",
+                "Eff Min–Max",
                 "Scaled 2-Wk Target",
                 "Locked (< Cutoff)",
                 "Draft Actual",
@@ -2034,6 +2245,10 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
                 clamped_min_wkly, clamped_max_wkly = _clamp_weekly_shift_bounds(
                     int(r["Min Wkly"]), int(r["Max Wkly"]), avail_cnt
                 )
+                clamped_hard_min_wkly = _clamp_hard_min_wkly(
+                    r.get("Hard Floor", old_d.hard_min_wkly),
+                    clamped_min_wkly,
+                )
                 new_d_drivers.append(
                     _set_driver_fill_in_attr(
                         _set_driver_qualified_attr(
@@ -2044,6 +2259,7 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
                                 avail_days_per_wk=avail_cnt,
                                 min_wkly=clamped_min_wkly,
                                 max_wkly=clamped_max_wkly,
+                                hard_min_wkly=clamped_hard_min_wkly,
                                 target_2wk=int(r["2-Wk Target"]),
                                 target_w1=int(r["W1 Target"]),
                                 target_w2=int(r["W2 Target"]),
@@ -2068,6 +2284,7 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
             new_d_cfg.time_limit_seconds = float(draft_solve_time)
             new_d_cfg.enforce_exact_weekly_targets = bool(draft_strict_wk)
             new_d_cfg.preserve_existing_schedule = bool(draft_preserve)
+            new_d_cfg.use_rank_priority_mode = bool(draft_use_rank_priority)
             new_d_cfg.freeze_before_day_idx = chosen_cutoff
 
             # Merge locked days (< chosen_cutoff) from effective_lock_src into reference schedule before solving
@@ -2078,6 +2295,16 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
             )
 
             if solve_draft_now:
+                draft_ranking_snapshots = (
+                    _load_ranking_snapshots_safe(
+                        new_d_drivers,
+                        auth_context=auth_ctx,
+                        db_degraded=db_degraded,
+                        use_rerun_cache=False,
+                    )
+                    if bool(new_d_cfg.use_rank_priority_mode)
+                    else None
+                )
                 solver = FleetScheduleSolver(
                     fleet=new_d_fleet,
                     drivers=new_d_drivers,
@@ -2089,6 +2316,7 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
                         if (chosen_cutoff > 0 or draft_preserve)
                         else None
                     ),
+                    ranking_snapshots=draft_ranking_snapshots,
                 )
                 solver.preceding_published_block = (
                     find_immediately_preceding_published_block(
@@ -2254,6 +2482,9 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
             and preview_crew_map == crew_map_sc
             and preview_fleet_specs == draft_res.fleet
             and preview_cycle_len == draft_cycle_len
+            and preview_draft_cd.week1_start == draft_cd.week1_start
+            and bool(draft_use_rank_priority)
+            == bool(draft_res.config.use_rank_priority_mode)
         ):
             scaled_sc = preview_scaled_targets
         else:
@@ -2263,6 +2494,15 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
                 veh_crew_sizes=crew_map_sc,
                 locked_state=locked_state,
                 num_days=draft_cycle_len,
+                cycle_dates=draft_cd,
+                ranking_snapshots=(
+                    preview_snapshots
+                    if (draft_res.config.use_rank_priority_mode and preview_snapshots)
+                    else None
+                ),
+                use_rank_priority_mode=bool(
+                    draft_res.config.use_rank_priority_mode and preview_snapshots
+                ),
             )
         score_rows = []
         for d in draft_res.driver_profiles:

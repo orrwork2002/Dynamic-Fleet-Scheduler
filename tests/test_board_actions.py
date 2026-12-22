@@ -1576,3 +1576,115 @@ async def test_submit_open_shift_pickup_rejects_stale_db_toctou_and_duplicate_pe
             auth_context=_DRV_ALEX_CTX,
             session=async_db_session,
         )
+
+
+def test_build_board_payload_can_quick_log_attendance_gate() -> None:
+    """A6/A9: `canQuickLogAttendance` is True ONLY for Manager + Live + allow_quick_log_attendance + healthy DB."""
+    res = _make_board_fixture()
+
+    # Manager Live Edit OFF (read_only) with allow_quick_log_attendance=True -> True
+    mgr_ro_live = build_board_payload(
+        res,
+        auth_context=_MGR_CTX,
+        board_mode="read_only",
+        edit_target="live",
+        allow_quick_log_attendance=True,
+        db_read_error=False,
+    )
+    assert mgr_ro_live["canQuickLogAttendance"] is True
+    assert mgr_ro_live["boardMode"] == "read_only"
+    assert mgr_ro_live["editTarget"] is None
+
+    # Manager Live Edit ON (manager_edit) with allow_quick_log_attendance=True -> True
+    mgr_edit_live = build_board_payload(
+        res,
+        auth_context=_MGR_CTX,
+        board_mode="manager_edit",
+        edit_target="live",
+        allow_quick_log_attendance=True,
+        db_read_error=False,
+    )
+    assert mgr_edit_live["canQuickLogAttendance"] is True
+
+    # Default allow_quick_log_attendance=False (e.g. Past Schedules) -> False
+    mgr_past = build_board_payload(
+        res,
+        auth_context=_MGR_CTX,
+        board_mode="read_only",
+    )
+    assert mgr_past["canQuickLogAttendance"] is False
+
+    # Draft Sandbox (edit_target="draft") -> ALWAYS False even if allow_quick_log_attendance=True
+    mgr_draft_edit = build_board_payload(
+        res,
+        auth_context=_MGR_CTX,
+        board_mode="manager_edit",
+        edit_target="draft",
+        allow_quick_log_attendance=True,
+    )
+    assert mgr_draft_edit["canQuickLogAttendance"] is False
+
+    mgr_draft_ro = build_board_payload(
+        res,
+        auth_context=_MGR_CTX,
+        board_mode="read_only",
+        edit_target="draft",
+        allow_quick_log_attendance=True,
+    )
+    assert mgr_draft_ro["canQuickLogAttendance"] is False
+
+    # Degraded DB -> ALWAYS False even for Manager Live
+    mgr_degraded = build_board_payload(
+        res,
+        auth_context=_MGR_CTX,
+        board_mode="read_only",
+        edit_target="live",
+        allow_quick_log_attendance=True,
+        db_read_error=True,
+    )
+    assert mgr_degraded["canQuickLogAttendance"] is False
+
+    # Driver View -> ALWAYS False even if allow_quick_log_attendance=True is passed
+    drv_pickup = build_board_payload(
+        res,
+        auth_context=_DRV_ALEX_CTX,
+        board_mode="driver_pickup",
+        allow_quick_log_attendance=True,
+    )
+    assert drv_pickup["canQuickLogAttendance"] is False
+
+    drv_ro = build_board_payload(
+        res,
+        auth_context=_DRV_UNVERIFIED_CTX,
+        board_mode="read_only",
+        allow_quick_log_attendance=True,
+    )
+    assert drv_ro["canQuickLogAttendance"] is False
+
+
+@pytest.mark.asyncio
+async def test_build_board_payload_verified_forwards_allow_quick_log_attendance(
+    async_db_session: AsyncSession,
+) -> None:
+    """Async verified payload builder forwards `allow_quick_log_attendance` with same RBAC gate."""
+    await ensure_app_passcode_seeded("fleet-demo", session=async_db_session)
+    res = _make_board_fixture()
+
+    mgr_payload = await build_board_payload_verified(
+        res,
+        auth_context=_MGR_CTX,
+        board_mode="read_only",
+        edit_target="live",
+        allow_quick_log_attendance=True,
+        session=async_db_session,
+    )
+    assert mgr_payload["canQuickLogAttendance"] is True
+
+    drv_payload = await build_board_payload_verified(
+        res,
+        auth_context=_DRV_UNVERIFIED_CTX,
+        board_mode="driver_pickup",
+        allow_quick_log_attendance=True,
+        session=async_db_session,
+    )
+    assert drv_payload["canQuickLogAttendance"] is False

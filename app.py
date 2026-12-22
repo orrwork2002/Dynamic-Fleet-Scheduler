@@ -37,6 +37,7 @@ from src.ui.draft_sandbox_tab import _render_draft_sandbox_tab
 from src.ui.individual_schedule import _render_individual_driver_schedule_view
 from src.ui.master_board import _render_master_schedule_section
 from src.ui.past_schedules_tab import _render_past_schedules_tab
+from src.ui.rankings_tab import _render_rankings_tab
 from src.ui.sidebar import render_sidebar
 from src.ui.styles import _inject_custom_ui_styles, _render_top_hub_banner
 from src.ui.swap_portal_tab import _render_shift_swap_portal_tab
@@ -257,6 +258,7 @@ def main() -> None:
             tab_history,
             tab_swaps,
             tab_stats,
+            tab_rankings,
         ) = st.tabs(
             [
                 "🎛️ Interactive Control Panel",
@@ -267,34 +269,41 @@ def main() -> None:
                 "🗂️ Past Schedules & Priority Boosts",
                 "🔄 Shift Swap & Time-Off Portal",
                 "📊 Call-Out & Reliability Stats",
+                "🏆 Driver Rankings & Priority",
             ]
         )
 
-        with tab_cp:
-            _render_control_panel_tab()
-        with tab_draft:
-            _render_draft_sandbox_tab()
-        with tab_master:
-            _render_master_schedule_section(
-                st.session_state.get("schedule_result"),
-                published_blocks=published_blocks,
-                key_prefix="mgr_master",
-                board_mode="manager_live_edit",
-            )
-        with tab_indiv:
-            _render_individual_driver_schedule_view(
-                st.session_state.get("schedule_result"),
-                published_blocks=published_blocks,
-                key_prefix="mgr_indiv",
-            )
-        with tab_rules:
-            _render_availability_rules_tab()
-        with tab_history:
-            _render_past_schedules_tab()
-        with tab_swaps:
-            _render_shift_swap_portal_tab(is_manager=True)
-        with tab_stats:
-            _render_callout_stats_tab()
+        st.session_state["_ranking_rerun_memo"] = {}
+        try:
+            with tab_cp:
+                _render_control_panel_tab()
+            with tab_draft:
+                _render_draft_sandbox_tab()
+            with tab_master:
+                _render_master_schedule_section(
+                    st.session_state.get("schedule_result"),
+                    published_blocks=published_blocks,
+                    key_prefix="mgr_master",
+                    board_mode="manager_live_edit",
+                )
+            with tab_indiv:
+                _render_individual_driver_schedule_view(
+                    st.session_state.get("schedule_result"),
+                    published_blocks=published_blocks,
+                    key_prefix="mgr_indiv",
+                )
+            with tab_rules:
+                _render_availability_rules_tab()
+            with tab_history:
+                _render_past_schedules_tab()
+            with tab_swaps:
+                _render_shift_swap_portal_tab(is_manager=True)
+            with tab_stats:
+                _render_callout_stats_tab()
+            with tab_rankings:
+                _render_rankings_tab()
+        finally:
+            st.session_state.pop("_ranking_rerun_memo", None)
 
 
 if __name__ == "__main__":

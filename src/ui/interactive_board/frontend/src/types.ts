@@ -18,6 +18,10 @@ export const BOARD_EDIT_KINDS = ["move", "swap", "assign", "open"] as const;
 
 export type BoardEditKind = (typeof BOARD_EDIT_KINDS)[number];
 
+export const ATTENDANCE_ACTION_MODES = ["callout", "tardy"] as const;
+
+export type AttendanceActionMode = (typeof ATTENDANCE_ACTION_MODES)[number];
+
 export interface BoardVehicle {
   vehicleId: string;
   status: string;
@@ -87,6 +91,7 @@ export interface BoardPayload {
   freezeBeforeDayIdx: number;
   maxConsecutiveDaysLimit: number;
   dbReadError: boolean;
+  canQuickLogAttendance?: boolean | undefined;
   versionToken: string | null;
   vehicles: BoardVehicle[];
   rows: BoardRow[];
@@ -121,7 +126,21 @@ export interface BoardSaveBatchEvent {
   edits: BoardEditActionPayload[];
 }
 
-export type BoardComponentEvent = BoardPickupTapEvent | BoardSaveBatchEvent;
+export interface BoardAttendanceActionEvent {
+  event_id: number;
+  type: "attendance_action";
+  block_id: string;
+  action: AttendanceActionMode;
+  slot: BoardSlotRefPayload;
+  driver_name: string;
+  iso_date: string;
+  shift: ShiftName;
+}
+
+export type BoardComponentEvent =
+  | BoardPickupTapEvent
+  | BoardSaveBatchEvent
+  | BoardAttendanceActionEvent;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -275,6 +294,12 @@ export function isBoardPayload(value: unknown): value is BoardPayload {
     value.editTarget !== undefined &&
     value.editTarget !== null &&
     !isOneOf(value.editTarget, EDIT_TARGETS)
+  ) {
+    return false;
+  }
+  if (
+    value.canQuickLogAttendance !== undefined &&
+    typeof value.canQuickLogAttendance !== "boolean"
   ) {
     return false;
   }

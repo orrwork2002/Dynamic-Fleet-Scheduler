@@ -7,8 +7,9 @@ import logging
 import os
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import streamlit as st
 from streamlit.components.v1 import declare_component
@@ -22,7 +23,12 @@ DEV_URL_ENV_VAR = "INTERACTIVE_BOARD_DEV_URL"
 FRONTEND_BUILD_DIR = Path(__file__).resolve().parent / "frontend" / "build"
 
 _VALID_EDIT_KINDS: frozenset[str] = frozenset({"move", "swap", "assign", "open"})
+_VALID_ATTENDANCE_ACTIONS: frozenset[str] = frozenset({"callout", "tardy"})
+_VALID_ATTENDANCE_SHIFTS: frozenset[str] = frozenset({"Morning", "Afternoon"})
 _COMPONENT_CACHE: dict[str, Callable[..., Any]] = {}
+
+AttendanceActionKind = Literal["callout", "tardy"]
+AttendanceShiftName = Literal["Morning", "Afternoon"]
 
 
 @dataclass(slots=True, frozen=True)
@@ -44,7 +50,24 @@ class InteractiveBoardSaveEvent:
     edits: tuple[BoardEditAction, ...]
 
 
-InteractiveBoardEvent = InteractiveBoardPickupEvent | InteractiveBoardSaveEvent
+@dataclass(slots=True, frozen=True)
+class InteractiveBoardAttendanceEvent:
+    """Validated manager quick-log attendance event emitted by the React board."""
+
+    event_id: int
+    block_id: str
+    action: AttendanceActionKind
+    slot: BoardSlotRef
+    driver_name: str
+    iso_date: str
+    shift: AttendanceShiftName
+
+
+InteractiveBoardEvent = (
+    InteractiveBoardPickupEvent
+    | InteractiveBoardSaveEvent
+    | InteractiveBoardAttendanceEvent
+)
 
 
 def _event_state_key(component_key: str) -> str:
@@ -147,6 +170,7 @@ def parse_board_component_event(
     *,
     expected_mode: str | None = None,
     expected_block_id: str | None = None,
+    allow_quick_log_attendance: bool = False,
 ) -> InteractiveBoardEvent | None:
     """
     Validates and converts a raw JSON payload returned by the React component into a typed
@@ -198,6 +222,49 @@ def parse_board_component_event(
             block_id=clean_block_id,
             version_token=version_token,
             edits=tuple(parsed_edits),
+        )
+
+    if event_type == "attendance_action":
+        if not allow_quick_log_attendance:
+            return None
+        if expected_mode is not None and expected_mode not in (
+            "read_only",
+            "manager_edit",
+        ):
+            return None
+        action_raw = raw_event.get("action")
+        if (
+            not isinstance(action_raw, str)
+            or action_raw not in _VALID_ATTENDANCE_ACTIONS
+        ):
+            return None
+        slot = _parse_slot_ref(raw_event.get("slot"))
+        if slot is None:
+            return None
+        driver_raw = raw_event.get("driver_name")
+        if not isinstance(driver_raw, str) or not driver_raw.strip():
+            return None
+        iso_raw = raw_event.get("iso_date")
+        if not isinstance(iso_raw, str):
+            return None
+        clean_iso = iso_raw.strip()
+        if len(clean_iso) != 10:
+            return None
+        try:
+            date.fromisoformat(clean_iso)
+        except ValueError:
+            return None
+        shift_raw = raw_event.get("shift")
+        if not isinstance(shift_raw, str) or shift_raw not in _VALID_ATTENDANCE_SHIFTS:
+            return None
+        return InteractiveBoardAttendanceEvent(
+            event_id=event_id,
+            block_id=clean_block_id,
+            action=cast(AttendanceActionKind, action_raw),
+            slot=slot,
+            driver_name=driver_raw.strip(),
+            iso_date=clean_iso,
+            shift=cast(AttendanceShiftName, shift_raw),
         )
 
     return None
@@ -336,8 +403,9 @@ def render_interactive_board(
 
     if bool(payload.get("dbReadError")):
         return None
+    can_quick_log = bool(payload.get("canQuickLogAttendance"))
     board_mode = str(payload.get("boardMode") or "read_only")
-    if board_mode == "read_only":
+    if board_mode == "read_only" and not can_quick_log:
         return None
 
     block_id_raw = payload.get("blockId")
@@ -346,6 +414,7 @@ def render_interactive_board(
         raw_event,
         expected_mode=board_mode,
         expected_block_id=expected_block_id,
+        allow_quick_log_attendance=can_quick_log,
     )
     if parsed is None:
         return None
@@ -363,6 +432,9 @@ __all__ = [
     "COMPONENT_NAME",
     "DEV_URL_ENV_VAR",
     "FRONTEND_BUILD_DIR",
+    "AttendanceActionKind",
+    "AttendanceShiftName",
+    "InteractiveBoardAttendanceEvent",
     "InteractiveBoardEvent",
     "InteractiveBoardPickupEvent",
     "InteractiveBoardSaveEvent",

@@ -23,8 +23,15 @@ DEFAULT_DRIVER_EMAIL_DOMAIN: str = "example.com"
 
 def get_default_driver_email_domain() -> str:
     """Returns the fallback driver email domain from `DEFAULT_DRIVER_EMAIL_DOMAIN` (default `example.com`)."""
-    raw = os.environ.get("DEFAULT_DRIVER_EMAIL_DOMAIN", "").strip().lstrip("@").strip().lower()
+    raw = (
+        os.environ.get("DEFAULT_DRIVER_EMAIL_DOMAIN", "")
+        .strip()
+        .lstrip("@")
+        .strip()
+        .lower()
+    )
     return raw or DEFAULT_DRIVER_EMAIL_DOMAIN
+
 
 DRIVER_EMAILS: dict[str, str] = {
     "Alex": "alex@example.com",
@@ -63,6 +70,7 @@ DRIVER_NAME_ALIASES: dict[str, str] = {
     "morgen": "Morgan",
 }
 
+
 def is_open_shift_entity(name: str | None) -> bool:
     """Returns True if `name` represents `OPEN SHIFTS` or an unassigned/open token."""
     if not name:
@@ -70,9 +78,18 @@ def is_open_shift_entity(name: str | None) -> bool:
     u = name.strip().upper()
     return (
         u == OPEN_SHIFTS_KEY
-        or u in {"OPEN", "OPEN SHIFT", "OPEN SLOT", "OPEN SLOTS", "OPEN (UNFILLED)", "UNASSIGNED"}
+        or u
+        in {
+            "OPEN",
+            "OPEN SHIFT",
+            "OPEN SLOT",
+            "OPEN SLOTS",
+            "OPEN (UNFILLED)",
+            "UNASSIGNED",
+        }
         or u.startswith("OPEN ")
     )
+
 
 def normalize_driver_name(raw_name: str | None) -> str:
     """Normalizes driver name aliases (e.g. 'Avry' -> 'Avery') while preserving 'OPEN SHIFTS'."""
@@ -82,6 +99,7 @@ def normalize_driver_name(raw_name: str | None) -> str:
     if is_open_shift_entity(cleaned):
         return OPEN_SHIFTS_KEY
     return DRIVER_NAME_ALIASES.get(cleaned.lower(), cleaned)
+
 
 def parse_shift_label(shift_str: str | None) -> str | None:
     """Maps a shift label to `'Morning'` or `'Afternoon'`, returning `None` if unrecognized."""
@@ -123,7 +141,9 @@ def _ordinal(n: int) -> str:
     return f"{n}" + {1: "st", 2: "nd", 3: "rd"}.get(n % 10, "th")
 
 
-def generate_day_labels(start_date: date, cycle_length_days: int = 14) -> list[tuple[int, int, str, str]]:
+def generate_day_labels(
+    start_date: date, cycle_length_days: int = 14
+) -> list[tuple[int, int, str, str]]:
     """Dynamically generates (day_idx, week_num, short_label, iso_date) from any start_date."""
     labels: list[tuple[int, int, str, str]] = []
     for i in range(cycle_length_days):
@@ -139,13 +159,18 @@ def get_hub_today(tz_name: str = HUB_TIMEZONE) -> date:
     try:
         return datetime.now(ZoneInfo(tz_name)).date()
     except (ZoneInfoNotFoundError, KeyError, ValueError) as exc:
-        logger.warning("Invalid hub timezone %r; falling back to local date.today(): %s", tz_name, exc)
+        logger.warning(
+            "Invalid hub timezone %r; falling back to local date.today(): %s",
+            tz_name,
+            exc,
+        )
         return date.today()
 
 
 @dataclass
 class VehicleSpec:
     """Section 1: Active Fleet & Shift Capacity Engine vehicle specification."""
+
     vehicle_id: str
     status: str  # "Active" or "Grounded"
     shifts_per_day: int = 2
@@ -163,7 +188,10 @@ class VehicleSpec:
         """Returns True if the vehicle is active on a specific day_idx (0..13)."""
         if self.is_active:
             return True
-        return self.grounded_from_day_idx is not None and day_idx < self.grounded_from_day_idx
+        return (
+            self.grounded_from_day_idx is not None
+            and day_idx < self.grounded_from_day_idx
+        )
 
     @property
     def shifts_per_week(self) -> int:
@@ -171,13 +199,16 @@ class VehicleSpec:
 
     @property
     def two_week_shift_demand(self) -> int:
-        base_dem = sum(self.shifts_per_day for d in range(14) if self.is_active_on_day(d))
+        base_dem = sum(
+            self.shifts_per_day for d in range(14) if self.is_active_on_day(d)
+        )
         return base_dem * _normalize_crew_size(self.crew_size)
 
 
 @dataclass
 class SystemConstraintParams:
     """Section 2: System Constraint Parameters from the Control Panel."""
+
     max_shifts_per_driver_day: int = 1
     high_availability_threshold_days: int = 6
     target_band_min: int = 7
@@ -191,6 +222,7 @@ class SystemConstraintParams:
 @dataclass
 class CycleDateConfig:
     """Section 3: Modular Cycle Date Engine configuration."""
+
     week1_start: date = date(2026, 10, 25)
     cycle_length_days: int = 14
 
@@ -218,15 +250,16 @@ class CycleDateConfig:
 @dataclass
 class DriverProfile:
     """Section 4: Driver Roster, Day-by-Day Availability, Custom Rules & Priority Shift Allocator."""
+
     name: str
-    shift_type: str          # "Morning" or "Afternoon"
-    status: str              # "Active" or "Inactive"
-    avail_days_per_wk: int   # Automatically synced with len(available_weekdays)
-    min_wkly: int            # Minimum shifts/week (e.g. 3)
-    max_wkly: int            # Maximum shifts/week (e.g. 3, 4, or 5)
-    target_2wk: int          # 2-Week Target shifts (e.g. 6, 7, 8, or 9)
-    target_w1: int           # Week 1 Target shifts
-    target_w2: int           # Week 2 Target shifts
+    shift_type: str  # "Morning" or "Afternoon"
+    status: str  # "Active" or "Inactive"
+    avail_days_per_wk: int  # Automatically synced with len(available_weekdays)
+    min_wkly: int  # Minimum shifts/week (e.g. 3)
+    max_wkly: int  # Maximum shifts/week (e.g. 3, 4, or 5)
+    target_2wk: int  # 2-Week Target shifts (e.g. 6, 7, 8, or 9)
+    target_w1: int  # Week 1 Target shifts
+    target_w2: int  # Week 2 Target shifts
     preferred_vehicles: list[str] = field(default_factory=list)
     available_weekdays: list[int] = field(default_factory=lambda: [0, 1, 2, 3, 4, 5, 6])
     unavailable_days: list[int] = field(default_factory=list)
@@ -239,14 +272,29 @@ class DriverProfile:
     custom_notes: str = ""
     two_person_qualified: bool = False
     is_fill_in: bool = False
+    hard_min_wkly: int = 2
 
     def __post_init__(self) -> None:
         self.two_person_qualified = bool(self.two_person_qualified)
         self.is_fill_in = bool(self.is_fill_in)
+        try:
+            min_wkly_clamped = max(0, int(self.min_wkly))
+        except (TypeError, ValueError):
+            min_wkly_clamped = 0
+        if self.hard_min_wkly is None:
+            raw_hard_min = 2
+        else:
+            try:
+                raw_hard_min = int(self.hard_min_wkly)
+            except (TypeError, ValueError):
+                raw_hard_min = 2
+        self.hard_min_wkly = max(0, min(raw_hard_min, min_wkly_clamped))
 
     @property
     def available_weekdays_label(self) -> str:
-        return ", ".join(WEEKDAY_NAMES[i] for i in sorted(self.available_weekdays) if 0 <= i <= 6)
+        return ", ".join(
+            WEEKDAY_NAMES[i] for i in sorted(self.available_weekdays) if 0 <= i <= 6
+        )
 
 
 DEFAULT_SOLVER_WORKERS_CAP: int = 4
@@ -268,6 +316,7 @@ def get_solver_num_workers_limit() -> int:
 @dataclass
 class SolverConfig:
     """Execution and penalty weight settings for Google OR-Tools CP-SAT."""
+
     time_limit_seconds: float = 15.0
     num_search_workers: int = field(default_factory=get_solver_num_workers_limit)
     enforce_exact_weekly_targets: bool = False
@@ -284,6 +333,11 @@ class SolverConfig:
     weight_reference_similarity: int = 10
     weight_day_work_change: int = 450
     weight_unaffected_vehicle_change: int = 1400
+    use_rank_priority_mode: bool = True
+    weight_tier2_soft_max_excess: int = 180000
+    weight_hard_floor_shortfall: int = 80000
+    weight_soft_min_shortfall: int = 35000
+    weight_rank_priority_bonus: int = 4000
 
     def __post_init__(self) -> None:
         worker_limit = get_solver_num_workers_limit()
@@ -292,11 +346,24 @@ class SolverConfig:
         except (TypeError, ValueError):
             requested = worker_limit
         self.num_search_workers = max(1, min(requested, worker_limit))
+        self.use_rank_priority_mode = bool(self.use_rank_priority_mode)
+        for attr, default_val in (
+            ("weight_tier2_soft_max_excess", 180000),
+            ("weight_hard_floor_shortfall", 80000),
+            ("weight_soft_min_shortfall", 35000),
+            ("weight_rank_priority_bonus", 4000),
+        ):
+            try:
+                coerced = int(getattr(self, attr))
+            except (TypeError, ValueError):
+                coerced = default_val
+            setattr(self, attr, max(0, coerced))
 
 
 @dataclass
 class AssignmentRecord:
     """Single shift assignment record."""
+
     day_idx: int
     week_num: int
     day_label: str
@@ -309,6 +376,7 @@ class AssignmentRecord:
 @dataclass
 class HistoricalCycleRecord:
     """Saved record of a past 2-week schedule cycle stored in history/schedule_archive.json."""
+
     record_id: str
     cycle_label: str
     saved_at: str
@@ -321,6 +389,7 @@ class HistoricalCycleRecord:
 @dataclass
 class ScheduleResult:
     """Container for solver output, Control Panel metrics, and structured views for UI and Excel export."""
+
     status: str
     objective_value: float
     solve_time_seconds: float
@@ -341,6 +410,7 @@ class ScheduleResult:
     def all_vehicle_ids(self) -> list[str]:
         return [v.vehicle_id for v in self.fleet]
 
+
 # --- Merged via refactoring_blueprint.txt ---
 TIME_OFF_PARTNER_KEY: str = "TIME OFF (PTO)"
 
@@ -357,12 +427,14 @@ SHIFT_TIME_WINDOWS: dict[str, tuple[str, str, str]] = {
     "Afternoon": ("143000", "233000", "2:30 PM – 11:30 PM"),
 }
 
+
 def _normalize_crew_size(val: Any) -> int:
     """Coerces a vehicle crew size value into `1` (Solo) or `2` (2-Person Crew)."""
     try:
         return 2 if int(val) >= 2 else 1
     except (TypeError, ValueError):
         return 1
+
 
 def _get_vehicle_crew_size_map() -> dict[str, int]:
     """Returns the active `vehicle_id -> crew_size (1 or 2)` map from session state."""
@@ -377,6 +449,7 @@ def _get_vehicle_crew_size_map() -> dict[str, int]:
             out[v_spec.vehicle_id] = _normalize_crew_size(v_spec.crew_size)
     return out
 
+
 def _get_driver_two_person_qualified_map() -> dict[str, bool]:
     """Returns the active `driver_name -> two_person_qualified (bool)` map from session state."""
     raw = st.session_state.get("driver_two_person_qualified", {})
@@ -390,10 +463,12 @@ def _get_driver_two_person_qualified_map() -> dict[str, bool]:
             out[d_prof.name] = bool(d_prof.two_person_qualified)
     return out
 
+
 def _set_vehicle_crew_size_attr(v_spec: VehicleSpec, crew_size: int) -> VehicleSpec:
     """Sets normalized `crew_size` (`1` or `2`) on a `VehicleSpec` instance."""
     v_spec.crew_size = _normalize_crew_size(crew_size)
     return v_spec
+
 
 def _get_vehicle_crew_size(
     vehicle_or_id: Any,
@@ -430,10 +505,12 @@ def _get_vehicle_crew_size(
             return _normalize_crew_size(matched_vehicle.crew_size)
     return _normalize_crew_size(_get_vehicle_crew_size_map().get(v_id, 1))
 
+
 def _set_driver_qualified_attr(d_prof: DriverProfile, qualified: bool) -> DriverProfile:
     """Sets `two_person_qualified` (`bool`) on a `DriverProfile` instance."""
     d_prof.two_person_qualified = bool(qualified)
     return d_prof
+
 
 def _is_driver_two_person_qualified(
     driver_or_name: Any,
@@ -512,10 +589,12 @@ def _is_driver_fill_in(
 
 ShiftAssignment = AssignmentRecord
 
+
 def _shift_key_for_seat(base_shift: str, seat_idx: int = 1) -> str:
     """Returns `'Morning'` / `'Afternoon'` for Seat 1 and `'Morning (Seat 2)'` / `'Afternoon (Seat 2)'` for Seat 2."""
     clean_base = normalize_raw_shift(base_shift)
     return f"{clean_base}{SEAT_2_SUFFIX}" if int(seat_idx) == 2 else clean_base
+
 
 def _parse_shift_and_seat(raw_shift_str: str | None) -> tuple[str, int]:
     """
@@ -528,10 +607,12 @@ def _parse_shift_and_seat(raw_shift_str: str | None) -> tuple[str, int]:
         return base_shf, 2
     return base_shf, 1
 
+
 def _normalize_shift_preserving_seat(raw_shift_str: str | None) -> str:
     """Normalizes a shift label while preserving `(Seat 2)` composite key when present."""
     base_shf, seat_idx = _parse_shift_and_seat(raw_shift_str)
     return _shift_key_for_seat(base_shf, seat_idx)
+
 
 def _is_open_or_unassigned_cell(occ_val: str | None) -> bool:
     """Returns True if a grid cell occupant string represents an open or unassigned shift slot."""
@@ -539,7 +620,13 @@ def _is_open_or_unassigned_cell(occ_val: str | None) -> bool:
     if not s:
         return True
     s_up = s.upper()
-    return s_up.startswith(("OPEN", "UNASSIGNED")) or s in ("—", "OFF", "★ OPEN SHIFT", "★ OPEN SEAT")
+    return s_up.startswith(("OPEN", "UNASSIGNED")) or s in (
+        "—",
+        "OFF",
+        "★ OPEN SHIFT",
+        "★ OPEN SEAT",
+    )
+
 
 def _get_co_driver_on_slot(
     result: ScheduleResult,
@@ -569,7 +656,9 @@ def _get_co_driver_on_slot(
     if c_size < 2 and seat2_key not in result.grid_lookup:
         return None
 
-    occ1 = str(result.grid_lookup.get((day_idx, v_id, base_shf), OPEN_SHIFT_LABEL)).strip()
+    occ1 = str(
+        result.grid_lookup.get((day_idx, v_id, base_shf), OPEN_SHIFT_LABEL)
+    ).strip()
     occ2 = str(result.grid_lookup.get(seat2_key, OPEN_SHIFT_LABEL)).strip()
     if occ1.lower() == norm_drv.lower():
         partner_raw = occ2
@@ -589,11 +678,13 @@ def _get_co_driver_on_slot(
         if (
             verified_driver_name
             and co_drv
-            and co_drv.lower() == normalize_driver_name(verified_driver_name).strip().lower()
+            and co_drv.lower()
+            == normalize_driver_name(verified_driver_name).strip().lower()
         ):
             return partner_raw
         return "🚨 CALLED OUT"
     return partner_raw
+
 
 def _get_driver_exact_seat_key_on_day(
     result: ScheduleResult,
@@ -612,6 +703,8 @@ def _get_driver_exact_seat_key_on_day(
     if is_worked_driver_lookup_entry(shf, veh):
         return (normalize_raw_shift(shf), veh, 1)
     return None
+
+
 # --- Call-Out Status Helpers (Append to bottom of src/models.py) ---
 CALLED_OUT_PREFIX: str = "CALLED OUT: "
 

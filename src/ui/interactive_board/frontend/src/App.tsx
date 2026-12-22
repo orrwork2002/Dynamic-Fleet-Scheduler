@@ -12,7 +12,7 @@ import {
 } from "@dnd-kit/core";
 import { type ReactElement, useEffect, useMemo, useReducer, useState } from "react";
 import { type ComponentProps, Streamlit } from "streamlit-component-lib";
-import { BoardGrid } from "./BoardGrid";
+import { type AttendanceQuickLogTarget, BoardGrid } from "./BoardGrid";
 import { DriverRosterRail } from "./DriverRosterRail";
 import {
   applyStagedEditsToRows,
@@ -25,6 +25,7 @@ import {
   slotsEqual,
 } from "./guardrails";
 import {
+  type AttendanceActionMode,
   type BoardComponentEvent,
   type BoardEditActionPayload,
   type BoardPayload,
@@ -212,6 +213,11 @@ export function App({
   }
 
   const isManagerEdit = payload.boardMode === "manager_edit" && !payload.dbReadError && !disabled;
+  const canQuickLogAttendance =
+    payload.canQuickLogAttendance === true &&
+    !payload.dbReadError &&
+    !disabled &&
+    staging.edits.length === 0;
   const activeSource = activeDragSource ?? selectedSource;
 
   const commitCandidateMove = (source: DragSource, targetSlot: BoardSlotRefPayload): void => {
@@ -376,6 +382,25 @@ export function App({
     });
   };
 
+  const handleQuickLogAttendance = (
+    target: AttendanceQuickLogTarget,
+    action: AttendanceActionMode,
+  ): void => {
+    if (!canQuickLogAttendance) {
+      return;
+    }
+    onEmitEvent({
+      event_id: nextEventId(),
+      type: "attendance_action",
+      block_id: payload.blockId,
+      action,
+      slot: target.slot,
+      driver_name: target.driverName,
+      iso_date: target.isoDate,
+      shift: target.shift,
+    });
+  };
+
   const handleHoverDropEval = (
     slot: BoardSlotRefPayload | null,
     evaluation: DropEvaluation | null,
@@ -534,9 +559,11 @@ export function App({
             selectedSource={selectedSource}
             tapEditMode={tapEditMode}
             disabled={disabled}
+            canQuickLog={canQuickLogAttendance}
             onTapOpenShift={handleTapOpenShift}
             onTapEditSlot={handleTapEditSlot}
             onVacateSlot={handleVacateSlot}
+            onQuickLogAttendance={handleQuickLogAttendance}
             onHoverDropEval={handleHoverDropEval}
           />
         </div>

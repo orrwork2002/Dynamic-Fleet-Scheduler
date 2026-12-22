@@ -1888,3 +1888,497 @@ def test_refresh_session_cache_hydrates_and_clears_draft_saved_at(
     monkeypatch.setattr(sm_mod, "_load_extended_state_from_db", _fake_load_ext_no_draft)
     sm_mod._refresh_session_cache_from_db(auth_context=_MGR_CTX)
     assert "_draft_schedule_saved_at" not in fake_session_state
+
+
+# ==============================================================================
+# 10. TASK 9: HARD_MIN_WKLY / RANK CONFIG UPSERTS & _BG_LOOP LIVE RANKING SOLVES
+# ==============================================================================
+
+
+class _ForbiddenSessionState:
+    """Fails immediately if `_bg_loop` persistence/solve code touches `st.session_state`."""
+
+    def get(self, *_args, **_kwargs):
+        raise AssertionError("Must not read st.session_state on _bg_loop")
+
+    def __getitem__(self, _key):
+        raise AssertionError("Must not index st.session_state on _bg_loop")
+
+    def __contains__(self, _key):
+        raise AssertionError("Must not inspect st.session_state on _bg_loop")
+
+
+@pytest.mark.asyncio
+async def test_persist_and_sync_upserts_hard_min_wkly_and_solver_rank_config(
+    async_db_engine: AsyncEngine,
+) -> None:
+    """Task 9: `ON CONFLICT DO UPDATE` upserts persist `hard_min_wkly` and all 5 `SolverConfig` rank fields without dropping them."""
+    from src.database import SolverConfigORM
+
+    session_factory = async_sessionmaker(
+        bind=async_db_engine, class_=AsyncSession, expire_on_commit=False
+    )
+
+    @asynccontextmanager
+    async def _db_ctx():
+        async with session_factory() as sess:
+            yield sess
+
+    fleet, drivers, sys_params, cycle_dates, _, _ = _make_small_bundle()
+    drivers[0].hard_min_wkly = 1
+    drivers[1].min_wkly = 0
+    drivers[1].hard_min_wkly = 0
+    drivers[1].is_fill_in = True
+    cfg1 = SolverConfig(
+        use_rank_priority_mode=False,
+        weight_tier2_soft_max_excess=195000,
+        weight_hard_floor_shortfall=88000,
+        weight_soft_min_shortfall=39000,
+        weight_rank_priority_bonus=4800,
+    )
+
+    with (
+        patch.object(sp_mod, "init_db", AsyncMock()),
+        patch.object(sp_mod, "get_db_session", _db_ctx),
+    ):
+        await sp_mod._persist_and_sync_state_async(
+            re_solve=False,
+            anchor_ref=False,
+            target_fleet=fleet,
+            target_drivers=drivers,
+            target_sys_params=sys_params,
+            target_cycle_dates=cycle_dates,
+            target_config=cfg1,
+            updated_crew_sizes={"102": 1, "101": 2},
+            updated_driver_qual={"Alex": True, "Taylor": False},
+            updated_driver_fill_in={"Alex": False, "Taylor": True},
+            auth_context=_MGR_CTX,
+        )
+
+    async with session_factory() as check1:
+        cfg_row1 = await check1.get(SolverConfigORM, 1)
+        assert cfg_row1 is not None
+        assert cfg_row1.use_rank_priority_mode is False
+        assert cfg_row1.weight_tier2_soft_max_excess == 195000
+        assert cfg_row1.weight_hard_floor_shortfall == 88000
+        assert cfg_row1.weight_soft_min_shortfall == 39000
+        assert cfg_row1.weight_rank_priority_bonus == 4800
+        alex1 = await check1.get(DriverProfileORM, "Alex")
+        taylor1 = await check1.get(DriverProfileORM, "Taylor")
+        assert alex1 is not None and alex1.hard_min_wkly == 1
+        assert taylor1 is not None and taylor1.hard_min_wkly == 0
+
+    # Second upsert exercises the ON CONFLICT DO UPDATE branch
+    drivers[0].hard_min_wkly = 3
+    cfg2 = SolverConfig(
+        use_rank_priority_mode=True,
+        weight_tier2_soft_max_excess=205000,
+        weight_hard_floor_shortfall=92000,
+        weight_soft_min_shortfall=41000,
+        weight_rank_priority_bonus=5100,
+    )
+    with (
+        patch.object(sp_mod, "init_db", AsyncMock()),
+        patch.object(sp_mod, "get_db_session", _db_ctx),
+    ):
+        await sp_mod._persist_and_sync_state_async(
+            re_solve=False,
+            anchor_ref=False,
+            target_fleet=fleet,
+            target_drivers=drivers,
+            target_sys_params=sys_params,
+            target_cycle_dates=cycle_dates,
+            target_config=cfg2,
+            updated_crew_sizes={"102": 1, "101": 2},
+            updated_driver_qual={"Alex": True, "Taylor": False},
+            updated_driver_fill_in={"Alex": False, "Taylor": True},
+            auth_context=_MGR_CTX,
+        )
+
+    async with session_factory() as check2:
+        cfg_row2 = await check2.get(SolverConfigORM, 1)
+        assert cfg_row2 is not None
+        assert cfg_row2.use_rank_priority_mode is True
+        assert cfg_row2.weight_tier2_soft_max_excess == 205000
+        assert cfg_row2.weight_hard_floor_shortfall == 92000
+        assert cfg_row2.weight_soft_min_shortfall == 41000
+        assert cfg_row2.weight_rank_priority_bonus == 5100
+        alex2 = await check2.get(DriverProfileORM, "Alex")
+        assert alex2 is not None and alex2.hard_min_wkly == 3
+
+
+@pytest.mark.asyncio
+async def test_persist_and_sync_re_solve_loads_live_db_rankings_without_session_state(
+    async_db_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Task 9: `_persist_and_sync_state_async(re_solve=True)` loads live DB rankings off `_bg_loop` with zero `st.session_state` access and obeys `D-013c`."""
+    from src.database import CallOutRecordORM
+    from src.models import get_hub_today
+    from src.ranking_engine import RankingPolicyConfig
+    from src.ranking_store import update_ranking_policy
+
+    session_factory = async_sessionmaker(
+        bind=async_db_engine, class_=AsyncSession, expire_on_commit=False
+    )
+
+    @asynccontextmanager
+    async def _db_ctx():
+        async with session_factory() as sess:
+            yield sess
+
+    hub_today = get_hub_today()
+    past_start = hub_today - timedelta(days=20)
+    next_start = hub_today + timedelta(days=1)
+
+    fleet = [
+        VehicleSpec(vehicle_id="102", status="Active", shifts_per_day=2, crew_size=1)
+    ]
+    drivers = [
+        DriverProfile(
+            name="Alex",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=7,
+            min_wkly=2,
+            max_wkly=5,
+            hard_min_wkly=1,
+            target_2wk=7,
+            target_w1=4,
+            target_w2=3,
+        ),
+        DriverProfile(
+            name="Morgan",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=7,
+            min_wkly=2,
+            max_wkly=5,
+            hard_min_wkly=1,
+            target_2wk=7,
+            target_w1=3,
+            target_w2=4,
+        ),
+    ]
+    sys_params = SystemConstraintParams(
+        total_driver_headcount=2,
+        morning_drivers_headcount=2,
+        afternoon_drivers_headcount=0,
+    )
+    cycle_dates = CycleDateConfig(week1_start=next_start, cycle_length_days=14)
+
+    # Seed historical attendance in the last 60 days: Alex 10 scheduled + 2 unexcused call-outs
+    # (80% reliability -> Tier 2 floor eff_max=1); Morgan 10 scheduled + 0 call-outs (100% -> Tier 1).
+    hist_grid: dict[str, str] = {}
+    for d_i in range(10):
+        hist_grid[f"{d_i}|102|Morning"] = "Alex"
+        hist_grid[f"{d_i}|103|Morning"] = "Morgan"
+    async with session_factory() as seed_sess:
+        seed_sess.add(
+            HistoricalCycleRecordORM(
+                record_id="hist-rank-bg-1",
+                cycle_label=f"Cycle: {past_start.isoformat()}",
+                saved_at=datetime.now(UTC).isoformat(),
+                driver_shift_counts={"Alex": 10, "Morgan": 10},
+                driver_targets={"Alex": 7, "Morgan": 7},
+                grid_lookup_serialized=hist_grid,
+                notes="",
+            )
+        )
+        for co_idx in (1, 2):
+            co_dt = past_start + timedelta(days=co_idx)
+            seed_sess.add(
+                CallOutRecordORM(
+                    week_of=past_start.isoformat(),
+                    day_idx=co_idx,
+                    day_label=co_dt.strftime("%a %d"),
+                    calendar_date=co_dt.isoformat(),
+                    shift="Morning",
+                    vehicle="102",
+                    driver="Alex",
+                    vacated_to_open=False,
+                    is_excused=False,
+                    incident_category="unexcused_callout",
+                    notes="Unexcused absence",
+                )
+            )
+        await seed_sess.commit()
+
+    # Role enforcement: Unauthenticated and Driver must be denied before touching rankings/solver
+    for denied_ctx in (_UNAUTH_CTX, _DRV_CTX):
+        with pytest.raises(AuthorizationError):
+            await sp_mod._persist_and_sync_state_async(
+                re_solve=True,
+                anchor_ref=False,
+                target_fleet=fleet,
+                target_drivers=drivers,
+                target_sys_params=sys_params,
+                target_cycle_dates=cycle_dates,
+                target_config=SolverConfig(
+                    use_rank_priority_mode=True,
+                    time_limit_seconds=5.0,
+                    num_search_workers=1,
+                ),
+                updated_crew_sizes={"102": 1},
+                updated_driver_qual={"Alex": False, "Morgan": False},
+                auth_context=denied_ctx,
+            )
+
+    # Manager solve with Rank-Prioritized mode ON and policy.enabled=True (default):
+    # Must NOT touch st.session_state on _bg_loop and must favor Tier 1 Morgan (10) over Tier 2 Alex (4).
+    monkeypatch.setattr(st, "session_state", _ForbiddenSessionState())
+    with (
+        patch.object(sp_mod, "init_db", AsyncMock()),
+        patch.object(sp_mod, "get_db_session", _db_ctx),
+    ):
+        rank_res = await sp_mod._persist_and_sync_state_async(
+            re_solve=True,
+            anchor_ref=False,
+            target_fleet=fleet,
+            target_drivers=drivers,
+            target_sys_params=sys_params,
+            target_cycle_dates=cycle_dates,
+            target_config=SolverConfig(
+                use_rank_priority_mode=True,
+                time_limit_seconds=5.0,
+                num_search_workers=1,
+            ),
+            updated_crew_sizes={"102": 1},
+            updated_driver_qual={"Alex": False, "Morgan": False},
+            auth_context=_MGR_CTX,
+        )
+
+    assert rank_res is not None
+    assert rank_res.status.startswith(("OPTIMAL", "FEASIBLE"))
+    morgan_rank_shifts = sum(1 for a in rank_res.assignments if a.driver == "Morgan")
+    alex_rank_shifts = sum(1 for a in rank_res.assignments if a.driver == "Alex")
+    assert morgan_rank_shifts == 10
+    assert alex_rank_shifts == 4
+
+    # D-013c: Disabling ranking policy in DB falls back to Legacy Fair-Share even when config.use_rank_priority_mode=True
+    await update_ranking_policy(
+        RankingPolicyConfig(enabled=False),
+        auth_context=_MGR_CTX,
+        session_factory=session_factory,
+    )
+    with (
+        patch.object(sp_mod, "init_db", AsyncMock()),
+        patch.object(sp_mod, "get_db_session", _db_ctx),
+    ):
+        legacy_res = await sp_mod._persist_and_sync_state_async(
+            re_solve=True,
+            anchor_ref=False,
+            target_fleet=fleet,
+            target_drivers=drivers,
+            target_sys_params=sys_params,
+            target_cycle_dates=cycle_dates,
+            target_config=SolverConfig(
+                use_rank_priority_mode=True,
+                time_limit_seconds=5.0,
+                num_search_workers=1,
+            ),
+            updated_crew_sizes={"102": 1},
+            updated_driver_qual={"Alex": False, "Morgan": False},
+            auth_context=_MGR_CTX,
+        )
+
+    assert legacy_res is not None
+    assert legacy_res.status.startswith(("OPTIMAL", "FEASIBLE"))
+    morgan_legacy_shifts = sum(
+        1 for a in legacy_res.assignments if a.driver == "Morgan"
+    )
+    alex_legacy_shifts = sum(1 for a in legacy_res.assignments if a.driver == "Alex")
+    assert morgan_legacy_shifts == 7
+    assert alex_legacy_shifts == 7
+
+
+def test_build_next_block_schedule_for_stack_wires_db_rankings_and_enforces_rbac(
+    tmp_path,
+) -> None:
+    """Task 9: `build_next_block_schedule_for_stack` enforces Manager RBAC and wires live DB `ranking_snapshots` respecting `D-013c`."""
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    from src.database import Base, CallOutRecordORM
+    from src.history_store import run_async
+    from src.models import get_hub_today
+    from src.ranking_engine import RankingPolicyConfig
+    from src.ranking_store import update_ranking_policy
+
+    hub_today = get_hub_today()
+    past_start = hub_today - timedelta(days=20)
+    next_start = hub_today + timedelta(days=15)
+
+    fleet = [
+        VehicleSpec(vehicle_id="102", status="Active", shifts_per_day=2, crew_size=1)
+    ]
+    drivers = [
+        DriverProfile(
+            name="Alex",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=7,
+            min_wkly=2,
+            max_wkly=5,
+            hard_min_wkly=1,
+            target_2wk=7,
+            target_w1=4,
+            target_w2=3,
+        ),
+        DriverProfile(
+            name="Morgan",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=7,
+            min_wkly=2,
+            max_wkly=5,
+            hard_min_wkly=1,
+            target_2wk=7,
+            target_w1=3,
+            target_w2=4,
+        ),
+    ]
+    sys_params = SystemConstraintParams(
+        total_driver_headcount=2,
+        morning_drivers_headcount=2,
+        afternoon_drivers_headcount=0,
+    )
+    latest_res = ScheduleResult(
+        status="OPTIMAL",
+        objective_value=0.0,
+        solve_time_seconds=0.1,
+        fleet=fleet,
+        system_params=sys_params,
+        cycle_dates=CycleDateConfig(
+            week1_start=next_start - timedelta(days=14), cycle_length_days=14
+        ),
+        driver_profiles=drivers,
+        assignments=[],
+        grid_lookup={},
+        driver_lookup={},
+        config=SolverConfig(
+            use_rank_priority_mode=True,
+            time_limit_seconds=5.0,
+            num_search_workers=1,
+        ),
+    )
+
+    # RBAC: Unauthenticated and Driver are denied
+    for denied_ctx in (_UNAUTH_CTX, _DRV_CTX):
+        with pytest.raises(AuthorizationError):
+            sm_mod.build_next_block_schedule_for_stack(
+                latest_res,
+                next_start,
+                fleet=fleet,
+                drivers=drivers,
+                system_params=sys_params,
+                config=latest_res.config,
+                history_records=[],
+                published_blocks=[],
+                sync_30d_and_boosts=False,
+                auth_context=denied_ctx,
+            )
+
+    db_url = f"sqlite+aiosqlite:///{(tmp_path / 'stack_rank.db').as_posix()}"
+    bg_engine = create_async_engine(db_url, future=True)
+    bg_factory = async_sessionmaker(
+        bind=bg_engine, class_=AsyncSession, expire_on_commit=False
+    )
+
+    @asynccontextmanager
+    async def _bg_db_ctx():
+        async with bg_factory() as sess:
+            yield sess
+
+    async def _seed_db() -> None:
+        async with bg_engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        hist_grid: dict[str, str] = {}
+        for d_i in range(10):
+            hist_grid[f"{d_i}|102|Morning"] = "Alex"
+            hist_grid[f"{d_i}|103|Morning"] = "Morgan"
+        async with bg_factory() as sess:
+            sess.add(
+                HistoricalCycleRecordORM(
+                    record_id="hist-stack-rank-1",
+                    cycle_label=f"Cycle: {past_start.isoformat()}",
+                    saved_at=datetime.now(UTC).isoformat(),
+                    driver_shift_counts={"Alex": 10, "Morgan": 10},
+                    driver_targets={"Alex": 7, "Morgan": 7},
+                    grid_lookup_serialized=hist_grid,
+                    notes="",
+                )
+            )
+            for co_idx in (1, 2):
+                co_dt = past_start + timedelta(days=co_idx)
+                sess.add(
+                    CallOutRecordORM(
+                        week_of=past_start.isoformat(),
+                        day_idx=co_idx,
+                        day_label=co_dt.strftime("%a %d"),
+                        calendar_date=co_dt.isoformat(),
+                        shift="Morning",
+                        vehicle="102",
+                        driver="Alex",
+                        vacated_to_open=False,
+                        is_excused=False,
+                        incident_category="unexcused_callout",
+                        notes="Unexcused absence",
+                    )
+                )
+            await sess.commit()
+
+    run_async(_seed_db())
+    try:
+        with (
+            patch.object(sm_mod, "init_db", AsyncMock()),
+            patch.object(sm_mod, "get_db_session", _bg_db_ctx),
+        ):
+            rank_stack = sm_mod.build_next_block_schedule_for_stack(
+                latest_res,
+                next_start,
+                fleet=fleet,
+                drivers=drivers,
+                system_params=sys_params,
+                config=SolverConfig(
+                    use_rank_priority_mode=True,
+                    time_limit_seconds=5.0,
+                    num_search_workers=1,
+                ),
+                history_records=[],
+                published_blocks=[],
+                sync_30d_and_boosts=False,
+                auth_context=_MGR_CTX,
+            )
+            assert rank_stack.status.startswith(("OPTIMAL", "FEASIBLE"))
+            assert sum(1 for a in rank_stack.assignments if a.driver == "Morgan") == 10
+            assert sum(1 for a in rank_stack.assignments if a.driver == "Alex") == 4
+
+            # D-013c: policy.enabled=False disables rank priority in stack builder too
+            run_async(
+                update_ranking_policy(
+                    RankingPolicyConfig(enabled=False),
+                    auth_context=_MGR_CTX,
+                    session_factory=bg_factory,
+                )
+            )
+            legacy_stack = sm_mod.build_next_block_schedule_for_stack(
+                latest_res,
+                next_start,
+                fleet=fleet,
+                drivers=drivers,
+                system_params=sys_params,
+                config=SolverConfig(
+                    use_rank_priority_mode=True,
+                    time_limit_seconds=5.0,
+                    num_search_workers=1,
+                ),
+                history_records=[],
+                published_blocks=[],
+                sync_30d_and_boosts=False,
+                auth_context=_MGR_CTX,
+            )
+            assert legacy_stack.status.startswith(("OPTIMAL", "FEASIBLE"))
+            assert sum(1 for a in legacy_stack.assignments if a.driver == "Morgan") == 7
+            assert sum(1 for a in legacy_stack.assignments if a.driver == "Alex") == 7
+    finally:
+        run_async(bg_engine.dispose())

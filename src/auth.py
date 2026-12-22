@@ -69,6 +69,89 @@ AUTH_SESSION_KEYS: tuple[str, ...] = (
     SESSION_AUTH_THROTTLE_KEY,
 )
 
+# Canonical manager-only ranking and quick-log attendance session keys purged on logout (`D-003`)
+MANAGER_RANKING_SESSION_KEYS: tuple[str, ...] = (
+    "ranking_snapshots",
+    "ranking_snapshots_cache",
+    "ranking_policy_config",
+    "ranking_metric_definitions",
+    "driver_ranking_values",
+    "driver_rank_overrides",
+    "ranking_editor_state",
+    "ranking_metrics_editor",
+    "ranking_values_editor",
+    "ranking_overrides_editor",
+    "ranking_csv_import_state",
+    "ranking_csv_upload_preview",
+    "_iboard_pending_attendance",
+    "_iboard_pending_quick_log",
+    "_iboard_attendance_dialog_state",
+    "quick_log_attendance_state",
+    "daily_quick_log_state",
+    "stats_daily_quick_log_date",
+    "stats_log_callout_category",
+    "stats_log_tardy_category",
+    "btn_reclassify_excused_toggle",
+    "sidebar_use_rank_priority_mode",
+    "draft_use_rank_priority_chk",
+)
+
+MANAGER_RANKING_SESSION_KEY_PREFIXES: tuple[str, ...] = (
+    "ranking_",
+    "_ranking_",
+    "_iboard_pending_attendance",
+    "_iboard_attendance_",
+    "quick_log_",
+    "_quick_log_",
+    "daily_quick_log_",
+    "qlog_",
+    "btn_qlog_",
+    "stats_daily_quick_log_",
+    "stats_log_",
+    "stats_sched_date_sel_",
+    "stats_cal_date_picker_",
+    "stats_van_override_",
+    "callout_stats_reclassify_",
+    "callout_stats_",
+)
+
+MANAGER_RESIDUAL_SESSION_KEYS: tuple[str, ...] = (
+    "custom_driver_emails",
+    "persisted_smtp_config",
+    "email_dispatch_log",
+    "designated_manager_emails",
+    "manager_access_pin",
+    "smtp_password",
+    "sidebar_new_app_passcode",
+    "sidebar_confirm_app_passcode",
+    "mgr_login_pin_input",
+    "mgr_login_email_input",
+    "ui_smtp_pw",
+    "swap_requests",
+    "_draft_schedule_saved_at",
+    "_iboard_pending_live_edit",
+)
+
+MANAGER_RESIDUAL_SESSION_KEY_PREFIXES: tuple[str, ...] = (
+    "_iboard_flash_notice::mgr_",
+    "_iboard_flash_notice::draft",
+    "_iboard_flash_notice::master",
+    "_iboard_live_edit_",
+    "_iboard_last_event_id::mgr_",
+    "_iboard_last_event_id::draft",
+    "mgr_",
+    "draft_",
+    "cp_",
+    "rules_",
+    "btn_stats_",
+    "btn_revert_",
+    "ui_smtp_",
+    "email_blast_",
+    "drv_email_dir_editor_",
+    "add_drv_",
+    "rem_drv_",
+)
+
 MAX_FAILED_ATTEMPTS_BEFORE_LOCKOUT: int = 5
 BASE_LOCKOUT_SECONDS: float = 15.0
 MAX_LOCKOUT_SECONDS: float = 300.0
@@ -602,6 +685,42 @@ def authenticate_manager(
     return (True, clean_email)
 
 
+def purge_manager_ranking_session_keys(
+    session_state: MutableMapping[str, Any] | None = None,
+) -> None:
+    """Purges all canonical and dynamic manager-only ranking & quick-log keys from `session_state` (`D-003`)."""
+    state = _resolve_session_state(session_state)
+    for key in MANAGER_RANKING_SESSION_KEYS:
+        state.pop(key, None)
+    for dynamic_key in [
+        k
+        for k in list(state.keys())
+        if isinstance(k, str) and k.startswith(MANAGER_RANKING_SESSION_KEY_PREFIXES)
+    ]:
+        state.pop(dynamic_key, None)
+
+
+def purge_manager_only_session_keys(
+    session_state: MutableMapping[str, Any] | None = None,
+) -> None:
+    """Purges all manager-only datasets, secrets, widgets, flash notices, and ranking keys (`D-003`)."""
+    state = _resolve_session_state(session_state)
+    for key in MANAGER_RESIDUAL_SESSION_KEYS:
+        state.pop(key, None)
+    for dynamic_key in [
+        k
+        for k in list(state.keys())
+        if isinstance(k, str)
+        and k != "draft_payload"
+        and k.startswith(MANAGER_RESIDUAL_SESSION_KEY_PREFIXES)
+    ]:
+        state.pop(dynamic_key, None)
+    purge_manager_ranking_session_keys(state)
+    state["draft_payload"] = None
+    state["archive_snapshots_map"] = {}
+    state["history_records"] = []
+
+
 def logout_manager(
     *,
     session_state: MutableMapping[str, Any] | None = None,
@@ -609,28 +728,14 @@ def logout_manager(
     """Locks Manager Mode and purges manager-only datasets/secrets from session state."""
     state = _resolve_session_state(session_state)
     state[SESSION_MANAGER_EMAIL_KEY] = None
-    state["draft_payload"] = None
-    state["archive_snapshots_map"] = {}
-    state["history_records"] = []
     for key in (
-        "custom_driver_emails",
-        "persisted_smtp_config",
-        "email_dispatch_log",
-        "designated_manager_emails",
-        "manager_access_pin",
-        "smtp_password",
-        "sidebar_new_app_passcode",
-        "sidebar_confirm_app_passcode",
-        "mgr_login_pin_input",
-        "ui_smtp_pw",
-        "swap_requests",
         "initialized_from_disk",
         "_hydrated_for_manager",
-        "_draft_schedule_saved_at",
         "_published_schedule_sync_token",
         "_schedule_auto_refreshed_notice",
     ):
         state.pop(key, None)
+    purge_manager_only_session_keys(state)
     # Purge any per-driver PIN widget keys (e.g. "<prefix>_drv_pin_verify_<driver>")
     for dynamic_key in [
         k for k in list(state.keys()) if isinstance(k, str) and "_drv_pin_" in k

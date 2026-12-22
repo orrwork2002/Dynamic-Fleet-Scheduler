@@ -20,6 +20,7 @@ from sqlalchemy.orm.attributes import flag_modified
 
 from src.auth import (
     AuthContext,
+    AuthorizationError,
     require_driver_pin,
     require_manager,
     require_passcode,
@@ -71,6 +72,7 @@ from src.models import (
     _is_open_or_unassigned_cell,
     _normalize_crew_size,
     _normalize_shift_preserving_seat,
+    _ordinal,
     _parse_shift_and_seat,
     _shift_key_for_seat,
     generate_day_labels,
@@ -139,7 +141,9 @@ async def _load_email_and_crew_snapshot_from_db(
     Loads `(driver_email_map, persisted_smtp_config, vehicle_crew_sizes)` from PostgreSQL
     `EMAIL_SETTINGS_META_ID` (`id=5`) without touching `st.session_state` on `_bg_loop`.
     """
-    bundle = await _load_json_meta_row(session, EMAIL_SETTINGS_META_ID, for_update=False)
+    bundle = await _load_json_meta_row(
+        session, EMAIL_SETTINGS_META_ID, for_update=False
+    )
     driver_emails = dict(DRIVER_EMAILS)
     smtp_cfg: dict[str, Any] = {}
     crew_sizes: dict[str, int] = {}
@@ -210,7 +214,12 @@ def _is_pto_or_time_off_entity(name_or_req: Any, notes: str | None = "") -> bool
 def _occupant_matches_driver(cell_value: str | None, norm_driver: str) -> bool:
     """Returns True iff `cell_value` is a live worked assignment belonging to `norm_driver`."""
     raw = str(cell_value or "").strip()
-    if not raw or is_synthetic_slot_status(raw) or is_open_shift_entity(raw) or _is_called_out_cell(raw):
+    if (
+        not raw
+        or is_synthetic_slot_status(raw)
+        or is_open_shift_entity(raw)
+        or _is_called_out_cell(raw)
+    ):
         return False
     return normalize_driver_name(raw).strip().lower() == norm_driver.strip().lower()
 
@@ -251,7 +260,11 @@ def _resolve_single_day_idx_from_text(
         if (
             short_low
             and short_low in raw_low
-            and (f"w{wk_num}" in raw_low or f"w{wk_num + 2}" in raw_low or "(" not in raw_low)
+            and (
+                f"w{wk_num}" in raw_low
+                or f"w{wk_num + 2}" in raw_low
+                or "(" not in raw_low
+            )
         ):
             return int(d_idx)
     for d_idx, _, short_lbl, _ in labels_source:
@@ -300,7 +313,9 @@ class SwapRequestCreatePayload(BaseModel):
         if d1_clean.lower() == d2_clean.lower():
             raise ValueError("driver1 and driver2 cannot be identical.")
 
-        has_open_partner = is_open_shift_entity(d1_clean) or is_open_shift_entity(d2_clean)
+        has_open_partner = is_open_shift_entity(d1_clean) or is_open_shift_entity(
+            d2_clean
+        )
         is_pto = self.requestKind == "time_off" or _is_pto_or_time_off_entity(d2_clean)
 
         if is_pto:
@@ -309,14 +324,18 @@ class SwapRequestCreatePayload(BaseModel):
             if self.ptoDayIndices is not None:
                 clean_days = sorted({int(d) for d in self.ptoDayIndices if int(d) >= 0})
                 if not clean_days:
-                    raise ValueError("Time-off requests require at least one valid day index.")
+                    raise ValueError(
+                        "Time-off requests require at least one valid day index."
+                    )
                 self.ptoDayIndices = clean_days
                 if self.driver1DayIdx is None:
                     self.driver1DayIdx = clean_days[0]
                 if self.driver2DayIdx is None:
                     self.driver2DayIdx = clean_days[-1]
             elif self.driver1DayIdx is None:
-                raise ValueError("Time-off requests require ptoDayIndices or driver1DayIdx.")
+                raise ValueError(
+                    "Time-off requests require ptoDayIndices or driver1DayIdx."
+                )
             return self
 
         if (
@@ -354,7 +373,9 @@ class SwapRequestCreatePayload(BaseModel):
                 raise ValueError(
                     "openShiftRequestMode='pickup' requires one side to be 'OPEN SHIFTS'."
                 )
-            if is_open_shift_entity(self.driver1) and not is_open_shift_entity(self.driver2):
+            if is_open_shift_entity(self.driver1) and not is_open_shift_entity(
+                self.driver2
+            ):
                 self.driver1, self.driver2 = self.driver2, OPEN_SHIFTS_KEY
                 self.driver2DayIdx = self.driver1DayIdx
                 self.driver2Day = self.driver1Day
@@ -403,8 +424,12 @@ class SwapRequestCreatePayload(BaseModel):
                 raise ValueError(
                     "openShiftRequestMode='swap' requires both driver1DayIdx and driver2DayIdx (0..13)."
                 )
-            if not (0 <= int(self.driver1DayIdx) < 14) or not (0 <= int(self.driver2DayIdx) < 14):
-                raise ValueError("driver1DayIdx and driver2DayIdx must be between 0 and 13.")
+            if not (0 <= int(self.driver1DayIdx) < 14) or not (
+                0 <= int(self.driver2DayIdx) < 14
+            ):
+                raise ValueError(
+                    "driver1DayIdx and driver2DayIdx must be between 0 and 13."
+                )
             self.requestKind = "swap"
 
         return self
@@ -492,7 +517,9 @@ async def _resolve_slot_vehicle(
     if explicit_vehicle and explicit_vehicle.strip():
         return explicit_vehicle.strip()
 
-    if not is_open_shift_entity(entity_name) and not _is_pto_or_time_off_entity(entity_name):
+    if not is_open_shift_entity(entity_name) and not _is_pto_or_time_off_entity(
+        entity_name
+    ):
         norm_drv = normalize_driver_name(entity_name)
         stmt = select(AssignmentRecordORM.vehicle).where(
             and_(
@@ -505,10 +532,16 @@ async def _resolve_slot_vehicle(
             return str(found_veh)
 
     v_rows = (
-        await session.execute(
-            select(VehicleSpecORM).order_by(VehicleSpecORM.display_order, VehicleSpecORM.vehicle_id)
+        (
+            await session.execute(
+                select(VehicleSpecORM).order_by(
+                    VehicleSpecORM.display_order, VehicleSpecORM.vehicle_id
+                )
+            )
         )
-    ).scalars().all()
+        .scalars()
+        .all()
+    )
     assigned_vids = set(
         (
             await session.execute(
@@ -524,7 +557,10 @@ async def _resolve_slot_vehicle(
         .all()
     )
     for v_orm in v_rows:
-        if v_orm.to_domain().is_active_on_day(day_idx) and v_orm.vehicle_id not in assigned_vids:
+        if (
+            v_orm.to_domain().is_active_on_day(day_idx)
+            and v_orm.vehicle_id not in assigned_vids
+        ):
             return v_orm.vehicle_id
 
     if meta_orm and meta_orm.grid_lookup_serialized:
@@ -549,7 +585,9 @@ async def _resolve_slot_vehicle(
             parts = k_str.split("|")
             if len(parts) == 3 and parts[1].strip():
                 return parts[1].strip()
-    raise ValueError("Cannot resolve fallback vehicle: no vehicles exist in the live fleet.")
+    raise ValueError(
+        "Cannot resolve fallback vehicle: no vehicles exist in the live fleet."
+    )
 
 
 async def _resolve_slot_vehicle_and_shift_db(
@@ -574,24 +612,34 @@ async def _resolve_slot_vehicle_and_shift_db(
     )
     norm_shf_initial = _normalize_shift_preserving_seat(shift_label_str)
 
-    if not is_open_shift_entity(entity_name) and not _is_pto_or_time_off_entity(entity_name):
+    if not is_open_shift_entity(entity_name) and not _is_pto_or_time_off_entity(
+        entity_name
+    ):
         norm_drv = normalize_driver_name(entity_name)
         drv_rows = (
-            await session.execute(
-                select(AssignmentRecordORM).where(
-                    and_(
-                        AssignmentRecordORM.day_idx == day_idx,
-                        func.lower(AssignmentRecordORM.driver) == norm_drv.lower(),
+            (
+                await session.execute(
+                    select(AssignmentRecordORM).where(
+                        and_(
+                            AssignmentRecordORM.day_idx == day_idx,
+                            func.lower(AssignmentRecordORM.driver) == norm_drv.lower(),
+                        )
                     )
                 )
             )
-        ).scalars().all()
+            .scalars()
+            .all()
+        )
         if drv_rows:
             if explicit_vehicle and explicit_vehicle.strip():
                 for r in drv_rows:
                     if str(r.vehicle).strip() == explicit_vehicle.strip():
-                        return str(r.vehicle).strip(), _normalize_shift_preserving_seat(r.shift)
-            return str(drv_rows[0].vehicle).strip(), _normalize_shift_preserving_seat(drv_rows[0].shift)
+                        return str(r.vehicle).strip(), _normalize_shift_preserving_seat(
+                            r.shift
+                        )
+            return str(drv_rows[0].vehicle).strip(), _normalize_shift_preserving_seat(
+                drv_rows[0].shift
+            )
 
     veh_id = await _resolve_slot_vehicle(
         session, day_idx, norm_shf_initial, entity_name, explicit_vehicle, meta_orm
@@ -608,14 +656,22 @@ async def _resolve_slot_vehicle_and_shift_db(
     if c_size == 2 or has_seat2_in_grid:
         if has_explicit_seat:
             return veh_id, _shift_key_for_seat(base_shf, explicit_seat)
-        if not is_open_shift_entity(entity_name) and not _is_pto_or_time_off_entity(entity_name):
+        if not is_open_shift_entity(entity_name) and not _is_pto_or_time_off_entity(
+            entity_name
+        ):
             norm_d = normalize_driver_name(entity_name)
-            occ2 = str(grid_serialized.get(f"{day_idx}|{veh_id}|{seat2_key}", "")).strip()
+            occ2 = str(
+                grid_serialized.get(f"{day_idx}|{veh_id}|{seat2_key}", "")
+            ).strip()
             if occ2.lower() == norm_d.lower():
                 return veh_id, seat2_key
             return veh_id, base_shf
-        occ1 = str(grid_serialized.get(f"{day_idx}|{veh_id}|{base_shf}", OPEN_SHIFT_LABEL)).strip()
-        occ2 = str(grid_serialized.get(f"{day_idx}|{veh_id}|{seat2_key}", OPEN_SHIFT_LABEL)).strip()
+        occ1 = str(
+            grid_serialized.get(f"{day_idx}|{veh_id}|{base_shf}", OPEN_SHIFT_LABEL)
+        ).strip()
+        occ2 = str(
+            grid_serialized.get(f"{day_idx}|{veh_id}|{seat2_key}", OPEN_SHIFT_LABEL)
+        ).strip()
         if not _is_open_or_unassigned_cell(occ1) and _is_open_or_unassigned_cell(occ2):
             return veh_id, seat2_key
         return veh_id, base_shf
@@ -636,17 +692,21 @@ async def _assert_no_same_day_double_booking_db(
     norm_driver = normalize_driver_name(driver_name)
     ignored = ignore_slots or set()
     existing_rows = (
-        await session.execute(
-            select(AssignmentRecordORM)
-            .where(
-                and_(
-                    AssignmentRecordORM.day_idx == day_idx,
-                    func.lower(AssignmentRecordORM.driver) == norm_driver.lower(),
+        (
+            await session.execute(
+                select(AssignmentRecordORM)
+                .where(
+                    and_(
+                        AssignmentRecordORM.day_idx == day_idx,
+                        func.lower(AssignmentRecordORM.driver) == norm_driver.lower(),
+                    )
                 )
+                .with_for_update()
             )
-            .with_for_update()
         )
-    ).scalars().all()
+        .scalars()
+        .all()
+    )
     for row in existing_rows:
         slot = (int(row.day_idx), str(row.vehicle), str(row.shift))
         if slot not in ignored:
@@ -669,18 +729,22 @@ async def _assert_slot_occupant_db(
     (either an open/unassigned slot or the expected driver) under row lock.
     """
     existing_orm = (
-        await session.execute(
-            select(AssignmentRecordORM)
-            .where(
-                and_(
-                    AssignmentRecordORM.day_idx == day_idx,
-                    AssignmentRecordORM.vehicle == vehicle_id,
-                    AssignmentRecordORM.shift == raw_shift,
+        (
+            await session.execute(
+                select(AssignmentRecordORM)
+                .where(
+                    and_(
+                        AssignmentRecordORM.day_idx == day_idx,
+                        AssignmentRecordORM.vehicle == vehicle_id,
+                        AssignmentRecordORM.shift == raw_shift,
+                    )
                 )
+                .with_for_update()
             )
-            .with_for_update()
         )
-    ).scalars().first()
+        .scalars()
+        .first()
+    )
     cell_key = f"{day_idx}|{vehicle_id}|{raw_shift}"
     cur_grid = str(grid_serialized.get(cell_key, "")).strip()
 
@@ -705,10 +769,16 @@ async def _assert_slot_occupant_db(
     actual_driver = (
         normalize_driver_name(existing_orm.driver)
         if existing_orm is not None
-        else (normalize_driver_name(cur_grid) if _occupant_matches_driver(cur_grid, norm_expected) else "")
+        else (
+            normalize_driver_name(cur_grid)
+            if _occupant_matches_driver(cur_grid, norm_expected)
+            else ""
+        )
     )
     if not actual_driver or actual_driver.lower() != norm_expected.lower():
-        shown_actual = existing_orm.driver if existing_orm is not None else (cur_grid or "OPEN")
+        shown_actual = (
+            existing_orm.driver if existing_orm is not None else (cur_grid or "OPEN")
+        )
         raise SwapConflictError(
             f"Slot day {day_idx} Van {vehicle_id} ({raw_shift}) is occupied by '{shown_actual}', "
             f"expected '{norm_expected}'."
@@ -817,7 +887,10 @@ async def _load_roster_drivers_from_db(session: AsyncSession) -> list[DriverProf
     d_rows = (await session.execute(d_stmt)).scalars().all()
     email_wrapper = await _load_json_meta_row(session, EMAIL_SETTINGS_META_ID)
     qual_map: dict[str, bool] = (
-        {str(k): bool(v) for k, v in email_wrapper["driver_two_person_qualified"].items()}
+        {
+            str(k): bool(v)
+            for k, v in email_wrapper["driver_two_person_qualified"].items()
+        }
         if isinstance(email_wrapper, dict)
         and isinstance(email_wrapper.get("driver_two_person_qualified"), dict)
         else {}
@@ -864,14 +937,22 @@ async def _rebuild_driver_lookup_serialized(
     """
     await session.flush()
     all_assignments = (
-        await session.execute(
-            select(AssignmentRecordORM).order_by(AssignmentRecordORM.day_idx)
+        (
+            await session.execute(
+                select(AssignmentRecordORM).order_by(AssignmentRecordORM.day_idx)
+            )
         )
-    ).scalars().all()
+        .scalars()
+        .all()
+    )
 
-    drivers_seen: set[str] = {a.driver for a in all_assignments} | set(DRIVER_EMAILS.keys())
+    drivers_seen: set[str] = {a.driver for a in all_assignments} | set(
+        DRIVER_EMAILS.keys()
+    )
     if DriverProfileORM is not None:
-        roster_names = (await session.execute(select(DriverProfileORM.name))).scalars().all()
+        roster_names = (
+            (await session.execute(select(DriverProfileORM.name))).scalars().all()
+        )
         drivers_seen.update(str(name) for name in roster_names if name)
 
     driver_serialized: dict[str, list[str]] = {}
@@ -887,7 +968,9 @@ async def _rebuild_driver_lookup_serialized(
             if not isinstance(prev_entry, (list, tuple)) or len(prev_entry) < 2:
                 continue
             prev_shf, prev_veh = str(prev_entry[0]), str(prev_entry[1])
-            if not _is_called_out_label(prev_shf) or is_worked_driver_lookup_entry(prev_shf, prev_veh):
+            if not _is_called_out_label(prev_shf) or is_worked_driver_lookup_entry(
+                prev_shf, prev_veh
+            ):
                 continue
             cur_entry = driver_serialized.get(k_str, ["OFF", "—"])
             if not is_worked_driver_lookup_entry(cur_entry):
@@ -944,13 +1027,17 @@ async def _update_driver_unavailable_days_in_db(
         return
     norm_drv = normalize_driver_name(driver_name)
     drv_orm = (
-        await session.execute(
-            select(DriverProfileORM)
-            .options(selectinload(DriverProfileORM.unavailable_day_rows))
-            .where(func.lower(DriverProfileORM.name) == norm_drv.lower())
-            .with_for_update()
+        (
+            await session.execute(
+                select(DriverProfileORM)
+                .options(selectinload(DriverProfileORM.unavailable_day_rows))
+                .where(func.lower(DriverProfileORM.name) == norm_drv.lower())
+                .with_for_update()
+            )
         )
-    ).scalars().first()
+        .scalars()
+        .first()
+    )
     if drv_orm is None:
         return
     existing_rows_by_day: dict[int, DriverUnavailableDayORM] = {
@@ -992,12 +1079,16 @@ async def apply_swap_to_schedule_db(
     _, _, db_crew_sizes = await _load_email_and_crew_snapshot_from_db(session)
 
     meta_orm = (
-        await session.execute(
-            select(ActiveScheduleMetadataORM)
-            .where(ActiveScheduleMetadataORM.id == PRIMARY_ACTIVE_META_ID)
-            .with_for_update()
+        (
+            await session.execute(
+                select(ActiveScheduleMetadataORM)
+                .where(ActiveScheduleMetadataORM.id == PRIMARY_ACTIVE_META_ID)
+                .with_for_update()
+            )
         )
-    ).scalars().first()
+        .scalars()
+        .first()
+    )
     grid_serialized: dict[str, str] = (
         dict(meta_orm.grid_lookup_serialized)
         if (meta_orm and meta_orm.grid_lookup_serialized)
@@ -1010,24 +1101,32 @@ async def apply_swap_to_schedule_db(
     )
 
     live_rows = (
-        await session.execute(select(AssignmentRecordORM).with_for_update())
-    ).scalars().all()
+        (await session.execute(select(AssignmentRecordORM).with_for_update()))
+        .scalars()
+        .all()
+    )
     for r in live_rows:
         grid_serialized[f"{int(r.day_idx)}|{r.vehicle}|{r.shift}"] = r.driver
 
     # 1. Time-Off / PTO / Drop-Shift requests (structured metadata ONLY — never note regexes)
-    if _is_pto_or_time_off_entity(swap_req) or _is_pto_or_time_off_entity(swap_req.driver1):
+    if _is_pto_or_time_off_entity(swap_req) or _is_pto_or_time_off_entity(
+        swap_req.driver1
+    ):
         pto_days, vacated_map = _extract_pto_days_and_slots(swap_req)
         if not pto_days:
             fallback_d1 = (
                 int(swap_req.driver1DayIdx)
                 if swap_req.driver1DayIdx is not None
-                else _resolve_single_day_idx_from_text(swap_req.driver1Day, day_labels=day_labels)
+                else _resolve_single_day_idx_from_text(
+                    swap_req.driver1Day, day_labels=day_labels
+                )
             )
             fallback_d2 = (
                 int(swap_req.driver2DayIdx)
                 if swap_req.driver2DayIdx is not None
-                else _resolve_single_day_idx_from_text(swap_req.driver2Day, day_labels=day_labels)
+                else _resolve_single_day_idx_from_text(
+                    swap_req.driver2Day, day_labels=day_labels
+                )
             )
             pto_days = sorted(
                 {
@@ -1050,22 +1149,28 @@ async def apply_swap_to_schedule_db(
                 norm_shf_v = _normalize_shift_preserving_seat(shf_v)
                 cell_key = f"{int(d_idx)}|{veh_v}|{norm_shf_v}"
                 slot_row = (
-                    await session.execute(
-                        select(AssignmentRecordORM)
-                        .where(
-                            and_(
-                                AssignmentRecordORM.day_idx == int(d_idx),
-                                AssignmentRecordORM.vehicle == veh_v,
-                                AssignmentRecordORM.shift == norm_shf_v,
+                    (
+                        await session.execute(
+                            select(AssignmentRecordORM)
+                            .where(
+                                and_(
+                                    AssignmentRecordORM.day_idx == int(d_idx),
+                                    AssignmentRecordORM.vehicle == veh_v,
+                                    AssignmentRecordORM.shift == norm_shf_v,
+                                )
                             )
+                            .with_for_update()
                         )
-                        .with_for_update()
                     )
-                ).scalars().first()
+                    .scalars()
+                    .first()
+                )
                 row_matches = slot_row is not None and _occupant_matches_driver(
                     slot_row.driver, norm_d1
                 )
-                grid_matches = _occupant_matches_driver(grid_serialized.get(cell_key), norm_d1)
+                grid_matches = _occupant_matches_driver(
+                    grid_serialized.get(cell_key), norm_d1
+                )
                 if row_matches or (slot_row is None and grid_matches):
                     await _set_slot_occupant_in_db(
                         session=session,
@@ -1087,19 +1192,26 @@ async def apply_swap_to_schedule_db(
 
             # Delete ALL live AssignmentRecordORM rows belonging strictly to `norm_d1` on `d_idx`
             drv_rows = (
-                await session.execute(
-                    select(AssignmentRecordORM)
-                    .where(
-                        and_(
-                            AssignmentRecordORM.day_idx == int(d_idx),
-                            func.lower(AssignmentRecordORM.driver) == norm_d1.lower(),
+                (
+                    await session.execute(
+                        select(AssignmentRecordORM)
+                        .where(
+                            and_(
+                                AssignmentRecordORM.day_idx == int(d_idx),
+                                func.lower(AssignmentRecordORM.driver)
+                                == norm_d1.lower(),
+                            )
                         )
+                        .with_for_update()
                     )
-                    .with_for_update()
                 )
-            ).scalars().all()
+                .scalars()
+                .all()
+            )
             for r_orm in drv_rows:
-                grid_serialized[f"{int(d_idx)}|{r_orm.vehicle}|{r_orm.shift}"] = OPEN_SHIFT_LABEL
+                grid_serialized[f"{int(d_idx)}|{r_orm.vehicle}|{r_orm.shift}"] = (
+                    OPEN_SHIFT_LABEL
+                )
                 await session.delete(r_orm)
 
             # Clear any matching cells in `grid_serialized` belonging strictly to `norm_d1` on `d_idx`
@@ -1113,7 +1225,9 @@ async def apply_swap_to_schedule_db(
                 ):
                     grid_serialized[k_str] = OPEN_SHIFT_LABEL
 
-        await _update_driver_unavailable_days_in_db(session, norm_d1, pto_days, revert=False)
+        await _update_driver_unavailable_days_in_db(
+            session, norm_d1, pto_days, revert=False
+        )
         driver_serialized = await _rebuild_driver_lookup_serialized(
             session, horizon=horizon, existing_driver_lookup=existing_drv_lookup
         )
@@ -1128,12 +1242,16 @@ async def apply_swap_to_schedule_db(
     resolved_d1_idx = (
         int(swap_req.driver1DayIdx)
         if swap_req.driver1DayIdx is not None
-        else _resolve_single_day_idx_from_text(swap_req.driver1Day, day_labels=day_labels)
+        else _resolve_single_day_idx_from_text(
+            swap_req.driver1Day, day_labels=day_labels
+        )
     )
     resolved_d2_idx = (
         int(swap_req.driver2DayIdx)
         if swap_req.driver2DayIdx is not None
-        else _resolve_single_day_idx_from_text(swap_req.driver2Day, day_labels=day_labels)
+        else _resolve_single_day_idx_from_text(
+            swap_req.driver2Day, day_labels=day_labels
+        )
     )
 
     is_pickup_mode = swap_req.request_kind == "pickup" or (
@@ -1163,7 +1281,12 @@ async def apply_swap_to_schedule_db(
             vehicle_crew_sizes=db_crew_sizes,
         )
         await _assert_slot_occupant_db(
-            session, day1, resolved_v1, d1_exact_shift, swap_req.driver1, grid_serialized
+            session,
+            day1,
+            resolved_v1,
+            d1_exact_shift,
+            swap_req.driver1,
+            grid_serialized,
         )
         await _assert_no_same_day_double_booking_db(session, day1, swap_req.driver2)
 
@@ -1192,9 +1315,16 @@ async def apply_swap_to_schedule_db(
             vehicle_crew_sizes=db_crew_sizes,
         )
         await _assert_slot_occupant_db(
-            session, target_day, resolved_v2, d2_exact_shift, OPEN_SHIFTS_KEY, grid_serialized
+            session,
+            target_day,
+            resolved_v2,
+            d2_exact_shift,
+            OPEN_SHIFTS_KEY,
+            grid_serialized,
         )
-        await _assert_no_same_day_double_booking_db(session, target_day, swap_req.driver1)
+        await _assert_no_same_day_double_booking_db(
+            session, target_day, swap_req.driver1
+        )
 
         swap_req.driver2Vehicle = resolved_v2
         await _set_slot_occupant_in_db(
@@ -1236,11 +1366,21 @@ async def apply_swap_to_schedule_db(
         slot2 = (day2, resolved_v2, d2_exact_shift)
 
         await _assert_slot_occupant_db(
-            session, day1, resolved_v1, d1_exact_shift, swap_req.driver1, grid_serialized
+            session,
+            day1,
+            resolved_v1,
+            d1_exact_shift,
+            swap_req.driver1,
+            grid_serialized,
         )
         if not _is_pto_or_time_off_entity(swap_req.driver2):
             await _assert_slot_occupant_db(
-                session, day2, resolved_v2, d2_exact_shift, swap_req.driver2, grid_serialized
+                session,
+                day2,
+                resolved_v2,
+                d2_exact_shift,
+                swap_req.driver2,
+                grid_serialized,
             )
 
         # Reject same-day double-bookings (allowing same-day exchange of slot1 <-> slot2)
@@ -1255,10 +1395,14 @@ async def apply_swap_to_schedule_db(
         swap_req.driver2Vehicle = resolved_v2
 
         new_occupant_slot1 = (
-            OPEN_SHIFTS_KEY if is_open_shift_entity(swap_req.driver2) else swap_req.driver2
+            OPEN_SHIFTS_KEY
+            if is_open_shift_entity(swap_req.driver2)
+            else swap_req.driver2
         )
         new_occupant_slot2 = (
-            OPEN_SHIFTS_KEY if is_open_shift_entity(swap_req.driver1) else swap_req.driver1
+            OPEN_SHIFTS_KEY
+            if is_open_shift_entity(swap_req.driver1)
+            else swap_req.driver1
         )
 
         await _set_slot_occupant_in_db(
@@ -1310,12 +1454,16 @@ async def revert_swap_from_schedule_db(
     _, _, db_crew_sizes = await _load_email_and_crew_snapshot_from_db(session)
 
     meta_orm = (
-        await session.execute(
-            select(ActiveScheduleMetadataORM)
-            .where(ActiveScheduleMetadataORM.id == PRIMARY_ACTIVE_META_ID)
-            .with_for_update()
+        (
+            await session.execute(
+                select(ActiveScheduleMetadataORM)
+                .where(ActiveScheduleMetadataORM.id == PRIMARY_ACTIVE_META_ID)
+                .with_for_update()
+            )
         )
-    ).scalars().first()
+        .scalars()
+        .first()
+    )
     grid_serialized: dict[str, str] = (
         dict(meta_orm.grid_lookup_serialized)
         if (meta_orm and meta_orm.grid_lookup_serialized)
@@ -1327,23 +1475,31 @@ async def revert_swap_from_schedule_db(
         else {}
     )
     live_rows = (
-        await session.execute(select(AssignmentRecordORM).with_for_update())
-    ).scalars().all()
+        (await session.execute(select(AssignmentRecordORM).with_for_update()))
+        .scalars()
+        .all()
+    )
     for r in live_rows:
         grid_serialized[f"{int(r.day_idx)}|{r.vehicle}|{r.shift}"] = r.driver
 
-    if _is_pto_or_time_off_entity(swap_req) or _is_pto_or_time_off_entity(swap_req.driver1):
+    if _is_pto_or_time_off_entity(swap_req) or _is_pto_or_time_off_entity(
+        swap_req.driver1
+    ):
         pto_days, vacated_map = _extract_pto_days_and_slots(swap_req)
         if not pto_days:
             fallback_d1 = (
                 int(swap_req.driver1DayIdx)
                 if swap_req.driver1DayIdx is not None
-                else _resolve_single_day_idx_from_text(swap_req.driver1Day, day_labels=day_labels)
+                else _resolve_single_day_idx_from_text(
+                    swap_req.driver1Day, day_labels=day_labels
+                )
             )
             fallback_d2 = (
                 int(swap_req.driver2DayIdx)
                 if swap_req.driver2DayIdx is not None
-                else _resolve_single_day_idx_from_text(swap_req.driver2Day, day_labels=day_labels)
+                else _resolve_single_day_idx_from_text(
+                    swap_req.driver2Day, day_labels=day_labels
+                )
             )
             pto_days = sorted(
                 {
@@ -1364,9 +1520,16 @@ async def revert_swap_from_schedule_db(
                 shf_v, veh_v = vacated_map[d_idx]
                 norm_shf_v = _normalize_shift_preserving_seat(shf_v)
                 await _assert_slot_occupant_db(
-                    session, int(d_idx), veh_v, norm_shf_v, OPEN_SHIFTS_KEY, grid_serialized
+                    session,
+                    int(d_idx),
+                    veh_v,
+                    norm_shf_v,
+                    OPEN_SHIFTS_KEY,
+                    grid_serialized,
                 )
-                await _assert_no_same_day_double_booking_db(session, int(d_idx), norm_d1)
+                await _assert_no_same_day_double_booking_db(
+                    session, int(d_idx), norm_d1
+                )
 
         for d_idx in pto_days:
             if d_idx in vacated_map:
@@ -1382,7 +1545,9 @@ async def revert_swap_from_schedule_db(
                     grid_serialized=grid_serialized,
                 )
 
-        await _update_driver_unavailable_days_in_db(session, norm_d1, pto_days, revert=True)
+        await _update_driver_unavailable_days_in_db(
+            session, norm_d1, pto_days, revert=True
+        )
         driver_serialized = await _rebuild_driver_lookup_serialized(
             session, horizon=horizon, existing_driver_lookup=existing_drv_lookup
         )
@@ -1397,12 +1562,16 @@ async def revert_swap_from_schedule_db(
     resolved_d1_idx = (
         int(swap_req.driver1DayIdx)
         if swap_req.driver1DayIdx is not None
-        else _resolve_single_day_idx_from_text(swap_req.driver1Day, day_labels=day_labels)
+        else _resolve_single_day_idx_from_text(
+            swap_req.driver1Day, day_labels=day_labels
+        )
     )
     resolved_d2_idx = (
         int(swap_req.driver2DayIdx)
         if swap_req.driver2DayIdx is not None
-        else _resolve_single_day_idx_from_text(swap_req.driver2Day, day_labels=day_labels)
+        else _resolve_single_day_idx_from_text(
+            swap_req.driver2Day, day_labels=day_labels
+        )
     )
 
     is_pickup_mode = swap_req.request_kind == "pickup" or (
@@ -1433,7 +1602,12 @@ async def revert_swap_from_schedule_db(
         slot1 = (day1, resolved_v1, d1_exact_shift)
         # Giveaway revert: slot1 must still belong to driver2 and restoring driver1 must not double-book
         await _assert_slot_occupant_db(
-            session, day1, resolved_v1, d1_exact_shift, swap_req.driver2, grid_serialized
+            session,
+            day1,
+            resolved_v1,
+            d1_exact_shift,
+            swap_req.driver2,
+            grid_serialized,
         )
         await _assert_no_same_day_double_booking_db(
             session, day1, swap_req.driver1, ignore_slots={slot1}
@@ -1462,7 +1636,12 @@ async def revert_swap_from_schedule_db(
         )
         # Pickup revert: slot2 must still belong to driver1 before vacating back to OPEN
         await _assert_slot_occupant_db(
-            session, target_day, resolved_v2, d2_exact_shift, swap_req.driver1, grid_serialized
+            session,
+            target_day,
+            resolved_v2,
+            d2_exact_shift,
+            swap_req.driver1,
+            grid_serialized,
         )
         await _set_slot_occupant_in_db(
             session=session,
@@ -1500,25 +1679,43 @@ async def revert_swap_from_schedule_db(
         slot2 = (day2, resolved_v2, d2_exact_shift)
 
         expected_current_slot1 = (
-            OPEN_SHIFTS_KEY if is_open_shift_entity(swap_req.driver2) else swap_req.driver2
+            OPEN_SHIFTS_KEY
+            if is_open_shift_entity(swap_req.driver2)
+            else swap_req.driver2
         )
         expected_current_slot2 = (
-            OPEN_SHIFTS_KEY if is_open_shift_entity(swap_req.driver1) else swap_req.driver1
+            OPEN_SHIFTS_KEY
+            if is_open_shift_entity(swap_req.driver1)
+            else swap_req.driver1
         )
         orig_slot1 = (
-            OPEN_SHIFTS_KEY if is_open_shift_entity(swap_req.driver1) else swap_req.driver1
+            OPEN_SHIFTS_KEY
+            if is_open_shift_entity(swap_req.driver1)
+            else swap_req.driver1
         )
         orig_slot2 = (
-            OPEN_SHIFTS_KEY if is_open_shift_entity(swap_req.driver2) else swap_req.driver2
+            OPEN_SHIFTS_KEY
+            if is_open_shift_entity(swap_req.driver2)
+            else swap_req.driver2
         )
 
         # Verify current occupants match the post-approval state before reverting
         await _assert_slot_occupant_db(
-            session, day1, resolved_v1, d1_exact_shift, expected_current_slot1, grid_serialized
+            session,
+            day1,
+            resolved_v1,
+            d1_exact_shift,
+            expected_current_slot1,
+            grid_serialized,
         )
         if not _is_pto_or_time_off_entity(swap_req.driver2):
             await _assert_slot_occupant_db(
-                session, day2, resolved_v2, d2_exact_shift, expected_current_slot2, grid_serialized
+                session,
+                day2,
+                resolved_v2,
+                d2_exact_shift,
+                expected_current_slot2,
+                grid_serialized,
             )
 
         # Reject same-day double-bookings when restoring original occupants
@@ -1669,7 +1866,9 @@ async def submit_swap_request_db(
             if payload.driver2DayIdx is not None
             else (pto_day_indices[-1] if pto_day_indices else d1_day_idx)
         )
-        d1_day_str = payload.driver1Day or day_labels_map.get(d1_day_idx, f"Day {d1_day_idx}")
+        d1_day_str = payload.driver1Day or day_labels_map.get(
+            d1_day_idx, f"Day {d1_day_idx}"
+        )
         d2_day_str = payload.driver2Day or "Lock Requested Day(s) Off as PTO"
         d1_shift_str = payload.driver1Shift or "Time Off"
         d2_shift_str = payload.driver2Shift or "PTO / Unavailability"
@@ -1684,8 +1883,12 @@ async def submit_swap_request_db(
         d1_shift_str = payload.driver1Shift or "Extra Shift Pickup"
         d1_veh = ""
 
-        d2_day_idx = int(payload.driver2DayIdx) if payload.driver2DayIdx is not None else 0
-        d2_day_str = payload.driver2Day or day_labels_map.get(d2_day_idx, f"Day {d2_day_idx}")
+        d2_day_idx = (
+            int(payload.driver2DayIdx) if payload.driver2DayIdx is not None else 0
+        )
+        d2_day_str = payload.driver2Day or day_labels_map.get(
+            d2_day_idx, f"Day {d2_day_idx}"
+        )
         d2_shift_str = payload.driver2Shift or "Morning Shift"
 
         auto_note = (
@@ -1700,9 +1903,13 @@ async def submit_swap_request_db(
     elif payload.openShiftRequestMode == "giveaway":
         request_kind = "giveaway"
         db_open_mode = "giveaway"
-        d1_day_idx = int(payload.driver1DayIdx) if payload.driver1DayIdx is not None else 0
+        d1_day_idx = (
+            int(payload.driver1DayIdx) if payload.driver1DayIdx is not None else 0
+        )
         d2_day_idx = None
-        d1_day_str = payload.driver1Day or day_labels_map.get(d1_day_idx, f"Day {d1_day_idx}")
+        d1_day_str = payload.driver1Day or day_labels_map.get(
+            d1_day_idx, f"Day {d1_day_idx}"
+        )
         d1_shift_str = payload.driver1Shift or "Morning Shift"
         d2_day_str = payload.driver2Day or f"Covers {d1_day_str}"
         d2_shift_str = payload.driver2Shift or f"Take Over {d1_shift_str}"
@@ -1720,16 +1927,26 @@ async def submit_swap_request_db(
     else:
         request_kind = "swap"
         db_open_mode = "swap"
-        d1_day_idx = int(payload.driver1DayIdx) if payload.driver1DayIdx is not None else 0
-        d2_day_idx = int(payload.driver2DayIdx) if payload.driver2DayIdx is not None else 0
-        d1_day_str = payload.driver1Day or day_labels_map.get(d1_day_idx, f"Day {d1_day_idx}")
-        d2_day_str = payload.driver2Day or day_labels_map.get(d2_day_idx, f"Day {d2_day_idx}")
+        d1_day_idx = (
+            int(payload.driver1DayIdx) if payload.driver1DayIdx is not None else 0
+        )
+        d2_day_idx = (
+            int(payload.driver2DayIdx) if payload.driver2DayIdx is not None else 0
+        )
+        d1_day_str = payload.driver1Day or day_labels_map.get(
+            d1_day_idx, f"Day {d1_day_idx}"
+        )
+        d2_day_str = payload.driver2Day or day_labels_map.get(
+            d2_day_idx, f"Day {d2_day_idx}"
+        )
         d1_shift_str = payload.driver1Shift or "Morning Shift"
         d2_shift_str = payload.driver2Shift or "Morning Shift"
 
         if d1_veh and d2_veh and "⇄" not in (payload.notes or ""):
             auto_note = f"Van {d1_veh} ({d1_norm}) ⇄ Van {d2_veh} ({d2_norm})"
-            notes_final = f"{auto_note} • {payload.notes}" if payload.notes else auto_note
+            notes_final = (
+                f"{auto_note} • {payload.notes}" if payload.notes else auto_note
+            )
         else:
             notes_final = payload.notes or ""
 
@@ -1765,20 +1982,26 @@ async def submit_swap_request_db(
     schedule_updated = False
     for attempt in range(3):
         if attempt > 0:
-            swap_orm.id = await _generate_next_swap_id(session, exclude_ids=attempted_ids)
+            swap_orm.id = await _generate_next_swap_id(
+                session, exclude_ids=attempted_ids
+            )
         attempted_ids.add(swap_orm.id)
         schedule_updated = False
         try:
             if dialect_name == "sqlite":
                 session.add(swap_orm)
                 if effective_status == "Approved":
-                    schedule_updated = await apply_swap_to_schedule_db(session, swap_orm)
+                    schedule_updated = await apply_swap_to_schedule_db(
+                        session, swap_orm
+                    )
                 await session.flush()
             else:
                 async with session.begin_nested():
                     session.add(swap_orm)
                     if effective_status == "Approved":
-                        schedule_updated = await apply_swap_to_schedule_db(session, swap_orm)
+                        schedule_updated = await apply_swap_to_schedule_db(
+                            session, swap_orm
+                        )
                     await session.flush()
             break
         except IntegrityError:
@@ -1812,7 +2035,11 @@ def _validate_status_transition(
             f"SwapRequest '{swap_id}' is already '{prev_status}' and cannot be re-processed."
         )
     if prev_status in ("Approved", "Declined"):
-        if allow_revert and prev_status == "Approved" and new_status in ("Pending", "Declined"):
+        if (
+            allow_revert
+            and prev_status == "Approved"
+            and new_status in ("Pending", "Declined")
+        ):
             return
         raise SwapConflictError(
             f"SwapRequest '{swap_id}' is already in terminal status '{prev_status}' "
@@ -1842,7 +2069,11 @@ async def _dispatch_status_email_off_loop(
         ephemeral_smtp_password=ephemeral_smtp_password,
         update_session_state=False,
     )
-    return dict(raw_result) if isinstance(raw_result, dict) else {"sent": False, "recipients": [], "error": None}
+    return (
+        dict(raw_result)
+        if isinstance(raw_result, dict)
+        else {"sent": False, "recipients": [], "error": None}
+    )
 
 
 async def update_swap_status_db(
@@ -1875,10 +2106,14 @@ async def update_swap_status_db(
 
     clean_id = request_id.strip()
     swap_orm = (
-        await session.execute(
-            select(SwapRequest).where(SwapRequest.id == clean_id).with_for_update()
+        (
+            await session.execute(
+                select(SwapRequest).where(SwapRequest.id == clean_id).with_for_update()
+            )
         )
-    ).scalars().first()
+        .scalars()
+        .first()
+    )
     prev_status = swap_orm.status if swap_orm is not None else "Pending"
 
     if swap_orm is None:
@@ -1890,16 +2125,26 @@ async def update_swap_status_db(
             auth_context=ctx,
         )
         swap_orm = (
-            await session.execute(
-                select(SwapRequest).where(SwapRequest.id == create_res.id).with_for_update()
+            (
+                await session.execute(
+                    select(SwapRequest)
+                    .where(SwapRequest.id == create_res.id)
+                    .with_for_update()
+                )
             )
-        ).scalars().first()
+            .scalars()
+            .first()
+        )
         if swap_orm is None:
-            raise LookupError(f"SwapRequest '{create_res.id}' not found after creation.")
+            raise LookupError(
+                f"SwapRequest '{create_res.id}' not found after creation."
+            )
         prev_status = "Pending"
 
     new_status = payload.status
-    _validate_status_transition(swap_orm.id, prev_status, new_status, allow_revert=allow_revert)
+    _validate_status_transition(
+        swap_orm.id, prev_status, new_status, allow_revert=allow_revert
+    )
 
     schedule_updated = False
     if new_status == "Approved":
@@ -1914,7 +2159,11 @@ async def update_swap_status_db(
     req_snapshot = SwapRequestResponse(**swap_orm.to_dict())
 
     email_result: dict[str, Any] = {"sent": False, "recipients": [], "error": None}
-    if dispatch_email and new_status in ("Approved", "Declined") and prev_status != new_status:
+    if (
+        dispatch_email
+        and new_status in ("Approved", "Declined")
+        and prev_status != new_status
+    ):
         # Never perform SMTP network I/O or commit EmailDispatchLogORM while caller locks are open.
         if session.in_transaction():
             raise RuntimeError(
@@ -1941,7 +2190,11 @@ async def update_swap_status_db(
         )
 
     raw_recipients = email_result.get("recipients")
-    recipients_list = [str(r) for r in raw_recipients] if isinstance(raw_recipients, (list, tuple)) else []
+    recipients_list = (
+        [str(r) for r in raw_recipients]
+        if isinstance(raw_recipients, (list, tuple))
+        else []
+    )
     raw_error = email_result.get("error")
     error_str = str(raw_error) if raw_error is not None else None
 
@@ -1971,7 +2224,9 @@ async def list_swap_requests_db(
     DB version re-checks (`passcode_version` and `pin_version` for PIN-verified drivers)
     and redacts other drivers' free-text `notes` when called by a non-manager Driver session.
     """
-    ctx = require_passcode(auth_context, current_passcode_version=current_passcode_version)
+    ctx = require_passcode(
+        auth_context, current_passcode_version=current_passcode_version
+    )
     await init_db()
     await _enforce_db_version_rechecks(
         ctx,
@@ -2045,11 +2300,15 @@ def _resolve_slot_veh_and_shift_key(
     preserving `'Morning'` vs `'Morning (Seat 2)'`.
     """
     base_shf, explicit_seat = _parse_shift_and_seat(shift_label_str)
-    has_explicit_seat = bool(re.search(r"seat\s*[12]", str(shift_label_str or ""), flags=re.IGNORECASE))
+    has_explicit_seat = bool(
+        re.search(r"seat\s*[12]", str(shift_label_str or ""), flags=re.IGNORECASE)
+    )
 
     veh_id = explicit_v.strip()
     if not veh_id:
-        if not is_open_shift_entity(ent_name) and not _is_pto_or_time_off_entity(ent_name):
+        if not is_open_shift_entity(ent_name) and not _is_pto_or_time_off_entity(
+            ent_name
+        ):
             norm_d = normalize_driver_name(ent_name)
             for (t, v, s), occ in grid_mut.items():
                 if (
@@ -2061,18 +2320,28 @@ def _resolve_slot_veh_and_shift_key(
         for v_spec in fleet:
             if v_spec.is_active_on_day(day_idx):
                 c_size = _get_vehicle_crew_size(v_spec)
-                cand_keys = [base_shf, f"{base_shf}{SEAT_2_SUFFIX}"] if c_size == 2 else [base_shf]
+                cand_keys = (
+                    [base_shf, f"{base_shf}{SEAT_2_SUFFIX}"]
+                    if c_size == 2
+                    else [base_shf]
+                )
                 for ck in cand_keys:
-                    occ = grid_mut.get((day_idx, v_spec.vehicle_id, ck), OPEN_SHIFT_LABEL)
+                    occ = grid_mut.get(
+                        (day_idx, v_spec.vehicle_id, ck), OPEN_SHIFT_LABEL
+                    )
                     if is_open_shift_entity(occ) or _is_open_or_unassigned_cell(occ):
                         return v_spec.vehicle_id, ck
-        fallback_veh = next((v.vehicle_id for v in fleet if v.is_active_on_day(day_idx)), None)
+        fallback_veh = next(
+            (v.vehicle_id for v in fleet if v.is_active_on_day(day_idx)), None
+        )
         if fallback_veh is None and fleet:
             fallback_veh = fleet[0].vehicle_id
         if fallback_veh is None:
             fallback_veh = next((v for (_, v, _) in grid_mut if str(v).strip()), None)
         if fallback_veh is None:
-            raise ValueError("Cannot resolve fallback vehicle: no vehicles exist in the live fleet.")
+            raise ValueError(
+                "Cannot resolve fallback vehicle: no vehicles exist in the live fleet."
+            )
         veh_id = fallback_veh
 
     matched_v = next((v for v in fleet if v.vehicle_id == veh_id), None)
@@ -2080,14 +2349,22 @@ def _resolve_slot_veh_and_shift_key(
     if c_size == 2 or (day_idx, veh_id, f"{base_shf}{SEAT_2_SUFFIX}") in grid_mut:
         if has_explicit_seat:
             return veh_id, _shift_key_for_seat(base_shf, explicit_seat)
-        if not is_open_shift_entity(ent_name) and not _is_pto_or_time_off_entity(ent_name):
+        if not is_open_shift_entity(ent_name) and not _is_pto_or_time_off_entity(
+            ent_name
+        ):
             norm_d = normalize_driver_name(ent_name)
-            occ2 = str(grid_mut.get((day_idx, veh_id, f"{base_shf}{SEAT_2_SUFFIX}"), "")).strip()
+            occ2 = str(
+                grid_mut.get((day_idx, veh_id, f"{base_shf}{SEAT_2_SUFFIX}"), "")
+            ).strip()
             if _occupant_matches_driver(occ2, norm_d):
                 return veh_id, f"{base_shf}{SEAT_2_SUFFIX}"
             return veh_id, base_shf
         occ1 = str(grid_mut.get((day_idx, veh_id, base_shf), OPEN_SHIFT_LABEL)).strip()
-        occ2 = str(grid_mut.get((day_idx, veh_id, f"{base_shf}{SEAT_2_SUFFIX}"), OPEN_SHIFT_LABEL)).strip()
+        occ2 = str(
+            grid_mut.get(
+                (day_idx, veh_id, f"{base_shf}{SEAT_2_SUFFIX}"), OPEN_SHIFT_LABEL
+            )
+        ).strip()
         if not _is_open_or_unassigned_cell(occ1) and _is_open_or_unassigned_cell(occ2):
             return veh_id, f"{base_shf}{SEAT_2_SUFFIX}"
         return veh_id, base_shf
@@ -2108,7 +2385,11 @@ def _assert_no_same_day_double_booking_grid(
     norm_d = normalize_driver_name(driver_name)
     ignored = ignore_slots or set()
     for (t_k, v_k, s_k), occ_k in grid_mut.items():
-        if t_k == day_idx and (t_k, v_k, s_k) not in ignored and _occupant_matches_driver(occ_k, norm_d):
+        if (
+            t_k == day_idx
+            and (t_k, v_k, s_k) not in ignored
+            and _occupant_matches_driver(occ_k, norm_d)
+        ):
             raise SwapConflictError(
                 f"Driver '{norm_d}' is already scheduled on day {day_idx} "
                 f"(Van {v_k} {s_k}); same-day double-booking is not allowed."
@@ -2156,18 +2437,24 @@ def _apply_swap_or_revert_on_schedule_result(
     d1_veh = (swap_req.driver1Vehicle or "").strip()
     d2_veh = (swap_req.driver2Vehicle or "").strip()
 
-    if _is_pto_or_time_off_entity(swap_req) or _is_pto_or_time_off_entity(swap_req.driver1):
+    if _is_pto_or_time_off_entity(swap_req) or _is_pto_or_time_off_entity(
+        swap_req.driver1
+    ):
         pto_days, vacated_map = _extract_pto_days_and_slots(swap_req)
         if not pto_days:
             fallback_d1 = (
                 int(swap_req.driver1DayIdx)
                 if swap_req.driver1DayIdx is not None
-                else _resolve_single_day_idx_from_text(swap_req.driver1Day, block_res=mut_res)
+                else _resolve_single_day_idx_from_text(
+                    swap_req.driver1Day, block_res=mut_res
+                )
             )
             fallback_d2 = (
                 int(swap_req.driver2DayIdx)
                 if swap_req.driver2DayIdx is not None
-                else _resolve_single_day_idx_from_text(swap_req.driver2Day, block_res=mut_res)
+                else _resolve_single_day_idx_from_text(
+                    swap_req.driver2Day, block_res=mut_res
+                )
             )
             pto_days = sorted(
                 {
@@ -2186,7 +2473,9 @@ def _apply_swap_or_revert_on_schedule_result(
         if not revert:
             for d_idx in pto_days:
                 if d_prof is not None and d_idx not in d_prof.unavailable_days:
-                    d_prof.unavailable_days = sorted(set(d_prof.unavailable_days) | {d_idx})
+                    d_prof.unavailable_days = sorted(
+                        set(d_prof.unavailable_days) | {d_idx}
+                    )
                 for (t_k, v_k, s_k), occ_k in list(grid_mut.items()):
                     if t_k == d_idx and _occupant_matches_driver(occ_k, norm_d1):
                         grid_mut[(t_k, v_k, s_k)] = OPEN_SHIFT_LABEL
@@ -2202,17 +2491,21 @@ def _apply_swap_or_revert_on_schedule_result(
                     _assert_no_same_day_double_booking_grid(grid_mut, d_idx, norm_d1)
             for d_idx in pto_days:
                 if d_prof is not None:
-                    d_prof.unavailable_days = [x for x in d_prof.unavailable_days if x != d_idx]
+                    d_prof.unavailable_days = [
+                        x for x in d_prof.unavailable_days if x != d_idx
+                    ]
                 if d_idx in vacated_map:
                     shf_v, veh_v = vacated_map[d_idx]
                     norm_shf_v = _normalize_shift_preserving_seat(shf_v)
                     grid_mut[(d_idx, veh_v, norm_shf_v)] = norm_d1
-        assignments, clean_grid, driver_lookup = _rebuild_assignments_and_lookups_from_grid(
-            grid_mut,
-            mut_res.fleet,
-            mut_res.driver_profiles,
-            mut_res.cycle_dates,
-            existing_driver_lookup=mut_res.driver_lookup,
+        assignments, clean_grid, driver_lookup = (
+            _rebuild_assignments_and_lookups_from_grid(
+                grid_mut,
+                mut_res.fleet,
+                mut_res.driver_profiles,
+                mut_res.cycle_dates,
+                existing_driver_lookup=mut_res.driver_lookup,
+            )
         )
         mut_res.assignments = assignments
         mut_res.grid_lookup = clean_grid
@@ -2258,11 +2551,15 @@ def _apply_swap_or_revert_on_schedule_result(
         slot1 = (day1, res_v1, res_s1_key)
         if not revert:
             _assert_slot_occupant_grid(grid_mut, slot1, norm_d1)
-            _assert_no_same_day_double_booking_grid(grid_mut, day1, norm_d2, ignore_slots={slot1})
+            _assert_no_same_day_double_booking_grid(
+                grid_mut, day1, norm_d2, ignore_slots={slot1}
+            )
             grid_mut[slot1] = norm_d2
         else:
             _assert_slot_occupant_grid(grid_mut, slot1, norm_d2)
-            _assert_no_same_day_double_booking_grid(grid_mut, day1, norm_d1, ignore_slots={slot1})
+            _assert_no_same_day_double_booking_grid(
+                grid_mut, day1, norm_d1, ignore_slots={slot1}
+            )
             grid_mut[slot1] = norm_d1
     elif is_pickup_mode and resolved_d2_idx is not None:
         t_day = int(resolved_d2_idx)
@@ -2315,7 +2612,10 @@ def _apply_swap_or_revert_on_schedule_result(
             )
             occ1 = (
                 OPEN_SHIFT_LABEL
-                if (is_open_shift_entity(swap_req.driver2) or _is_pto_or_time_off_entity(swap_req.driver2))
+                if (
+                    is_open_shift_entity(swap_req.driver2)
+                    or _is_pto_or_time_off_entity(swap_req.driver2)
+                )
                 else normalize_driver_name(swap_req.driver2)
             )
             occ2 = (
@@ -2325,10 +2625,14 @@ def _apply_swap_or_revert_on_schedule_result(
             )
         else:
             expected_cur_slot1 = (
-                OPEN_SHIFTS_KEY if is_open_shift_entity(swap_req.driver2) else swap_req.driver2
+                OPEN_SHIFTS_KEY
+                if is_open_shift_entity(swap_req.driver2)
+                else swap_req.driver2
             )
             expected_cur_slot2 = (
-                OPEN_SHIFTS_KEY if is_open_shift_entity(swap_req.driver1) else swap_req.driver1
+                OPEN_SHIFTS_KEY
+                if is_open_shift_entity(swap_req.driver1)
+                else swap_req.driver1
             )
             _assert_slot_occupant_grid(grid_mut, slot1, expected_cur_slot1)
             if not _is_pto_or_time_off_entity(swap_req.driver2):
@@ -2347,7 +2651,10 @@ def _apply_swap_or_revert_on_schedule_result(
             )
             occ2 = (
                 OPEN_SHIFT_LABEL
-                if (is_open_shift_entity(swap_req.driver2) or _is_pto_or_time_off_entity(swap_req.driver2))
+                if (
+                    is_open_shift_entity(swap_req.driver2)
+                    or _is_pto_or_time_off_entity(swap_req.driver2)
+                )
                 else normalize_driver_name(swap_req.driver2)
             )
         grid_mut[slot1] = occ1
@@ -2397,10 +2704,16 @@ async def _execute_swap_status_update(
     async with get_db_session() as session:
         clean_id = request_id.strip()
         swap_orm = (
-            await session.execute(
-                select(SwapRequest).where(SwapRequest.id == clean_id).with_for_update()
+            (
+                await session.execute(
+                    select(SwapRequest)
+                    .where(SwapRequest.id == clean_id)
+                    .with_for_update()
+                )
             )
-        ).scalars().first()
+            .scalars()
+            .first()
+        )
         primary_cd_orm = await session.get(CycleDateConfigORM, 1)
         primary_week_of = (
             primary_cd_orm.week1_start.isoformat()
@@ -2415,14 +2728,20 @@ async def _execute_swap_status_update(
             or (payload.request.weekOf if payload.request is not None else "")
             or ""
         ).strip()
-        is_non_primary = bool(effective_week_of and effective_week_of != primary_week_of)
+        is_non_primary = bool(
+            effective_week_of and effective_week_of != primary_week_of
+        )
 
         # Snapshot DB id=5 email & SMTP settings (read-only, no FOR UPDATE) inside the open session
         if driver_email_map is None or persisted_smtp_config is None:
             db_emails, db_smtp, _ = await _load_email_and_crew_snapshot_from_db(session)
-            eff_email_map = dict(driver_email_map) if driver_email_map is not None else db_emails
+            eff_email_map = (
+                dict(driver_email_map) if driver_email_map is not None else db_emails
+            )
             eff_smtp_cfg = (
-                dict(persisted_smtp_config) if persisted_smtp_config is not None else db_smtp
+                dict(persisted_smtp_config)
+                if persisted_smtp_config is not None
+                else db_smtp
             )
         else:
             eff_email_map = dict(driver_email_map)
@@ -2443,7 +2762,8 @@ async def _execute_swap_status_update(
                     idx
                     for idx, b in enumerate(blocks_raw)
                     if str(b.get("block_id", "")) == effective_week_of
-                    or str((b.get("cycle_dates") or {}).get("week1_start", "")) == effective_week_of
+                    or str((b.get("cycle_dates") or {}).get("week1_start", ""))
+                    == effective_week_of
                 ),
                 None,
             )
@@ -2456,19 +2776,31 @@ async def _execute_swap_status_update(
 
             if swap_orm is None:
                 if payload.request is None:
-                    raise LookupError(f"SwapRequest '{clean_id}' not found in database.")
+                    raise LookupError(
+                        f"SwapRequest '{clean_id}' not found in database."
+                    )
                 create_res = await submit_swap_request_db(
-                    payload.request.model_copy(update={"id": clean_id, "status": "Pending"}),
+                    payload.request.model_copy(
+                        update={"id": clean_id, "status": "Pending"}
+                    ),
                     session=session,
                     auth_context=ctx,
                 )
                 swap_orm = (
-                    await session.execute(
-                        select(SwapRequest).where(SwapRequest.id == create_res.id).with_for_update()
+                    (
+                        await session.execute(
+                            select(SwapRequest)
+                            .where(SwapRequest.id == create_res.id)
+                            .with_for_update()
+                        )
                     )
-                ).scalars().first()
+                    .scalars()
+                    .first()
+                )
                 if swap_orm is None:
-                    raise LookupError(f"SwapRequest '{create_res.id}' not found after creation.")
+                    raise LookupError(
+                        f"SwapRequest '{create_res.id}' not found after creation."
+                    )
             prev_status = swap_orm.status
             _validate_status_transition(
                 swap_orm.id, prev_status, new_status, allow_revert=allow_revert
@@ -2507,7 +2839,9 @@ async def _execute_swap_status_update(
             await session.commit()
             await session.refresh(swap_orm)
             req_snapshot = SwapRequestResponse(**swap_orm.to_dict())
-            should_send_email = new_status in ("Approved", "Declined") and prev_status != new_status
+            should_send_email = (
+                new_status in ("Approved", "Declined") and prev_status != new_status
+            )
         else:
             # Case 2: Request targets the primary schedule block.
             # Run update_swap_status_db() FIRST (acquiring Meta(1)) before locking Meta(3)
@@ -2562,7 +2896,9 @@ async def _execute_swap_status_update(
                     )
                     blocks_raw[matching_idx] = _serialize_schedule_result(
                         target_res,
-                        block_label=str(blocks_raw[matching_idx].get("block_label", "")),
+                        block_label=str(
+                            blocks_raw[matching_idx].get("block_label", "")
+                        ),
                         notes=str(blocks_raw[matching_idx].get("notes", "")),
                     )
                     await _save_json_meta_row(
@@ -2575,7 +2911,10 @@ async def _execute_swap_status_update(
             await session.commit()
             req_snapshot = primary_res.request
             sched_updated = primary_res.scheduleUpdated
-            should_send_email = new_status in ("Approved", "Declined") and prev_before_primary != new_status
+            should_send_email = (
+                new_status in ("Approved", "Declined")
+                and prev_before_primary != new_status
+            )
 
     # DB session is now CLOSED; dispatch SMTP post-commit off `_bg_loop` with snapshot
     assert req_snapshot is not None
@@ -2590,7 +2929,11 @@ async def _execute_swap_status_update(
         )
 
     raw_recipients = email_info.get("recipients")
-    recipients_list = [str(r) for r in raw_recipients] if isinstance(raw_recipients, (list, tuple)) else []
+    recipients_list = (
+        [str(r) for r in raw_recipients]
+        if isinstance(raw_recipients, (list, tuple))
+        else []
+    )
     raw_error = email_info.get("error")
     error_str = str(raw_error) if raw_error is not None else None
 
@@ -2638,9 +2981,13 @@ async def _execute_time_off_submit(
         if (block_res is not None and block_res.cycle_dates is not None)
         else 14
     )
-    sorted_days = sorted({int(d) for d in selected_day_indices if 0 <= int(d) < horizon})
+    sorted_days = sorted(
+        {int(d) for d in selected_day_indices if 0 <= int(d) < horizon}
+    )
     if not sorted_days:
-        raise ValueError("At least one valid day index within the cycle is required for Time-Off.")
+        raise ValueError(
+            "At least one valid day index within the cycle is required for Time-Off."
+        )
 
     await init_db()
     async with get_db_session() as session:
@@ -2665,9 +3012,13 @@ async def _execute_time_off_submit(
         first_day_veh = ""
 
         for d_idx in sorted_days:
-            _, wk_n, d_lbl, _ = day_map.get(d_idx, (d_idx, (d_idx // 7) + 1, f"Day {d_idx}", ""))
+            _, wk_n, d_lbl, _ = day_map.get(
+                d_idx, (d_idx, (d_idx // 7) + 1, f"Day {d_idx}", "")
+            )
             day_labels_list.append(f"{d_lbl} (W{wk_n})")
-            exact_seat_info = _get_driver_exact_seat_key_on_day(block_res, norm_drv, d_idx)
+            exact_seat_info = _get_driver_exact_seat_key_on_day(
+                block_res, norm_drv, d_idx
+            )
             if exact_seat_info is not None:
                 exact_shf_key, veh_id, seat_num = exact_seat_info
                 c_size = _get_vehicle_crew_size(veh_id, result=block_res)
@@ -2731,7 +3082,9 @@ async def _execute_time_off_submit(
         attempted_ids: set[str] = set()
         for attempt in range(3):
             if attempt > 0:
-                new_row.id = await _generate_next_swap_id(session, exclude_ids=attempted_ids)
+                new_row.id = await _generate_next_swap_id(
+                    session, exclude_ids=attempted_ids
+                )
             attempted_ids.add(new_row.id)
             session.add(new_row)
             try:
@@ -2797,17 +3150,22 @@ async def _execute_mark_slot_open(
             )
             roster_drivers = await _load_roster_drivers_from_db(session)
             for idx, b in enumerate(blocks_raw):
-                b_wk = str(b.get("block_id") or (b.get("cycle_dates") or {}).get("week1_start", ""))
+                b_wk = str(
+                    b.get("block_id")
+                    or (b.get("cycle_dates") or {}).get("week1_start", "")
+                )
                 if b_wk == block_week_of:
                     b_res = _deserialize_schedule_result(b)
                     _merge_roster_drivers_into_result(b_res, roster_drivers)
                     b_res.grid_lookup[(day_idx, vehicle_id, shift)] = OPEN_SHIFT_LABEL
-                    assignments, clean_grid, driver_lookup = _rebuild_assignments_and_lookups_from_grid(
-                        b_res.grid_lookup,
-                        b_res.fleet,
-                        b_res.driver_profiles,
-                        b_res.cycle_dates,
-                        existing_driver_lookup=b_res.driver_lookup,
+                    assignments, clean_grid, driver_lookup = (
+                        _rebuild_assignments_and_lookups_from_grid(
+                            b_res.grid_lookup,
+                            b_res.fleet,
+                            b_res.driver_profiles,
+                            b_res.cycle_dates,
+                            existing_driver_lookup=b_res.driver_lookup,
+                        )
                     )
                     b_res.assignments = assignments
                     b_res.grid_lookup = clean_grid
@@ -2846,12 +3204,16 @@ async def _execute_mark_slot_open(
             await session.delete(existing_orm)
 
         meta_orm = (
-            await session.execute(
-                select(ActiveScheduleMetadataORM)
-                .where(ActiveScheduleMetadataORM.id == PRIMARY_ACTIVE_META_ID)
-                .with_for_update()
+            (
+                await session.execute(
+                    select(ActiveScheduleMetadataORM)
+                    .where(ActiveScheduleMetadataORM.id == PRIMARY_ACTIVE_META_ID)
+                    .with_for_update()
+                )
             )
-        ).scalars().first()
+            .scalars()
+            .first()
+        )
         if meta_orm is not None:
             grid_serialized = dict(meta_orm.grid_lookup_serialized or {})
             driver_serialized = dict(meta_orm.driver_lookup_serialized or {})
@@ -2862,6 +3224,58 @@ async def _execute_mark_slot_open(
                 session, meta_orm, grid_serialized, driver_serialized
             )
         await session.commit()
+
+
+EXCUSED_CALLOUT_CATEGORIES: frozenset[str] = frozenset(
+    {"excused_sick", "excused_pto", "excused_other"}
+)
+UNEXCUSED_CALLOUT_CATEGORY: str = "unexcused_callout"
+VALID_CALLOUT_CATEGORIES: frozenset[str] = EXCUSED_CALLOUT_CATEGORIES | {
+    UNEXCUSED_CALLOUT_CATEGORY
+}
+
+
+def _require_explicit_manager_callout(
+    auth_context: AuthContext | None,
+) -> AuthContext:
+    """Fail-closed Dispatch Manager guard for call-out mutations (`D-003`)."""
+    if auth_context is None:
+        raise AuthorizationError(
+            "Explicit Dispatch Manager auth_context is required for call-out mutations."
+        )
+    return require_manager(auth_context)
+
+
+def _validate_callout_excused_category(
+    is_excused: bool,
+    incident_category: str | None = None,
+) -> tuple[bool, str]:
+    """Validates `is_excused` <-> `incident_category` parity matching `call_out_records` CHECK."""
+    if not isinstance(is_excused, bool):
+        raise TypeError(f"is_excused must be a bool, got {is_excused!r}.")
+    cleaned = str(incident_category or "").strip().lower()
+    if not cleaned:
+        return (
+            is_excused,
+            "excused_other" if is_excused else UNEXCUSED_CALLOUT_CATEGORY,
+        )
+    if not is_excused:
+        if cleaned != UNEXCUSED_CALLOUT_CATEGORY:
+            raise ValueError(
+                f"Unexcused call-out must use category '{UNEXCUSED_CALLOUT_CATEGORY}', "
+                f"got {cleaned!r}."
+            )
+        return (False, UNEXCUSED_CALLOUT_CATEGORY)
+    if cleaned not in EXCUSED_CALLOUT_CATEGORIES:
+        raise ValueError(
+            f"Excused call-out must use one of {sorted(EXCUSED_CALLOUT_CATEGORIES)}, "
+            f"got {cleaned!r}."
+        )
+    return (True, cleaned)
+
+
+class AttendanceConflictError(ValueError):
+    """Raised when an attendance write conflicts with an existing or concurrently updated record."""
 
 
 class CallOutRecordResponse(BaseModel):
@@ -2876,6 +3290,8 @@ class CallOutRecordResponse(BaseModel):
     shift: str
     driver: str
     vacatedToOpen: bool
+    isExcused: bool | None = None
+    incidentCategory: str | None = None
     notes: str
     createdAt: str
 
@@ -2889,16 +3305,24 @@ async def _execute_mark_slot_called_out(
     vacate_to_open: bool = False,
     notes: str = "",
     *,
+    is_excused: bool = False,
+    incident_category: str | None = None,
+    allow_overwrite_existing: bool = False,
     auth_context: AuthContext | None = None,
 ) -> CallOutRecordResponse:
     """
     Manager utility: Marks a scheduled shift as 'Called Out' for `driver_name` under row locks.
     Raises `LookupError` if a non-primary `block_week_of` is not found in stacked blocks.
     """
-    require_manager(auth_context)
+    _require_explicit_manager_callout(auth_context)
+    validated_excused, validated_category = _validate_callout_excused_category(
+        is_excused, incident_category
+    )
     await init_db()
     norm_drv = normalize_driver_name(driver_name)
-    grid_cell_val = OPEN_SHIFT_LABEL if vacate_to_open else _format_called_out_cell(norm_drv)
+    grid_cell_val = (
+        OPEN_SHIFT_LABEL if vacate_to_open else _format_called_out_cell(norm_drv)
+    )
     now_utc = datetime.now(UTC)
 
     async with get_db_session() as session:
@@ -2908,7 +3332,9 @@ async def _execute_mark_slot_called_out(
             if primary_cd_orm is not None
             else "2026-10-25"
         )
-        primary_len = int(primary_cd_orm.cycle_length_days) if primary_cd_orm is not None else 14
+        primary_len = (
+            int(primary_cd_orm.cycle_length_days) if primary_cd_orm is not None else 14
+        )
         is_non_primary = bool(block_week_of and block_week_of != primary_week_of)
         target_week_of = block_week_of or primary_week_of
 
@@ -2925,7 +3351,10 @@ async def _execute_mark_slot_called_out(
                 else []
             )
             for idx, b in enumerate(stacked_blocks):
-                b_wk = str(b.get("block_id") or (b.get("cycle_dates") or {}).get("week1_start", ""))
+                b_wk = str(
+                    b.get("block_id")
+                    or (b.get("cycle_dates") or {}).get("week1_start", "")
+                )
                 if b_wk == block_week_of:
                     stacked_match_idx = idx
                     target_horizon = int(
@@ -2961,7 +3390,20 @@ async def _execute_mark_slot_called_out(
         )
         co_orm = (await session.execute(existing_co_stmt)).scalars().first()
         if co_orm is not None:
+            if not allow_overwrite_existing:
+                existing_label = (
+                    f"Excused ({co_orm.incident_category})"
+                    if co_orm.is_excused
+                    else "Unexcused"
+                )
+                raise AttendanceConflictError(
+                    f"A call-out ({existing_label}) is already logged for {norm_drv} on "
+                    f"{iso_dt} (Van {vehicle_id} {shift}). Refresh and use 1-Click "
+                    "Reclassification to change its classification."
+                )
             co_orm.vacated_to_open = bool(vacate_to_open)
+            co_orm.is_excused = validated_excused
+            co_orm.incident_category = validated_category
             co_orm.notes = notes.strip() or co_orm.notes
             co_orm.created_at = now_utc
         else:
@@ -2974,6 +3416,8 @@ async def _execute_mark_slot_called_out(
                 shift=shift,
                 driver=norm_drv,
                 vacated_to_open=bool(vacate_to_open),
+                is_excused=validated_excused,
+                incident_category=validated_category,
                 notes=notes.strip(),
                 created_at=now_utc,
             )
@@ -2986,12 +3430,14 @@ async def _execute_mark_slot_called_out(
             b_res = _deserialize_schedule_result(b)
             _merge_roster_drivers_into_result(b_res, roster_drivers)
             b_res.grid_lookup[(day_idx, vehicle_id, shift)] = grid_cell_val
-            assignments, clean_grid, driver_lookup = _rebuild_assignments_and_lookups_from_grid(
-                b_res.grid_lookup,
-                b_res.fleet,
-                b_res.driver_profiles,
-                b_res.cycle_dates,
-                existing_driver_lookup=b_res.driver_lookup,
+            assignments, clean_grid, driver_lookup = (
+                _rebuild_assignments_and_lookups_from_grid(
+                    b_res.grid_lookup,
+                    b_res.fleet,
+                    b_res.driver_profiles,
+                    b_res.cycle_dates,
+                    existing_driver_lookup=b_res.driver_lookup,
+                )
             )
             b_res.assignments = assignments
             b_res.grid_lookup = clean_grid
@@ -3027,19 +3473,25 @@ async def _execute_mark_slot_called_out(
             await session.delete(existing_orm)
 
         meta_orm = (
-            await session.execute(
-                select(ActiveScheduleMetadataORM)
-                .where(ActiveScheduleMetadataORM.id == PRIMARY_ACTIVE_META_ID)
-                .with_for_update()
+            (
+                await session.execute(
+                    select(ActiveScheduleMetadataORM)
+                    .where(ActiveScheduleMetadataORM.id == PRIMARY_ACTIVE_META_ID)
+                    .with_for_update()
+                )
             )
-        ).scalars().first()
+            .scalars()
+            .first()
+        )
         if meta_orm is not None:
             grid_serialized = dict(meta_orm.grid_lookup_serialized or {})
             driver_serialized = dict(meta_orm.driver_lookup_serialized or {})
             grid_serialized[f"{day_idx}|{vehicle_id}|{shift}"] = grid_cell_val
             base_shf = normalize_raw_shift(shift)
             driver_serialized[f"{norm_drv}|{day_idx}"] = (
-                ["OFF", "—"] if vacate_to_open else [f"CALLED OUT ({base_shf})", vehicle_id]
+                ["OFF", "—"]
+                if vacate_to_open
+                else [f"CALLED OUT ({base_shf})", vehicle_id]
             )
             await _persist_active_schedule_metadata_in_db(
                 session, meta_orm, grid_serialized, driver_serialized
@@ -3062,7 +3514,9 @@ async def _execute_list_call_out_records(
     Managers view all records; PIN-verified Drivers view only their own records after
     fail-closed DB version re-validation (`passcode_version` and `pin_version`).
     """
-    ctx = require_passcode(auth_context, current_passcode_version=current_passcode_version)
+    ctx = require_passcode(
+        auth_context, current_passcode_version=current_passcode_version
+    )
     await init_db()
     async with get_db_session() as session:
         await _enforce_db_version_rechecks(
@@ -3073,6 +3527,7 @@ async def _execute_list_call_out_records(
         )
         stmt = select(CallOutRecordORM).order_by(
             CallOutRecordORM.calendar_date.desc(),
+            CallOutRecordORM.created_at.desc(),
             CallOutRecordORM.id.desc(),
         )
         if week_of:
@@ -3084,7 +3539,198 @@ async def _execute_list_call_out_records(
                 func.lower(CallOutRecordORM.driver) == ctx.driver_name.strip().lower()
             )
         rows = (await session.execute(stmt)).scalars().all()
-        return [CallOutRecordResponse(**r.to_dict()) for r in rows]
+        if ctx.is_manager:
+            return [CallOutRecordResponse(**r.to_dict()) for r in rows]
+        redacted_rows: list[CallOutRecordResponse] = []
+        for r in rows:
+            payload = r.to_dict()
+            payload["isExcused"] = None
+            payload["incidentCategory"] = None
+            redacted_rows.append(CallOutRecordResponse(**payload))
+        return redacted_rows
+
+
+async def _execute_update_call_out_excused(
+    record_id: int | None = None,
+    *,
+    is_excused: bool,
+    incident_category: str | None = None,
+    notes: str | None = None,
+    calendar_date: str | None = None,
+    driver_name: str | None = None,
+    vehicle_id: str | None = None,
+    shift: str | None = None,
+    day_idx: int | None = None,
+    day_label: str | None = None,
+    week_of: str | None = None,
+    vacated_to_open: bool = False,
+    expected_is_excused: bool | None = None,
+    session: AsyncSession | None = None,
+    auth_context: AuthContext | None = None,
+) -> CallOutRecordResponse:
+    """
+    Manager utility: Row-locked 1-click excused reclassification for `call_out_records`.
+
+    - When `record_id` is provided, locks and updates that row (raising `LookupError` if missing).
+    - When `record_id is None`, matches by natural key `(calendar_date, lower(driver), vehicle, shift)`
+      and upserts/materializes a `CallOutRecordORM` row cleanly for grid-only call-outs.
+    """
+    _require_explicit_manager_callout(auth_context)
+    validated_excused, validated_category = _validate_callout_excused_category(
+        is_excused, incident_category
+    )
+    if session is None:
+        await init_db()
+
+    async def _run(db: AsyncSession) -> CallOutRecordResponse:
+        now_utc = datetime.now(UTC)
+        if record_id is not None:
+            stmt = (
+                select(CallOutRecordORM)
+                .where(CallOutRecordORM.id == int(record_id))
+                .with_for_update()
+            )
+            co_orm = (await db.execute(stmt)).scalars().first()
+            if co_orm is None:
+                raise LookupError(f"Call-out record id={record_id} not found.")
+            if expected_is_excused is not None and bool(co_orm.is_excused) != bool(
+                expected_is_excused
+            ):
+                raise AttendanceConflictError(
+                    f"Call-out for {co_orm.driver} on {co_orm.calendar_date} was already "
+                    "updated by another session. Refresh to view the current classification."
+                )
+            co_orm.is_excused = validated_excused
+            co_orm.incident_category = validated_category
+            co_orm.created_at = now_utc
+            if notes is not None:
+                co_orm.notes = notes.strip()
+        else:
+            iso_clean = str(calendar_date or "").strip()[:10]
+            if not iso_clean:
+                raise ValueError("calendar_date is required when record_id is None.")
+            cal_dt = date.fromisoformat(iso_clean)
+            norm_drv = normalize_driver_name(str(driver_name or "")).strip()
+            clean_veh = str(vehicle_id or "").strip()
+            clean_shift = str(shift or "").strip()
+            if not (norm_drv and clean_veh and clean_shift):
+                raise ValueError(
+                    "driver_name, vehicle_id, and shift are required when record_id is None."
+                )
+
+            nat_stmt = (
+                select(CallOutRecordORM)
+                .where(
+                    and_(
+                        CallOutRecordORM.calendar_date == iso_clean,
+                        func.lower(CallOutRecordORM.driver) == norm_drv.lower(),
+                        CallOutRecordORM.vehicle == clean_veh,
+                        CallOutRecordORM.shift == clean_shift,
+                    )
+                )
+                .with_for_update()
+            )
+            co_orm = (await db.execute(nat_stmt)).scalars().first()
+            if co_orm is not None:
+                if expected_is_excused is not None and bool(co_orm.is_excused) != bool(
+                    expected_is_excused
+                ):
+                    raise AttendanceConflictError(
+                        f"Call-out for {co_orm.driver} on {co_orm.calendar_date} was already "
+                        "updated by another session. Refresh to view the current classification."
+                    )
+                co_orm.is_excused = validated_excused
+                co_orm.incident_category = validated_category
+                co_orm.created_at = now_utc
+                if notes is not None:
+                    co_orm.notes = notes.strip()
+            else:
+                resolved_week_of = str(week_of or "").strip()
+                if not resolved_week_of:
+                    cd_orm = await db.get(CycleDateConfigORM, 1)
+                    resolved_week_of = (
+                        cd_orm.week1_start.isoformat()
+                        if cd_orm is not None
+                        else iso_clean
+                    )
+                if day_idx is not None:
+                    resolved_day_idx = int(day_idx)
+                else:
+                    try:
+                        wk_dt = date.fromisoformat(resolved_week_of[:10])
+                        resolved_day_idx = max(0, (cal_dt - wk_dt).days)
+                    except ValueError:
+                        resolved_day_idx = 0
+                resolved_day_label = (
+                    str(day_label or "").strip()
+                    or f"{cal_dt.strftime('%a')} {_ordinal(cal_dt.day)}"
+                )
+                co_orm = CallOutRecordORM(
+                    week_of=resolved_week_of,
+                    day_idx=resolved_day_idx,
+                    day_label=resolved_day_label,
+                    calendar_date=iso_clean,
+                    vehicle=clean_veh,
+                    shift=clean_shift,
+                    driver=norm_drv,
+                    vacated_to_open=bool(vacated_to_open),
+                    is_excused=validated_excused,
+                    incident_category=validated_category,
+                    notes=(notes or "").strip(),
+                    created_at=now_utc,
+                )
+                db.add(co_orm)
+
+        if session is None:
+            await db.commit()
+            await db.refresh(co_orm)
+        else:
+            await db.flush()
+            await db.refresh(co_orm)
+        return CallOutRecordResponse(**co_orm.to_dict())
+
+    if session is not None:
+        return await _run(session)
+    async with get_db_session() as new_session:
+        return await _run(new_session)
+
+
+async def update_call_out_excused(
+    record_id: int | None = None,
+    *,
+    is_excused: bool,
+    incident_category: str | None = None,
+    notes: str | None = None,
+    calendar_date: str | None = None,
+    driver_name: str | None = None,
+    vehicle_id: str | None = None,
+    shift: str | None = None,
+    day_idx: int | None = None,
+    day_label: str | None = None,
+    week_of: str | None = None,
+    vacated_to_open: bool = False,
+    expected_is_excused: bool | None = None,
+    session: AsyncSession | None = None,
+    auth_context: AuthContext | None = None,
+) -> CallOutRecordResponse:
+    """Public Manager-only wrapper for `_execute_update_call_out_excused`."""
+    return await _execute_update_call_out_excused(
+        record_id,
+        is_excused=is_excused,
+        incident_category=incident_category,
+        notes=notes,
+        calendar_date=calendar_date,
+        driver_name=driver_name,
+        vehicle_id=vehicle_id,
+        shift=shift,
+        day_idx=day_idx,
+        day_label=day_label,
+        week_of=week_of,
+        vacated_to_open=vacated_to_open,
+        expected_is_excused=expected_is_excused,
+        session=session,
+        auth_context=auth_context,
+    )
 
 
 async def _execute_clear_call_out_record(
@@ -3127,7 +3773,10 @@ async def _execute_clear_call_out_record(
                 else []
             )
             for idx, b in enumerate(stacked_blocks):
-                b_wk = str(b.get("block_id") or (b.get("cycle_dates") or {}).get("week1_start", ""))
+                b_wk = str(
+                    b.get("block_id")
+                    or (b.get("cycle_dates") or {}).get("week1_start", "")
+                )
                 if b_wk == block_week_of:
                     stacked_match_idx = idx
                     break
@@ -3153,15 +3802,19 @@ async def _execute_clear_call_out_record(
                 roster_drivers = await _load_roster_drivers_from_db(session)
                 b_res = _deserialize_schedule_result(b)
                 _merge_roster_drivers_into_result(b_res, roster_drivers)
-                cur_occ = str(b_res.grid_lookup.get((day_idx, vehicle_id, shift_key), "")).strip()
+                cur_occ = str(
+                    b_res.grid_lookup.get((day_idx, vehicle_id, shift_key), "")
+                ).strip()
                 if _is_called_out_cell(cur_occ) or _is_open_or_unassigned_cell(cur_occ):
                     b_res.grid_lookup[(day_idx, vehicle_id, shift_key)] = norm_drv
-                assignments, clean_grid, driver_lookup = _rebuild_assignments_and_lookups_from_grid(
-                    b_res.grid_lookup,
-                    b_res.fleet,
-                    b_res.driver_profiles,
-                    b_res.cycle_dates,
-                    existing_driver_lookup=b_res.driver_lookup,
+                assignments, clean_grid, driver_lookup = (
+                    _rebuild_assignments_and_lookups_from_grid(
+                        b_res.grid_lookup,
+                        b_res.fleet,
+                        b_res.driver_profiles,
+                        b_res.cycle_dates,
+                        existing_driver_lookup=b_res.driver_lookup,
+                    )
                 )
                 b_res.assignments = assignments
                 b_res.grid_lookup = clean_grid
@@ -3181,12 +3834,18 @@ async def _execute_clear_call_out_record(
                 day_labels = await _resolve_cycle_day_metadata(session)
                 day_labels_map = {d[0]: d for d in day_labels}
                 meta_orm = (
-                    await session.execute(
-                        select(ActiveScheduleMetadataORM)
-                        .where(ActiveScheduleMetadataORM.id == PRIMARY_ACTIVE_META_ID)
-                        .with_for_update()
+                    (
+                        await session.execute(
+                            select(ActiveScheduleMetadataORM)
+                            .where(
+                                ActiveScheduleMetadataORM.id == PRIMARY_ACTIVE_META_ID
+                            )
+                            .with_for_update()
+                        )
                     )
-                ).scalars().first()
+                    .scalars()
+                    .first()
+                )
                 grid_serialized: dict[str, str] = (
                     dict(meta_orm.grid_lookup_serialized)
                     if (meta_orm and meta_orm.grid_lookup_serialized)
@@ -3199,7 +3858,11 @@ async def _execute_clear_call_out_record(
                 )
                 cell_key = f"{day_idx}|{vehicle_id}|{shift_key}"
                 cur_val = grid_serialized.get(cell_key, "")
-                if _is_called_out_cell(cur_val) or _is_open_or_unassigned_cell(cur_val) or not cur_val:
+                if (
+                    _is_called_out_cell(cur_val)
+                    or _is_open_or_unassigned_cell(cur_val)
+                    or not cur_val
+                ):
                     await _set_slot_occupant_in_db(
                         session=session,
                         day_idx=day_idx,

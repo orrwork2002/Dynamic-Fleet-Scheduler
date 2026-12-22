@@ -70,16 +70,24 @@ class _ExplodingSessionState:
     """Guard object that fails loudly if pure domain/serialization logic touches `st.session_state`."""
 
     def get(self, *_args: Any, **_kwargs: Any) -> Any:
-        raise AssertionError("Pure domain/serialization code must not read st.session_state")
+        raise AssertionError(
+            "Pure domain/serialization code must not read st.session_state"
+        )
 
     def __getitem__(self, _key: str) -> Any:
-        raise AssertionError("Pure domain/serialization code must not index st.session_state")
+        raise AssertionError(
+            "Pure domain/serialization code must not index st.session_state"
+        )
 
     def __contains__(self, _key: str) -> bool:
-        raise AssertionError("Pure domain/serialization code must not inspect st.session_state")
+        raise AssertionError(
+            "Pure domain/serialization code must not inspect st.session_state"
+        )
 
 
-def _make_driver(name: str, shift_type: str = "Morning", *, qualified: bool = False) -> DriverProfile:
+def _make_driver(
+    name: str, shift_type: str = "Morning", *, qualified: bool = False
+) -> DriverProfile:
     return DriverProfile(
         name=name,
         shift_type=shift_type,
@@ -102,8 +110,12 @@ def test_two_crew_dataclass_isolation_off_streamlit_thread() -> None:
     def _worker() -> None:
         try:
             with patch.object(st, "session_state", _ExplodingSessionState()):
-                v_pair = VehicleSpec(vehicle_id="102", status="Active", shifts_per_day=2, crew_size=3)
-                v_solo = VehicleSpec(vehicle_id="103", status="Active", shifts_per_day=2, crew_size=0)
+                v_pair = VehicleSpec(
+                    vehicle_id="102", status="Active", shifts_per_day=2, crew_size=3
+                )
+                v_solo = VehicleSpec(
+                    vehicle_id="103", status="Active", shifts_per_day=2, crew_size=0
+                )
                 d_alex = _make_driver("Alex", qualified=True)
                 d_taylor = _make_driver("Taylor", qualified=False)
 
@@ -119,13 +131,17 @@ def test_two_crew_dataclass_isolation_off_streamlit_thread() -> None:
                 assert _is_driver_two_person_qualified(d_alex) is True
                 assert _is_driver_two_person_qualified(d_taylor) is False
 
-                cd = CycleDateConfig(week1_start=date(2026, 10, 25), cycle_length_days=2)
+                cd = CycleDateConfig(
+                    week1_start=date(2026, 10, 25), cycle_length_days=2
+                )
                 raw_grid = {
                     (0, "102", "Morning"): "Alex",
                     (0, "102", f"Morning{SEAT_2_SUFFIX}"): "Taylor",
                 }
-                assigns, clean_grid, drv_lookup = _rebuild_assignments_and_lookups_from_grid(
-                    raw_grid, [v_pair, v_solo], [d_alex, d_taylor], cd
+                assigns, clean_grid, drv_lookup = (
+                    _rebuild_assignments_and_lookups_from_grid(
+                        raw_grid, [v_pair, v_solo], [d_alex, d_taylor], cd
+                    )
                 )
                 res = ScheduleResult(
                     status="OPTIMAL",
@@ -199,7 +215,12 @@ def test_get_vehicle_crew_size_and_driver_qualified_backwards_compatibility(
 
         # Explicit overrides take top precedence
         assert _get_vehicle_crew_size(v731, crew_sizes_override={"102": 2}) == 2
-        assert _is_driver_two_person_qualified(d_alex, qualified_map_override={"alex": True}) is True
+        assert (
+            _is_driver_two_person_qualified(
+                d_alex, qualified_map_override={"alex": True}
+            )
+            is True
+        )
 
         # String IDs with result resolve from result.fleet / result.driver_profiles
         assert _get_vehicle_crew_size("102", result=res) == 2
@@ -266,7 +287,10 @@ def test_is_worked_driver_lookup_entry_variants(entry: Any, expected: bool) -> N
 def test_called_out_entries_excluded_from_co_driver_and_exact_seat_helpers() -> None:
     """Verifies `driver_lookup` called-out entries are not treated as active worked assignments."""
     fleet = [VehicleSpec(vehicle_id="102", status="Active", crew_size=2)]
-    drivers = [_make_driver("Alex", qualified=True), _make_driver("Taylor", qualified=True)]
+    drivers = [
+        _make_driver("Alex", qualified=True),
+        _make_driver("Taylor", qualified=True),
+    ]
     res = ScheduleResult(
         status="OPTIMAL",
         objective_value=0.0,
@@ -288,13 +312,20 @@ def test_called_out_entries_excluded_from_co_driver_and_exact_seat_helpers() -> 
     )
     assert _get_co_driver_on_slot(res, "Alex", 0) is None
     assert _get_driver_exact_seat_key_on_day(res, "Alex", 0) is None
-    assert _get_driver_exact_seat_key_on_day(res, "Taylor", 0) == ("Morning (Seat 2)", "102", 2)
+    assert _get_driver_exact_seat_key_on_day(res, "Taylor", 0) == (
+        "Morning (Seat 2)",
+        "102",
+        2,
+    )
 
 
 def test_co_driver_callout_masking_default_vs_manager_and_verified_self() -> None:
     """`_get_co_driver_on_slot()` masks called-out partner names by default (`D-003`) unless Manager or verified self."""
     fleet = [VehicleSpec(vehicle_id="102", status="Active", crew_size=2)]
-    drivers = [_make_driver("Alex", qualified=True), _make_driver("Taylor", qualified=True)]
+    drivers = [
+        _make_driver("Alex", qualified=True),
+        _make_driver("Taylor", qualified=True),
+    ]
     res = ScheduleResult(
         status="OPTIMAL",
         objective_value=0.0,
@@ -328,13 +359,22 @@ def test_co_driver_callout_masking_default_vs_manager_and_verified_self() -> Non
     assert is_worked_driver_lookup_entry(masked, "102") is False
 
     # PIN-verified viewer who is NOT the called-out partner still sees masked status
-    assert _get_co_driver_on_slot(res, "Taylor", 0, verified_driver_name="Taylor") == "🚨 CALLED OUT"
+    assert (
+        _get_co_driver_on_slot(res, "Taylor", 0, verified_driver_name="Taylor")
+        == "🚨 CALLED OUT"
+    )
 
     # PIN-verified self (viewer matches called-out partner) sees unmasked attribution
-    assert _get_co_driver_on_slot(res, "Taylor", 0, verified_driver_name="alex") == "CALLED OUT: Alex"
+    assert (
+        _get_co_driver_on_slot(res, "Taylor", 0, verified_driver_name="alex")
+        == "CALLED OUT: Alex"
+    )
 
     # Authenticated Manager (`mask_callout_names=False`) sees full attribution
-    assert _get_co_driver_on_slot(res, "Taylor", 0, mask_callout_names=False) == "CALLED OUT: Alex"
+    assert (
+        _get_co_driver_on_slot(res, "Taylor", 0, mask_callout_names=False)
+        == "CALLED OUT: Alex"
+    )
 
     # Normal active co-driver is never masked
     assert _get_co_driver_on_slot(res, "Taylor", 1) == "Alex"
@@ -371,13 +411,32 @@ def test_attendance_service_skips_synthetic_slot_tokens_while_keeping_callouts(
     )
     all_blocks = [("Primary", res, True)]
 
-    assert _find_driver_shift_on_date("TIME OFF (PTO)", "2026-10-25", all_blocks, auth_context=mgr_ctx) is None
-    assert _find_driver_shift_on_date("PTO", "2026-10-26", all_blocks, auth_context=mgr_ctx) is None
-    co_hit = _find_driver_shift_on_date("Taylor", "2026-10-25", all_blocks, auth_context=mgr_ctx)
+    assert (
+        _find_driver_shift_on_date(
+            "TIME OFF (PTO)", "2026-10-25", all_blocks, auth_context=mgr_ctx
+        )
+        is None
+    )
+    assert (
+        _find_driver_shift_on_date(
+            "PTO", "2026-10-26", all_blocks, auth_context=mgr_ctx
+        )
+        is None
+    )
+    co_hit = _find_driver_shift_on_date(
+        "Taylor", "2026-10-25", all_blocks, auth_context=mgr_ctx
+    )
     assert co_hit is not None and co_hit["vehicle"] == "102"
 
-    assert _get_driver_scheduled_dates_list("TIME OFF (PTO)", all_blocks, auth_context=mgr_ctx) == []
-    taylor_dates = _get_driver_scheduled_dates_list("Taylor", all_blocks, auth_context=mgr_ctx)
+    assert (
+        _get_driver_scheduled_dates_list(
+            "TIME OFF (PTO)", all_blocks, auth_context=mgr_ctx
+        )
+        == []
+    )
+    taylor_dates = _get_driver_scheduled_dates_list(
+        "Taylor", all_blocks, auth_context=mgr_ctx
+    )
     assert len(taylor_dates) == 1 and taylor_dates[0]["calendar_date"] == "2026-10-25"
 
     def _close_coro_empty(coro: Any) -> list[Any]:
@@ -388,7 +447,10 @@ def test_attendance_service_skips_synthetic_slot_tokens_while_keeping_callouts(
     with (
         patch.object(st, "session_state", fake_session_state),
         patch("src.attendance_service._pacific_today", return_value=date(2026, 10, 26)),
-        patch("src.attendance_service._collect_all_schedule_blocks_for_analytics", return_value=all_blocks),
+        patch(
+            "src.attendance_service._collect_all_schedule_blocks_for_analytics",
+            return_value=all_blocks,
+        ),
         patch("src.attendance_service.run_async", side_effect=_close_coro_empty),
     ):
         metrics = _compute_rolling_callout_metrics(window_days=60, auth_context=mgr_ctx)
@@ -401,7 +463,9 @@ def test_attendance_service_skips_synthetic_slot_tokens_while_keeping_callouts(
     assert metrics["fleet_worked"] == 1
 
 
-def test_rebuild_and_deserialize_case_insensitive_roster_and_called_out_preservation() -> None:
+def test_rebuild_and_deserialize_case_insensitive_roster_and_called_out_preservation() -> (
+    None
+):
     """Verifies case-insensitive roster matching, alias normalization, explicit maps, and called-out preservation."""
     fleet = [VehicleSpec(vehicle_id="102", status="Active", crew_size=1)]
     drivers = [_make_driver("Alex"), _make_driver("Avery", shift_type="Afternoon")]
@@ -465,8 +529,13 @@ def test_rebuild_and_deserialize_case_insensitive_roster_and_called_out_preserva
     with patch.object(st, "session_state", _ExplodingSessionState()):
         restored = _deserialize_schedule_result(
             legacy_payload,
-            fallback_fleet=[VehicleSpec(vehicle_id="102", status="Active", crew_size=1)],
-            fallback_drivers=[_make_driver("Alex"), _make_driver("Avery", shift_type="Afternoon")],
+            fallback_fleet=[
+                VehicleSpec(vehicle_id="102", status="Active", crew_size=1)
+            ],
+            fallback_drivers=[
+                _make_driver("Alex"),
+                _make_driver("Avery", shift_type="Afternoon"),
+            ],
             vehicle_crew_sizes={"102": 2},
             driver_two_person_qualified={"ALEX": True},
         )
@@ -508,7 +577,11 @@ def test_canonical_constants_default_data_and_solver_worker_bounds(
     assert "Avery" in DRIVER_EMAILS
     assert normalize_driver_name("Avry") == "Avery"
 
-    assert DEFAULT_ALL_VEHICLES == ALL_VEHICLES == ["101", "102", "107", "103", "104", "105", "106"]
+    assert (
+        DEFAULT_ALL_VEHICLES
+        == ALL_VEHICLES
+        == ["101", "102", "107", "103", "104", "105", "106"]
+    )
     assert default_data_mod.ALL_VEHICLES is models_mod.ALL_VEHICLES
 
     # generate_synthetic_drivers uses v.is_active (case-insensitive status matching)
@@ -588,14 +661,18 @@ def test_driver_name_aliases_and_default_email_domain(
     assert get_default_driver_email_domain() == "example.com"
 
 
-def test_archived_driver_reconstruction_and_grid_rebuild_preserves_removed_drivers_and_seat2() -> None:
+def test_archived_driver_reconstruction_and_grid_rebuild_preserves_removed_drivers_and_seat2() -> (
+    None
+):
     """
     Verifies former/removed drivers are reconstructed as `Inactive` profiles across
     grid-backed, snapshot-backed, and seeded history records, and preserved on Seat 1 /
     downgraded Seat 2 slots during `_rebuild_assignments_and_lookups_from_grid` without
     reading `st.session_state`.
     """
-    fleet = [VehicleSpec(vehicle_id="102", status="Active", shifts_per_day=2, crew_size=1)]
+    fleet = [
+        VehicleSpec(vehicle_id="102", status="Active", shifts_per_day=2, crew_size=1)
+    ]
     active_drivers = [_make_driver("Alex", shift_type="Morning")]
     cd = CycleDateConfig(week1_start=date(2026, 10, 25), cycle_length_days=4)
 
@@ -694,7 +771,9 @@ def test_archived_driver_reconstruction_and_grid_rebuild_preserves_removed_drive
             base_sys_params=SystemConstraintParams(),
             base_config=SolverConfig(),
         )
-        hist_alex_m = next((d for d in hist_res.driver_profiles if d.name == "Alex M"), None)
+        hist_alex_m = next(
+            (d for d in hist_res.driver_profiles if d.name == "Alex M"), None
+        )
         assert hist_alex_m is not None
         assert hist_alex_m.status == "Inactive"
         assert hist_alex_m.shift_type == "Afternoon"
@@ -727,15 +806,25 @@ def test_fill_in_pure_dataclass_and_serialization_off_streamlit_thread() -> None
             assert _is_driver_fill_in(d_primary) is False
             assert _is_driver_fill_in(d_fill) is True
             assert _is_driver_fill_in("Taylor") is False
-            assert _is_driver_fill_in("taylor", fill_in_map_override={"Taylor": True}) is True
-            assert _is_driver_fill_in(d_primary, fill_in_map_override={"Alex": True}) is True
+            assert (
+                _is_driver_fill_in("taylor", fill_in_map_override={"Taylor": True})
+                is True
+            )
+            assert (
+                _is_driver_fill_in(d_primary, fill_in_map_override={"Alex": True})
+                is True
+            )
 
             _set_driver_fill_in_attr(d_primary, True)
             assert d_primary.is_fill_in is True
             _set_driver_fill_in_attr(d_primary, False)
             assert d_primary.is_fill_in is False
 
-            fleet = [VehicleSpec(vehicle_id="102", status="Active", shifts_per_day=2, crew_size=1)]
+            fleet = [
+                VehicleSpec(
+                    vehicle_id="102", status="Active", shifts_per_day=2, crew_size=1
+                )
+            ]
             cd = CycleDateConfig(week1_start=date(2026, 10, 25), cycle_length_days=2)
             res = ScheduleResult(
                 status="OPTIMAL",
@@ -788,3 +877,116 @@ def test_fill_in_pure_dataclass_and_serialization_off_streamlit_thread() -> None
 
     with ThreadPoolExecutor(max_workers=1) as pool:
         pool.submit(_worker).result(timeout=10)
+
+
+def test_serialization_round_trips_hard_min_wkly_and_solver_rank_config() -> None:
+    """Task 9: `_serialize_schedule_result` & `_deserialize_schedule_result` preserve `hard_min_wkly` and all 5 `SolverConfig` rank fields with legacy defaults."""
+    fleet = [
+        VehicleSpec(vehicle_id="102", status="Active", shifts_per_day=2, crew_size=1)
+    ]
+    d_low_floor = DriverProfile(
+        name="Alex",
+        shift_type="Morning",
+        status="Active",
+        avail_days_per_wk=7,
+        min_wkly=3,
+        max_wkly=5,
+        target_2wk=8,
+        target_w1=4,
+        target_w2=4,
+        hard_min_wkly=1,
+    )
+    d_high_floor = DriverProfile(
+        name="Morgan",
+        shift_type="Morning",
+        status="Active",
+        avail_days_per_wk=7,
+        min_wkly=3,
+        max_wkly=5,
+        target_2wk=8,
+        target_w1=4,
+        target_w2=4,
+        hard_min_wkly=3,
+    )
+    d_fill_in = DriverProfile(
+        name="Taylor",
+        shift_type="Afternoon",
+        status="Active",
+        avail_days_per_wk=5,
+        min_wkly=0,
+        max_wkly=4,
+        target_2wk=0,
+        target_w1=0,
+        target_w2=0,
+        is_fill_in=True,
+        hard_min_wkly=0,
+    )
+    cfg = SolverConfig(
+        use_rank_priority_mode=False,
+        weight_tier2_soft_max_excess=210000,
+        weight_hard_floor_shortfall=95000,
+        weight_soft_min_shortfall=42000,
+        weight_rank_priority_bonus=5500,
+    )
+    cd = CycleDateConfig(week1_start=date(2026, 10, 25), cycle_length_days=14)
+    res = ScheduleResult(
+        status="OPTIMAL",
+        objective_value=12.5,
+        solve_time_seconds=0.2,
+        fleet=fleet,
+        system_params=SystemConstraintParams(),
+        cycle_dates=cd,
+        driver_profiles=[d_low_floor, d_high_floor, d_fill_in],
+        assignments=[],
+        grid_lookup={(0, "102", "Morning"): "Alex"},
+        driver_lookup={("Alex", 0): ("Morning", "102")},
+        config=cfg,
+    )
+
+    payload = _serialize_schedule_result(res, block_label="Rank Config Round Trip")
+    assert payload["config"]["use_rank_priority_mode"] is False
+    assert payload["config"]["weight_tier2_soft_max_excess"] == 210000
+    assert payload["config"]["weight_hard_floor_shortfall"] == 95000
+    assert payload["config"]["weight_soft_min_shortfall"] == 42000
+    assert payload["config"]["weight_rank_priority_bonus"] == 5500
+    assert {d["name"]: d["hard_min_wkly"] for d in payload["driver_profiles"]} == {
+        "Alex": 1,
+        "Morgan": 3,
+        "Taylor": 0,
+    }
+
+    restored = _deserialize_schedule_result(payload)
+    assert restored.config.use_rank_priority_mode is False
+    assert restored.config.weight_tier2_soft_max_excess == 210000
+    assert restored.config.weight_hard_floor_shortfall == 95000
+    assert restored.config.weight_soft_min_shortfall == 42000
+    assert restored.config.weight_rank_priority_bonus == 5500
+    restored_floors = {d.name: d.hard_min_wkly for d in restored.driver_profiles}
+    assert restored_floors == {"Alex": 1, "Morgan": 3, "Taylor": 0}
+
+    # Legacy payloads omitting `hard_min_wkly` and rank config fields fall back safely
+    legacy_payload = dict(payload)
+    legacy_payload["config"] = {
+        k: v
+        for k, v in payload["config"].items()
+        if k
+        not in {
+            "use_rank_priority_mode",
+            "weight_tier2_soft_max_excess",
+            "weight_hard_floor_shortfall",
+            "weight_soft_min_shortfall",
+            "weight_rank_priority_bonus",
+        }
+    }
+    legacy_payload["driver_profiles"] = [
+        {k: v for k, v in d.items() if k != "hard_min_wkly"}
+        for d in payload["driver_profiles"]
+    ]
+    legacy_restored = _deserialize_schedule_result(legacy_payload)
+    assert legacy_restored.config.use_rank_priority_mode is True
+    assert legacy_restored.config.weight_tier2_soft_max_excess == 180000
+    assert legacy_restored.config.weight_hard_floor_shortfall == 80000
+    assert legacy_restored.config.weight_soft_min_shortfall == 35000
+    assert legacy_restored.config.weight_rank_priority_bonus == 4000
+    legacy_floors = {d.name: d.hard_min_wkly for d in legacy_restored.driver_profiles}
+    assert legacy_floors == {"Alex": 2, "Morgan": 2, "Taylor": 0}

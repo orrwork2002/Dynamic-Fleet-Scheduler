@@ -20,6 +20,7 @@ from src.auth import (
     AuthorizationError,
     _get_manager_auth_config,
     get_current_auth_context,
+    purge_manager_only_session_keys,
     require_manager,
 )
 from src.database import (
@@ -77,6 +78,11 @@ from src.models import (
     _set_vehicle_crew_size_attr,
     is_synthetic_slot_status,
     is_worked_driver_lookup_entry,
+)
+from src.ranking_engine import DriverRankingSnapshot
+from src.ranking_store import (
+    _execute_get_ranking_policy,
+    compute_live_ranking_snapshots_db,
 )
 from src.serialization import (
     _deserialize_schedule_result,
@@ -176,15 +182,7 @@ async def _save_json_meta_row_locked(
 
 def _clear_manager_only_session_state() -> None:
     """Purges manager-only datasets and legacy secret keys from non-manager sessions."""
-    st.session_state.draft_payload = None
-    st.session_state.archive_snapshots_map = {}
-    st.session_state.history_records = []
-    st.session_state.pop("_draft_schedule_saved_at", None)
-    st.session_state.pop("custom_driver_emails", None)
-    st.session_state.pop("persisted_smtp_config", None)
-    st.session_state.pop("email_dispatch_log", None)
-    st.session_state.pop("designated_manager_emails", None)
-    st.session_state.pop("manager_access_pin", None)
+    purge_manager_only_session_keys()
 
 
 def _resolve_grounded_from_day_idx(
@@ -528,6 +526,27 @@ def _find_stack_window_conflict(
     return None
 
 
+async def _load_live_ranking_snapshots_for_solve_async(
+    drivers: Sequence[DriverProfile],
+    *,
+    auth_context: AuthContext,
+) -> dict[str, DriverRankingSnapshot] | None:
+    """Loads live DB ranking snapshots for a Manager solve, respecting `D-013c` `policy.enabled`."""
+    await init_db()
+    async with get_db_session() as session:
+        policy = await _execute_get_ranking_policy(
+            session, auth_context=auth_context, seed_if_missing=False
+        )
+        if not policy.enabled:
+            return None
+        return await compute_live_ranking_snapshots_db(
+            session,
+            drivers,
+            auth_context=auth_context,
+            policy_override=policy,
+        )
+
+
 def build_next_block_schedule_for_stack(
     latest_res: ScheduleResult,
     next_start: date,
@@ -540,6 +559,7 @@ def build_next_block_schedule_for_stack(
     published_blocks: Sequence[tuple[str, str, ScheduleResult, bool]] | None = None,
     sync_30d_and_boosts: bool = True,
     solve_immediately: bool = True,
+    ranking_snapshots: Mapping[str, DriverRankingSnapshot] | None = None,
     auth_context: AuthContext | None = None,
 ) -> ScheduleResult:
     """
@@ -547,7 +567,7 @@ def build_next_block_schedule_for_stack(
     schedule block using `FleetScheduleSolver` with cross-block fatigue continuity
     (`preceding_published_block`). Requires Dispatch Manager authorization.
     """
-    require_manager(auth_context)
+    ctx = require_manager(auth_context)
 
     src_fleet = list(fleet) if fleet is not None else list(st.session_state.fleet)
     src_drivers = (
@@ -637,6 +657,24 @@ def build_next_block_schedule_for_stack(
         if published_blocks is not None
         else latest_res
     )
+    resolved_ranking_snapshots: dict[str, DriverRankingSnapshot] | None = None
+    if bool(src_cfg.use_rank_priority_mode):
+        if ranking_snapshots is not None:
+            resolved_ranking_snapshots = dict(ranking_snapshots)
+        else:
+            try:
+                resolved_ranking_snapshots = run_async(
+                    _load_live_ranking_snapshots_for_solve_async(
+                        draft_drivers, auth_context=ctx
+                    )
+                )
+            except (SQLAlchemyError, DatabaseConfigurationError) as exc:
+                logger.warning(
+                    "Unable to load live DB ranking snapshots for stack solve; falling back to Legacy Fair-Share: %s",
+                    exc,
+                )
+                resolved_ranking_snapshots = None
+
     solver = FleetScheduleSolver(
         fleet=draft_fleet,
         drivers=draft_drivers,
@@ -645,6 +683,7 @@ def build_next_block_schedule_for_stack(
         config=src_cfg,
         previous_result=None,
         preceding_published_block=preceding_block,
+        ranking_snapshots=resolved_ranking_snapshots,
     )
     return solver.solve(anchor_to_reference=False)
 
@@ -1229,9 +1268,14 @@ def _apply_imported_excel_schedule(
             existing_d_by_name = {d.name: d for d in existing_d_rows}
             next_order = len(existing_d_by_name)
             for d_prof in drivers_to_persist:
+                clamped_min_wkly = max(0, int(d_prof.min_wkly))
+                clamped_hard_min = max(
+                    0, min(int(d_prof.hard_min_wkly), clamped_min_wkly)
+                )
                 if d_prof.name in existing_d_by_name:
                     d_orm = existing_d_by_name[d_prof.name]
-                    d_orm.min_wkly = int(d_prof.min_wkly)
+                    d_orm.min_wkly = clamped_min_wkly
+                    d_orm.hard_min_wkly = clamped_hard_min
                     d_orm.max_wkly = int(d_prof.max_wkly)
                     d_orm.target_2wk = int(d_prof.target_2wk)
                     d_orm.target_w1 = int(d_prof.target_w1)
@@ -1245,6 +1289,8 @@ def _apply_imported_excel_schedule(
                         roster_order=next_order,
                         valid_vehicle_ids=all_persisted_vehicle_ids,
                     )
+                    new_d_orm.min_wkly = clamped_min_wkly
+                    new_d_orm.hard_min_wkly = clamped_hard_min
                     next_order += 1
                     session.add(new_d_orm)
                     existing_d_by_name[d_prof.name] = new_d_orm

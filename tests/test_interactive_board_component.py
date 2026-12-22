@@ -12,6 +12,7 @@ import src.ui.interactive_board as iboard
 from src.board_actions import BoardEditAction, BoardSlotRef
 from src.ui.interactive_board import (
     FRONTEND_BUILD_DIR,
+    InteractiveBoardAttendanceEvent,
     InteractiveBoardPickupEvent,
     InteractiveBoardSaveEvent,
     build_static_fallback_html,
@@ -23,10 +24,14 @@ from src.ui.interactive_board import (
 
 
 def _sample_payload(
-    *, mode: str = "driver_pickup", db_read_error: bool = False
+    *,
+    mode: str = "driver_pickup",
+    db_read_error: bool = False,
+    can_quick_log_attendance: bool = False,
 ) -> dict[str, Any]:
     return {
         "boardMode": mode,
+        "canQuickLogAttendance": can_quick_log_attendance,
         "blockId": "2026-10-25",
         "blockLabel": "Cycle: Oct 25 – Nov 07",
         "isPrimary": True,
@@ -338,6 +343,209 @@ def test_parse_board_component_event_rejects_malformed_inputs() -> None:
                 "slot": {"day_idx": 1, "vehicle_id": "101", "shift_key": "Morning"},
             },
             expected_block_id="2026-10-25",
+        )
+        is None
+    )
+
+
+def test_parse_attendance_action_event_contract_and_gating() -> None:
+    """Task 11: Parses exact #49 `attendance_action` JSON only when `allow_quick_log_attendance=True`."""
+    raw_callout = {
+        "event_id": 3001,
+        "type": "attendance_action",
+        "block_id": "2026-10-25",
+        "action": "callout",
+        "slot": {"day_idx": 1, "vehicle_id": "102", "shift_key": "Morning__S2"},
+        "driver_name": "Taylor",
+        "iso_date": "2026-10-26",
+        "shift": "Morning",
+    }
+    raw_tardy = {
+        "event_id": 3002,
+        "type": "attendance_action",
+        "block_id": "2026-10-25",
+        "action": "tardy",
+        "slot": {"day_idx": 2, "vehicle_id": "101", "shift_key": "Afternoon"},
+        "driver_name": "Alex",
+        "iso_date": "2026-10-27",
+        "shift": "Afternoon",
+    }
+
+    # Rejected by default (allow_quick_log_attendance=False)
+    assert (
+        parse_board_component_event(
+            raw_callout, expected_mode="read_only", expected_block_id="2026-10-25"
+        )
+        is None
+    )
+    assert (
+        parse_board_component_event(
+            raw_callout,
+            expected_mode="manager_edit",
+            expected_block_id="2026-10-25",
+            allow_quick_log_attendance=False,
+        )
+        is None
+    )
+    # Rejected in driver_pickup even if allow_quick_log_attendance=True
+    assert (
+        parse_board_component_event(
+            raw_callout,
+            expected_mode="driver_pickup",
+            expected_block_id="2026-10-25",
+            allow_quick_log_attendance=True,
+        )
+        is None
+    )
+
+    # Accepted in read_only (Manager Live Edit OFF) and manager_edit (Manager Live Edit ON)
+    parsed_ro = parse_board_component_event(
+        raw_callout,
+        expected_mode="read_only",
+        expected_block_id="2026-10-25",
+        allow_quick_log_attendance=True,
+    )
+    assert parsed_ro == InteractiveBoardAttendanceEvent(
+        event_id=3001,
+        block_id="2026-10-25",
+        action="callout",
+        slot=BoardSlotRef(day_idx=1, vehicle_id="102", shift_key="Morning__S2"),
+        driver_name="Taylor",
+        iso_date="2026-10-26",
+        shift="Morning",
+    )
+
+    parsed_edit = parse_board_component_event(
+        raw_tardy,
+        expected_mode="manager_edit",
+        expected_block_id="2026-10-25",
+        allow_quick_log_attendance=True,
+    )
+    assert parsed_edit == InteractiveBoardAttendanceEvent(
+        event_id=3002,
+        block_id="2026-10-25",
+        action="tardy",
+        slot=BoardSlotRef(day_idx=2, vehicle_id="101", shift_key="Afternoon"),
+        driver_name="Alex",
+        iso_date="2026-10-27",
+        shift="Afternoon",
+    )
+
+    # Malformed fields rejected cleanly
+    assert (
+        parse_board_component_event(
+            {**raw_callout, "action": "delete_all"},
+            expected_mode="read_only",
+            allow_quick_log_attendance=True,
+        )
+        is None
+    )
+    assert (
+        parse_board_component_event(
+            {**raw_callout, "shift": "Night"},
+            expected_mode="read_only",
+            allow_quick_log_attendance=True,
+        )
+        is None
+    )
+    assert (
+        parse_board_component_event(
+            {**raw_callout, "iso_date": "not-a-date"},
+            expected_mode="read_only",
+            allow_quick_log_attendance=True,
+        )
+        is None
+    )
+    assert (
+        parse_board_component_event(
+            {**raw_callout, "driver_name": "   "},
+            expected_mode="read_only",
+            allow_quick_log_attendance=True,
+        )
+        is None
+    )
+
+
+def test_render_interactive_board_attendance_dedupe_and_readonly_safety(
+    fake_session_state: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`read_only` Live accepts & dedupes `attendance_action` while still rejecting `save_edits`/`pickup_tap`."""
+    monkeypatch.setattr(st, "session_state", fake_session_state)
+
+    raw_att = {
+        "event_id": 4001,
+        "type": "attendance_action",
+        "block_id": "2026-10-25",
+        "action": "callout",
+        "slot": {"day_idx": 1, "vehicle_id": "101", "shift_key": "Morning"},
+        "driver_name": "Alex",
+        "iso_date": "2026-10-26",
+        "shift": "Morning",
+    }
+    raw_save = {
+        "event_id": 4002,
+        "type": "save_edits",
+        "block_id": "2026-10-25",
+        "edits": [
+            {
+                "kind": "open",
+                "target": {"day_idx": 1, "vehicle_id": "101", "shift_key": "Morning"},
+            }
+        ],
+    }
+    raw_pickup = {
+        "event_id": 4003,
+        "type": "pickup_tap",
+        "block_id": "2026-10-25",
+        "slot": {"day_idx": 1, "vehicle_id": "101", "shift_key": "Morning"},
+    }
+
+    events_queue: list[dict[str, Any]] = [raw_att, raw_att, raw_save, raw_pickup]
+    monkeypatch.setattr(
+        iboard,
+        "get_interactive_board_component",
+        lambda **_kw: lambda **_k: events_queue.pop(0),
+    )
+
+    ro_live_payload = _sample_payload(mode="read_only", can_quick_log_attendance=True)
+    # 1. First attendance_action accepted
+    evt1 = render_interactive_board(ro_live_payload, key="mgr_ro_live")
+    assert evt1 == InteractiveBoardAttendanceEvent(
+        event_id=4001,
+        block_id="2026-10-25",
+        action="callout",
+        slot=BoardSlotRef(day_idx=1, vehicle_id="101", shift_key="Morning"),
+        driver_name="Alex",
+        iso_date="2026-10-26",
+        shift="Morning",
+    )
+    # 2. Duplicate event_id deduplicated
+    assert render_interactive_board(ro_live_payload, key="mgr_ro_live") is None
+    # 3. save_edits still strictly rejected in read_only even when canQuickLogAttendance=True
+    assert render_interactive_board(ro_live_payload, key="mgr_ro_live") is None
+    # 4. pickup_tap still strictly rejected in read_only even when canQuickLogAttendance=True
+    assert render_interactive_board(ro_live_payload, key="mgr_ro_live") is None
+
+    # Rejected when canQuickLogAttendance=False (Past/Draft/Driver) or dbReadError=True
+    monkeypatch.setattr(
+        iboard,
+        "get_interactive_board_component",
+        lambda **_kw: lambda **_k: {**raw_att, "event_id": 4010},
+    )
+    assert (
+        render_interactive_board(
+            _sample_payload(mode="read_only", can_quick_log_attendance=False),
+            key="past_ro",
+        )
+        is None
+    )
+    assert (
+        render_interactive_board(
+            _sample_payload(
+                mode="read_only", can_quick_log_attendance=True, db_read_error=True
+            ),
+            key="degraded_ro",
         )
         is None
     )

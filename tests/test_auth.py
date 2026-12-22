@@ -1329,3 +1329,186 @@ def test_logout_manager_purges_draft_schedule_saved_at(
     assert fake_session_state["draft_payload"] is None
     assert "_draft_schedule_saved_at" not in fake_session_state
     assert "_published_schedule_sync_token" not in fake_session_state
+
+
+def test_logout_and_clear_manager_state_purge_ranking_and_quick_log_keys(
+    fake_session_state: AttrDict,
+) -> None:
+    """Task 4 (D-003): Both `logout_manager` and `_clear_manager_only_session_state` purge all manager ranking & quick-log keys."""
+    from src.auth import (
+        MANAGER_RANKING_SESSION_KEY_PREFIXES,
+        MANAGER_RANKING_SESSION_KEYS,
+    )
+    from src.schedule_manager import _clear_manager_only_session_state
+
+    assert len(MANAGER_RANKING_SESSION_KEYS) >= 10
+    assert len(MANAGER_RANKING_SESSION_KEY_PREFIXES) >= 4
+
+    dynamic_keys = (
+        "ranking_metric_weight_safety",
+        "_ranking_cache_token",
+        "_iboard_pending_attendance_slot",
+        "_iboard_attendance_notes_101",
+        "quick_log_selected_date",
+        "_quick_log_modal_open",
+        "daily_quick_log_filter",
+    )
+
+    # 1. `logout_manager` purges every canonical and dynamic ranking/quick-log key
+    fake_session_state[SESSION_MANAGER_EMAIL_KEY] = "ops.lead@example.com"
+    fake_session_state["fleet"] = ["101"]
+    for key in MANAGER_RANKING_SESSION_KEYS:
+        fake_session_state[key] = {"sensitive": key}
+    for key in dynamic_keys:
+        fake_session_state[key] = f"secret-{key}"
+
+    logout_manager(session_state=fake_session_state)
+
+    assert fake_session_state[SESSION_MANAGER_EMAIL_KEY] is None
+    for key in (*MANAGER_RANKING_SESSION_KEYS, *dynamic_keys):
+        assert key not in fake_session_state, (
+            f"{key} was not purged by logout_manager()"
+        )
+    assert fake_session_state["fleet"] == ["101"]
+
+    # 2. `_clear_manager_only_session_state` purges the exact same set of keys
+    clear_state = AttrDict({"fleet": ["102"]})
+    for key in MANAGER_RANKING_SESSION_KEYS:
+        clear_state[key] = {"sensitive": key}
+    for key in dynamic_keys:
+        clear_state[key] = f"secret-{key}"
+
+    with patch.object(st, "session_state", clear_state):
+        _clear_manager_only_session_state()
+
+    for key in (*MANAGER_RANKING_SESSION_KEYS, *dynamic_keys):
+        assert key not in clear_state, (
+            f"{key} was not purged by _clear_manager_only_session_state()"
+        )
+    assert clear_state["fleet"] == ["102"]
+
+
+def test_logout_and_clear_manager_state_purge_daily_quick_log_and_excused_keys(
+    fake_session_state: AttrDict,
+) -> None:
+    """Both `logout_manager` and `_clear_manager_only_session_state` scrub Daily Quick-Log, excused-classification, and rank-toggle widget keys."""
+    from src.schedule_manager import _clear_manager_only_session_state
+
+    manager_widget_keys = (
+        "qlog_class_2026-10-25_101_Morning_Alex",
+        "qlog_vacate_2026-10-25_101_Morning_Alex",
+        "btn_qlog_callout_2026-10-25_101_Morning_Alex",
+        "btn_qlog_tardy_2026-10-25_101_Morning_Alex",
+        "stats_daily_quick_log_date",
+        "stats_log_callout_category",
+        "stats_log_tardy_category",
+        "stats_log_driver_select",
+        "stats_log_notes_input",
+        "stats_sched_date_sel_Alex",
+        "stats_cal_date_picker_Alex",
+        "stats_van_override_Alex_2026-10-25",
+        "callout_stats_reclassify_select",
+        "callout_stats_reclassify_cat",
+        "callout_stats_window_days",
+        "callout_stats_include_future",
+        "callout_stats_sort_mode",
+        "btn_reclassify_excused_toggle",
+        "sidebar_use_rank_priority_mode",
+        "draft_use_rank_priority_chk",
+        "_iboard_attendance_error::primary_master",
+        "_iboard_attendance_primary_master_class",
+        "_iboard_attendance_primary_master_notes",
+    )
+
+    # 1. `logout_manager()` scrubs all manager quick-log / excused / rank-toggle keys
+    fake_session_state[SESSION_MANAGER_EMAIL_KEY] = "ops.lead@example.com"
+    fake_session_state["fleet"] = ["101"]
+    for key in manager_widget_keys:
+        fake_session_state[key] = f"sensitive-{key}"
+
+    logout_manager(session_state=fake_session_state)
+
+    assert fake_session_state[SESSION_MANAGER_EMAIL_KEY] is None
+    for key in manager_widget_keys:
+        assert key not in fake_session_state, (
+            f"{key} was not purged by logout_manager()"
+        )
+    assert fake_session_state["fleet"] == ["101"]
+
+    # 2. `_clear_manager_only_session_state()` scrubs the exact same keys
+    clear_state = AttrDict({"fleet": ["102"]})
+    for key in manager_widget_keys:
+        clear_state[key] = f"sensitive-{key}"
+
+    with patch.object(st, "session_state", clear_state):
+        _clear_manager_only_session_state()
+
+    for key in manager_widget_keys:
+        assert key not in clear_state, (
+            f"{key} was not purged by _clear_manager_only_session_state()"
+        )
+    assert clear_state["fleet"] == ["102"]
+
+
+def test_logout_and_clear_manager_state_purge_residual_flash_smtp_and_editor_keys(
+    fake_session_state: AttrDict,
+) -> None:
+    """D-003: Both `logout_manager` and `_clear_manager_only_session_state` scrub residual manager flash notices, live-edit keys, editors, and SMTP fields without clearing Driver keys."""
+    from src.schedule_manager import _clear_manager_only_session_state
+
+    residual_manager_keys = {
+        "_iboard_flash_notice::mgr_master": "Logged **Excused — Sick / Medical** for **Alex**",
+        "_iboard_flash_notice::draft_board": "Draft saved",
+        "_iboard_pending_live_edit": {"edits": []},
+        "_iboard_live_edit_conflict::mgr_master_dlg_0": "conflict",
+        "_iboard_last_event_id::mgr_master_iboard_0": "evt-1",
+        "mgr_callout_notes_input": "Private medical note",
+        "mgr_login_email_input": "fleet.manager@example.com",
+        "cp_drivers_editor": {"edited_rows": {}},
+        "rules_matrix_editor": {"edited_rows": {}},
+        "draft_drivers_editor": {"edited_rows": {}},
+        "draft_pto_staged_map": {"Alex": [1]},
+        "btn_stats_submit_incident": True,
+        "btn_revert_callout_record": True,
+        "add_drv_email_cp": "driver@example.com",
+        "drv_email_dir_editor_cp": {"Alex": "alex@example.com"},
+        "email_blast_subject": "Internal blast",
+        "ui_smtp_host": "smtp.internal.example",
+        "ui_smtp_user": "dispatch@internal.example",
+        "ui_smtp_pw": "secret-smtp-password",
+        "ui_smtp_from": "dispatch@internal.example",
+        "smtp_password": "secret-smtp-password",
+        "swap_requests": [{"id": "s1", "notes": "private"}],
+    }
+    driver_safe_keys = {
+        "fleet": ["101"],
+        "driver_master_master_hl_driver": "ALL",
+        "_iboard_flash_notice::driver_master": "Pickup submitted",
+    }
+
+    # 1. logout_manager
+    fake_session_state[SESSION_MANAGER_EMAIL_KEY] = "ops.lead@example.com"
+    fake_session_state.update(residual_manager_keys)
+    fake_session_state.update(driver_safe_keys)
+
+    logout_manager(session_state=fake_session_state)
+
+    assert fake_session_state[SESSION_MANAGER_EMAIL_KEY] is None
+    assert fake_session_state["draft_payload"] is None
+    for key in residual_manager_keys:
+        assert key not in fake_session_state, f"{key} survived logout_manager()"
+    for key, val in driver_safe_keys.items():
+        assert fake_session_state[key] == val
+
+    # 2. _clear_manager_only_session_state
+    clear_state = AttrDict({**residual_manager_keys, **driver_safe_keys})
+    with patch.object(st, "session_state", clear_state):
+        _clear_manager_only_session_state()
+
+    assert clear_state["draft_payload"] is None
+    for key in residual_manager_keys:
+        assert key not in clear_state, (
+            f"{key} survived _clear_manager_only_session_state()"
+        )
+    for key, val in driver_safe_keys.items():
+        assert clear_state[key] == val

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, date, datetime, timedelta
 from typing import Any, TypeVar
 from zoneinfo import ZoneInfo
@@ -12,8 +12,9 @@ import streamlit as st
 from sqlalchemy import and_, delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.auth import AuthContext, require_manager
+from src.auth import AuthContext, AuthorizationError, require_manager
 from src.database import (
+    CallOutRecordORM,
     CycleDateConfigORM,
     TardinessRecordORM,
     get_db_session,
@@ -32,9 +33,11 @@ from src.models import (
     normalize_driver_name,
     normalize_raw_shift,
 )
+from src.ranking_engine import DriverAttendanceSummary
 from src.schedule_manager import _get_published_schedule_blocks
 from src.serialization import _reconstruct_schedule_from_history_record
 from src.swap_routes import (
+    AttendanceConflictError,
     CallOutRecordResponse,
     _execute_list_call_out_records,
 )
@@ -43,10 +46,55 @@ logger = logging.getLogger(__name__)
 
 PACIFIC_TZ = ZoneInfo("America/Los_Angeles")
 
+UNEXCUSED_TARDY_CATEGORY: str = "unexcused_tardy"
+EXCUSED_TARDY_CATEGORY: str = "excused_tardy"
+VALID_TARDY_CATEGORIES: frozenset[str] = frozenset(
+    {UNEXCUSED_TARDY_CATEGORY, EXCUSED_TARDY_CATEGORY}
+)
+
 
 def _pacific_today() -> date:
     """Returns the current operational calendar date in `America/Los_Angeles`."""
     return get_hub_today()
+
+
+def _require_explicit_manager_attendance(
+    auth_context: AuthContext | None,
+) -> AuthContext:
+    """Fail-closed Dispatch Manager guard for attendance mutations and roster reads (`D-003`)."""
+    if auth_context is None:
+        raise AuthorizationError(
+            "Explicit Dispatch Manager auth_context is required for attendance operations."
+        )
+    return require_manager(auth_context)
+
+
+def _validate_tardy_excused_category(
+    is_excused: bool,
+    incident_category: str | None = None,
+) -> tuple[bool, str]:
+    """Validates `is_excused` <-> `incident_category` parity matching `tardiness_records` CHECK."""
+    if not isinstance(is_excused, bool):
+        raise TypeError(f"is_excused must be a bool, got {is_excused!r}.")
+    cleaned = str(incident_category or "").strip().lower()
+    if not cleaned:
+        return (
+            is_excused,
+            EXCUSED_TARDY_CATEGORY if is_excused else UNEXCUSED_TARDY_CATEGORY,
+        )
+    if not is_excused:
+        if cleaned != UNEXCUSED_TARDY_CATEGORY:
+            raise ValueError(
+                f"Unexcused tardiness must use category '{UNEXCUSED_TARDY_CATEGORY}', "
+                f"got {cleaned!r}."
+            )
+        return (False, UNEXCUSED_TARDY_CATEGORY)
+    if cleaned != EXCUSED_TARDY_CATEGORY:
+        raise ValueError(
+            f"Excused tardiness must use category '{EXCUSED_TARDY_CATEGORY}', "
+            f"got {cleaned!r}."
+        )
+    return (True, EXCUSED_TARDY_CATEGORY)
 
 
 # ==============================================================================
@@ -64,14 +112,20 @@ async def _db_record_tardiness(
     week_of: str = "",
     notes: str = "",
     *,
+    is_excused: bool = False,
+    incident_category: str | None = None,
+    allow_overwrite_existing: bool = False,
     session: AsyncSession | None = None,
     auth_context: AuthContext | None = None,
 ) -> dict[str, Any]:
     """
     Inserts or updates an internal tardiness record in `tardiness_records`.
-    Requires Dispatch Manager authorization and uses UTC `TIMESTAMPTZ` timestamps.
+    Requires explicit Dispatch Manager authorization and uses UTC `TIMESTAMPTZ` timestamps.
     """
-    require_manager(auth_context)
+    _require_explicit_manager_attendance(auth_context)
+    validated_excused, validated_category = _validate_tardy_excused_category(
+        is_excused, incident_category
+    )
     if session is None:
         await init_db()
 
@@ -89,7 +143,9 @@ async def _db_record_tardiness(
         resolved_week_of = week_of
         if not resolved_week_of:
             cd_orm = await db.get(CycleDateConfigORM, 1)
-            resolved_week_of = cd_orm.week1_start.isoformat() if cd_orm is not None else iso_clean
+            resolved_week_of = (
+                cd_orm.week1_start.isoformat() if cd_orm is not None else iso_clean
+            )
 
         stmt = (
             select(TardinessRecordORM)
@@ -106,6 +162,17 @@ async def _db_record_tardiness(
         existing = (await db.execute(stmt)).scalars().first()
         now_utc = datetime.now(UTC)
         if existing is not None:
+            if not allow_overwrite_existing:
+                existing_label = (
+                    "Excused Tardy" if existing.is_excused else "Unexcused Tardy"
+                )
+                raise AttendanceConflictError(
+                    f"A tardiness record ({existing_label}) is already logged for {norm_drv} on "
+                    f"{iso_clean} (Van {vehicle_id} {shift_key}). Refresh and use 1-Click "
+                    "Reclassification to change its classification."
+                )
+            existing.is_excused = validated_excused
+            existing.incident_category = validated_category
             existing.notes = notes.strip() or existing.notes
             existing.created_at = now_utc
             tardy_orm = existing
@@ -118,6 +185,8 @@ async def _db_record_tardiness(
                 vehicle=vehicle_id,
                 shift=shift_key,
                 driver=norm_drv,
+                is_excused=validated_excused,
+                incident_category=validated_category,
                 notes=notes.strip(),
                 created_at=now_utc,
             )
@@ -150,6 +219,7 @@ async def _db_list_tardiness_records(
     async def _run(db: AsyncSession) -> list[dict[str, Any]]:
         stmt = select(TardinessRecordORM).order_by(
             TardinessRecordORM.calendar_date.desc(),
+            TardinessRecordORM.created_at.desc(),
             TardinessRecordORM.id.desc(),
         )
         rows = (await db.execute(stmt)).scalars().all()
@@ -198,6 +268,407 @@ async def _db_delete_tardiness_record(
     else:
         async with get_db_session() as new_session:
             await _run(new_session)
+
+
+async def _db_list_incidents_for_date(
+    calendar_date_iso: str,
+    *,
+    session: AsyncSession | None = None,
+    auth_context: AuthContext | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """
+    Loads all persisted call-out and tardiness rows for `calendar_date_iso` directly
+    from the database (Dispatch Manager only), independent of rolling analytics filters.
+    Ordered ascending by `(created_at, id)` so the latest record deterministically wins.
+    """
+    _require_explicit_manager_attendance(auth_context)
+    iso_clean = str(calendar_date_iso or "").strip()[:10]
+    if not iso_clean:
+        return ([], [])
+    if session is None:
+        await init_db()
+
+    async def _run(
+        db: AsyncSession,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        co_stmt = (
+            select(CallOutRecordORM)
+            .where(CallOutRecordORM.calendar_date == iso_clean)
+            .order_by(CallOutRecordORM.created_at.asc(), CallOutRecordORM.id.asc())
+        )
+        td_stmt = (
+            select(TardinessRecordORM)
+            .where(TardinessRecordORM.calendar_date == iso_clean)
+            .order_by(TardinessRecordORM.created_at.asc(), TardinessRecordORM.id.asc())
+        )
+        co_rows = (await db.execute(co_stmt)).scalars().all()
+        td_rows = (await db.execute(td_stmt)).scalars().all()
+        co_dicts = [
+            {
+                "id": r.id,
+                "incident_type": "Call-Out",
+                "calendar_date": r.calendar_date,
+                "day_label": r.day_label,
+                "week_of": r.week_of,
+                "day_idx": r.day_idx,
+                "driver": normalize_driver_name(r.driver),
+                "vehicle": r.vehicle,
+                "shift": normalize_raw_shift(r.shift),
+                "shift_key": r.shift,
+                "vacated_to_open": bool(r.vacated_to_open),
+                "is_excused": bool(r.is_excused),
+                "incident_category": r.incident_category
+                or ("excused_other" if r.is_excused else "unexcused_callout"),
+                "SlotAction": (
+                    "Vacated to OPEN SHIFT"
+                    if r.vacated_to_open
+                    else "Kept Marked as Called Out"
+                ),
+                "notes": r.notes or "",
+                "created_at": r.created_at.isoformat() if r.created_at else "",
+            }
+            for r in co_rows
+        ]
+        td_dicts = [
+            {
+                "id": r.id,
+                "incident_type": "Tardy",
+                "calendar_date": r.calendar_date,
+                "day_label": r.day_label,
+                "week_of": r.week_of,
+                "day_idx": r.day_idx,
+                "driver": normalize_driver_name(r.driver),
+                "vehicle": r.vehicle,
+                "shift": normalize_raw_shift(r.shift),
+                "shift_key": r.shift,
+                "is_excused": bool(r.is_excused),
+                "incident_category": r.incident_category
+                or (
+                    EXCUSED_TARDY_CATEGORY if r.is_excused else UNEXCUSED_TARDY_CATEGORY
+                ),
+                "SlotAction": "Internal Tardy Log (No Schedule Change)",
+                "notes": r.notes or "",
+                "created_at": r.created_at.isoformat() if r.created_at else "",
+            }
+            for r in td_rows
+        ]
+        return (co_dicts, td_dicts)
+
+    if session is not None:
+        return await _run(session)
+    async with get_db_session() as new_session:
+        return await _run(new_session)
+
+
+async def _db_update_tardiness_excused(
+    record_id: int | None = None,
+    *,
+    is_excused: bool,
+    incident_category: str | None = None,
+    notes: str | None = None,
+    calendar_date_iso: str | None = None,
+    driver_name: str | None = None,
+    vehicle_id: str | None = None,
+    shift_key: str | None = None,
+    expected_is_excused: bool | None = None,
+    session: AsyncSession | None = None,
+    auth_context: AuthContext | None = None,
+) -> dict[str, Any]:
+    """
+    Manager utility: Row-locked 1-click excused toggle for `tardiness_records`.
+
+    Looks up by `record_id` when provided, or by natural key
+    `(calendar_date, lower(driver), vehicle, shift)` when `record_id is None`.
+    """
+    _require_explicit_manager_attendance(auth_context)
+    validated_excused, validated_category = _validate_tardy_excused_category(
+        is_excused, incident_category
+    )
+    if session is None:
+        await init_db()
+
+    async def _run(db: AsyncSession) -> dict[str, Any]:
+        if record_id is not None:
+            stmt = (
+                select(TardinessRecordORM)
+                .where(TardinessRecordORM.id == int(record_id))
+                .with_for_update()
+            )
+            tardy_orm = (await db.execute(stmt)).scalars().first()
+            if tardy_orm is None:
+                raise LookupError(f"Tardiness record id={record_id} not found.")
+        else:
+            iso_clean = str(calendar_date_iso or "").strip()[:10]
+            norm_drv = normalize_driver_name(str(driver_name or "")).strip()
+            clean_veh = str(vehicle_id or "").strip()
+            clean_shift = str(shift_key or "").strip()
+            if not (iso_clean and norm_drv and clean_veh and clean_shift):
+                raise ValueError(
+                    "calendar_date_iso, driver_name, vehicle_id, and shift_key are required "
+                    "when record_id is None."
+                )
+            nat_stmt = (
+                select(TardinessRecordORM)
+                .where(
+                    and_(
+                        TardinessRecordORM.calendar_date == iso_clean,
+                        func.lower(TardinessRecordORM.driver) == norm_drv.lower(),
+                        TardinessRecordORM.vehicle == clean_veh,
+                        TardinessRecordORM.shift == clean_shift,
+                    )
+                )
+                .with_for_update()
+            )
+            tardy_orm = (await db.execute(nat_stmt)).scalars().first()
+            if tardy_orm is None:
+                raise LookupError(
+                    f"Tardiness record for ({iso_clean}, {norm_drv}, {clean_veh}, {clean_shift}) not found."
+                )
+
+        if expected_is_excused is not None and bool(tardy_orm.is_excused) != bool(
+            expected_is_excused
+        ):
+            raise AttendanceConflictError(
+                f"Tardiness record for {tardy_orm.driver} on {tardy_orm.calendar_date} "
+                "was already updated by another session. Refresh to view the current classification."
+            )
+
+        tardy_orm.is_excused = validated_excused
+        tardy_orm.incident_category = validated_category
+        tardy_orm.created_at = datetime.now(UTC)
+        if notes is not None:
+            tardy_orm.notes = notes.strip()
+
+        if session is None:
+            await db.commit()
+            await db.refresh(tardy_orm)
+        else:
+            await db.flush()
+            await db.refresh(tardy_orm)
+        return tardy_orm.to_dict()
+
+    if session is not None:
+        return await _run(session)
+    async with get_db_session() as new_session:
+        return await _run(new_session)
+
+
+async def update_tardiness_excused(
+    record_id: int | None = None,
+    *,
+    is_excused: bool,
+    incident_category: str | None = None,
+    notes: str | None = None,
+    calendar_date_iso: str | None = None,
+    driver_name: str | None = None,
+    vehicle_id: str | None = None,
+    shift_key: str | None = None,
+    expected_is_excused: bool | None = None,
+    session: AsyncSession | None = None,
+    auth_context: AuthContext | None = None,
+) -> dict[str, Any]:
+    """Public Manager-only wrapper for `_db_update_tardiness_excused`."""
+    return await _db_update_tardiness_excused(
+        record_id,
+        is_excused=is_excused,
+        incident_category=incident_category,
+        notes=notes,
+        calendar_date_iso=calendar_date_iso,
+        driver_name=driver_name,
+        vehicle_id=vehicle_id,
+        shift_key=shift_key,
+        expected_is_excused=expected_is_excused,
+        session=session,
+        auth_context=auth_context,
+    )
+
+
+def list_scheduled_shifts_for_date(
+    target_iso_date: str,
+    all_blocks: Sequence[tuple[str, ScheduleResult, bool]],
+    *,
+    callout_events: Sequence[Mapping[str, Any]] = (),
+    tardy_events: Sequence[Mapping[str, Any]] = (),
+    auth_context: AuthContext | None = None,
+) -> list[dict[str, Any]]:
+    """
+    Returns the Daily Quick-Log roster sheet for `target_iso_date` (Dispatch Manager only).
+
+    Lists every scheduled shift across `all_blocks` on `target_iso_date` (plus any vacated
+    call-out events on that date), annotated with current excused/unexcused call-out and
+    tardiness status.
+    """
+    _require_explicit_manager_attendance(auth_context)
+    iso_clean = str(target_iso_date or "").strip()[:10]
+    if not iso_clean:
+        return []
+
+    def _event_recency_key(ev: Mapping[str, Any]) -> tuple[str, int]:
+        raw_id = ev.get("id")
+        try:
+            id_num = int(raw_id) if raw_id is not None else -1
+        except (TypeError, ValueError):
+            id_num = -1
+        return (str(ev.get("created_at") or ev.get("createdAt") or ""), id_num)
+
+    co_by_key: dict[tuple[str, str], Mapping[str, Any]] = {}
+    for ev in callout_events:
+        if str(ev.get("calendar_date") or "")[:10] != iso_clean:
+            continue
+        drv = normalize_driver_name(str(ev.get("driver") or "")).strip()
+        base_shf = normalize_raw_shift(
+            str(ev.get("shift") or ev.get("shift_key") or "")
+        )
+        if drv:
+            slot_pair = (drv.lower(), base_shf)
+            prev = co_by_key.get(slot_pair)
+            if prev is None or _event_recency_key(ev) >= _event_recency_key(prev):
+                co_by_key[slot_pair] = ev
+
+    td_by_key: dict[tuple[str, str], Mapping[str, Any]] = {}
+    for ev in tardy_events:
+        if str(ev.get("calendar_date") or "")[:10] != iso_clean:
+            continue
+        drv = normalize_driver_name(str(ev.get("driver") or "")).strip()
+        base_shf = normalize_raw_shift(
+            str(ev.get("shift") or ev.get("shift_key") or "")
+        )
+        if drv:
+            slot_pair = (drv.lower(), base_shf)
+            prev = td_by_key.get(slot_pair)
+            if prev is None or _event_recency_key(ev) >= _event_recency_key(prev):
+                td_by_key[slot_pair] = ev
+
+    rows_by_slot: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+    seen_driver_shift: set[tuple[str, str]] = set()
+
+    for source_lbl, b_res, is_live in all_blocks:
+        wk_of = b_res.cycle_dates.week1_start.isoformat()
+        for day_idx, _wk_num, day_label, iso_date in b_res.cycle_dates.day_labels:
+            if iso_date[:10] != iso_clean:
+                continue
+            for (t_k, v_k, s_k), raw_occ in b_res.grid_lookup.items():
+                if t_k != day_idx:
+                    continue
+                occ_str = str(raw_occ or "").strip()
+                if is_synthetic_slot_status(occ_str) and not _is_called_out_cell(
+                    occ_str
+                ):
+                    continue
+                is_grid_co = _is_called_out_cell(occ_str)
+                drv_name = (
+                    _extract_called_out_driver(occ_str)
+                    if is_grid_co
+                    else normalize_driver_name(occ_str)
+                ).strip()
+                if not drv_name:
+                    continue
+                base_shf = normalize_raw_shift(s_k)
+                slot_k = (drv_name.lower(), base_shf, str(v_k), str(s_k))
+                if slot_k in rows_by_slot:
+                    continue
+                seen_driver_shift.add((drv_name.lower(), base_shf))
+
+                co_ev = co_by_key.get((drv_name.lower(), base_shf))
+                td_ev = td_by_key.get((drv_name.lower(), base_shf))
+                has_co = co_ev is not None or is_grid_co
+                co_excused = bool(co_ev.get("is_excused", False)) if co_ev else False
+                has_td = td_ev is not None
+                td_excused = bool(td_ev.get("is_excused", False)) if td_ev else False
+
+                if has_co:
+                    status_lbl = "Excused Absence" if co_excused else "Called Out"
+                elif has_td:
+                    status_lbl = "Excused Tardy" if td_excused else "Tardy"
+                else:
+                    status_lbl = "Scheduled"
+
+                rows_by_slot[slot_k] = {
+                    "calendar_date": iso_clean,
+                    "day_idx": int(day_idx),
+                    "day_label": day_label,
+                    "week_of": wk_of,
+                    "driver": drv_name,
+                    "vehicle": str(v_k),
+                    "shift_key": str(s_k),
+                    "base_shift": base_shf,
+                    "source_label": source_lbl,
+                    "is_live": bool(is_live),
+                    "status": status_lbl,
+                    "has_callout": has_co,
+                    "callout_id": co_ev.get("id") if co_ev else None,
+                    "callout_vacated_to_open": (
+                        bool(
+                            co_ev.get("vacated_to_open")
+                            or ("vacated" in str(co_ev.get("SlotAction", "")).lower())
+                        )
+                        if co_ev
+                        else False
+                    ),
+                    "callout_is_excused": co_excused,
+                    "callout_category": (
+                        co_ev.get("incident_category")
+                        if co_ev
+                        else ("unexcused_callout" if is_grid_co else None)
+                    ),
+                    "callout_notes": str(co_ev.get("notes") or "") if co_ev else "",
+                    "has_tardy": has_td,
+                    "tardy_id": td_ev.get("id") if td_ev else None,
+                    "tardy_is_excused": td_excused,
+                    "tardy_category": (
+                        td_ev.get("incident_category") if td_ev else None
+                    ),
+                    "tardy_notes": str(td_ev.get("notes") or "") if td_ev else "",
+                }
+
+    # Include call-out events whose slot was vacated to OPEN SHIFT so they still show in Quick-Log
+    for (drv_lower, base_shf), co_ev in co_by_key.items():
+        if (drv_lower, base_shf) in seen_driver_shift:
+            continue
+        drv_name = normalize_driver_name(str(co_ev.get("driver") or "")).strip()
+        veh_str = str(co_ev.get("vehicle") or "")
+        shf_key = str(co_ev.get("shift_key") or co_ev.get("shift") or base_shf)
+        co_excused = bool(co_ev.get("is_excused", False))
+        td_ev = td_by_key.get((drv_lower, base_shf))
+        has_td = td_ev is not None
+        td_excused = bool(td_ev.get("is_excused", False)) if td_ev else False
+        rows_by_slot[(drv_lower, base_shf, veh_str, shf_key)] = {
+            "calendar_date": iso_clean,
+            "day_idx": int(co_ev.get("day_idx", 0)),
+            "day_label": str(co_ev.get("day_label") or iso_clean),
+            "week_of": str(co_ev.get("week_of") or iso_clean),
+            "driver": drv_name,
+            "vehicle": veh_str,
+            "shift_key": shf_key,
+            "base_shift": base_shf,
+            "source_label": f"Cycle {co_ev.get('week_of', '')}".strip(),
+            "is_live": True,
+            "status": "Excused Absence" if co_excused else "Called Out",
+            "has_callout": True,
+            "callout_id": co_ev.get("id"),
+            "callout_vacated_to_open": bool(
+                co_ev.get("vacated_to_open")
+                or ("vacated" in str(co_ev.get("SlotAction", "")).lower())
+            ),
+            "callout_is_excused": co_excused,
+            "callout_category": co_ev.get("incident_category") or "unexcused_callout",
+            "callout_notes": str(co_ev.get("notes") or ""),
+            "has_tardy": has_td,
+            "tardy_id": td_ev.get("id") if td_ev else None,
+            "tardy_is_excused": td_excused,
+            "tardy_category": td_ev.get("incident_category") if td_ev else None,
+            "tardy_notes": str(td_ev.get("notes") or "") if td_ev else "",
+        }
+
+    return sorted(
+        rows_by_slot.values(),
+        key=lambda r: (
+            0 if r["base_shift"] == "Morning" else 1,
+            r["driver"].lower(),
+            r["vehicle"],
+            r["shift_key"],
+        ),
+    )
 
 
 # ==============================================================================
@@ -275,7 +746,9 @@ def _find_driver_shift_on_date(
                 if t_k != day_idx:
                     continue
                 occ_str = str(raw_occ or "").strip()
-                if is_synthetic_slot_status(occ_str) and not _is_called_out_cell(occ_str):
+                if is_synthetic_slot_status(occ_str) and not _is_called_out_cell(
+                    occ_str
+                ):
                     continue
                 cell_drv = (
                     _extract_called_out_driver(occ_str)
@@ -330,7 +803,9 @@ def _get_driver_scheduled_dates_list(
                 if t_k != day_idx:
                     continue
                 occ_str = str(raw_occ or "").strip()
-                if is_synthetic_slot_status(occ_str) and not _is_called_out_cell(occ_str):
+                if is_synthetic_slot_status(occ_str) and not _is_called_out_cell(
+                    occ_str
+                ):
                     continue
                 if _is_called_out_cell(occ_str):
                     cell_drv = _extract_called_out_driver(occ_str)
@@ -391,12 +866,16 @@ def _compute_rolling_callout_metrics(
         (b_res.cycle_dates.week2_end for _, b_res, is_live in all_blocks if is_live),
         default=today_dt,
     )
-    end_cutoff_dt = max(today_dt, max_published_dt) if include_future_cycle_days else today_dt
+    end_cutoff_dt = (
+        max(today_dt, max_published_dt) if include_future_cycle_days else today_dt
+    )
 
     db_callouts: list[CallOutRecordResponse] = run_async(
         _execute_list_call_out_records(auth_context=ctx)
     )
-    db_tardies: list[dict[str, Any]] = run_async(_db_list_tardiness_records(auth_context=ctx))
+    db_tardies: list[dict[str, Any]] = run_async(
+        _db_list_tardiness_records(auth_context=ctx)
+    )
 
     # Keyed by (calendar_date_iso, driver_lower, base_shift) to support multi-shift days
     scheduled_by_slot: dict[tuple[str, str, str], dict[str, str]] = {}
@@ -417,7 +896,9 @@ def _compute_rolling_callout_metrics(
                 if t_k != day_idx:
                     continue
                 occ_str = str(raw_occ or "").strip()
-                if is_synthetic_slot_status(occ_str) and not _is_called_out_cell(occ_str):
+                if is_synthetic_slot_status(occ_str) and not _is_called_out_cell(
+                    occ_str
+                ):
                     continue
 
                 base_shf = normalize_raw_shift(s_k)
@@ -450,6 +931,8 @@ def _compute_rolling_callout_metrics(
                                 "vehicle": v_k,
                                 "shift": base_shf,
                                 "shift_key": s_k,
+                                "is_excused": False,
+                                "incident_category": "unexcused_callout",
                                 "SlotAction": "Marked on Grid",
                                 "notes": "Marked Called Out on Schedule Grid",
                             },
@@ -471,7 +954,9 @@ def _compute_rolling_callout_metrics(
                             },
                         )
 
-    for co_rec in db_callouts:
+    # Iterate ascending (oldest -> newest) so the latest (created_at, id) wins per slot,
+    # matching `src/ranking_store.py:_load_db_attendance_summaries`.
+    for co_rec in reversed(db_callouts):
         cal_iso = co_rec.calendarDate[:10]
         try:
             co_dt = date.fromisoformat(cal_iso)
@@ -493,6 +978,10 @@ def _compute_rolling_callout_metrics(
             "shift_key": co_rec.shift,
             "source": f"Cycle {co_rec.weekOf}",
         }
+        co_excused_flag = bool(co_rec.isExcused)
+        co_category = co_rec.incidentCategory or (
+            "excused_other" if co_excused_flag else "unexcused_callout"
+        )
         callout_by_slot[key] = {
             "id": co_rec.id,
             "incident_type": "Call-Out",
@@ -504,14 +993,18 @@ def _compute_rolling_callout_metrics(
             "vehicle": co_rec.vehicle,
             "shift": base_shf,
             "shift_key": co_rec.shift,
+            "is_excused": co_excused_flag,
+            "incident_category": co_category,
             "SlotAction": (
-                "Vacated to OPEN SHIFT" if co_rec.vacatedToOpen else "Kept Marked as Called Out"
+                "Vacated to OPEN SHIFT"
+                if co_rec.vacatedToOpen
+                else "Kept Marked as Called Out"
             ),
             "notes": co_rec.notes or "",
             "created_at": co_rec.createdAt,
         }
 
-    for td_rec in db_tardies:
+    for td_rec in reversed(db_tardies):
         cal_iso = str(td_rec["calendarDate"])[:10]
         try:
             td_dt = date.fromisoformat(cal_iso)
@@ -536,6 +1029,11 @@ def _compute_rolling_callout_metrics(
                 "source": f"Cycle {td_rec['weekOf']}",
             },
         )
+        td_excused_flag = bool(td_rec.get("isExcused", False))
+        td_category = str(
+            td_rec.get("incidentCategory")
+            or (EXCUSED_TARDY_CATEGORY if td_excused_flag else UNEXCUSED_TARDY_CATEGORY)
+        )
         tardy_by_slot[key] = {
             "id": td_rec["id"],
             "incident_type": "Tardy",
@@ -547,6 +1045,8 @@ def _compute_rolling_callout_metrics(
             "vehicle": str(td_rec["vehicle"]),
             "shift": base_shf,
             "shift_key": str(td_rec["shift"]),
+            "is_excused": td_excused_flag,
+            "incident_category": td_category,
             "SlotAction": "Internal Tardy Log (No Schedule Change)",
             "notes": str(td_rec.get("notes") or ""),
             "created_at": str(td_rec.get("createdAt") or ""),
@@ -569,18 +1069,28 @@ def _compute_rolling_callout_metrics(
                 continue
             if drv_lower not in active_roster_lower:
                 former_display_names.setdefault(drv_lower, raw_drv_name)
-                votes = former_shift_votes.setdefault(drv_lower, {"Morning": 0, "Afternoon": 0})
+                votes = former_shift_votes.setdefault(
+                    drv_lower, {"Morning": 0, "Afternoon": 0}
+                )
                 votes["Morning" if shf == "Morning" else "Afternoon"] += 1
 
     for drv_lower in sorted(former_display_names.keys()):
         votes = former_shift_votes.get(drv_lower, {"Morning": 0, "Afternoon": 0})
-        inferred_window = "Afternoon" if votes["Afternoon"] > votes["Morning"] else "Morning"
+        inferred_window = (
+            "Afternoon" if votes["Afternoon"] > votes["Morning"] else "Morning"
+        )
         driver_entries.append((former_display_names[drv_lower], inferred_window, True))
 
     driver_rows: list[dict[str, Any]] = []
+    attendance_summaries: dict[str, DriverAttendanceSummary] = {}
     fleet_scheduled = 0
+    fleet_effective_scheduled = 0
     fleet_callouts = 0
+    fleet_unexcused_callouts = 0
+    fleet_excused_callouts = 0
     fleet_tardies = 0
+    fleet_unexcused_tardies = 0
+    fleet_excused_tardies = 0
     morning_scheduled = 0
     morning_callouts = 0
     morning_tardies = 0
@@ -590,22 +1100,52 @@ def _compute_rolling_callout_metrics(
 
     for d_name, shift_window, is_former in driver_entries:
         d_lower = d_name.lower()
-        d_sched_items = [v for (_dt, drv, _shf), v in scheduled_by_slot.items() if drv == d_lower]
-        d_co_items = [v for (_dt, drv, _shf), v in callout_by_slot.items() if drv == d_lower]
-        d_td_items = [v for (_dt, drv, _shf), v in tardy_by_slot.items() if drv == d_lower]
+        d_sched_items = [
+            v for (_dt, drv, _shf), v in scheduled_by_slot.items() if drv == d_lower
+        ]
+        d_co_items = [
+            v for (_dt, drv, _shf), v in callout_by_slot.items() if drv == d_lower
+        ]
+        d_td_items = [
+            v for (_dt, drv, _shf), v in tardy_by_slot.items() if drv == d_lower
+        ]
 
         sched_cnt = len(d_sched_items)
         co_cnt = len(d_co_items)
+        excused_co_cnt = sum(1 for item in d_co_items if item.get("is_excused"))
+        unexcused_co_cnt = co_cnt - excused_co_cnt
         td_cnt = len(d_td_items)
+        excused_td_cnt = sum(1 for item in d_td_items if item.get("is_excused"))
+        unexcused_td_cnt = td_cnt - excused_td_cnt
+
+        effective_sched_cnt = max(0, sched_cnt - excused_co_cnt)
         worked_cnt = max(0, sched_cnt - co_cnt)
-        co_pct = (co_cnt / sched_cnt * 100.0) if sched_cnt > 0 else 0.0
-        rel_pct = 100.0 - co_pct if sched_cnt > 0 else 100.0
-        td_pct = (td_cnt / worked_cnt * 100.0) if worked_cnt > 0 else 0.0
+        co_pct = (
+            (unexcused_co_cnt / effective_sched_cnt * 100.0)
+            if effective_sched_cnt > 0
+            else 0.0
+        )
+        rel_pct = 100.0 - co_pct if effective_sched_cnt > 0 else 100.0
+        td_pct = (unexcused_td_cnt / worked_cnt * 100.0) if worked_cnt > 0 else 0.0
         ontime_pct = max(0.0, 100.0 - td_pct) if worked_cnt > 0 else 100.0
 
         fleet_scheduled += sched_cnt
+        fleet_effective_scheduled += effective_sched_cnt
         fleet_callouts += co_cnt
+        fleet_unexcused_callouts += unexcused_co_cnt
+        fleet_excused_callouts += excused_co_cnt
         fleet_tardies += td_cnt
+        fleet_unexcused_tardies += unexcused_td_cnt
+        fleet_excused_tardies += excused_td_cnt
+
+        attendance_summaries[d_name] = DriverAttendanceSummary(
+            driver_name=d_name,
+            total_scheduled_shifts=sched_cnt,
+            unexcused_callouts=unexcused_co_cnt,
+            excused_callouts=excused_co_cnt,
+            unexcused_tardies=unexcused_td_cnt,
+            excused_tardies=excused_td_cnt,
+        )
 
         for item in d_sched_items:
             if item["shift"] == "Morning":
@@ -640,7 +1180,9 @@ def _compute_rolling_callout_metrics(
             )
         ]
 
-        window_badge = f"☀️ {shift_window}" if shift_window == "Morning" else f"🌇 {shift_window}"
+        window_badge = (
+            f"☀️ {shift_window}" if shift_window == "Morning" else f"🌇 {shift_window}"
+        )
         if is_former:
             window_badge = f"{window_badge} (Former)"
 
@@ -649,10 +1191,15 @@ def _compute_rolling_callout_metrics(
                 "Driver": d_name,
                 "Shift Window": window_badge,
                 "Scheduled Shifts": sched_cnt,
+                "Effective Scheduled Shifts": effective_sched_cnt,
                 "Shifts Worked": worked_cnt,
                 "Call-Outs": co_cnt,
+                "Unexcused Call-Outs": unexcused_co_cnt,
+                "Excused Call-Outs": excused_co_cnt,
                 "Call-Out %": round(co_pct, 1),
                 "Tardies": td_cnt,
+                "Unexcused Tardies": unexcused_td_cnt,
+                "Excused Tardies": excused_td_cnt,
                 "Tardy %": round(td_pct, 1),
                 "Attendance Reliability %": round(rel_pct, 1),
                 "On-Time %": round(ontime_pct, 1),
@@ -666,13 +1213,25 @@ def _compute_rolling_callout_metrics(
         )
 
     fleet_worked = max(0, fleet_scheduled - fleet_callouts)
-    fleet_co_pct = (fleet_callouts / fleet_scheduled * 100.0) if fleet_scheduled > 0 else 0.0
-    fleet_rel_pct = 100.0 - fleet_co_pct if fleet_scheduled > 0 else 100.0
-    fleet_td_pct = (fleet_tardies / fleet_worked * 100.0) if fleet_worked > 0 else 0.0
+    fleet_co_pct = (
+        (fleet_unexcused_callouts / fleet_effective_scheduled * 100.0)
+        if fleet_effective_scheduled > 0
+        else 0.0
+    )
+    fleet_rel_pct = 100.0 - fleet_co_pct if fleet_effective_scheduled > 0 else 100.0
+    fleet_td_pct = (
+        (fleet_unexcused_tardies / fleet_worked * 100.0) if fleet_worked > 0 else 0.0
+    )
     fleet_ontime_pct = max(0.0, 100.0 - fleet_td_pct) if fleet_worked > 0 else 100.0
 
-    am_co_pct = (morning_callouts / morning_scheduled * 100.0) if morning_scheduled > 0 else 0.0
-    pm_co_pct = (afternoon_callouts / afternoon_scheduled * 100.0) if afternoon_scheduled > 0 else 0.0
+    am_co_pct = (
+        (morning_callouts / morning_scheduled * 100.0) if morning_scheduled > 0 else 0.0
+    )
+    pm_co_pct = (
+        (afternoon_callouts / afternoon_scheduled * 100.0)
+        if afternoon_scheduled > 0
+        else 0.0
+    )
 
     all_callout_events = sorted(
         callout_by_slot.values(),
@@ -695,11 +1254,16 @@ def _compute_rolling_callout_metrics(
         "end_cutoff": end_cutoff_dt.isoformat(),
         "window_days": window_days,
         "fleet_scheduled": fleet_scheduled,
+        "fleet_effective_scheduled": fleet_effective_scheduled,
         "fleet_worked": fleet_worked,
         "fleet_callouts": fleet_callouts,
+        "fleet_unexcused_callouts": fleet_unexcused_callouts,
+        "fleet_excused_callouts": fleet_excused_callouts,
         "fleet_co_pct": round(fleet_co_pct, 2),
         "fleet_rel_pct": round(fleet_rel_pct, 2),
         "fleet_tardies": fleet_tardies,
+        "fleet_unexcused_tardies": fleet_unexcused_tardies,
+        "fleet_excused_tardies": fleet_excused_tardies,
         "fleet_td_pct": round(fleet_td_pct, 2),
         "fleet_ontime_pct": round(fleet_ontime_pct, 2),
         "morning_scheduled": morning_scheduled,
@@ -711,6 +1275,7 @@ def _compute_rolling_callout_metrics(
         "afternoon_tardies": afternoon_tardies,
         "pm_co_pct": round(pm_co_pct, 2),
         "driver_rows": driver_rows,
+        "attendance_summaries": attendance_summaries,
         "callout_events": all_callout_events,
         "tardy_events": all_tardy_events,
         "combined_events": combined_events,
@@ -757,7 +1322,9 @@ def find_default_shift_index_for_date(
         return 0
 
     resolved_target = _coerce_item_date(target_date) or get_hub_today()
-    getter: Callable[[_T], Any] = date_getter if date_getter is not None else (lambda x: x)
+    getter: Callable[[_T], Any] = (
+        date_getter if date_getter is not None else (lambda x: x)
+    )
 
     best_idx = 0
     best_delta: int | None = None
@@ -807,7 +1374,9 @@ def find_default_block_index_for_date(
             continue
         if start_dt <= resolved_target <= end_dt:
             return idx
-        dist = min(abs((resolved_target - start_dt).days), abs((resolved_target - end_dt).days))
+        dist = min(
+            abs((resolved_target - start_dt).days), abs((resolved_target - end_dt).days)
+        )
         if best_dist is None or dist < best_dist:
             best_dist = dist
             best_idx = idx

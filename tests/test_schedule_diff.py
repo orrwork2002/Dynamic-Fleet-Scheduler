@@ -42,7 +42,9 @@ from src.ui.draft_sandbox_tab import (
 )
 
 
-def _make_driver(name: str, shift_type: str = "Morning", two_person_qualified: bool = True) -> DriverProfile:
+def _make_driver(
+    name: str, shift_type: str = "Morning", two_person_qualified: bool = True
+) -> DriverProfile:
     return DriverProfile(
         name=name,
         shift_type=shift_type,
@@ -83,9 +85,17 @@ def _build_pair_of_schedules() -> tuple[ScheduleResult, ScheduleResult]:
         (0, "101", "Morning"): "Alice",  # unchanged
         (0, "101", "Afternoon"): "Cara",  # reassigned -> Dan
         (0, "102", "Morning"): "Bob",  # removed -> OPEN
-        (0, "102", f"Morning{SEAT_2_SUFFIX}"): OPEN_SHIFT_LABEL,  # added -> Alice (Seat 2)
+        (
+            0,
+            "102",
+            f"Morning{SEAT_2_SUFFIX}",
+        ): OPEN_SHIFT_LABEL,  # added -> Alice (Seat 2)
         (0, "102", "Afternoon"): "Dan",  # grounded -> GROUNDED
-        (0, "102", f"Afternoon{SEAT_2_SUFFIX}"): "Cara",  # called_out -> CALLED OUT: Cara
+        (
+            0,
+            "102",
+            f"Afternoon{SEAT_2_SUFFIX}",
+        ): "Cara",  # called_out -> CALLED OUT: Cara
         # Day 1
         (1, "101", "Morning"): "GROUNDED",  # opened -> OPEN
         (1, "101", "Afternoon"): OPEN_SHIFT_LABEL,  # unchanged (OPEN)
@@ -110,7 +120,11 @@ def _build_pair_of_schedules() -> tuple[ScheduleResult, ScheduleResult]:
         (0, "102", "Morning"): OPEN_SHIFT_LABEL,  # removed
         (0, "102", f"Morning{SEAT_2_SUFFIX}"): "Alice",  # added (Seat 2)
         (0, "102", "Afternoon"): "GROUNDED",  # grounded
-        (0, "102", f"Afternoon{SEAT_2_SUFFIX}"): "CALLED OUT: Cara",  # called_out (Seat 2)
+        (
+            0,
+            "102",
+            f"Afternoon{SEAT_2_SUFFIX}",
+        ): "CALLED OUT: Cara",  # called_out (Seat 2)
         # Day 1
         (1, "101", "Morning"): OPEN_SHIFT_LABEL,  # opened
         (1, "101", "Afternoon"): OPEN_SHIFT_LABEL,  # unchanged
@@ -192,7 +206,9 @@ def test_schedule_diff_module_has_zero_streamlit_imports() -> None:
         ("CALLED OUT: Bob", OPEN_SHIFT_LABEL, "opened"),
     ],
 )
-def test_classify_slot_change_variants(ref_val: str, draft_val: str, expected: str) -> None:
+def test_classify_slot_change_variants(
+    ref_val: str, draft_val: str, expected: str
+) -> None:
     assert classify_slot_change(ref_val, draft_val) == expected
 
 
@@ -316,11 +332,15 @@ def test_draft_comparison_view_allows_authenticated_manager(
     monkeypatch.setattr(
         st,
         "columns",
-        lambda spec: [_DummyCtx() for _ in range(spec if isinstance(spec, int) else len(spec))],
+        lambda spec: [
+            _DummyCtx() for _ in range(spec if isinstance(spec, int) else len(spec))
+        ],
     )
     monkeypatch.setattr(st, "selectbox", lambda label, options, **kwargs: options[0])
     monkeypatch.setattr(st, "checkbox", lambda label, value=False, **kwargs: value)
-    monkeypatch.setattr(st, "dataframe", lambda data, **kwargs: rendered_dfs.append(data))
+    monkeypatch.setattr(
+        st, "dataframe", lambda data, **kwargs: rendered_dfs.append(data)
+    )
 
     ref_res, draft_res = _build_pair_of_schedules()
     report = _render_draft_comparison_section(draft_res, [("Primary Active", ref_res)])
@@ -412,7 +432,9 @@ def test_draft_comparison_per_driver_ui_renders_cards_and_table_for_manager_only
     monkeypatch.setattr(
         st,
         "columns",
-        lambda spec: [_DummyCtx() for _ in range(spec if isinstance(spec, int) else len(spec))],
+        lambda spec: [
+            _DummyCtx() for _ in range(spec if isinstance(spec, int) else len(spec))
+        ],
     )
     monkeypatch.setattr(
         st,
@@ -424,7 +446,9 @@ def test_draft_comparison_per_driver_ui_renders_cards_and_table_for_manager_only
         ),
     )
     monkeypatch.setattr(st, "checkbox", lambda label, value=False, **kwargs: value)
-    monkeypatch.setattr(st, "dataframe", lambda data, **kwargs: rendered_dfs.append(data))
+    monkeypatch.setattr(
+        st, "dataframe", lambda data, **kwargs: rendered_dfs.append(data)
+    )
 
     ref_res, draft_res = _build_pair_of_schedules()
     report = _render_draft_comparison_section(draft_res, [("Primary Active", ref_res)])
@@ -450,3 +474,123 @@ def test_compute_driver_schedule_comparison_called_out_to_off_is_unchanged() -> 
     assert cara_cmp.days[0].draft_shift == "OFF"
     cara_df = _build_driver_comparison_dataframe(cara_cmp)
     assert cara_df["Change"].iloc[0] == "Unchanged"
+
+
+# ---------------------------------------------------------------------------
+# Task 18: High-Contrast Worked vs. OFF Cards, Strikethrough & Legend
+# ---------------------------------------------------------------------------
+
+
+def test_driver_comparison_cards_distinguish_worked_off_removed_and_legend() -> None:
+    """Task 18: Cards distinguish solid-blue Worked (Same) from dashed slate OFF, strike through Removed, and render a 6-item legend."""
+    ref_res, draft_res = _build_pair_of_schedules()
+
+    alice_html = _render_driver_comparison_cards_html(
+        compute_driver_schedule_comparison("Alice", draft_res, ref_res),
+        reference_label="Primary Active",
+        draft_label="Draft",
+    )
+    # Compact visual legend includes all 6 statuses
+    for legend_label in (
+        "Worked (Same)",
+        "OFF",
+        "Added",
+        "Removed",
+        "Changed",
+        "Called Out",
+    ):
+        assert legend_label in alice_html
+    # Worked (Same) uses solid blue styling
+    assert "border:1px solid #3b82f6" in alice_html
+    assert "rgba(59, 130, 246" in alice_html
+
+    # Bob: Removed shifts apply strikethrough styling on Prev shift text
+    bob_html = _render_driver_comparison_cards_html(
+        compute_driver_schedule_comparison("Bob", draft_res, ref_res),
+        reference_label="Primary Active",
+        draft_label="Draft",
+    )
+    assert "border:1px solid #f43f5e" in bob_html
+    assert "line-through" in bob_html
+    assert "Morning • Van 102" in bob_html
+
+    # Cara: Day 0 Called Out (#ef4444), Day 1 OFF (dashed muted slate)
+    cara_html = _render_driver_comparison_cards_html(
+        compute_driver_schedule_comparison("Cara", draft_res, ref_res),
+        reference_label="Primary Active",
+        draft_label="Draft",
+    )
+    assert "border:1px solid #ef4444" in cara_html
+    assert "1px dashed" in cara_html
+    assert "#94a3b8" in cara_html
+
+    # Dan: Changed (#f59e0b) and Added (#10b981)
+    dan_html = _render_driver_comparison_cards_html(
+        compute_driver_schedule_comparison("Dan", draft_res, ref_res),
+        reference_label="Primary Active",
+        draft_label="Draft",
+    )
+    assert "border:1px solid #f59e0b" in dan_html
+    assert "border:1px solid #10b981" in dan_html
+
+
+def test_driver_comparison_table_row_styles_distinguish_worked_off_and_removed() -> (
+    None
+):
+    """Task 18: Table row styler distinguishes Worked (Same) blue vs OFF dashed slate and strikes through Removed."""
+    from src.ui.draft_sandbox_tab import _style_driver_comparison_row
+
+    ref_res, draft_res = _build_pair_of_schedules()
+
+    # Alice: both days unchanged & worked -> solid blue
+    alice_df = _build_driver_comparison_dataframe(
+        compute_driver_schedule_comparison("Alice", draft_res, ref_res)
+    )
+    assert alice_df["Change"].iloc[0] == "Unchanged"
+    alice_styles = _style_driver_comparison_row(alice_df.iloc[0])
+    assert any("rgba(59, 130, 246" in s for s in alice_styles)
+    assert any("#3b82f6" in s for s in alice_styles)
+    assert not any("dashed" in s for s in alice_styles)
+
+    # Cara Day 1: unchanged & OFF -> dashed muted slate (NOT blue)
+    cara_df = _build_driver_comparison_dataframe(
+        compute_driver_schedule_comparison("Cara", draft_res, ref_res)
+    )
+    assert cara_df["Change"].iloc[1] == "Unchanged"
+    off_styles = _style_driver_comparison_row(cara_df.iloc[1])
+    assert any("dashed" in s for s in off_styles)
+    assert any("#94a3b8" in s for s in off_styles)
+    assert not any("rgba(59, 130, 246" in s for s in off_styles)
+
+    # Cara Day 0: Called Out -> red
+    co_styles = _style_driver_comparison_row(cara_df.iloc[0])
+    assert any("rgba(239, 68, 68" in s for s in co_styles)
+
+    # Bob Day 0: Removed -> rose red + strikethrough on Previous / Published column
+    bob_df = _build_driver_comparison_dataframe(
+        compute_driver_schedule_comparison("Bob", draft_res, ref_res)
+    )
+    prev_col_idx = list(bob_df.columns).index("Previous / Published")
+    removed_styles = _style_driver_comparison_row(bob_df.iloc[0])
+    assert any("rgba(244, 63, 94" in s for s in removed_styles)
+    assert "line-through" in removed_styles[prev_col_idx]
+
+    # Dan Day 0: Changed Van / Shift -> amber; Day 1: Added -> green
+    dan_df = _build_driver_comparison_dataframe(
+        compute_driver_schedule_comparison("Dan", draft_res, ref_res)
+    )
+    chg_styles = _style_driver_comparison_row(dan_df.iloc[0])
+    add_styles = _style_driver_comparison_row(dan_df.iloc[1])
+    assert any("rgba(245, 158, 11" in s for s in chg_styles)
+    assert any("rgba(16, 185, 129" in s for s in add_styles)
+
+    # Backwards-compat: CALLED OUT -> OFF ("Unchanged") styles as OFF dashed slate, not Worked
+    ref_res.driver_lookup[("Cara", 0)] = ("CALLED OUT (Afternoon)", "101")
+    draft_res.driver_lookup.pop(("Cara", 0), None)
+    co_off_df = _build_driver_comparison_dataframe(
+        compute_driver_schedule_comparison("Cara", draft_res, ref_res)
+    )
+    assert co_off_df["Change"].iloc[0] == "Unchanged"
+    co_off_styles = _style_driver_comparison_row(co_off_df.iloc[0])
+    assert any("dashed" in s for s in co_off_styles)
+    assert not any("rgba(59, 130, 246" in s for s in co_off_styles)

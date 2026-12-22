@@ -1,11 +1,20 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
 
 import pandas as pd
 import streamlit as st
+from sqlalchemy.exc import SQLAlchemyError
 
-from src.auth import AuthorizationError, get_current_auth_context, require_manager
+from src.auth import (
+    AuthContext,
+    AuthorizationError,
+    get_current_auth_context,
+    require_manager,
+)
+from src.database import DatabaseConfigurationError
+from src.history_store import run_async
 from src.models import (
     CycleDateConfig,
     DriverProfile,
@@ -19,9 +28,14 @@ from src.models import (
     _set_driver_qualified_attr,
     _set_vehicle_crew_size_attr,
 )
-from src.schedule_manager import _resolve_grounded_from_day_idx
+from src.ranking_engine import DriverRankingSnapshot
+from src.schedule_manager import (
+    _load_live_ranking_snapshots_for_solve_async,
+    _resolve_grounded_from_day_idx,
+)
 from src.state_persistence import _persist_and_sync_state
 from src.ui.components import _render_driver_roster_add_remove_email_manager
+from src.ui.rankings_tab import _clamp_hard_min_wkly, _ranking_rerun_cache_key
 
 logger = logging.getLogger(__name__)
 
@@ -30,11 +44,65 @@ _PTO_STAGED_CYCLE_KEY = "rules_pto_staged_cycle_id"
 _PTO_WIDGET_PREFIX = "rules_pto_multiselect_"
 
 
+def _load_ranking_snapshots_safe(
+    drivers: Sequence[DriverProfile],
+    *,
+    auth_context: AuthContext,
+    db_degraded: bool,
+    use_rerun_cache: bool = True,
+) -> dict[str, DriverRankingSnapshot]:
+    """Loads live ranking snapshots for previews, degrading gracefully if unavailable."""
+    if db_degraded:
+        return {}
+    memo = st.session_state.get("_ranking_rerun_memo") if use_rerun_cache else None
+    cache_key = (
+        _ranking_rerun_cache_key(drivers, auth_context)
+        if isinstance(memo, dict)
+        else None
+    )
+    if isinstance(memo, dict) and cache_key in memo:
+        cached = memo[cache_key]
+        return dict(cached) if cached else {}
+    try:
+        loaded = run_async(
+            _load_live_ranking_snapshots_for_solve_async(
+                drivers, auth_context=auth_context
+            )
+        )
+        if isinstance(memo, dict) and cache_key is not None:
+            memo[cache_key] = loaded
+        return dict(loaded) if loaded else {}
+    except (
+        SQLAlchemyError,
+        DatabaseConfigurationError,
+        OSError,
+        TimeoutError,
+        RuntimeError,
+    ) as exc:
+        logger.warning("Ranking snapshots unavailable in Availability Rules: %s", exc)
+        return {}
+
+
+def _format_rank_preview(snap: DriverRankingSnapshot | None) -> tuple[str, str, str]:
+    """Formats read-only `(Shift Rank, Tier, Eff Min–Max)` preview strings."""
+    if snap is None:
+        return ("—", "—", "—")
+    pin_suffix = " 📌" if snap.is_manually_overridden else ""
+    grace_suffix = " (Grace)" if snap.in_grace_period else ""
+    return (
+        f"#{snap.final_shift_rank}{pin_suffix}",
+        f"Tier {snap.tier}{grace_suffix}",
+        f"{snap.eff_min_wkly}–{snap.eff_max_wkly}",
+    )
+
+
 def _clear_pto_widget_keys(session_state: object) -> None:
     """Pops stale `rules_pto_multiselect_*` keys so widgets reinitialize from persisted PTO."""
     if not hasattr(session_state, "keys") or not hasattr(session_state, "pop"):
         return
-    for key in [k for k in list(session_state.keys()) if str(k).startswith(_PTO_WIDGET_PREFIX)]:
+    for key in [
+        k for k in list(session_state.keys()) if str(k).startswith(_PTO_WIDGET_PREFIX)
+    ]:
         session_state.pop(key, None)
 
 
@@ -64,7 +132,9 @@ def _render_availability_rules_tab(
     try:
         auth_ctx = require_manager(get_current_auth_context())
     except AuthorizationError:
-        st.error("Manager access required to view or edit Driver Availability & Custom Rules.")
+        st.error(
+            "Manager access required to view or edit Driver Availability & Custom Rules."
+        )
         return
 
     res = res if res is not None else st.session_state.schedule_result
@@ -75,15 +145,25 @@ def _render_availability_rules_tab(
         st.warning(
             "Database connection is currently degraded. Availability & Rules save actions are temporarily disabled."
         )
-    st.subheader("🗓️ Edit Specific Available Days (Sun–Sat), Custom Driver Rules & 30-Day History")
+    st.subheader(
+        "🗓️ Edit Specific Available Days (Sun–Sat), Custom Driver Rules & 30-Day History"
+    )
     _render_driver_roster_add_remove_email_manager(key_suffix="rules_tab")
     st.caption(
         "Check/uncheck exact days of the week each driver is available (`Sun`..`Sat`), adjust **Last 30d Shifts**, enable **Consecutive Days (No Gaps)** or **Min Weekend Days Off**, or check **Priority Boost ⭐**."
     )
 
+    preview_snapshots = _load_ranking_snapshots_safe(
+        list(st.session_state.drivers),
+        auth_context=auth_ctx,
+        db_degraded=db_degraded,
+    )
     rule_rows = []
     for d in st.session_state.drivers:
         avail_set = set(d.available_weekdays)
+        rank_lbl, tier_lbl, eff_bounds_lbl = _format_rank_preview(
+            preview_snapshots.get(d.name)
+        )
         rule_rows.append(
             {
                 "Driver Name": d.name,
@@ -102,6 +182,10 @@ def _render_availability_rules_tab(
                 "Sat": 6 in avail_set,
                 "Consecutive Days (No Gaps)": bool(d.require_consecutive_days),
                 "Min Weekend Days Off (0-2)": int(d.min_weekend_days_off),
+                "Shift Rank": rank_lbl,
+                "Tier": tier_lbl,
+                "Eff Min–Max": eff_bounds_lbl,
+                "Hard Floor": int(d.hard_min_wkly),
                 "Min Wkly": int(d.min_wkly),
                 "Max Wkly": int(d.max_wkly),
                 "2-Wk Target": int(d.target_2wk),
@@ -117,18 +201,37 @@ def _render_availability_rules_tab(
         width="stretch",
         hide_index=True,
         height=650,
-        disabled=["Driver Name"],
+        disabled=["Driver Name", "Shift Rank", "Tier", "Eff Min–Max"],
         column_config={
             "Shift": st.column_config.SelectboxColumn(
                 "Shift", options=["Morning", "Afternoon"], required=True
             ),
-            "2-Person Qualified 👥": st.column_config.CheckboxColumn("2-Person Qualified 👥", default=False),
+            "2-Person Qualified 👥": st.column_config.CheckboxColumn(
+                "2-Person Qualified 👥", default=False
+            ),
             "Fill-In 🔄": st.column_config.CheckboxColumn("Fill-In 🔄", default=False),
-            "Priority Boost ⭐": st.column_config.CheckboxColumn("Priority Boost ⭐", default=False),
-            "Last 30d Shifts": st.column_config.NumberColumn("Last 30d Shifts", min_value=0, max_value=31, step=1),
-            "Consecutive Days (No Gaps)": st.column_config.CheckboxColumn("Consecutive (No Gaps)", default=False),
-            "Min Weekend Days Off (0-2)": st.column_config.NumberColumn("Min Wknd Off", min_value=0, max_value=2, step=1),
-            "2-Wk Target": st.column_config.NumberColumn("2-Wk Target", min_value=0, max_value=14, step=1),
+            "Priority Boost ⭐": st.column_config.CheckboxColumn(
+                "Priority Boost ⭐", default=False
+            ),
+            "Last 30d Shifts": st.column_config.NumberColumn(
+                "Last 30d Shifts", min_value=0, max_value=31, step=1
+            ),
+            "Consecutive Days (No Gaps)": st.column_config.CheckboxColumn(
+                "Consecutive (No Gaps)", default=False
+            ),
+            "Min Weekend Days Off (0-2)": st.column_config.NumberColumn(
+                "Min Wknd Off", min_value=0, max_value=2, step=1
+            ),
+            "Hard Floor": st.column_config.NumberColumn(
+                "Hard Floor",
+                min_value=0,
+                max_value=7,
+                step=1,
+                help="Minimum weekly shifts protected for this driver even in Tier 2 (clamped <= Min Wkly).",
+            ),
+            "2-Wk Target": st.column_config.NumberColumn(
+                "2-Wk Target", min_value=0, max_value=14, step=1
+            ),
         },
         key="rules_matrix_editor",
     )
@@ -145,8 +248,7 @@ def _render_availability_rules_tab(
         )
         pto_prof = next(d for d in st.session_state.drivers if d.name == sel_pto_driver)
         day_options = {
-            f"{lbl} ({iso}) [Day {idx}]": idx
-            for idx, _, lbl, iso in cd.day_labels
+            f"{lbl} ({iso}) [Day {idx}]": idx for idx, _, lbl, iso in cd.day_labels
         }
         initial_pto_days = set(
             staged_pto_map.get(sel_pto_driver, pto_prof.unavailable_days)
@@ -236,7 +338,9 @@ def _render_availability_rules_tab(
             name = str(r["Driver Name"])
             avail_wkdays = [
                 idx
-                for idx, day_col in enumerate(["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"])
+                for idx, day_col in enumerate(
+                    ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+                )
                 if bool(r[day_col])
             ]
             vehs = [
@@ -252,6 +356,10 @@ def _render_availability_rules_tab(
             avail_count = len(avail_wkdays)
             clamped_max_wkly = max(0, min(int(r["Max Wkly"]), avail_count))
             clamped_min_wkly = max(0, min(int(r["Min Wkly"]), clamped_max_wkly))
+            clamped_hard_min = _clamp_hard_min_wkly(
+                r.get("Hard Floor", old_map[name].hard_min_wkly),
+                clamped_min_wkly,
+            )
             updated_drivers.append(
                 _set_driver_fill_in_attr(
                     _set_driver_qualified_attr(
@@ -262,13 +370,16 @@ def _render_availability_rules_tab(
                             avail_days_per_wk=avail_count,
                             min_wkly=clamped_min_wkly,
                             max_wkly=clamped_max_wkly,
+                            hard_min_wkly=clamped_hard_min,
                             target_2wk=int(r["2-Wk Target"]),
                             target_w1=int(r["W1 Target"]),
                             target_w2=int(r["W2 Target"]),
                             preferred_vehicles=vehs,
                             available_weekdays=avail_wkdays,
                             unavailable_days=unavail_dates,
-                            require_consecutive_days=bool(r["Consecutive Days (No Gaps)"]),
+                            require_consecutive_days=bool(
+                                r["Consecutive Days (No Gaps)"]
+                            ),
                             min_weekend_days_off=int(r["Min Weekend Days Off (0-2)"]),
                             max_consecutive_days=old_map[name].max_consecutive_days,
                             priority_boost=bool(r["Priority Boost ⭐"]),
@@ -296,7 +407,9 @@ def _render_availability_rules_tab(
             )
             st.rerun()
         except AuthorizationError:
-            st.error("Manager access required to save Driver Availability & Custom Rules.")
+            st.error(
+                "Manager access required to save Driver Availability & Custom Rules."
+            )
         except Exception:
             logger.exception("Failed to save Driver Availability & Custom Rules")
             st.error(

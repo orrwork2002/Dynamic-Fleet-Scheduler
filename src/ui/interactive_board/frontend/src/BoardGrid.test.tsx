@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
 import { BoardGrid } from "./BoardGrid";
 import { DriverRosterRail } from "./DriverRosterRail";
-import type { BoardComponentEvent, BoardPayload } from "./types";
+import { type BoardComponentEvent, type BoardPayload, isBoardPayload } from "./types";
 
 afterEach(() => {
   cleanup();
@@ -549,5 +549,234 @@ describe("Interactive Board UI components", () => {
     const primaryLivePayload = makeManagerPayload({ isPrimary: true, editTarget: "live" });
     render(<App payloadOverride={primaryLivePayload} />);
     expect(screen.getByRole("button", { name: /^Review & Apply Changes \(0\)$/i })).toBeTruthy();
+  });
+
+  it("validates optional canQuickLogAttendance field in isBoardPayload", () => {
+    expect(isBoardPayload(makeUiPayload())).toBe(true);
+    expect(isBoardPayload(makeUiPayload({ canQuickLogAttendance: true }))).toBe(true);
+    expect(isBoardPayload(makeUiPayload({ canQuickLogAttendance: false }))).toBe(true);
+    const invalid = {
+      ...makeUiPayload(),
+      canQuickLogAttendance: "yes",
+    };
+    expect(isBoardPayload(invalid)).toBe(false);
+  });
+
+  it("opens quick-log menu on right-click in read_only Live mode and emits callout event (A6)", () => {
+    const emitted: BoardComponentEvent[] = [];
+    const payload = makeUiPayload({
+      boardMode: "read_only",
+      canQuickLogAttendance: true,
+    });
+
+    render(<App payloadOverride={payload} onEmitEvent={(evt) => emitted.push(evt)} />);
+
+    const taylorSeat = screen.getByTestId("seat-1-102-1");
+    const ctxEvent = new MouseEvent("contextmenu", {
+      bubbles: true,
+      cancelable: true,
+      clientX: 120,
+      clientY: 160,
+    });
+    const dispatched = fireEvent(taylorSeat, ctxEvent);
+    expect(dispatched).toBe(false); // preventDefault called
+
+    const menu = screen.getByTestId("attendance-quick-log-menu");
+    expect(menu.textContent).toContain("Taylor");
+    expect(menu.textContent).toContain("Van 102");
+
+    fireEvent.click(screen.getByTestId("quick-log-action-callout"));
+    expect(screen.queryByTestId("attendance-quick-log-menu")).toBeNull();
+    expect(emitted).toHaveLength(1);
+    expect(emitted[0]).toMatchObject({
+      type: "attendance_action",
+      block_id: "2026-10-25",
+      action: "callout",
+      slot: { day_idx: 1, vehicle_id: "102", shift_key: "Morning" },
+      driver_name: "Taylor",
+      iso_date: "2026-10-26",
+      shift: "Morning",
+    });
+    expect(emitted[0]?.event_id).toBeGreaterThan(0);
+
+    // Frozen assigned seat (day 0 Alex) also supports quick-log on Live boards
+    const alexBtn = screen.getByTestId("quick-log-btn-0-102-1");
+    fireEvent.click(alexBtn);
+    fireEvent.click(screen.getByTestId("quick-log-action-tardy"));
+    expect(emitted).toHaveLength(2);
+    expect(emitted[1]).toMatchObject({
+      type: "attendance_action",
+      block_id: "2026-10-25",
+      action: "tardy",
+      slot: { day_idx: 0, vehicle_id: "102", shift_key: "Morning" },
+      driver_name: "Alex",
+      iso_date: "2026-10-25",
+      shift: "Morning",
+    });
+    expect((emitted[1]?.event_id ?? 0) > (emitted[0]?.event_id ?? 0)).toBe(true);
+  });
+
+  it("opens quick-log menu via touch ⋮ button in manager_edit mode without triggering tap-to-edit", () => {
+    const emitted: BoardComponentEvent[] = [];
+    const payload = makeManagerPayload({ canQuickLogAttendance: true });
+
+    render(<App payloadOverride={payload} onEmitEvent={(evt) => emitted.push(evt)} />);
+
+    const triggerBtn = screen.getByTestId("quick-log-btn-1-102-1");
+    expect(triggerBtn.getAttribute("type")).toBe("button");
+    expect(triggerBtn.getAttribute("aria-label")).toContain("Taylor");
+
+    fireEvent.click(triggerBtn);
+    expect(screen.getByTestId("attendance-quick-log-menu")).toBeTruthy();
+    // Seat must NOT be selected for tap-to-edit
+    expect(screen.getByTestId("seat-1-102-1").className).not.toContain(
+      "iboard-seat-selected-source",
+    );
+
+    fireEvent.click(screen.getByTestId("quick-log-action-tardy"));
+    expect(emitted).toHaveLength(1);
+    expect(emitted[0]).toMatchObject({
+      type: "attendance_action",
+      action: "tardy",
+      driver_name: "Taylor",
+      slot: { day_idx: 1, vehicle_id: "102", shift_key: "Morning" },
+    });
+  });
+
+  it("closes quick-log menu on Escape, outside pointer click, scroll, and replaces on new seat", () => {
+    const payload = makeUiPayload({
+      boardMode: "read_only",
+      canQuickLogAttendance: true,
+    });
+    render(<App payloadOverride={payload} />);
+
+    // Escape closes menu
+    fireEvent.click(screen.getByTestId("quick-log-btn-1-102-1"));
+    expect(screen.getByTestId("attendance-quick-log-menu")).toBeTruthy();
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.queryByTestId("attendance-quick-log-menu")).toBeNull();
+
+    // Outside pointerdown closes menu
+    fireEvent.click(screen.getByTestId("quick-log-btn-1-102-1"));
+    expect(screen.getByTestId("attendance-quick-log-menu")).toBeTruthy();
+    fireEvent.pointerDown(document.body);
+    expect(screen.queryByTestId("attendance-quick-log-menu")).toBeNull();
+
+    // Outside mousedown closes menu
+    fireEvent.click(screen.getByTestId("quick-log-btn-1-102-1"));
+    expect(screen.getByTestId("attendance-quick-log-menu")).toBeTruthy();
+    fireEvent.mouseDown(document.body);
+    expect(screen.queryByTestId("attendance-quick-log-menu")).toBeNull();
+
+    // Scroll closes menu
+    fireEvent.click(screen.getByTestId("quick-log-btn-1-102-1"));
+    expect(screen.getByTestId("attendance-quick-log-menu")).toBeTruthy();
+    fireEvent.scroll(window);
+    expect(screen.queryByTestId("attendance-quick-log-menu")).toBeNull();
+
+    // Clicking another seat replaces single open menu
+    fireEvent.click(screen.getByTestId("quick-log-btn-1-102-1"));
+    expect(screen.getByTestId("attendance-quick-log-menu").textContent).toContain("Taylor");
+    fireEvent.click(screen.getByTestId("quick-log-btn-0-102-1"));
+    expect(screen.getAllByTestId("attendance-quick-log-menu")).toHaveLength(1);
+    expect(screen.getByTestId("attendance-quick-log-menu").textContent).toContain("Alex");
+  });
+
+  it("never renders ⋮ button or opens menu on OPEN, GROUNDED, or CALLED OUT cells", () => {
+    const payload = makeUiPayload({
+      boardMode: "read_only",
+      canQuickLogAttendance: true,
+    });
+    render(<App payloadOverride={payload} />);
+
+    // Only Alex (0-102-1) and Taylor (1-102-1) are assigned
+    expect(screen.queryByTestId("quick-log-btn-0-102-1")).toBeTruthy();
+    expect(screen.queryByTestId("quick-log-btn-1-102-1")).toBeTruthy();
+
+    // Open, Grounded, Called Out seats have zero quick-log buttons
+    expect(screen.queryByTestId("quick-log-btn-0-101-1")).toBeNull(); // frozen open
+    expect(screen.queryByTestId("quick-log-btn-1-101-1")).toBeNull(); // open solo
+    expect(screen.queryByTestId("quick-log-btn-1-102-2")).toBeNull(); // open seat 2
+    expect(screen.queryByTestId("quick-log-btn-0-104-1")).toBeNull(); // grounded
+    expect(screen.queryByTestId("quick-log-btn-1-104-1")).toBeNull(); // called out
+
+    for (const nonAssignedId of [
+      "seat-0-101-1",
+      "seat-1-101-1",
+      "seat-1-102-2",
+      "seat-0-104-1",
+      "seat-1-104-1",
+    ]) {
+      fireEvent.contextMenu(screen.getByTestId(nonAssignedId));
+      expect(screen.queryByTestId("attendance-quick-log-menu")).toBeNull();
+    }
+  });
+
+  it("omits quick-log controls when canQuickLogAttendance is false, omitted, or dbReadError/disabled is true (A6, A9)", () => {
+    // Omitted (default)
+    render(<App payloadOverride={makeUiPayload({ boardMode: "read_only" })} />);
+    expect(screen.queryByTestId("quick-log-btn-1-102-1")).toBeNull();
+    fireEvent.contextMenu(screen.getByTestId("seat-1-102-1"));
+    expect(screen.queryByTestId("attendance-quick-log-menu")).toBeNull();
+
+    // Explicitly false (Driver View, Draft Sandbox, Past Schedules)
+    cleanup();
+    render(
+      <App
+        payloadOverride={makeUiPayload({
+          boardMode: "driver_pickup",
+          canQuickLogAttendance: false,
+        })}
+      />,
+    );
+    expect(screen.queryByTestId("quick-log-btn-1-102-1")).toBeNull();
+
+    // dbReadError locks out quick-log even when flag is true
+    cleanup();
+    render(
+      <App
+        payloadOverride={makeUiPayload({
+          boardMode: "read_only",
+          canQuickLogAttendance: true,
+          dbReadError: true,
+        })}
+      />,
+    );
+    expect(screen.queryByTestId("quick-log-btn-1-102-1")).toBeNull();
+    fireEvent.contextMenu(screen.getByTestId("seat-1-102-1"));
+    expect(screen.queryByTestId("attendance-quick-log-menu")).toBeNull();
+
+    // disabled prop locks out quick-log
+    cleanup();
+    render(
+      <App
+        disabled={true}
+        payloadOverride={makeUiPayload({
+          boardMode: "read_only",
+          canQuickLogAttendance: true,
+        })}
+      />,
+    );
+    expect(screen.queryByTestId("quick-log-btn-1-102-1")).toBeNull();
+  });
+
+  it("locks out quick-log while staged drag-and-drop edits exist and restores on Undo", () => {
+    const payload = makeManagerPayload({ canQuickLogAttendance: true });
+    render(<App payloadOverride={payload} />);
+
+    // Initially available with 0 staged edits
+    expect(screen.getByTestId("quick-log-btn-1-102-1")).toBeTruthy();
+
+    // Stage vacating Taylor on Van 102 -> Alex (day 0) must also lose quick-log button
+    fireEvent.click(screen.getByRole("button", { name: /Open slot for Taylor on Van 102/i }));
+    expect(screen.queryByTestId("quick-log-btn-0-102-1")).toBeNull();
+    expect(screen.queryByTestId("quick-log-btn-1-102-1")).toBeNull();
+    fireEvent.contextMenu(screen.getByTestId("seat-0-102-1"));
+    expect(screen.queryByTestId("attendance-quick-log-menu")).toBeNull();
+
+    // Undo restores 0 staged edits -> quick-log triggers reappear
+    fireEvent.click(screen.getByRole("button", { name: /Undo/i }));
+    expect(screen.getByTestId("quick-log-btn-0-102-1")).toBeTruthy();
+    expect(screen.getByTestId("quick-log-btn-1-102-1")).toBeTruthy();
   });
 });

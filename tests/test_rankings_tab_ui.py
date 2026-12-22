@@ -1,0 +1,1107 @@
+"""Tests for Manager-only `🏆 Driver Rankings & Priority` UI tab (`src/ui/rankings_tab.py`).
+
+Uses real SQLite (via `async_db_engine`), real `src/ranking_engine.py`, and real
+`src/ranking_store.py` collaborators — mocking only Streamlit UI widget boundaries.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import date, timedelta
+from typing import Any, Self
+
+import pandas as pd
+import pytest
+import streamlit as st
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from src.auth import (
+    AuthContext,
+    AuthorizationError,
+    logout_manager,
+)
+from src.database import (
+    AssignmentRecordORM,
+    CallOutRecordORM,
+    CycleDateConfigORM,
+    VehicleSpecORM,
+)
+from src.models import (
+    DriverProfile,
+    get_hub_today,
+)
+from src.ranking_engine import (
+    BUILTIN_METRIC_ATTENDANCE_RELIABILITY,
+    DIRECTION_HIGHER_IS_BETTER,
+    DIRECTION_LOWER_IS_BETTER,
+    NORM_MODE_FLEET_MINMAX,
+    RankingMetricSpec,
+    RankingPolicyConfig,
+    evaluate_driver_rankings,
+)
+from src.ranking_store import (
+    list_driver_rank_overrides,
+    list_driver_ranking_values,
+    list_ranking_metrics,
+)
+from src.ui import rankings_tab as rt_mod
+
+
+class _AttrDict(dict[str, Any]):
+    def __getattr__(self, key: str) -> Any:
+        try:
+            return self[key]
+        except KeyError as exc:
+            raise AttributeError(key) from exc
+
+    def __setattr__(self, key: str, value: Any) -> None:
+        self[key] = value
+
+
+class _DummyCtx:
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_args: object) -> bool:
+        return False
+
+
+class _FakeColumnConfig:
+    @staticmethod
+    def SelectboxColumn(label: str, **kwargs: Any) -> dict[str, Any]:
+        return {"type": "selectbox", "label": label, **kwargs}
+
+    @staticmethod
+    def NumberColumn(label: str, **kwargs: Any) -> dict[str, Any]:
+        return {"type": "number", "label": label, **kwargs}
+
+
+def _make_drivers() -> list[DriverProfile]:
+    return [
+        DriverProfile(
+            name="Alice",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=5,
+            min_wkly=3,
+            max_wkly=5,
+            target_2wk=8,
+            target_w1=4,
+            target_w2=4,
+            hard_min_wkly=2,
+            available_weekdays=[1, 2, 3, 4, 5],
+        ),
+        DriverProfile(
+            name="Bob",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=5,
+            min_wkly=4,
+            max_wkly=5,
+            target_2wk=8,
+            target_w1=4,
+            target_w2=4,
+            hard_min_wkly=2,
+            available_weekdays=[1, 2, 3, 4, 5],
+        ),
+        DriverProfile(
+            name="Cara",
+            shift_type="Afternoon",
+            status="Active",
+            avail_days_per_wk=3,
+            min_wkly=0,
+            max_wkly=3,
+            target_2wk=0,
+            target_w1=0,
+            target_w2=0,
+            is_fill_in=True,
+            hard_min_wkly=0,
+            available_weekdays=[1, 2, 3],
+        ),
+    ]
+
+
+@pytest.fixture(autouse=True)
+def _isolated_session(monkeypatch: pytest.MonkeyPatch) -> _AttrDict:
+    state = _AttrDict(drivers=_make_drivers(), db_read_error=False)
+    monkeypatch.setattr(st, "session_state", state)
+    monkeypatch.setenv("DESIGNATED_MANAGER_EMAILS", "mgr@example.com")
+    monkeypatch.setenv("MANAGER_PIN", "987654")
+    monkeypatch.setenv("DEV_DEMO_AUTH", "false")
+    monkeypatch.setattr(rt_mod, "run_async", lambda coro: asyncio.run(coro))
+    return state
+
+
+def _install_fake_widgets(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    button_clicks: dict[str, bool] | None = None,
+    inputs: dict[str, Any] | None = None,
+    uploaded_csv: bytes | None = None,
+    edited_overrides: dict[str, pd.DataFrame] | None = None,
+) -> dict[str, Any]:
+    clicks = button_clicks or {}
+    values = inputs or {}
+    editors = edited_overrides or {}
+    recorded: dict[str, Any] = {
+        "errors": [],
+        "warnings": [],
+        "successes": [],
+        "infos": [],
+        "buttons": [],
+        "dataframes": [],
+        "download_buttons": [],
+        "data_editors": {},
+        "rerun_count": 0,
+    }
+
+    monkeypatch.setattr(st, "column_config", _FakeColumnConfig)
+    monkeypatch.setattr(st, "subheader", lambda *_a, **_kw: None)
+    monkeypatch.setattr(st, "caption", lambda *_a, **_kw: None)
+    monkeypatch.setattr(st, "markdown", lambda *_a, **_kw: None)
+    monkeypatch.setattr(st, "divider", lambda *_a, **_kw: None)
+    monkeypatch.setattr(st, "expander", lambda *_a, **_kw: _DummyCtx())
+    monkeypatch.setattr(
+        st,
+        "columns",
+        lambda spec: [
+            _DummyCtx() for _ in (range(spec) if isinstance(spec, int) else spec)
+        ],
+    )
+    monkeypatch.setattr(st, "tabs", lambda labels: [_DummyCtx() for _ in labels])
+    monkeypatch.setattr(
+        st, "error", lambda msg, **_kw: recorded["errors"].append(str(msg))
+    )
+    monkeypatch.setattr(
+        st, "warning", lambda msg, **_kw: recorded["warnings"].append(str(msg))
+    )
+    monkeypatch.setattr(
+        st, "success", lambda msg, **_kw: recorded["successes"].append(str(msg))
+    )
+    monkeypatch.setattr(
+        st, "info", lambda msg, **_kw: recorded["infos"].append(str(msg))
+    )
+    monkeypatch.setattr(
+        st,
+        "rerun",
+        lambda: recorded.__setitem__("rerun_count", recorded["rerun_count"] + 1),
+    )
+    monkeypatch.setattr(
+        st, "dataframe", lambda df, **_kw: recorded["dataframes"].append(df.copy())
+    )
+
+    def _fake_checkbox(label: str, value: bool = False, **kw: Any) -> bool:
+        key = str(kw.get("key") or label)
+        return bool(values[key]) if key in values else bool(value)
+
+    def _fake_radio(label: str, options: list[Any], index: int = 0, **kw: Any) -> Any:
+        key = str(kw.get("key") or label)
+        return values[key] if key in values else options[index]
+
+    def _fake_selectbox(
+        label: str, options: list[Any], index: int = 0, **kw: Any
+    ) -> Any:
+        key = str(kw.get("key") or label)
+        return values[key] if key in values else options[index]
+
+    def _fake_number_input(label: str, value: Any = 0, **kw: Any) -> Any:
+        key = str(kw.get("key") or label)
+        return values.get(key, value)
+
+    def _fake_text_input(label: str, value: str = "", **kw: Any) -> str:
+        key = str(kw.get("key") or label)
+        return str(values[key]) if key in values else value
+
+    def _fake_button(label: str, **kw: Any) -> bool:
+        key = str(kw.get("key") or label)
+        disabled = bool(kw.get("disabled", False))
+        recorded["buttons"].append({"label": label, "key": key, "disabled": disabled})
+        return bool(clicks.get(key, False)) and not disabled
+
+    def _fake_download_button(label: str, **kw: Any) -> bool:
+        recorded["download_buttons"].append(
+            {"label": label, "data": kw.get("data"), "file_name": kw.get("file_name")}
+        )
+        return False
+
+    def _fake_data_editor(df: pd.DataFrame, **kw: Any) -> pd.DataFrame:
+        key = str(kw.get("key") or "")
+        recorded["data_editors"][key] = df.copy()
+        return editors[key].copy() if key in editors else df.copy()
+
+    class _FakeUpload:
+        name = "stats.csv"
+
+        @staticmethod
+        def getvalue() -> bytes:
+            assert uploaded_csv is not None
+            return uploaded_csv
+
+    monkeypatch.setattr(st, "checkbox", _fake_checkbox)
+    monkeypatch.setattr(st, "radio", _fake_radio)
+    monkeypatch.setattr(st, "selectbox", _fake_selectbox)
+    monkeypatch.setattr(st, "number_input", _fake_number_input)
+    monkeypatch.setattr(st, "text_input", _fake_text_input)
+    monkeypatch.setattr(st, "button", _fake_button)
+    monkeypatch.setattr(st, "download_button", _fake_download_button)
+    monkeypatch.setattr(st, "data_editor", _fake_data_editor)
+    monkeypatch.setattr(
+        st,
+        "file_uploader",
+        lambda *_a, **_kw: _FakeUpload() if uploaded_csv is not None else None,
+    )
+    return recorded
+
+
+def _make_session_factory(async_db_engine: Any) -> Any:
+    return async_sessionmaker(
+        bind=async_db_engine, class_=AsyncSession, expire_on_commit=False
+    )
+
+
+def _mgr_ctx() -> AuthContext:
+    return AuthContext.manager("mgr@example.com", passcode_version=1)
+
+
+# ---------------------------------------------------------------------------
+# 1. Fail-Closed Manager Gate (Allowed + Denied for None / Unauth / Driver)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("label", "auth_ctx"),
+    [
+        ("none", None),
+        ("unauthenticated", AuthContext.unauthenticated()),
+        ("driver_no_pin", AuthContext.driver(passcode_version=1)),
+        (
+            "driver_with_pin",
+            AuthContext.driver(
+                passcode_version=1,
+                driver_name="Alice",
+                driver_pin_verified=True,
+                driver_pin_version=1,
+            ),
+        ),
+    ],
+)
+def test_rankings_tab_actions_fail_closed_for_non_managers(
+    async_db_engine: Any,
+    label: str,
+    auth_ctx: AuthContext | None,
+) -> None:
+    """Every loader/mutation helper rejects None, Unauthenticated, and Driver with AuthorizationError."""
+    sf = _make_session_factory(async_db_engine)
+    drivers = _make_drivers()
+    metric = RankingMetricSpec(
+        metric_key="safety_score", display_name="Safety", weight=10.0
+    )
+
+    with pytest.raises(AuthorizationError):
+        rt_mod._load_rankings_tab_bundle(
+            drivers, auth_context=auth_ctx, session_factory=sf
+        )
+    with pytest.raises(AuthorizationError):
+        rt_mod._save_ranking_policy_action(
+            RankingPolicyConfig(), auth_context=auth_ctx, session_factory=sf
+        )
+    with pytest.raises(AuthorizationError):
+        rt_mod._acknowledge_legacy_review_action(
+            RankingPolicyConfig(), auth_context=auth_ctx, session_factory=sf
+        )
+    with pytest.raises(AuthorizationError):
+        rt_mod._save_ranking_metrics_action(
+            [metric], auth_context=auth_ctx, session_factory=sf
+        )
+    with pytest.raises(AuthorizationError):
+        rt_mod._delete_ranking_metric_action(
+            "safety_score", auth_context=auth_ctx, session_factory=sf
+        )
+    with pytest.raises(AuthorizationError):
+        rt_mod._save_driver_matrix_action(
+            pd.DataFrame(),
+            drivers,
+            [metric],
+            {},
+            auth_context=auth_ctx,
+            session_factory=sf,
+            persist_drivers=False,
+        )
+    with pytest.raises(AuthorizationError):
+        rt_mod._import_ranking_csv_action(
+            "driver_name,safety_score\nAlice,90\n",
+            custom_metrics=[metric],
+            auth_context=auth_ctx,
+            session_factory=sf,
+        )
+    with pytest.raises(AuthorizationError):
+        rt_mod._save_rank_override_action(
+            "Alice", 1, f"Denied {label}", auth_context=auth_ctx, session_factory=sf
+        )
+    with pytest.raises(AuthorizationError):
+        rt_mod._clear_rank_override_action(
+            "Alice", auth_context=auth_ctx, session_factory=sf
+        )
+
+
+@pytest.mark.parametrize(
+    "auth_ctx",
+    [
+        None,
+        AuthContext.unauthenticated(),
+        AuthContext.driver(
+            passcode_version=1,
+            driver_name="Alice",
+            driver_pin_verified=True,
+            driver_pin_version=1,
+        ),
+    ],
+)
+def test_render_rankings_tab_blocks_non_managers_without_rendering_data(
+    monkeypatch: pytest.MonkeyPatch,
+    async_db_engine: Any,
+    auth_ctx: AuthContext | None,
+) -> None:
+    recorded = _install_fake_widgets(monkeypatch)
+    sf = _make_session_factory(async_db_engine)
+
+    rt_mod._render_rankings_tab(auth_context=auth_ctx, session_factory=sf)
+
+    assert len(recorded["errors"]) == 1
+    assert "Manager authorization" in recorded["errors"][0]
+    assert recorded["dataframes"] == []
+    assert recorded["data_editors"] == {}
+    assert recorded["download_buttons"] == []
+
+
+# ---------------------------------------------------------------------------
+# 2. DB Degraded Write Lockout
+# ---------------------------------------------------------------------------
+
+
+def test_rankings_tab_degraded_mode_disables_all_writes(
+    monkeypatch: pytest.MonkeyPatch,
+    async_db_engine: Any,
+) -> None:
+    st.session_state["db_read_error"] = True
+    recorded = _install_fake_widgets(monkeypatch)
+    sf = _make_session_factory(async_db_engine)
+
+    rt_mod._render_rankings_tab(auth_context=_mgr_ctx(), session_factory=sf)
+
+    assert any("degraded" in w.lower() for w in recorded["warnings"])
+    assert recorded["buttons"]
+    assert all(b["disabled"] is True for b in recorded["buttons"])
+
+    # Direct action helpers also refuse writes while degraded.
+    with pytest.raises(RuntimeError, match="degraded"):
+        rt_mod._save_ranking_policy_action(
+            RankingPolicyConfig(), auth_context=_mgr_ctx(), session_factory=sf
+        )
+    with pytest.raises(RuntimeError, match="degraded"):
+        rt_mod._save_rank_override_action(
+            "Alice",
+            1,
+            "Attempt while degraded",
+            auth_context=_mgr_ctx(),
+            session_factory=sf,
+        )
+
+
+# ---------------------------------------------------------------------------
+# 3. Policy Bar, Legacy Banner & Custom Metric CRUD (Built-Ins Protected)
+# ---------------------------------------------------------------------------
+
+
+def test_rankings_tab_legacy_banner_and_policy_persistence(
+    monkeypatch: pytest.MonkeyPatch,
+    async_db_engine: Any,
+) -> None:
+    sf = _make_session_factory(async_db_engine)
+    mgr = _mgr_ctx()
+
+    # Initial render shows D-013c legacy reclassification banner
+    rec_initial = _install_fake_widgets(
+        monkeypatch, button_clicks={"ranking_btn_ack_legacy": True}
+    )
+    rt_mod._render_rankings_tab(auth_context=mgr, session_factory=sf)
+    assert any("Review Legacy Attendance Records" in w for w in rec_initial["warnings"])
+    assert rec_initial["rerun_count"] == 1
+
+    # Next render no longer shows banner after persistent acknowledgement
+    rec_after_ack = _install_fake_widgets(
+        monkeypatch,
+        button_clicks={"ranking_btn_save_policy": True},
+        inputs={
+            "ranking_policy_enabled": True,
+            "ranking_tier1_preset": "90%",
+            "ranking_tier2_floor": 60.0,
+            "ranking_min_grace_shifts": 3,
+            "ranking_tardy_weight": 0.75,
+            "ranking_lookback_days": 45,
+        },
+    )
+    rt_mod._render_rankings_tab(auth_context=mgr, session_factory=sf)
+    assert not any(
+        "Review Legacy Attendance Records" in w for w in rec_after_ack["warnings"]
+    )
+    assert any(
+        "Saved Two-Tier reliability policy" in s for s in rec_after_ack["successes"]
+    )
+
+    policy, *_ = rt_mod._load_rankings_tab_bundle(
+        _make_drivers(), auth_context=mgr, session_factory=sf
+    )
+    assert policy.legacy_review_acknowledged is True
+    assert policy.tier1_reliability_threshold == 90.0
+    assert policy.tier2_floor_reliability_pct == 60.0
+    assert policy.min_scheduled_shifts_for_tier2 == 3
+    assert policy.tardy_weight == 0.75
+    assert policy.lookback_days == 45
+
+
+def test_rankings_tab_metric_add_update_and_builtin_delete_protection(
+    monkeypatch: pytest.MonkeyPatch,
+    async_db_engine: Any,
+) -> None:
+    sf = _make_session_factory(async_db_engine)
+    mgr = _mgr_ctx()
+
+    # Add custom metric via UI button
+    rec_add = _install_fake_widgets(
+        monkeypatch,
+        button_clicks={"ranking_btn_add_metric": True},
+        inputs={
+            "ranking_add_metric_key": "damage_events",
+            "ranking_add_metric_name": "Damage Events",
+            "ranking_add_metric_weight": 20.0,
+            "ranking_add_metric_direction": DIRECTION_LOWER_IS_BETTER,
+            "ranking_add_metric_norm": NORM_MODE_FLEET_MINMAX,
+        },
+    )
+    rt_mod._render_rankings_tab(auth_context=mgr, session_factory=sf)
+    assert any("damage_events" in s for s in rec_add["successes"])
+
+    metrics = asyncio.run(list_ranking_metrics(auth_context=mgr, session_factory=sf))
+    assert any(m.metric_key == "damage_events" and not m.is_builtin for m in metrics)
+
+    # Built-in metric deletion is strictly rejected
+    with pytest.raises(ValueError, match="Built-in"):
+        rt_mod._delete_ranking_metric_action(
+            BUILTIN_METRIC_ATTENDANCE_RELIABILITY,
+            auth_context=mgr,
+            session_factory=sf,
+        )
+
+    # Delete custom metric works cleanly
+    rec_del = _install_fake_widgets(
+        monkeypatch,
+        button_clicks={"ranking_btn_delete_metric": True},
+        inputs={"ranking_delete_metric_select": "damage_events"},
+    )
+    rt_mod._render_rankings_tab(auth_context=mgr, session_factory=sf)
+    assert any("Deleted custom metric" in s for s in rec_del["successes"])
+    metrics_after = asyncio.run(
+        list_ranking_metrics(auth_context=mgr, session_factory=sf)
+    )
+    assert all(m.metric_key != "damage_events" for m in metrics_after)
+
+
+# ---------------------------------------------------------------------------
+# 4. Driver Custom-Stat Matrix, Hard Floor Clamping & Safe CSV I/O
+# ---------------------------------------------------------------------------
+
+
+def test_rankings_tab_matrix_hard_floor_clamping_and_custom_stat_persistence(
+    monkeypatch: pytest.MonkeyPatch,
+    async_db_engine: Any,
+) -> None:
+    sf = _make_session_factory(async_db_engine)
+    mgr = _mgr_ctx()
+    rt_mod._save_ranking_metrics_action(
+        [
+            RankingMetricSpec(
+                metric_key="safety_score",
+                display_name="Safety Score",
+                weight=30.0,
+                direction=DIRECTION_HIGHER_IS_BETTER,
+                normalization_mode=NORM_MODE_FLEET_MINMAX,
+            )
+        ],
+        auth_context=mgr,
+        session_factory=sf,
+    )
+
+    edited_matrix = pd.DataFrame(
+        [
+            {
+                "Driver Name": "Alice",
+                "Shift": "Morning",
+                "Avail Days": 5,
+                "Min Wkly": 3,
+                "Max Wkly": 5,
+                "Hard Floor": 9,
+                "safety_score": 92.5,
+            },
+            {
+                "Driver Name": "Bob",
+                "Shift": "Morning",
+                "Avail Days": 5,
+                "Min Wkly": 4,
+                "Max Wkly": 5,
+                "Hard Floor": -3,
+                "safety_score": 81.0,
+            },
+            {
+                "Driver Name": "Cara",
+                "Shift": "Afternoon",
+                "Avail Days": 3,
+                "Min Wkly": 0,
+                "Max Wkly": 3,
+                "Hard Floor": 2,
+                "safety_score": float("nan"),
+            },
+        ]
+    )
+    from sqlalchemy import select
+
+    from src import state_persistence as sp_mod
+    from src.database import DriverProfileORM
+
+    monkeypatch.setattr(sp_mod, "run_async", lambda coro: asyncio.run(coro))
+
+    rec = _install_fake_widgets(
+        monkeypatch,
+        button_clicks={"ranking_btn_save_matrix": True},
+        edited_overrides={"ranking_driver_matrix_editor": edited_matrix},
+    )
+    rt_mod._render_rankings_tab(auth_context=mgr, session_factory=sf)
+    assert rec["errors"] == []
+
+    async def _load_db_floors() -> dict[str, int]:
+        async with sf() as db:
+            rows = (await db.execute(select(DriverProfileORM))).scalars().all()
+            return {r.name: int(r.hard_min_wkly) for r in rows}
+
+    db_floors = asyncio.run(_load_db_floors())
+    assert db_floors["Alice"] == 3  # clamped to min_wkly=3
+    assert db_floors["Bob"] == 0  # clamped to >= 0
+    assert db_floors["Cara"] == 0  # Fill-In min_wkly=0 -> 0
+
+    saved_by_name = {d.name: d for d in st.session_state["drivers"]}
+    assert saved_by_name["Alice"].hard_min_wkly == 3
+    assert saved_by_name["Bob"].hard_min_wkly == 0
+    assert saved_by_name["Cara"].hard_min_wkly == 0
+
+    stored_vals = asyncio.run(
+        list_driver_ranking_values(auth_context=mgr, session_factory=sf)
+    )
+    assert stored_vals[("Alice", "safety_score")] == 92.5
+    assert stored_vals[("Bob", "safety_score")] == 81.0
+    assert ("Cara", "safety_score") not in stored_vals
+
+
+def test_rankings_tab_csv_export_import_and_validation_errors(
+    monkeypatch: pytest.MonkeyPatch,
+    async_db_engine: Any,
+) -> None:
+    sf = _make_session_factory(async_db_engine)
+    mgr = _mgr_ctx()
+    rt_mod._save_ranking_metrics_action(
+        [
+            RankingMetricSpec(
+                metric_key="safety_score",
+                display_name="Safety Score",
+                weight=25.0,
+            )
+        ],
+        auth_context=mgr,
+        session_factory=sf,
+    )
+
+    # Valid BOM-prefixed CSV import persists values
+    valid_csv = "\ufeffdriver_name,safety_score\nAlice,97.5\nBob,84.0\n".encode("utf-8")
+    rec_ok = _install_fake_widgets(
+        monkeypatch,
+        button_clicks={"ranking_btn_import_csv": True},
+        uploaded_csv=valid_csv,
+    )
+    rt_mod._render_rankings_tab(auth_context=mgr, session_factory=sf)
+    assert rec_ok["errors"] == []
+    assert any("Imported 2 stat value(s)" in s for s in rec_ok["successes"])
+    assert rec_ok["rerun_count"] == 1
+
+    # Re-render after import to confirm exported CSV template contains persisted values
+    rec_export = _install_fake_widgets(monkeypatch)
+    rt_mod._render_rankings_tab(auth_context=mgr, session_factory=sf)
+    assert len(rec_export["download_buttons"]) == 1
+    csv_bytes = rec_export["download_buttons"][0]["data"].decode("utf-8")
+    assert "safety_score" in csv_bytes and "97.5" in csv_bytes
+
+    # Invalid CSV (NaN / unknown metric) reports actionable error without crashing
+    bad_csv = b"driver_name,safety_score\nAlice,NaN\n"
+    rec_bad = _install_fake_widgets(
+        monkeypatch,
+        button_clicks={"ranking_btn_import_csv": True},
+        uploaded_csv=bad_csv,
+    )
+    rt_mod._render_rankings_tab(auth_context=mgr, session_factory=sf)
+    assert any(
+        "CSV import failed" in e and "Non-finite" in e for e in rec_bad["errors"]
+    )
+
+
+# ---------------------------------------------------------------------------
+# 5. Live Leaderboards & Manual Rank Overrides (`D-013c`)
+# ---------------------------------------------------------------------------
+
+
+def test_rankings_tab_override_pins_rank_only_and_clears(
+    monkeypatch: pytest.MonkeyPatch,
+    async_db_engine: Any,
+) -> None:
+    sf = _make_session_factory(async_db_engine)
+    mgr = _mgr_ctx()
+    today = get_hub_today()
+
+    # Seed DB schedule + unexcused call-outs so Bob drops to Tier 2
+    async def _seed_attendance() -> None:
+        async with sf() as db:
+            db.add(
+                VehicleSpecORM(
+                    vehicle_id="101", status="Active", shifts_per_day=2, display_order=0
+                )
+            )
+            db.add(
+                CycleDateConfigORM(
+                    id=1, week1_start=today - timedelta(days=6), cycle_length_days=14
+                )
+            )
+            await db.flush()
+            for i in range(6):
+                dt_iso = (today - timedelta(days=i)).isoformat()
+                db.add(
+                    AssignmentRecordORM(
+                        day_idx=i,
+                        week_num=1,
+                        day_label=f"Day {i}",
+                        calendar_date=dt_iso,
+                        vehicle="101",
+                        shift="Morning",
+                        driver="Bob",
+                    )
+                )
+            for i in range(2):
+                dt_iso = (today - timedelta(days=i)).isoformat()
+                db.add(
+                    CallOutRecordORM(
+                        week_of=(today - timedelta(days=6)).isoformat(),
+                        day_idx=i,
+                        day_label=f"Day {i}",
+                        calendar_date=dt_iso,
+                        vehicle="101",
+                        shift="Morning",
+                        driver="Bob",
+                        is_excused=False,
+                        incident_category="unexcused_callout",
+                    )
+                )
+            await db.commit()
+
+    asyncio.run(_seed_attendance())
+
+    # Empty override reason is rejected
+    rec_empty = _install_fake_widgets(
+        monkeypatch,
+        button_clicks={"ranking_btn_save_override": True},
+        inputs={
+            "ranking_override_driver": "Bob",
+            "ranking_override_rank": 1,
+            "ranking_override_reason": "   ",
+        },
+    )
+    rt_mod._render_rankings_tab(auth_context=mgr, session_factory=sf)
+    assert any("non-empty override reason" in e.lower() for e in rec_empty["errors"])
+
+    # Valid override pins Bob to #1 WITHOUT altering Bob's Tier 2 bounds (D-013c)
+    rec_pin = _install_fake_widgets(
+        monkeypatch,
+        button_clicks={"ranking_btn_save_override": True},
+        inputs={
+            "ranking_override_driver": "Bob",
+            "ranking_override_rank": 1,
+            "ranking_override_reason": "Lead trainer route continuity",
+        },
+    )
+    rt_mod._render_rankings_tab(auth_context=mgr, session_factory=sf)
+    assert rec_pin["errors"] == []
+
+    _, _, _, overrides, _, snaps = rt_mod._load_rankings_tab_bundle(
+        _make_drivers(), auth_context=mgr, session_factory=sf
+    )
+    assert len(overrides) == 1
+    bob_snap = snaps["Bob"]
+    assert bob_snap.final_shift_rank == 1
+    assert bob_snap.is_manually_overridden is True
+    assert bob_snap.tier == 2
+    assert bob_snap.eff_min_wkly < bob_snap.base_min_wkly
+
+    # Leaderboard renders pinned badge and clear removes override
+    rec_clear = _install_fake_widgets(
+        monkeypatch,
+        button_clicks={"ranking_btn_clear_override": True},
+        inputs={"ranking_override_driver": "Bob"},
+    )
+    rt_mod._render_rankings_tab(auth_context=mgr, session_factory=sf)
+    morning_lb = rec_clear["dataframes"][0]
+    assert morning_lb.iloc[0]["Driver"] == "Bob"
+    assert "📌 #1: Lead trainer route continuity" in str(morning_lb.iloc[0]["Override"])
+    assert (
+        asyncio.run(list_driver_rank_overrides(auth_context=mgr, session_factory=sf))
+        == []
+    )
+
+
+def test_rankings_tab_widget_keys_purged_on_manager_logout() -> None:
+    """All `ranking_*` session keys populated by the tab are purged by `logout_manager()`."""
+    st.session_state["ranking_policy_enabled"] = True
+    st.session_state["ranking_tier1_preset"] = "95%"
+    st.session_state["ranking_override_reason"] = "Confidential trainer note"
+    st.session_state["ranking_csv_uploader"] = b"secret"
+    st.session_state["authenticated_manager_email"] = "mgr@example.com"
+
+    logout_manager(session_state=st.session_state)
+
+    assert not any(str(k).startswith("ranking_") for k in st.session_state)
+
+
+def test_leaderboard_df_matches_engine_order() -> None:
+    drivers = _make_drivers()
+    snaps = evaluate_driver_rankings(drivers)
+    am_df = rt_mod._build_shift_leaderboard_df(snaps, "Morning")
+    pm_df = rt_mod._build_shift_leaderboard_df(snaps, "Afternoon")
+    assert list(am_df["Final Rank"]) == [1, 2]
+    assert list(pm_df["Driver"]) == ["Cara"]
+    assert date.today() is not None
+
+
+def test_rankings_tab_bundle_uses_single_session_and_rerun_memo_deduplicates_previews(
+    async_db_engine: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verifies `_load_rankings_tab_bundle` opens 1 DB session, `_save_ranking_metrics_action` rolls back atomically, and per-rerun memo avoids repeated preview DB hits without staling solves."""
+    from contextlib import asynccontextmanager
+
+    from src.ui import availability_rules_tab as rules_mod
+    from src.ui import control_panel_tab as cp_mod
+    from src.ui import draft_sandbox_tab as draft_mod
+
+    sf = _make_session_factory(async_db_engine)
+    mgr = _mgr_ctx()
+    drivers = _make_drivers()
+    sessions_opened = 0
+
+    @asynccontextmanager
+    async def _counting_sf():
+        nonlocal sessions_opened
+        sessions_opened += 1
+        async with sf() as s:
+            yield s
+
+    monkeypatch.setattr(rt_mod, "run_async", lambda coro: asyncio.run(coro))
+    st.session_state["db_read_error"] = False
+
+    # 1. Single-session bundle load (1 instead of 5)
+    sessions_opened = 0
+    _pol, _met, _vals, _ovs, _att, snaps = rt_mod._load_rankings_tab_bundle(
+        drivers, auth_context=mgr, session_factory=_counting_sf
+    )
+    assert sessions_opened == 1
+    assert set(snaps.keys()) == {"Alice", "Bob", "Cara"}
+
+    # 2. Atomic multi-metric save rollback when 2nd metric is invalid
+    with pytest.raises(ValueError, match="display_name|metric_key"):
+        rt_mod._save_ranking_metrics_action(
+            [
+                RankingMetricSpec("valid_atomic_m", "Valid Atomic", weight=10.0),
+                RankingMetricSpec("bad_atomic_m", "y" * 200, weight=5.0),
+            ],
+            auth_context=mgr,
+            session_factory=_counting_sf,
+        )
+    _pol2, metrics_after, *_ = rt_mod._load_rankings_tab_bundle(
+        drivers, auth_context=mgr, session_factory=_counting_sf
+    )
+    assert all(m.metric_key != "valid_atomic_m" for m in metrics_after)
+
+    # 3. Per-rerun memo shares preview load across all 3 tabs (1 load instead of 3),
+    #    while `use_rerun_cache=False` (used by actual solves) always reloads fresh!
+    load_calls = 0
+
+    async def _counting_load(drvs: Any, **_kw: Any) -> dict[str, Any]:
+        nonlocal load_calls
+        load_calls += 1
+        return evaluate_driver_rankings(drvs)
+
+    for mod in (cp_mod, rules_mod, draft_mod):
+        monkeypatch.setattr(
+            mod, "_load_live_ranking_snapshots_for_solve_async", _counting_load
+        )
+        monkeypatch.setattr(mod, "run_async", lambda coro: asyncio.run(coro))
+
+    st.session_state["_ranking_rerun_memo"] = {}
+    try:
+        cp_mod._load_ranking_snapshots_safe(
+            drivers, auth_context=mgr, db_degraded=False
+        )
+        rules_mod._load_ranking_snapshots_safe(
+            drivers, auth_context=mgr, db_degraded=False
+        )
+        draft_mod._load_ranking_snapshots_safe(
+            drivers, auth_context=mgr, db_degraded=False
+        )
+        assert load_calls == 1
+
+        # Solve path bypasses memo and always reads fresh
+        cp_mod._load_ranking_snapshots_safe(
+            drivers, auth_context=mgr, db_degraded=False, use_rerun_cache=False
+        )
+        assert load_calls == 2
+    finally:
+        st.session_state.pop("_ranking_rerun_memo", None)
+
+
+def test_rankings_matrix_save_atomic_rollback_on_roster_and_metric_failures(
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Rejecting either the roster floor write or the metric value write rolls back the entire combined save."""
+    import sqlite3
+    from contextlib import asynccontextmanager, closing
+
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    from src import database as db_mod
+    from src import email_service as email_mod
+    from src import history_store as hs_mod
+    from src import ranking_store as rs_mod
+    from src import schedule_manager as sm_mod
+    from src import state_persistence as sp_mod
+    from src import swap_routes as sr_mod
+    from src.database import Base
+    from src.models import (
+        CycleDateConfig,
+        SolverConfig,
+        SystemConstraintParams,
+        VehicleSpec,
+    )
+    from src.ranking_store import bulk_upsert_driver_ranking_values
+
+    db_file = tmp_path / "atomic_matrix.db"
+    db_url = f"sqlite+aiosqlite:///{db_file.as_posix()}"
+    engine = create_async_engine(db_url, future=True)
+    sf = async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)
+
+    async def _noop_init() -> None:
+        return None
+
+    @asynccontextmanager
+    async def _db_ctx() -> Any:
+        async with sf() as session:
+            try:
+                yield session
+            except Exception:
+                await session.rollback()
+                raise
+
+    def _query_db(sql_text: str) -> list[tuple[Any, ...]]:
+        with closing(sqlite3.connect(db_file, timeout=8)) as conn, conn:
+            return conn.execute(sql_text).fetchall()
+
+    def _snapshot_independent_db() -> tuple[
+        list[tuple[Any, ...]], list[tuple[Any, ...]]
+    ]:
+        floors = _query_db(
+            "SELECT name, hard_min_wkly FROM driver_profiles ORDER BY name"
+        )
+        vals = _query_db(
+            "SELECT driver_name, metric_key, numeric_value "
+            "FROM driver_ranking_values ORDER BY driver_name, metric_key"
+        )
+        return floors, vals
+
+    mgr = _mgr_ctx()
+    drivers = _make_drivers()
+    fleet = [VehicleSpec(vehicle_id="101", status="Active", shifts_per_day=2)]
+
+    async def _seed() -> None:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        async with sf() as sess:
+            await hs_mod.save_persistent_app_state(
+                fleet=fleet,
+                drivers=drivers,
+                system_params=SystemConstraintParams(),
+                cycle_dates=CycleDateConfig(week1_start=date(2026, 10, 25)),
+                config=SolverConfig(),
+                schedule_result=None,
+                session=sess,
+                auth_context=mgr,
+            )
+            await sess.commit()
+
+    asyncio.run(_seed())
+    for mod in (db_mod, email_mod, hs_mod, sp_mod, rs_mod, sm_mod, sr_mod):
+        if hasattr(mod, "init_db"):
+            monkeypatch.setattr(mod, "init_db", _noop_init)
+        if hasattr(mod, "get_db_session"):
+            monkeypatch.setattr(mod, "get_db_session", _db_ctx)
+    monkeypatch.setattr(rt_mod, "run_async", lambda coro: asyncio.run(coro))
+    monkeypatch.setattr(sp_mod, "run_async", lambda coro: asyncio.run(coro))
+    monkeypatch.setattr(sm_mod, "run_async", lambda coro: asyncio.run(coro))
+
+    st.session_state["fleet"] = fleet
+    st.session_state["drivers"] = list(drivers)
+    st.session_state["system_params"] = SystemConstraintParams()
+    st.session_state["cycle_dates"] = CycleDateConfig(week1_start=date(2026, 10, 25))
+    st.session_state["config"] = SolverConfig()
+    st.session_state["schedule_result"] = None
+    st.session_state["db_read_error"] = False
+    st.session_state["passcode_authenticated"] = True
+    st.session_state["is_manager_mode"] = True
+    st.session_state["manager_email"] = "mgr@example.com"
+
+    try:
+        rt_mod._save_ranking_metrics_action(
+            [
+                RankingMetricSpec(
+                    metric_key="audit_score",
+                    display_name="Audit Score",
+                    weight=20.0,
+                    direction=DIRECTION_HIGHER_IS_BETTER,
+                    normalization_mode=NORM_MODE_FLEET_MINMAX,
+                )
+            ],
+            auth_context=mgr,
+        )
+        asyncio.run(
+            bulk_upsert_driver_ranking_values(
+                {("Bob", "audit_score"): 50.0},
+                auth_context=mgr,
+            )
+        )
+
+        baseline_floors, baseline_vals = _snapshot_independent_db()
+        assert baseline_floors == [("Alice", 2), ("Bob", 2), ("Cara", 0)]
+        assert baseline_vals == [("Bob", "audit_score", 50.0)]
+
+        edited_df = pd.DataFrame(
+            [
+                {
+                    "Driver Name": "Alice",
+                    "Shift": "Morning",
+                    "Avail Days": 5,
+                    "Min Wkly": 3,
+                    "Max Wkly": 5,
+                    "Hard Floor": 3,
+                    "audit_score": 77.0,
+                },
+                {
+                    "Driver Name": "Bob",
+                    "Shift": "Morning",
+                    "Avail Days": 5,
+                    "Min Wkly": 4,
+                    "Max Wkly": 5,
+                    "Hard Floor": 2,
+                    "audit_score": float("nan"),  # deletes Bob's existing 50.0
+                },
+                {
+                    "Driver Name": "Cara",
+                    "Shift": "Afternoon",
+                    "Avail Days": 3,
+                    "Min Wkly": 0,
+                    "Max Wkly": 3,
+                    "Hard Floor": 0,
+                    "audit_score": float("nan"),
+                },
+            ]
+        )
+
+        # 1. Reject roster write -> custom stat upsert AND deletion must both roll back
+        for op in ("INSERT", "UPDATE"):
+            _query_db(
+                f"CREATE TRIGGER reject_roster_{op} BEFORE {op} ON driver_profiles "
+                "WHEN NEW.name='Alice' AND NEW.hard_min_wkly=3 "
+                "BEGIN SELECT RAISE(ABORT, 'simulated roster failure'); END"
+            )
+        rec_roster_fail = _install_fake_widgets(
+            monkeypatch,
+            button_clicks={"ranking_btn_save_matrix": True},
+            edited_overrides={"ranking_driver_matrix_editor": edited_df},
+        )
+        rt_mod._render_rankings_tab(auth_context=mgr)
+        assert any("unable to save" in e.lower() for e in rec_roster_fail["errors"])
+        assert _snapshot_independent_db() == (baseline_floors, baseline_vals)
+        assert (
+            next(
+                d.hard_min_wkly
+                for d in st.session_state["drivers"]
+                if d.name == "Alice"
+            )
+            == 2
+        )
+
+        for op in ("INSERT", "UPDATE"):
+            _query_db(f"DROP TRIGGER reject_roster_{op}")
+
+        # 2. Reject metric value write -> Hard Floor roster write AND deletion must roll back
+        for op in ("INSERT", "UPDATE"):
+            _query_db(
+                f"CREATE TRIGGER reject_metric_{op} BEFORE {op} ON driver_ranking_values "
+                "WHEN NEW.driver_name='Alice' AND NEW.metric_key='audit_score' "
+                "BEGIN SELECT RAISE(ABORT, 'simulated metric failure'); END"
+            )
+        rec_metric_fail = _install_fake_widgets(
+            monkeypatch,
+            button_clicks={"ranking_btn_save_matrix": True},
+            edited_overrides={"ranking_driver_matrix_editor": edited_df},
+        )
+        rt_mod._render_rankings_tab(auth_context=mgr)
+        assert any("unable to save" in e.lower() for e in rec_metric_fail["errors"])
+        assert _snapshot_independent_db() == (baseline_floors, baseline_vals)
+        assert (
+            next(
+                d.hard_min_wkly
+                for d in st.session_state["drivers"]
+                if d.name == "Alice"
+            )
+            == 2
+        )
+
+        for op in ("INSERT", "UPDATE"):
+            _query_db(f"DROP TRIGGER reject_metric_{op}")
+
+        # 3. Successful combined control commits floor + upsert + delete together
+        control_df = edited_df.copy()
+        control_df.loc[control_df["Driver Name"] == "Alice", "audit_score"] = 85.0
+        rec_ok = _install_fake_widgets(
+            monkeypatch,
+            button_clicks={"ranking_btn_save_matrix": True},
+            edited_overrides={"ranking_driver_matrix_editor": control_df},
+        )
+        rt_mod._render_rankings_tab(auth_context=mgr)
+        assert rec_ok["errors"] == []
+        assert any("saved" in s.lower() for s in rec_ok["successes"])
+        after_floors, after_vals = _snapshot_independent_db()
+        assert after_floors == [("Alice", 3), ("Bob", 2), ("Cara", 0)]
+        assert after_vals == [("Alice", "audit_score", 85.0)]
+        assert (
+            next(
+                d.hard_min_wkly
+                for d in st.session_state["drivers"]
+                if d.name == "Alice"
+            )
+            == 3
+        )
+    finally:
+        asyncio.run(engine.dispose())

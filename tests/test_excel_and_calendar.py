@@ -6,10 +6,17 @@ import io
 import zipfile
 from datetime import date
 from pathlib import Path
+from typing import Any
+from unittest.mock import patch
 
 import openpyxl  # type: ignore[import-untyped]
 import pytest
+import streamlit as st
+from sqlalchemy import event, select
+from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+from sqlalchemy.pool import StaticPool
 
+import src.database as db_mod
 from src.auth import (
     ROLE_DRIVER,
     ROLE_MANAGER,
@@ -21,6 +28,7 @@ from src.calendar_export import (
     _build_google_calendar_event_Links,
     _generate_driver_ics_calendar,
 )
+from src.database import Base, DriverProfileORM, run_async
 from src.excel_exporter import (
     _export_schedule_to_excel_crew_aware,
     export_schedule_to_excel,
@@ -29,6 +37,7 @@ from src.excel_importer import (
     import_control_panel_csv,
     import_schedule_from_excel,
 )
+from src.history_store import save_persistent_app_state
 from src.models import (
     SEAT_2_SUFFIX,
     SHIFT_TIME_WINDOWS,
@@ -40,7 +49,9 @@ from src.models import (
     SystemConstraintParams,
     VehicleSpec,
 )
+from src.schedule_manager import _apply_imported_excel_schedule
 from src.serialization import _deserialize_schedule_result, _serialize_schedule_result
+from tests.conftest import AttrDict
 
 _MANAGER_CTX = AuthContext(role=ROLE_MANAGER, manager_email="mgr@example.com")
 
@@ -54,7 +65,9 @@ def _make_driver(
     is_fill_in: bool = False,
     custom_notes: str = "",
 ) -> DriverProfile:
-    wkdays = available_weekdays if available_weekdays is not None else [0, 1, 2, 3, 4, 5, 6]
+    wkdays = (
+        available_weekdays if available_weekdays is not None else [0, 1, 2, 3, 4, 5, 6]
+    )
     return DriverProfile(
         name=name,
         shift_type=shift_type,
@@ -86,8 +99,12 @@ def _make_schedule(
         fleet
         if fleet is not None
         else [
-            VehicleSpec(vehicle_id="101", status="Active", shifts_per_day=2, crew_size=1),
-            VehicleSpec(vehicle_id="102", status="Active", shifts_per_day=2, crew_size=1),
+            VehicleSpec(
+                vehicle_id="101", status="Active", shifts_per_day=2, crew_size=1
+            ),
+            VehicleSpec(
+                vehicle_id="102", status="Active", shifts_per_day=2, crew_size=1
+            ),
         ]
     )
     d_list = (
@@ -104,7 +121,9 @@ def _make_schedule(
         solve_time_seconds=0.1,
         fleet=v_list,
         system_params=SystemConstraintParams(),
-        cycle_dates=CycleDateConfig(week1_start=week1_start, cycle_length_days=cycle_length_days),
+        cycle_dates=CycleDateConfig(
+            week1_start=week1_start, cycle_length_days=cycle_length_days
+        ),
         driver_profiles=d_list,
         assignments=assignments or [],
         grid_lookup=grid_lookup or {},
@@ -170,7 +189,9 @@ def test_import_rejects_unknown_driver_and_double_booking() -> None:
     wb_unk.save(buf_unk)
 
     with pytest.raises(ValueError, match="Unknown driver"):
-        import_schedule_from_excel(buf_unk.getvalue(), base_fleet=fleet, base_drivers=drivers)
+        import_schedule_from_excel(
+            buf_unk.getvalue(), base_fleet=fleet, base_drivers=drivers
+        )
 
     # Case 2: Same-day double-booking (Alex assigned to both Van 101 and Van 102 on Day 0)
     wb_dup = openpyxl.Workbook()
@@ -188,7 +209,9 @@ def test_import_rejects_unknown_driver_and_double_booking() -> None:
     wb_dup.save(buf_dup)
 
     with pytest.raises(ValueError, match="Double-booking"):
-        import_schedule_from_excel(buf_dup.getvalue(), base_fleet=fleet, base_drivers=drivers)
+        import_schedule_from_excel(
+            buf_dup.getvalue(), base_fleet=fleet, base_drivers=drivers
+        )
 
 
 def test_import_control_panel_csv_separates_path_from_raw_str(tmp_path: Path) -> None:
@@ -211,7 +234,9 @@ def test_import_control_panel_csv_separates_path_from_raw_str(tmp_path: Path) ->
 
     # Passing the filesystem path as a plain `str` treats it as raw CSV text (does NOT read file)
     fleet_str, _ = import_control_panel_csv(str(csv_file))
-    assert len(fleet_str) == 7  # fell back to default fleet because raw path string had no rows
+    assert (
+        len(fleet_str) == 7
+    )  # fell back to default fleet because raw path string had no rows
 
 
 def test_import_rejects_oversized_path_via_stat_and_spoofed_zip_header(
@@ -227,7 +252,9 @@ def test_import_rejects_oversized_path_via_stat_and_spoofed_zip_header(
 
     def _forbid_open(self: Path, *args: object, **kwargs: object) -> object:
         if self in (oversized_xlsx, oversized_csv):
-            raise AssertionError("Oversized file should be rejected via stat() before open()")
+            raise AssertionError(
+                "Oversized file should be rejected via stat() before open()"
+            )
         return orig_open(self, *args, **kwargs)  # type: ignore[arg-type]
 
     monkeypatch.setattr(Path, "open", _forbid_open)
@@ -265,9 +292,13 @@ def test_import_rejects_oversized_path_via_stat_and_spoofed_zip_header(
         import_schedule_from_excel(bomb_bytes, max_uncompressed_bytes=4096)
 
 
-def test_import_standalone_feb29_infers_leap_year_and_populates_called_out_driver_lookup() -> None:
+def test_import_standalone_feb29_infers_leap_year_and_populates_called_out_driver_lookup() -> (
+    None
+):
     """Standalone sheet without Control_Panel infers a leap year for 29-Feb and populates called-out driver_lookup."""
-    fleet = [VehicleSpec(vehicle_id="101", status="Active", shifts_per_day=2, crew_size=1)]
+    fleet = [
+        VehicleSpec(vehicle_id="101", status="Active", shifts_per_day=2, crew_size=1)
+    ]
     drivers = [
         _make_driver("Alex Rivera", shift_type="Morning"),
         _make_driver("Jordan", shift_type="Afternoon"),
@@ -292,7 +323,9 @@ def test_import_standalone_feb29_infers_leap_year_and_populates_called_out_drive
         buf.getvalue(),
         base_fleet=fleet,
         base_drivers=drivers,
-        base_cycle_dates=CycleDateConfig(week1_start=date(2026, 2, 1), cycle_length_days=14),
+        base_cycle_dates=CycleDateConfig(
+            week1_start=date(2026, 2, 1), cycle_length_days=14
+        ),
     )
     assert imported.cycle_dates.week1_start == date(2028, 2, 28)
     assert imported.cycle_dates.day_labels[1][3] == "2028-02-29"
@@ -309,7 +342,7 @@ def test_import_standalone_feb29_infers_leap_year_and_populates_called_out_drive
 def test_export_neutralizes_formula_injection_and_sanitizes_sheet_titles() -> None:
     """Leading =, +, -, @, \\t, \\r are neutralized while intentional formulas remain intact."""
     evil_drivers = [
-        _make_driver("=CMD|'/C calc'!A0", custom_notes="+HYPERLINK(\"http://evil\")"),
+        _make_driver("=CMD|'/C calc'!A0", custom_notes='+HYPERLINK("http://evil")'),
         _make_driver("@SUM(1+1)", shift_type="Afternoon"),
         _make_driver("-2+3", shift_type="Morning"),
         _make_driver("Bad:Name/With*[Chars]?12345678901234567890"),
@@ -340,7 +373,9 @@ def test_export_neutralizes_formula_injection_and_sanitizes_sheet_titles() -> No
 
     # Control_Panel neutralizes injected driver names/notes but keeps real SUM/IF formulas
     ws_cp = wb["Control_Panel"]
-    assert ws_cp["D13"].value == "=SUM(D6:D6)" or str(ws_cp["D7"].value).startswith("=SUM(")
+    assert ws_cp["D13"].value == "=SUM(D6:D6)" or str(ws_cp["D7"].value).startswith(
+        "=SUM("
+    )
     driver_cells = [
         str(ws_cp.cell(row=r, column=1).value or "")
         for r in range(1, ws_cp.max_row + 1)
@@ -363,7 +398,12 @@ def test_export_neutralizes_formula_injection_and_sanitizes_sheet_titles() -> No
 def test_feb29_leap_year_and_nine_vehicle_crew_round_trip() -> None:
     """Feb 29 leap year, 9 vehicles (>7), crew_size=2, and two_person_qualified round-trip cleanly."""
     fleet = [
-        VehicleSpec(vehicle_id=str(101 + i), status="Active", shifts_per_day=2, crew_size=(2 if i == 0 else 1))
+        VehicleSpec(
+            vehicle_id=str(101 + i),
+            status="Active",
+            shifts_per_day=2,
+            crew_size=(2 if i == 0 else 1),
+        )
         for i in range(9)
     ]
     drivers = [
@@ -445,7 +485,9 @@ def test_export_non_sunday_weekdays_called_out_and_short_cycle() -> None:
     # Control_Panel W1 actual count excludes called-out shift (0, not 1)
     ws_cp = wb["Control_Panel"]
     wed_row = next(
-        r for r in range(1, ws_cp.max_row + 1) if ws_cp.cell(row=r, column=1).value == "WedOnly"
+        r
+        for r in range(1, ws_cp.max_row + 1)
+        if ws_cp.cell(row=r, column=1).value == "WedOnly"
     )
     assert ws_cp.cell(row=wed_row, column=8).value == 0
 
@@ -481,7 +523,9 @@ def test_export_schedule_to_excel_enforces_manager_rbac_all_roles() -> None:
     assert crew_bytes[:2] == b"PK"
 
 
-def test_export_empty_roster_avoids_circular_sum_and_sanitizes_31_char_sheet_titles() -> None:
+def test_export_empty_roster_avoids_circular_sum_and_sanitizes_31_char_sheet_titles() -> (
+    None
+):
     """Empty rosters emit literal 0 totals (no circular =SUM) and 31-char titles strip trailing apostrophes/control chars."""
     empty_sched = _make_schedule(fleet=[], drivers=[])
     empty_bytes = export_schedule_to_excel(empty_sched, auth_context=_MANAGER_CTX)
@@ -489,13 +533,17 @@ def test_export_empty_roster_avoids_circular_sum_and_sanitizes_31_char_sheet_tit
     ws_cp = wb_empty["Control_Panel"]
 
     fleet_total_row = next(
-        r for r in range(1, ws_cp.max_row + 1) if ws_cp.cell(row=r, column=1).value == "Total Required Shifts"
+        r
+        for r in range(1, ws_cp.max_row + 1)
+        if ws_cp.cell(row=r, column=1).value == "Total Required Shifts"
     )
     assert ws_cp.cell(row=fleet_total_row, column=4).value == 0
     assert ws_cp.cell(row=fleet_total_row, column=5).value == 0
 
     driver_total_row = next(
-        r for r in range(1, ws_cp.max_row + 1) if ws_cp.cell(row=r, column=1).value == "Total Scheduled Shifts"
+        r
+        for r in range(1, ws_cp.max_row + 1)
+        if ws_cp.cell(row=r, column=1).value == "Total Scheduled Shifts"
     )
     for col_idx in (7, 8, 9, 10, 11):
         val = ws_cp.cell(row=driver_total_row, column=col_idx).value
@@ -571,7 +619,10 @@ def test_ics_crlf_injection_75_octet_folding_vtimezone_called_out_and_seat2() ->
     unfolded_lines = ics_text.replace("\r\n ", "").split("\r\n")
     assert unfolded_lines.count("BEGIN:VEVENT") == 1
     assert not any(ln.startswith("SUMMARY:Injected") for ln in unfolded_lines)
-    assert any(r"\nBEGIN:VEVENT\nSUMMARY:Injected\;Evil\,Event\\Slash" in ln for ln in unfolded_lines)
+    assert any(
+        r"\nBEGIN:VEVENT\nSUMMARY:Injected\;Evil\,Event\\Slash" in ln
+        for ln in unfolded_lines
+    )
 
     # Afternoon (Seat 2) resolves to Afternoon time window, NOT Morning fallback
     pm_start, pm_end, pm_hours = SHIFT_TIME_WINDOWS["Afternoon"]
@@ -580,7 +631,9 @@ def test_ics_crlf_injection_75_octet_folding_vtimezone_called_out_and_seat2() ->
 
     # Every physical line in the .ics output must be <= 75 UTF-8 octets (RFC 5545 §3.1)
     for raw_line in ics_text.split("\r\n"):
-        assert len(raw_line.encode("utf-8")) <= 75, f"Line exceeds 75 octets: {raw_line!r}"
+        assert len(raw_line.encode("utf-8")) <= 75, (
+            f"Line exceeds 75 octets: {raw_line!r}"
+        )
 
     # Google Calendar links also skip called-out shifts and resolve Seat 2 time window
     gcal_links = _build_google_calendar_event_Links(blocks, injected_name)
@@ -595,7 +648,9 @@ def test_calendar_exports_mask_called_out_co_driver_for_non_managers() -> None:
         _make_driver("Alex", shift_type="Morning", two_person_qualified=True),
         _make_driver("Jordan", shift_type="Morning", two_person_qualified=True),
     ]
-    fleet = [VehicleSpec(vehicle_id="101", status="Active", shifts_per_day=2, crew_size=2)]
+    fleet = [
+        VehicleSpec(vehicle_id="101", status="Active", shifts_per_day=2, crew_size=2)
+    ]
     sched = _make_schedule(
         week1_start=date(2026, 10, 25),
         fleet=fleet,
@@ -637,11 +692,15 @@ def test_calendar_exports_mask_called_out_co_driver_for_non_managers() -> None:
     # Manager view retains full attribution
     mgr_ics = _generate_driver_ics_calendar(blocks, "Alex", mask_callout_names=False)
     assert "CALLED OUT: Jordan" in mgr_ics.replace("\r\n ", "")
-    mgr_gcal = _build_google_calendar_event_Links(blocks, "Alex", mask_callout_names=False)
+    mgr_gcal = _build_google_calendar_event_Links(
+        blocks, "Alex", mask_callout_names=False
+    )
     assert "CALLED OUT: Jordan" in mgr_gcal[0]["vehicle"]
 
 
-def test_excel_export_and_reimport_preserves_removed_alex_a_without_rewriting_and_rejects_typos() -> None:
+def test_excel_export_and_reimport_preserves_removed_alex_a_without_rewriting_and_rejects_typos() -> (
+    None
+):
     """
     Verifies:
     1. Exporting a schedule after removing `'Alex A'` (while `'Alex N'` stays active) still
@@ -776,3 +835,338 @@ def test_importers_preserve_is_fill_in_across_serialization(
     assert csv_deser_by_name["Alex"].is_fill_in is True
     assert csv_deser_by_name["Jordan"].is_fill_in is False
 
+
+def test_excel_and_csv_import_preserve_parse_and_clamp_hard_min_wkly() -> None:
+    """Task 9: Excel & CSV imports preserve `hard_min_wkly`, parse optional Hard Floor column, and clamp safely against `min_wkly`."""
+    fleet = [
+        VehicleSpec(vehicle_id="101", status="Active", shifts_per_day=2, crew_size=1)
+    ]
+    d_alex = DriverProfile(
+        name="Alex",
+        shift_type="Morning",
+        status="Active",
+        avail_days_per_wk=7,
+        min_wkly=3,
+        max_wkly=5,
+        target_2wk=8,
+        target_w1=4,
+        target_w2=4,
+        hard_min_wkly=1,
+    )
+    d_jordan = DriverProfile(
+        name="Jordan",
+        shift_type="Afternoon",
+        status="Active",
+        avail_days_per_wk=7,
+        min_wkly=3,
+        max_wkly=5,
+        target_2wk=8,
+        target_w1=4,
+        target_w2=4,
+        hard_min_wkly=3,
+    )
+    d_fill = DriverProfile(
+        name="Casey",
+        shift_type="Morning",
+        status="Active",
+        avail_days_per_wk=5,
+        min_wkly=0,
+        max_wkly=4,
+        target_2wk=0,
+        target_w1=0,
+        target_w2=0,
+        is_fill_in=True,
+        hard_min_wkly=0,
+    )
+    drivers = [d_alex, d_jordan, d_fill]
+    sched = _make_schedule(
+        week1_start=date(2026, 10, 25),
+        fleet=fleet,
+        drivers=drivers,
+        grid_lookup={
+            (0, "101", "Morning"): "Alex",
+            (0, "101", "Afternoon"): "Jordan",
+        },
+        driver_lookup={
+            ("Alex", 0): ("Morning", "101"),
+            ("Jordan", 0): ("Afternoon", "101"),
+        },
+    )
+
+    # 1. Workbook without Hard Floor column preserves existing `hard_min_wkly`
+    xlsx_bytes = _export_schedule_to_excel_crew_aware(sched, auth_context=_MANAGER_CTX)
+    imported_no_col = import_schedule_from_excel(
+        xlsx_bytes,
+        base_fleet=fleet,
+        base_drivers=drivers,
+    )
+    floors_no_col = {d.name: d.hard_min_wkly for d in imported_no_col.driver_profiles}
+    assert floors_no_col == {"Alex": 1, "Jordan": 3, "Casey": 0}
+
+    # 2. Workbook WITH optional Hard Floor column parses values and clamps against `min_wkly`
+    wb = openpyxl.load_workbook(io.BytesIO(xlsx_bytes))
+    ws_cp = wb["Control_Panel"]
+    header_row = None
+    for r in range(10, ws_cp.max_row + 1):
+        if (
+            str(ws_cp.cell(row=r, column=1).value or "").strip().lower()
+            == "driver name"
+        ):
+            header_row = r
+            break
+    assert header_row is not None
+    hard_col = (ws_cp.max_column or 10) + 1
+    ws_cp.cell(row=header_row, column=hard_col, value="Hard Floor")
+    floor_overrides = {"alex": 3, "jordan": 1, "casey": 2}
+    for r in range(header_row + 1, ws_cp.max_row + 1):
+        name_val = str(ws_cp.cell(row=r, column=1).value or "").strip().lower()
+        if name_val in floor_overrides:
+            ws_cp.cell(row=r, column=hard_col, value=floor_overrides[name_val])
+    buf = io.BytesIO()
+    wb.save(buf)
+
+    imported_with_col = import_schedule_from_excel(
+        buf.getvalue(),
+        base_fleet=fleet,
+        base_drivers=drivers,
+    )
+    floors_with_col = {
+        d.name: d.hard_min_wkly for d in imported_with_col.driver_profiles
+    }
+    assert floors_with_col == {"Alex": 3, "Jordan": 1, "Casey": 0}
+
+    # 3. Control Panel CSV without Hard Floor preserves base `hard_min_wkly` & clamps Fill-In
+    csv_without_col = (
+        "1. Active Fleet\n"
+        "Vehicle ID;Status;Shifts/Day\n"
+        "101;Active;2\n"
+        "4. Driver Roster\n"
+        "Driver Name;Shift Type;Status;Avail;Min;Max;Target;W1;W2\n"
+        "Alex;Morning;Active;7;3;5;8;4;4\n"
+        "Jordan;Afternoon;Active;7;3;5;8;4;4\n"
+        "Casey;Morning;Active;5;0;4;0;0;0\n"
+    )
+    _, csv_drvs_no_col = import_control_panel_csv(csv_without_col, base_drivers=drivers)
+    assert {d.name: d.hard_min_wkly for d in csv_drvs_no_col} == {
+        "Alex": 1,
+        "Jordan": 3,
+        "Casey": 0,
+    }
+
+    # 4. Control Panel CSV WITH optional Hard Floor column parses & clamps
+    csv_with_col = (
+        "1. Active Fleet\n"
+        "Vehicle ID;Status;Shifts/Day\n"
+        "101;Active;2\n"
+        "4. Driver Roster\n"
+        "Driver Name;Shift Type;Status;Avail;Min;Max;Target;W1;W2;Hard Floor\n"
+        "Alex;Morning;Active;7;3;5;8;4;4;3\n"
+        "Jordan;Afternoon;Active;7;3;5;8;4;4;1\n"
+        "Casey;Morning;Active;5;0;4;0;0;0;2\n"
+    )
+    _, csv_drvs_with_col = import_control_panel_csv(csv_with_col, base_drivers=drivers)
+    assert {d.name: d.hard_min_wkly for d in csv_drvs_with_col} == {
+        "Alex": 3,
+        "Jordan": 1,
+        "Casey": 0,
+    }
+
+
+@pytest.mark.asyncio
+async def test_apply_imported_excel_schedule_clamps_and_persists_hard_min_wkly(
+    fake_session_state: AttrDict,
+) -> None:
+    """
+    Live Excel import (`_apply_imported_excel_schedule`) persists clamped `hard_min_wkly`
+    on existing and new `DriverProfileORM` rows so lowering `Min Wkly` never violates
+    `ck_driver_profiles_hard_min_wkly` and edited `Hard Floor` values survive DB refresh.
+    """
+
+    async def _create_fk_sqlite_engine() -> AsyncEngine:
+        eng = create_async_engine("sqlite+aiosqlite:///:memory:", poolclass=StaticPool)
+
+        @event.listens_for(eng.sync_engine, "connect")
+        def _set_sqlite_fk_pragma(dbapi_conn: Any, _connection_record: Any) -> None:
+            cursor = dbapi_conn.cursor()
+            cursor.execute("PRAGMA foreign_keys=ON")
+            cursor.close()
+
+        async with eng.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        return eng
+
+    bg_engine = run_async(_create_fk_sqlite_engine())
+    fleet = [
+        VehicleSpec(vehicle_id="101", status="Active", shifts_per_day=2, crew_size=1)
+    ]
+    d_alex = DriverProfile(
+        name="Alex",
+        shift_type="Morning",
+        status="Active",
+        avail_days_per_wk=7,
+        min_wkly=3,
+        max_wkly=5,
+        target_2wk=8,
+        target_w1=4,
+        target_w2=4,
+        hard_min_wkly=3,
+    )
+    d_jordan = DriverProfile(
+        name="Jordan",
+        shift_type="Afternoon",
+        status="Active",
+        avail_days_per_wk=7,
+        min_wkly=3,
+        max_wkly=5,
+        target_2wk=8,
+        target_w1=4,
+        target_w2=4,
+        hard_min_wkly=1,
+    )
+    d_casey = DriverProfile(
+        name="Casey",
+        shift_type="Morning",
+        status="Active",
+        avail_days_per_wk=7,
+        min_wkly=2,
+        max_wkly=5,
+        target_2wk=6,
+        target_w1=3,
+        target_w2=3,
+        hard_min_wkly=2,
+    )
+    initial_drivers = [d_alex, d_jordan, d_casey]
+    initial_sched = _make_schedule(
+        week1_start=date(2026, 10, 25),
+        fleet=fleet,
+        drivers=initial_drivers,
+        grid_lookup={
+            (0, "101", "Morning"): "Alex",
+            (0, "101", "Afternoon"): "Jordan",
+        },
+        driver_lookup={
+            ("Alex", 0): ("Morning", "101"),
+            ("Jordan", 0): ("Afternoon", "101"),
+        },
+    )
+
+    try:
+        db_mod.reset_engine_cache()
+        db_mod.engine = bg_engine
+        run_async(db_mod.init_db())
+
+        with patch.object(st, "session_state", fake_session_state):
+            run_async(
+                save_persistent_app_state(
+                    fleet=fleet,
+                    drivers=initial_drivers,
+                    system_params=initial_sched.system_params,
+                    cycle_dates=initial_sched.cycle_dates,
+                    config=initial_sched.config,
+                    schedule_result=initial_sched,
+                    auth_context=_MANAGER_CTX,
+                )
+            )
+
+            # Export workbook and edit Control_Panel:
+            # - Lower Alex Min Wkly 3 -> 1 (below prior DB hard_min_wkly=3)
+            # - Lower Casey Min Wkly 2 -> 0 (below prior DB hard_min_wkly=2)
+            # - Edit Jordan Hard Floor 1 -> 3
+            xlsx_bytes = _export_schedule_to_excel_crew_aware(
+                initial_sched, auth_context=_MANAGER_CTX
+            )
+            wb = openpyxl.load_workbook(io.BytesIO(xlsx_bytes))
+            ws_cp = wb["Control_Panel"]
+            header_row = None
+            for r in range(10, ws_cp.max_row + 1):
+                if (
+                    str(ws_cp.cell(row=r, column=1).value or "").strip().lower()
+                    == "driver name"
+                ):
+                    header_row = r
+                    break
+            assert header_row is not None
+            hard_col = (ws_cp.max_column or 10) + 1
+            ws_cp.cell(row=header_row, column=hard_col, value="Hard Floor")
+            for r in range(header_row + 1, ws_cp.max_row + 1):
+                name_val = str(ws_cp.cell(row=r, column=1).value or "").strip().lower()
+                if name_val == "alex":
+                    ws_cp.cell(row=r, column=5, value=1)
+                elif name_val == "casey":
+                    ws_cp.cell(row=r, column=5, value=0)
+                elif name_val == "jordan":
+                    ws_cp.cell(row=r, column=hard_col, value=3)
+            buf = io.BytesIO()
+            wb.save(buf)
+
+            imported = import_schedule_from_excel(
+                buf.getvalue(),
+                base_fleet=fleet,
+                base_drivers=initial_drivers,
+            )
+            # Exercise new-row creation clamping as well (including post-init mutated hard_min_wkly > min_wkly)
+            new_valid = DriverProfile(
+                name="Morgan",
+                shift_type="Morning",
+                status="Active",
+                avail_days_per_wk=7,
+                min_wkly=2,
+                max_wkly=5,
+                target_2wk=6,
+                target_w1=3,
+                target_w2=3,
+                hard_min_wkly=1,
+            )
+            new_unclamped = DriverProfile(
+                name="Taylor",
+                shift_type="Afternoon",
+                status="Active",
+                avail_days_per_wk=7,
+                min_wkly=3,
+                max_wkly=5,
+                target_2wk=6,
+                target_w1=3,
+                target_w2=3,
+                hard_min_wkly=3,
+            )
+            new_unclamped.min_wkly = 1
+            imported.driver_profiles.extend([new_valid, new_unclamped])
+
+            _apply_imported_excel_schedule(
+                imported,
+                also_archive_and_sync_history=False,
+                archive_label="",
+                archive_notes="",
+                auth_context=_MANAGER_CTX,
+            )
+
+            async def _fetch_db_floors() -> dict[str, tuple[int, int]]:
+                async with db_mod.get_db_session() as session:
+                    rows = (
+                        (await session.execute(select(DriverProfileORM)))
+                        .scalars()
+                        .all()
+                    )
+                    return {
+                        r.name: (int(r.min_wkly), int(r.hard_min_wkly)) for r in rows
+                    }
+
+            db_floors = run_async(_fetch_db_floors())
+            assert db_floors["Alex"] == (1, 1)
+            assert db_floors["Casey"] == (0, 0)
+            assert db_floors["Jordan"] == (3, 3)
+            assert db_floors["Morgan"] == (2, 1)
+            assert db_floors["Taylor"] == (1, 1)
+
+            refreshed_drivers = {
+                d.name: (int(d.min_wkly), int(d.hard_min_wkly))
+                for d in fake_session_state["drivers"]
+            }
+            assert refreshed_drivers["Alex"] == (1, 1)
+            assert refreshed_drivers["Casey"] == (0, 0)
+            assert refreshed_drivers["Jordan"] == (3, 3)
+            assert refreshed_drivers["Morgan"] == (2, 1)
+            assert refreshed_drivers["Taylor"] == (1, 1)
+    finally:
+        run_async(bg_engine.dispose())
+        db_mod.reset_engine_cache()

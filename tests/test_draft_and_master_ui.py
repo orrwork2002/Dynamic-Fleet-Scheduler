@@ -1932,3 +1932,542 @@ def test_draft_sandbox_tab_rejects_concurrent_draft_write_with_real_db_conflict(
     finally:
         loop.run_until_complete(engine.dispose())
         loop.close()
+
+
+# ---------------------------------------------------------------------------
+# Task 17: Draft Sandbox Hard Floor, Rank Previews & A/B Solve Toggle
+# ---------------------------------------------------------------------------
+
+
+def test_draft_sandbox_hard_floor_save_clamping_and_rank_preview_columns(
+    isolated_session_state: _AttrDict,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Task 17: Draft Sandbox exposes editable Hard Floor (clamped <= min_wkly, never reset to 2) and read-only rank preview columns with graceful '—' fallback."""
+    import asyncio
+    from contextlib import asynccontextmanager
+
+    from sqlalchemy.ext.asyncio import (
+        AsyncSession,
+        async_sessionmaker,
+        create_async_engine,
+    )
+
+    import src.schedule_manager as sm_mod
+    from src.database import (
+        Base,
+        DriverProfileORM,
+        VehicleSpecORM,
+    )
+    from src.ranking_store import (
+        get_ranking_policy,
+        upsert_driver_rank_override,
+    )
+    from src.serialization import (
+        _deserialize_schedule_result,
+        _serialize_schedule_result,
+    )
+    from src.ui import draft_sandbox_tab as draft_mod
+
+    monkeypatch.setenv("DESIGNATED_MANAGER_EMAILS", "mgr@example.com")
+    monkeypatch.setenv("MANAGER_PIN", "654321")
+
+    col_cfg = _build_draft_driver_editor_column_config()
+    assert "Hard Floor" in col_cfg
+
+    mgr_ctx = AuthContext.manager("mgr@example.com", passcode_version=1)
+    primary_res = _make_sample_schedule()
+    draft_res = _make_sample_schedule()
+    draft_res.driver_profiles[1].hard_min_wkly = 1  # Non-default must survive
+
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    session_factory = async_sessionmaker(
+        engine, expire_on_commit=False, class_=AsyncSession
+    )
+
+    @asynccontextmanager
+    async def _db_ctx():
+        async with session_factory() as sess:
+            yield sess
+
+    async def _noop_init() -> None:
+        return None
+
+    async def _seed_db() -> None:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        async with session_factory() as sess:
+            valid_vids = {v.vehicle_id for v in draft_res.fleet}
+            for idx, v in enumerate(draft_res.fleet):
+                sess.add(VehicleSpecORM.from_domain(v, display_order=idx))
+            for idx, d in enumerate(draft_res.driver_profiles):
+                sess.add(
+                    DriverProfileORM.from_domain(
+                        d, roster_order=idx, valid_vehicle_ids=valid_vids
+                    )
+                )
+            await sess.flush()
+            await get_ranking_policy(
+                auth_context=mgr_ctx, session=sess, seed_if_missing=True
+            )
+            await upsert_driver_rank_override(
+                "Al",
+                1,
+                "Senior lead",
+                auth_context=mgr_ctx,
+                session=sess,
+            )
+            await sess.commit()
+
+    loop = asyncio.new_event_loop()
+    try:
+        loop.run_until_complete(_seed_db())
+        monkeypatch.setattr(sm_mod, "get_db_session", _db_ctx)
+        monkeypatch.setattr(sm_mod, "init_db", _noop_init)
+        monkeypatch.setattr(draft_mod, "run_async", loop.run_until_complete)
+
+        isolated_session_state[SESSION_MANAGER_EMAIL_KEY] = "mgr@example.com"
+        isolated_session_state["schedule_result"] = primary_res
+        isolated_session_state["fleet"] = draft_res.fleet
+        isolated_session_state["drivers"] = draft_res.driver_profiles
+        isolated_session_state["stacked_blocks_raw"] = []
+        isolated_session_state["draft_payload"] = _serialize_schedule_result(
+            draft_res, block_label="Draft Rank Preview"
+        )
+        isolated_session_state["db_read_error"] = False
+
+        _install_draft_fake_widgets(
+            monkeypatch, button_clicks={"btn_save_draft_params_only": True}
+        )
+        captured_editors: dict[str, tuple[pd.DataFrame, list[str]]] = {}
+
+        def _fake_editor(df: pd.DataFrame, **kw: Any) -> pd.DataFrame:
+            key = str(kw.get("key", ""))
+            disabled_cols = list(kw.get("disabled") or [])
+            captured_editors[key] = (df.copy(), disabled_cols)
+            out = df.copy()
+            if key == "draft_drivers_editor":
+                out.loc[out["Driver Name"] == "Al", "Hard Floor"] = (
+                    5  # > min_wkly (3) -> 3
+                )
+                out.loc[out["Driver Name"] == "Alex", "Hard Floor"] = (
+                    1  # preserved as 1
+                )
+                out.loc[out["Driver Name"] == "Bob", "Hard Floor"] = -2  # < 0 -> 0
+            return out
+
+        monkeypatch.setattr(st, "data_editor", _fake_editor)
+        monkeypatch.setattr(
+            draft_mod, "_render_published_blocks_manager_card", lambda **_kw: None
+        )
+        monkeypatch.setattr(
+            draft_mod, "_render_draft_comparison_section", lambda *_a, **_kw: None
+        )
+        monkeypatch.setattr(
+            draft_mod, "_render_master_schedule_section", lambda *_a, **_kw: None
+        )
+        monkeypatch.setattr(
+            draft_mod,
+            "_render_individual_driver_schedule_view",
+            lambda *_a, **_kw: None,
+        )
+        monkeypatch.setattr(
+            draft_mod, "_cached_export_draft_schedule_excel", lambda *_a, **_kw: b"xlsx"
+        )
+        monkeypatch.setattr(
+            draft_mod, "_refresh_session_cache_from_db", lambda **_kw: None
+        )
+
+        saved_payloads: list[dict[str, Any]] = []
+
+        async def _capture_save(payload: dict[str, Any] | None, **_kw: Any) -> None:
+            if payload is not None:
+                saved_payloads.append(payload)
+
+        monkeypatch.setattr(draft_mod, "_save_draft_bundle_to_db", _capture_save)
+
+        _render_draft_sandbox_tab(is_manager=True)
+
+        assert "draft_drivers_editor" in captured_editors
+        drv_df, disabled_cols = captured_editors["draft_drivers_editor"]
+        for col in ("Shift Rank", "Tier", "Eff Min–Max", "Hard Floor"):
+            assert col in drv_df.columns
+        for ro_col in ("Shift Rank", "Tier", "Eff Min–Max"):
+            assert ro_col in disabled_cols
+        assert "Hard Floor" not in disabled_cols
+
+        al_row = drv_df[drv_df["Driver Name"] == "Al"].iloc[0]
+        assert str(al_row["Shift Rank"]).startswith("#1")
+        assert "📌" in str(al_row["Shift Rank"])
+        assert str(al_row["Tier"]).startswith("Tier ")
+        assert "–" in str(al_row["Eff Min–Max"])
+
+        assert len(saved_payloads) == 1
+        saved_res = _deserialize_schedule_result(saved_payloads[0])
+        hard_by_name = {d.name: d.hard_min_wkly for d in saved_res.driver_profiles}
+        assert hard_by_name["Al"] == 3
+        assert hard_by_name["Alex"] == 1
+        assert hard_by_name["Bob"] == 0
+
+        # Graceful degradation when DB is degraded -> preview columns show "—"
+        isolated_session_state["db_read_error"] = True
+        captured_editors.clear()
+        _install_draft_fake_widgets(monkeypatch)
+        monkeypatch.setattr(st, "data_editor", _fake_editor)
+        _render_draft_sandbox_tab(is_manager=True)
+        degraded_df, _ = captured_editors["draft_drivers_editor"]
+        assert set(degraded_df["Shift Rank"]) == {"—"}
+        assert set(degraded_df["Tier"]) == {"—"}
+        assert set(degraded_df["Eff Min–Max"]) == {"—"}
+    finally:
+        loop.run_until_complete(engine.dispose())
+        loop.close()
+
+
+def test_draft_sandbox_rank_priority_ab_solve_toggle_and_policy_precedence(
+    isolated_session_state: _AttrDict,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Task 17: Draft Rank-Prioritized toggle passes live DB ranking_snapshots when ON (respecting D-013c policy.enabled) and None when OFF."""
+    import asyncio
+    from contextlib import asynccontextmanager
+
+    from sqlalchemy.ext.asyncio import (
+        AsyncSession,
+        async_sessionmaker,
+        create_async_engine,
+    )
+
+    import src.schedule_manager as sm_mod
+    from src.database import (
+        Base,
+        DriverProfileORM,
+        VehicleSpecORM,
+    )
+    from src.ranking_store import (
+        get_ranking_policy,
+        update_ranking_policy,
+        upsert_driver_rank_override,
+    )
+    from src.serialization import (
+        _deserialize_schedule_result,
+        _serialize_schedule_result,
+    )
+    from src.solver import FleetScheduleSolver as RealFleetScheduleSolver
+    from src.ui import draft_sandbox_tab as draft_mod
+
+    monkeypatch.setenv("DESIGNATED_MANAGER_EMAILS", "mgr@example.com")
+    monkeypatch.setenv("MANAGER_PIN", "654321")
+
+    mgr_ctx = AuthContext.manager("mgr@example.com", passcode_version=1)
+    primary_res = _make_sample_schedule()
+    draft_res = _make_sample_schedule()
+    draft_res.driver_profiles[
+        1
+    ].hard_min_wkly = 1  # Non-default preserved across solves
+    draft_res.config.time_limit_seconds = 3.0
+
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    session_factory = async_sessionmaker(
+        engine, expire_on_commit=False, class_=AsyncSession
+    )
+
+    @asynccontextmanager
+    async def _db_ctx():
+        async with session_factory() as sess:
+            yield sess
+
+    async def _noop_init() -> None:
+        return None
+
+    async def _seed_db() -> None:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        async with session_factory() as sess:
+            valid_vids = {v.vehicle_id for v in draft_res.fleet}
+            for idx, v in enumerate(draft_res.fleet):
+                sess.add(VehicleSpecORM.from_domain(v, display_order=idx))
+            for idx, d in enumerate(draft_res.driver_profiles):
+                sess.add(
+                    DriverProfileORM.from_domain(
+                        d, roster_order=idx, valid_vehicle_ids=valid_vids
+                    )
+                )
+            await sess.flush()
+            await get_ranking_policy(
+                auth_context=mgr_ctx, session=sess, seed_if_missing=True
+            )
+            await upsert_driver_rank_override(
+                "Al",
+                1,
+                "Senior lead",
+                auth_context=mgr_ctx,
+                session=sess,
+            )
+            await sess.commit()
+
+    async def _set_policy_enabled(enabled: bool) -> None:
+        from dataclasses import replace
+
+        async with session_factory() as sess:
+            cur = await get_ranking_policy(
+                auth_context=mgr_ctx, session=sess, seed_if_missing=True
+            )
+            await update_ranking_policy(
+                replace(cur, enabled=enabled), auth_context=mgr_ctx, session=sess
+            )
+            await sess.commit()
+
+    solver_calls: list[dict[str, Any]] = []
+
+    class _SpyRealSolver(RealFleetScheduleSolver):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            solver_calls.append(
+                {
+                    "ranking_snapshots": kwargs.get("ranking_snapshots"),
+                    "use_rank_priority_mode": kwargs["config"].use_rank_priority_mode,
+                    "hard_mins": {d.name: d.hard_min_wkly for d in kwargs["drivers"]},
+                }
+            )
+            super().__init__(*args, **kwargs)
+
+    loop = asyncio.new_event_loop()
+    try:
+        loop.run_until_complete(_seed_db())
+        monkeypatch.setattr(sm_mod, "get_db_session", _db_ctx)
+        monkeypatch.setattr(sm_mod, "init_db", _noop_init)
+        monkeypatch.setattr(draft_mod, "run_async", loop.run_until_complete)
+        monkeypatch.setattr(draft_mod, "FleetScheduleSolver", _SpyRealSolver)
+
+        isolated_session_state[SESSION_MANAGER_EMAIL_KEY] = "mgr@example.com"
+        isolated_session_state["schedule_result"] = primary_res
+        isolated_session_state["fleet"] = draft_res.fleet
+        isolated_session_state["drivers"] = draft_res.driver_profiles
+        isolated_session_state["stacked_blocks_raw"] = []
+        isolated_session_state["draft_payload"] = _serialize_schedule_result(
+            draft_res, block_label="Draft A/B"
+        )
+        isolated_session_state["db_read_error"] = False
+
+        monkeypatch.setattr(
+            draft_mod, "_render_published_blocks_manager_card", lambda **_kw: None
+        )
+        monkeypatch.setattr(
+            draft_mod, "_render_draft_comparison_section", lambda *_a, **_kw: None
+        )
+        monkeypatch.setattr(
+            draft_mod, "_render_master_schedule_section", lambda *_a, **_kw: None
+        )
+        monkeypatch.setattr(
+            draft_mod,
+            "_render_individual_driver_schedule_view",
+            lambda *_a, **_kw: None,
+        )
+        monkeypatch.setattr(
+            draft_mod, "_cached_export_draft_schedule_excel", lambda *_a, **_kw: b"xlsx"
+        )
+        monkeypatch.setattr(
+            draft_mod, "_refresh_session_cache_from_db", lambda **_kw: None
+        )
+
+        saved_payloads: list[dict[str, Any]] = []
+
+        async def _capture_save(payload: dict[str, Any] | None, **_kw: Any) -> None:
+            if payload is not None:
+                saved_payloads.append(payload)
+
+        monkeypatch.setattr(draft_mod, "_save_draft_bundle_to_db", _capture_save)
+
+        def _run_solve_with_toggle(*, rank_toggle: bool) -> dict[str, Any]:
+            solver_calls.clear()
+            saved_payloads.clear()
+            seen_checkbox_keys: list[str] = []
+            _install_draft_fake_widgets(
+                monkeypatch, button_clicks={"btn_solve_draft_cp_sat": True}
+            )
+
+            def _fake_checkbox(_label: str, value: bool = False, **kw: Any) -> bool:
+                k = str(kw.get("key") or "")
+                seen_checkbox_keys.append(k)
+                if k == "draft_use_rank_priority_chk":
+                    return rank_toggle
+                return value
+
+            monkeypatch.setattr(st, "checkbox", _fake_checkbox)
+            _render_draft_sandbox_tab(is_manager=True)
+            assert "draft_use_rank_priority_chk" in seen_checkbox_keys
+            assert len(solver_calls) == 1
+            assert len(saved_payloads) == 1
+            return {
+                "call": solver_calls[0],
+                "saved_res": _deserialize_schedule_result(saved_payloads[0]),
+            }
+
+        # 1. Toggle ON + policy.enabled=True -> live snapshots passed to real solver
+        res_on = _run_solve_with_toggle(rank_toggle=True)
+        assert res_on["call"]["use_rank_priority_mode"] is True
+        assert res_on["call"]["ranking_snapshots"] is not None
+        assert "Al" in res_on["call"]["ranking_snapshots"]
+        assert res_on["call"]["ranking_snapshots"]["Al"].final_shift_rank == 1
+        assert res_on["call"]["hard_mins"]["Alex"] == 1
+        assert res_on["saved_res"].config.use_rank_priority_mode is True
+
+        # 2. Toggle OFF + policy.enabled=True -> None passed (Legacy A/B mode)
+        res_off = _run_solve_with_toggle(rank_toggle=False)
+        assert res_off["call"]["use_rank_priority_mode"] is False
+        assert res_off["call"]["ranking_snapshots"] is None
+        assert res_off["call"]["hard_mins"]["Alex"] == 1
+        assert res_off["saved_res"].config.use_rank_priority_mode is False
+
+        # 3. Toggle ON + policy.enabled=False -> D-013c returns None (policy gates solve)
+        loop.run_until_complete(_set_policy_enabled(False))
+        res_pol_off = _run_solve_with_toggle(rank_toggle=True)
+        assert res_pol_off["call"]["use_rank_priority_mode"] is True
+        assert res_pol_off["call"]["ranking_snapshots"] is None
+        assert res_pol_off["call"]["hard_mins"]["Alex"] == 1
+    finally:
+        loop.run_until_complete(engine.dispose())
+        loop.close()
+
+
+def test_draft_sandbox_preview_passes_cycle_dates_for_non_sunday_mid_cycle_freeze(
+    monkeypatch: pytest.MonkeyPatch,
+    isolated_session_state: Any,
+) -> None:
+    """Draft Sandbox scaled target preview must pass `cycle_dates` so non-Sunday mid-cycle freezes match the actual CP-SAT solver."""
+    import pandas as pd
+
+    from src.auth import SESSION_MANAGER_EMAIL_KEY
+    from src.ranking_engine import evaluate_driver_rankings
+    from src.serialization import _serialize_schedule_result
+    from src.ui import draft_sandbox_tab as draft_mod
+
+    cd_wed = CycleDateConfig(week1_start=date(2026, 10, 28), cycle_length_days=14)
+    fleet = [
+        VehicleSpec(vehicle_id="101", status="Active", shifts_per_day=2, crew_size=1)
+    ]
+    drivers = [
+        DriverProfile(
+            name="WkDrv",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=3,
+            min_wkly=2,
+            max_wkly=4,
+            hard_min_wkly=2,
+            target_2wk=6,
+            target_w1=3,
+            target_w2=3,
+            available_weekdays=[3, 4, 5],
+        ),
+        DriverProfile(
+            name="AllDrv",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=7,
+            min_wkly=2,
+            max_wkly=5,
+            hard_min_wkly=2,
+            target_2wk=8,
+            target_w1=4,
+            target_w2=4,
+            available_weekdays=[0, 1, 2, 3, 4, 5, 6],
+        ),
+        DriverProfile(
+            name="PM1",
+            shift_type="Afternoon",
+            status="Active",
+            avail_days_per_wk=7,
+            min_wkly=3,
+            max_wkly=5,
+            hard_min_wkly=2,
+            target_2wk=8,
+            target_w1=4,
+            target_w2=4,
+            available_weekdays=[0, 1, 2, 3, 4, 5, 6],
+        ),
+        DriverProfile(
+            name="PM2",
+            shift_type="Afternoon",
+            status="Active",
+            avail_days_per_wk=7,
+            min_wkly=3,
+            max_wkly=5,
+            hard_min_wkly=2,
+            target_2wk=8,
+            target_w1=4,
+            target_w2=4,
+            available_weekdays=[0, 1, 2, 3, 4, 5, 6],
+        ),
+    ]
+    draft_res = ScheduleResult(
+        status="OPTIMAL",
+        objective_value=0.0,
+        solve_time_seconds=0.1,
+        fleet=fleet,
+        system_params=SystemConstraintParams(),
+        cycle_dates=cd_wed,
+        driver_profiles=drivers,
+        assignments=[],
+        grid_lookup={
+            (0, "101", "Morning"): "AllDrv",
+            (1, "101", "Morning"): "AllDrv",
+            (2, "101", "Morning"): "AllDrv",
+        },
+        driver_lookup={
+            ("AllDrv", 0): ("Morning", "101"),
+            ("AllDrv", 1): ("Morning", "101"),
+            ("AllDrv", 2): ("Morning", "101"),
+        },
+        config=SolverConfig(freeze_before_day_idx=3, use_rank_priority_mode=True),
+    )
+
+    monkeypatch.setenv("DESIGNATED_MANAGER_EMAILS", "mgr@example.com")
+    monkeypatch.setenv("MANAGER_PIN", "654321")
+    isolated_session_state[SESSION_MANAGER_EMAIL_KEY] = "mgr@example.com"
+    isolated_session_state["schedule_result"] = draft_res
+    isolated_session_state["fleet"] = fleet
+    isolated_session_state["drivers"] = drivers
+    isolated_session_state["stacked_blocks_raw"] = []
+    isolated_session_state["draft_payload"] = _serialize_schedule_result(
+        draft_res, block_label="Wed Freeze Draft"
+    )
+    isolated_session_state["db_read_error"] = False
+
+    captured_editors: dict[str, pd.DataFrame] = {}
+    _install_draft_fake_widgets(monkeypatch)
+
+    def _capture_editor(data: Any, **kw: Any) -> pd.DataFrame:
+        df = data if isinstance(data, pd.DataFrame) else pd.DataFrame(data)
+        k = str(kw.get("key") or "")
+        if k:
+            captured_editors[k] = df.copy()
+        return df
+
+    monkeypatch.setattr(st, "data_editor", _capture_editor)
+    monkeypatch.setattr(
+        draft_mod,
+        "_load_ranking_snapshots_safe",
+        lambda drvs, **_kw: evaluate_driver_rankings(drvs),
+    )
+    monkeypatch.setattr(
+        draft_mod, "_render_published_blocks_manager_card", lambda **_kw: None
+    )
+    monkeypatch.setattr(
+        draft_mod, "_render_draft_comparison_section", lambda *_a, **_kw: None
+    )
+    monkeypatch.setattr(
+        draft_mod, "_render_master_schedule_section", lambda *_a, **_kw: None
+    )
+    monkeypatch.setattr(
+        draft_mod, "_render_individual_driver_schedule_view", lambda *_a, **_kw: None
+    )
+    monkeypatch.setattr(
+        draft_mod, "_cached_export_draft_schedule_excel", lambda *_a, **_kw: b"xlsx"
+    )
+
+    _render_draft_sandbox_tab(is_manager=True)
+
+    drv_df = captured_editors["draft_drivers_editor"]
+    wk_row = drv_df.loc[drv_df["Driver Name"] == "WkDrv"].iloc[0]
+    assert int(wk_row["Scaled 2-Wk Target"]) == 2

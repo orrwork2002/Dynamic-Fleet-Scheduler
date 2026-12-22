@@ -34,15 +34,18 @@ from src.models import (
 from src.schedule_manager import _refresh_session_cache_from_db
 from src.serialization import _collect_grid_driver_shift_votes
 from src.ui.board_dialogs import (
+    PENDING_ATTENDANCE_EVENT_KEY,
     PENDING_LIVE_EDIT_KEY,
     PENDING_PICKUP_EVENT_KEY,
     _live_edit_conflict_key,
     _pickup_conflict_key,
+    attendance_quick_log_dialog,
     board_flash_notice_key,
     live_edit_review_dialog,
     open_shift_pickup_dialog,
 )
 from src.ui.interactive_board import (
+    InteractiveBoardAttendanceEvent,
     InteractiveBoardEvent,
     InteractiveBoardPickupEvent,
     InteractiveBoardSaveEvent,
@@ -533,6 +536,7 @@ def _render_visual_board_for_block(
     auth_ctx: AuthContext,
     component_mode: BoardMode | None,
     edit_target: BoardEditTarget | None = None,
+    allow_quick_log_attendance: bool = False,
     block_label: str,
     is_primary: bool,
     week_filter: int,
@@ -573,6 +577,7 @@ def _render_visual_board_for_block(
         auth_context=auth_ctx,
         board_mode=component_mode,
         edit_target=edit_target,
+        allow_quick_log_attendance=allow_quick_log_attendance,
         week_filter=week_filter,
         week_offset=week_offset,
         highlight_driver=highlight_driver,
@@ -673,14 +678,20 @@ def _dispatch_board_events_and_dialogs(
 
     if master_mode == "manager_live_edit" and is_manager:
         fresh_save: tuple[_RenderedBoardBlock, InteractiveBoardSaveEvent] | None = None
+        fresh_attendance: (
+            tuple[_RenderedBoardBlock, InteractiveBoardAttendanceEvent] | None
+        ) = None
         for blk in rendered_blocks:
             if isinstance(blk.event, InteractiveBoardSaveEvent):
                 fresh_save = (blk, blk.event)
+            elif isinstance(blk.event, InteractiveBoardAttendanceEvent):
+                fresh_attendance = (blk, blk.event)
 
         if fresh_save is not None:
             blk, save_ev = fresh_save
             st.session_state.pop(PENDING_LIVE_EDIT_KEY, None)
             st.session_state.pop(PENDING_PICKUP_EVENT_KEY, None)
+            st.session_state.pop(PENDING_ATTENDANCE_EVENT_KEY, None)
             st.session_state.pop(_live_edit_conflict_key(blk.dialog_key_prefix), None)
             live_edit_review_dialog(
                 blk.block_res,
@@ -693,8 +704,23 @@ def _dispatch_board_events_and_dialogs(
             )
             return
 
-        # Consume any stale pending live-edit state without reopening dismissed modals.
+        if fresh_attendance is not None:
+            blk, att_ev = fresh_attendance
+            st.session_state.pop(PENDING_LIVE_EDIT_KEY, None)
+            st.session_state.pop(PENDING_PICKUP_EVENT_KEY, None)
+            st.session_state.pop(PENDING_ATTENDANCE_EVENT_KEY, None)
+            attendance_quick_log_dialog(
+                blk.block_res,
+                att_ev,
+                published_blocks=all_blocks,
+                key_prefix=blk.dialog_key_prefix,
+                flash_notice_target=flash_notice_target,
+            )
+            return
+
+        # Consume any stale pending live-edit or attendance state without reopening dismissed modals.
         st.session_state.pop(PENDING_LIVE_EDIT_KEY, None)
+        st.session_state.pop(PENDING_ATTENDANCE_EVENT_KEY, None)
 
 
 def _render_master_schedule_section(
@@ -819,6 +845,7 @@ def _render_master_schedule_section(
 
     component_mode: BoardMode | None = None
     active_edit_target: BoardEditTarget | None = None
+    allow_quick_log_attendance: bool = False
     active_version_token = version_token
 
     if eff_board_mode == "driver_pickup":
@@ -843,6 +870,10 @@ def _render_master_schedule_section(
         )
         if not live_edit_enabled or db_degraded:
             st.session_state[prev_toggle_key] = False
+            if not db_degraded:
+                component_mode = "read_only"
+                active_edit_target = "live"
+                allow_quick_log_attendance = True
         else:
             if active_version_token is None:
                 raw_sync_token = st.session_state.get("_published_schedule_sync_token")
@@ -923,6 +954,7 @@ def _render_master_schedule_section(
                 st.session_state[prev_toggle_key] = True
                 component_mode = "manager_edit"
                 active_edit_target = "live"
+                allow_quick_log_attendance = True
                 st.caption(
                     "Drag drivers between slots or from the roster rail (or tap source → target on mobile). "
                     "Drop onto a `CALLED OUT` cell to backfill while preserving the 60-day call-out ledger."
@@ -944,6 +976,7 @@ def _render_master_schedule_section(
                 auth_ctx=auth_ctx,
                 component_mode=component_mode,
                 edit_target=active_edit_target,
+                allow_quick_log_attendance=allow_quick_log_attendance,
                 block_label=b_lbl,
                 is_primary=is_prim,
                 week_filter=wf,
@@ -1026,6 +1059,7 @@ def _render_master_schedule_section(
                     auth_ctx=auth_ctx,
                     component_mode=component_mode,
                     edit_target=active_edit_target,
+                    allow_quick_log_attendance=allow_quick_log_attendance,
                     block_label=b_lbl,
                     is_primary=is_prim,
                     week_filter=0,

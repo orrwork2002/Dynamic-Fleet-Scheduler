@@ -22,6 +22,7 @@ from src.models import (
     VehicleSpec,
     is_worked_driver_lookup_entry,
 )
+from src.ranking_engine import DriverRankingSnapshot
 from src.solver import solve_schedule
 
 
@@ -38,7 +39,9 @@ def _make_driver(
     last_30_days_shifts: int = 16,
     priority_boost: bool = False,
 ) -> DriverProfile:
-    wkdays = list(avail_weekdays) if avail_weekdays is not None else [0, 1, 2, 3, 4, 5, 6]
+    wkdays = (
+        list(avail_weekdays) if avail_weekdays is not None else [0, 1, 2, 3, 4, 5, 6]
+    )
     return DriverProfile(
         name=name,
         shift_type=shift_type,
@@ -63,7 +66,9 @@ def _make_schedule_result(
     *,
     cycle_dates: CycleDateConfig | None = None,
 ) -> ScheduleResult:
-    cd = cycle_dates or CycleDateConfig(week1_start=date(2026, 10, 25), cycle_length_days=14)
+    cd = cycle_dates or CycleDateConfig(
+        week1_start=date(2026, 10, 25), cycle_length_days=14
+    )
     return ScheduleResult(
         status="OPTIMAL",
         objective_value=0.0,
@@ -89,10 +94,18 @@ def test_removed_locked_vehicle_preserves_work_counts_and_solves_feasibly() -> N
         VehicleSpec(vehicle_id="102", status="Active", shifts_per_day=2, crew_size=1),
     ]
     drivers = [
-        _make_driver("Alex", shift_type="Morning", target_2wk=8, target_w1=4, target_w2=4),
-        _make_driver("Taylor", shift_type="Morning", target_2wk=6, target_w1=3, target_w2=3),
-        _make_driver("Jordan", shift_type="Afternoon", target_2wk=7, target_w1=4, target_w2=3),
-        _make_driver("Morgan", shift_type="Afternoon", target_2wk=7, target_w1=3, target_w2=4),
+        _make_driver(
+            "Alex", shift_type="Morning", target_2wk=8, target_w1=4, target_w2=4
+        ),
+        _make_driver(
+            "Taylor", shift_type="Morning", target_2wk=6, target_w1=3, target_w2=3
+        ),
+        _make_driver(
+            "Jordan", shift_type="Afternoon", target_2wk=7, target_w1=4, target_w2=3
+        ),
+        _make_driver(
+            "Morgan", shift_type="Afternoon", target_2wk=7, target_w1=3, target_w2=4
+        ),
     ]
 
     grid_lookup: dict[tuple[int, str, str], str] = {}
@@ -136,7 +149,9 @@ def test_removed_locked_vehicle_preserves_work_counts_and_solves_feasibly() -> N
 
 def test_called_out_shifts_excluded_in_both_parenthesized_and_colon_forms() -> None:
     """Neither `CALLED OUT (Morning)` nor `CALLED OUT: <Driver>` may be counted as worked."""
-    fleet = [VehicleSpec(vehicle_id="101", status="Active", shifts_per_day=2, crew_size=1)]
+    fleet = [
+        VehicleSpec(vehicle_id="101", status="Active", shifts_per_day=2, crew_size=1)
+    ]
     drivers = [
         _make_driver("Alex", shift_type="Morning"),
         _make_driver("Taylor", shift_type="Afternoon"),
@@ -152,7 +167,9 @@ def test_called_out_shifts_excluded_in_both_parenthesized_and_colon_forms() -> N
     prev_lookup[("Alex", 13)] = ("CALLED OUT (Morning)", "101")
     prev_lookup[("Taylor", 12)] = ("Afternoon", "101")
     prev_lookup[("Taylor", 13)] = ("CALLED OUT: Taylor", "101")
-    preceding_block = _make_schedule_result(fleet, drivers, {}, prev_lookup, cycle_dates=prev_dates)
+    preceding_block = _make_schedule_result(
+        fleet, drivers, {}, prev_lookup, cycle_dates=prev_dates
+    )
 
     # Current lock source: day 0 worked, day 1 parenthesized call-out, day 2 colon call-out
     cur_grid: dict[tuple[int, str, str], str] = {
@@ -458,3 +475,339 @@ def test_fill_in_targets_scale_to_zero_and_excluded_from_priority_boost() -> Non
     assert by_name["FillMorning"].priority_boost is False
     assert by_name["FillMorning"].target_2wk == 0
 
+
+def _make_ranking_snapshot(
+    drv: DriverProfile,
+    *,
+    final_shift_rank: int,
+    tier: int = 1,
+    eff_min_wkly: int | None = None,
+    eff_max_wkly: int | None = None,
+    composite_score: float = 90.0,
+) -> DriverRankingSnapshot:
+    e_min = int(drv.min_wkly) if eff_min_wkly is None else eff_min_wkly
+    e_max = int(drv.max_wkly) if eff_max_wkly is None else eff_max_wkly
+    return DriverRankingSnapshot(
+        driver_name=drv.name,
+        shift_type=drv.shift_type,
+        is_fill_in=bool(drv.is_fill_in),
+        tier=tier,
+        in_grace_period=False,
+        effective_scheduled_shifts=10,
+        unexcused_callouts=0 if tier == 1 else 2,
+        excused_callouts=0,
+        unexcused_tardies=0,
+        excused_tardies=0,
+        attendance_reliability_pct=100.0 if tier == 1 else 80.0,
+        on_time_pct=100.0,
+        available_days_per_wk=len(drv.available_weekdays),
+        composite_score=composite_score,
+        computed_shift_rank=final_shift_rank,
+        final_shift_rank=final_shift_rank,
+        is_manually_overridden=False,
+        manual_rank=None,
+        override_reason="",
+        base_min_wkly=int(drv.min_wkly),
+        base_max_wkly=int(drv.max_wkly),
+        hard_min_wkly=int(drv.hard_min_wkly),
+        eff_min_wkly=e_min,
+        eff_max_wkly=e_max,
+    )
+
+
+def test_rank_phases_a_to_c_top_down_surplus_and_tier2_soft_cap_vs_spillover() -> None:
+    """Phases A-C protect Hard Floors, raise to Eff Min by rank, cap Tier 2 at eff_max when covered, and spill over up to base_max under shortage (D-013a/b)."""
+    # 2 active solo vehicles -> 14 Morning seats/week (28 over 2 weeks)
+    fleet_normal = [
+        VehicleSpec(vehicle_id="101", status="Active", shifts_per_day=2, crew_size=1),
+        VehicleSpec(vehicle_id="102", status="Active", shifts_per_day=2, crew_size=1),
+    ]
+    d1 = _make_driver(
+        "Rank1", min_wkly=3, max_wkly=5, target_2wk=7, target_w1=3, target_w2=4
+    )
+    d2 = _make_driver(
+        "Rank2", min_wkly=3, max_wkly=5, target_2wk=7, target_w1=3, target_w2=4
+    )
+    d3_t2 = _make_driver(
+        "Rank3Tier2", min_wkly=3, max_wkly=5, target_2wk=8, target_w1=4, target_w2=4
+    )
+    d4 = _make_driver(
+        "Rank4", min_wkly=3, max_wkly=5, target_2wk=8, target_w1=4, target_w2=4
+    )
+    for d in (d1, d2, d3_t2, d4):
+        d.hard_min_wkly = 2
+    drivers = [d1, d2, d3_t2, d4]
+
+    snapshots = {
+        "Rank1": _make_ranking_snapshot(
+            d1, final_shift_rank=1, tier=1, eff_min_wkly=3, eff_max_wkly=5
+        ),
+        "Rank2": _make_ranking_snapshot(
+            d2, final_shift_rank=2, tier=1, eff_min_wkly=3, eff_max_wkly=5
+        ),
+        "Rank3Tier2": _make_ranking_snapshot(
+            d3_t2, final_shift_rank=3, tier=2, eff_min_wkly=2, eff_max_wkly=3
+        ),
+        "Rank4": _make_ranking_snapshot(
+            d4, final_shift_rank=4, tier=1, eff_min_wkly=3, eff_max_wkly=5
+        ),
+    }
+    cd = CycleDateConfig(week1_start=date(2026, 10, 25), cycle_length_days=14)
+    locked_state = extract_locked_cycle_state(None, fleet_normal, drivers, 14, 0)
+
+    # Tier 1+2 soft capacity/wk = 5 + 5 + 3 + 5 = 18 >= 14 seats/wk:
+    # Phase A: [2, 2, 2, 2] (8) -> Phase B: [3, 3, 2, 3] (11) -> Phase C1 waterfall (+3):
+    # Rank1 gets +2 -> 5, Rank2 gets +1 -> 4, Rank3Tier2 stays at 2 (<= eff_max 3), Rank4 stays at 3.
+    scaled_normal = compute_crew_aware_scaled_targets(
+        fleet=fleet_normal,
+        drivers=drivers,
+        veh_crew_sizes={"101": 1, "102": 1},
+        locked_state=locked_state,
+        num_days=14,
+        cycle_dates=cd,
+        ranking_snapshots=snapshots,
+        use_rank_priority_mode=True,
+    )
+    assert scaled_normal["Rank1"] == (10, 5, 5)
+    assert scaled_normal["Rank2"] == (8, 4, 4)
+    assert scaled_normal["Rank3Tier2"] == (4, 2, 2)
+    assert scaled_normal["Rank4"] == (6, 3, 3)
+
+    # Fleet shortage (3 active vehicles -> 21 seats/wk > soft capacity 18, hard capacity = 20):
+    # Phase C1 fills soft caps [5, 5, 3, 5] (18), then D-013a Phase C2 spills Rank3Tier2 up to base_max=5!
+    fleet_shortage = [
+        VehicleSpec(vehicle_id="101", status="Active", shifts_per_day=2, crew_size=1),
+        VehicleSpec(vehicle_id="102", status="Active", shifts_per_day=2, crew_size=1),
+        VehicleSpec(vehicle_id="103", status="Active", shifts_per_day=2, crew_size=1),
+    ]
+    scaled_shortage = compute_crew_aware_scaled_targets(
+        fleet=fleet_shortage,
+        drivers=drivers,
+        veh_crew_sizes={"101": 1, "102": 1, "103": 1},
+        locked_state=locked_state,
+        num_days=14,
+        cycle_dates=cd,
+        ranking_snapshots=snapshots,
+        use_rank_priority_mode=True,
+    )
+    assert scaled_shortage["Rank1"] == (10, 5, 5)
+    assert scaled_shortage["Rank2"] == (10, 5, 5)
+    assert scaled_shortage["Rank3Tier2"] == (10, 5, 5)
+    assert scaled_shortage["Rank4"] == (10, 5, 5)
+
+
+def test_rank_phase_d_grounding_cuts_lowest_ranks_first_and_protects_hard_floors() -> (
+    None
+):
+    """Phase D cuts lowest-ranked drivers down to hard_min_wkly first under van grounding, and under-floor bottom-up only in emergency (D-013b)."""
+    drivers = [
+        _make_driver(
+            f"M{idx}", min_wkly=4, max_wkly=5, target_2wk=8, target_w1=4, target_w2=4
+        )
+        for idx in range(1, 5)
+    ]
+    for d in drivers:
+        d.hard_min_wkly = 2
+    snapshots = {
+        d.name: _make_ranking_snapshot(
+            d, final_shift_rank=idx, tier=1, eff_min_wkly=4, eff_max_wkly=5
+        )
+        for idx, d in enumerate(drivers, start=1)
+    }
+    cd = CycleDateConfig(week1_start=date(2026, 10, 25), cycle_length_days=14)
+
+    # 1. Moderate grounding in W2: 2 vans active W1 (14 seats), 1 van grounded from day 9 -> W2 has 7 + 2 = 9 seats.
+    # Sum(hard_min)=8, Sum(eff_min)=16. In W2 (9 seats): M1 gets 3 (2 floor + 1 toward eff_min), M2..M4 protected at hard_min=2!
+    fleet_mod = [
+        VehicleSpec(vehicle_id="101", status="Active", shifts_per_day=2, crew_size=1),
+        VehicleSpec(
+            vehicle_id="102",
+            status="Grounded",
+            shifts_per_day=2,
+            grounded_from_day_idx=9,
+            crew_size=1,
+        ),
+    ]
+    locked_mod = extract_locked_cycle_state(None, fleet_mod, drivers, 14, 0)
+    scaled_mod = compute_crew_aware_scaled_targets(
+        fleet=fleet_mod,
+        drivers=drivers,
+        veh_crew_sizes={"101": 1, "102": 1},
+        locked_state=locked_mod,
+        num_days=14,
+        cycle_dates=cd,
+        ranking_snapshots=snapshots,
+        use_rank_priority_mode=True,
+    )
+    # W1 (14 seats, eff_min=4 each): [4, 4, 4, 2] -> M4 absorbed cut down to hard_min=2!
+    # W2 (9 seats): [3, 2, 2, 2] -> M4, M3, M2 cut to hard_min=2, M1 gets 3; zero drivers < hard_min=2!
+    assert [scaled_mod[f"M{i}"][1] for i in range(1, 5)] == [4, 4, 4, 2]
+    assert [scaled_mod[f"M{i}"][2] for i in range(1, 5)] == [3, 2, 2, 2]
+
+    # 2. Severe emergency grounding: 1 van grounded from day 5 -> W1=7+5=12 seats, W2=7 seats (< sum(hard_min)=8).
+    # In W2 (7 seats), M4 (Rank #4) absorbs the 1 emergency under-floor cut (2 -> 1), while M1..M3 keep hard_min=2!
+    fleet_emerg = [
+        VehicleSpec(vehicle_id="101", status="Active", shifts_per_day=2, crew_size=1),
+        VehicleSpec(
+            vehicle_id="102",
+            status="Grounded",
+            shifts_per_day=2,
+            grounded_from_day_idx=5,
+            crew_size=1,
+        ),
+    ]
+    locked_emerg = extract_locked_cycle_state(None, fleet_emerg, drivers, 14, 0)
+    scaled_emerg = compute_crew_aware_scaled_targets(
+        fleet=fleet_emerg,
+        drivers=drivers,
+        veh_crew_sizes={"101": 1, "102": 1},
+        locked_state=locked_emerg,
+        num_days=14,
+        cycle_dates=cd,
+        ranking_snapshots=snapshots,
+        use_rank_priority_mode=True,
+    )
+    assert [scaled_emerg[f"M{i}"][2] for i in range(1, 5)] == [2, 2, 2, 1]
+
+
+def test_rank_weekend_rest_clamping_locked_over_cap_partial_snapshots_and_legacy_parity() -> (
+    None
+):
+    """Clamps weekend-rest feasible capacity, preserves locked_w > eff_max_wkly, handles partial snapshots, and keeps 100% Legacy parity when disabled."""
+    fleet = [
+        VehicleSpec(vehicle_id="101", status="Active", shifts_per_day=2, crew_size=1),
+        VehicleSpec(vehicle_id="102", status="Active", shifts_per_day=2, crew_size=1),
+    ]
+    # WkndClamped is available Fri(5), Sat(6), Sun(0) (3 days), hard_min=2, min=3, max=3,
+    # BUT min_weekend_days_off=2 -> can work at most 0 weekend days, so feasible weekly cap is 1 (Friday only)!
+    d_wknd = _make_driver(
+        "WkndClamped",
+        avail_weekdays=[0, 5, 6],
+        min_wkly=3,
+        max_wkly=3,
+        target_2wk=6,
+        target_w1=3,
+        target_w2=3,
+    )
+    d_wknd.hard_min_wkly = 2
+    d_wknd.min_weekend_days_off = 2
+
+    # LockedOver is Tier 2 (eff_min=2, eff_max=2, base_max=5) who already worked 4 locked days (0..3) in W1!
+    d_locked_t2 = _make_driver(
+        "LockedOverT2",
+        min_wkly=3,
+        max_wkly=5,
+        target_2wk=8,
+        target_w1=4,
+        target_w2=4,
+    )
+    d_locked_t2.hard_min_wkly = 2
+
+    # RankedTop is Rank #2 Tier 1
+    d_top = _make_driver(
+        "RankedTop",
+        min_wkly=3,
+        max_wkly=5,
+        target_2wk=7,
+        target_w1=3,
+        target_w2=4,
+        last_30_days_shifts=20,
+    )
+    d_top.hard_min_wkly = 2
+
+    # UnrankedNew is omitted from ranking_snapshots (partial-snapshot fallback)
+    d_unranked = _make_driver(
+        "UnrankedNew",
+        min_wkly=3,
+        max_wkly=5,
+        target_2wk=7,
+        target_w1=4,
+        target_w2=3,
+        last_30_days_shifts=12,
+        priority_boost=True,
+    )
+    d_unranked.hard_min_wkly = 2
+
+    drivers = [d_wknd, d_locked_t2, d_top, d_unranked]
+    cd = CycleDateConfig(week1_start=date(2026, 10, 25), cycle_length_days=14)
+
+    grid_lookup: dict[tuple[int, str, str], str] = {}
+    driver_lookup: dict[tuple[str, int], tuple[str, str]] = {
+        (d.name, t): ("OFF", "—") for d in drivers for t in range(14)
+    }
+    for t in range(4):
+        grid_lookup[(t, "101", "Morning")] = "LockedOverT2"
+        driver_lookup[("LockedOverT2", t)] = ("Morning", "101")
+
+    lock_source = _make_schedule_result(
+        fleet, drivers, grid_lookup, driver_lookup, cycle_dates=cd
+    )
+    locked_state = extract_locked_cycle_state(
+        lock_source, fleet, drivers, 14, freeze_before_day_idx=4
+    )
+
+    partial_snapshots = {
+        "WkndClamped": _make_ranking_snapshot(
+            d_wknd, final_shift_rank=1, tier=1, eff_min_wkly=3, eff_max_wkly=3
+        ),
+        "RankedTop": _make_ranking_snapshot(
+            d_top, final_shift_rank=2, tier=1, eff_min_wkly=3, eff_max_wkly=5
+        ),
+        "LockedOverT2": _make_ranking_snapshot(
+            d_locked_t2, final_shift_rank=3, tier=2, eff_min_wkly=2, eff_max_wkly=2
+        ),
+        # UnrankedNew intentionally omitted
+    }
+
+    scaled_rank = compute_crew_aware_scaled_targets(
+        fleet=fleet,
+        drivers=drivers,
+        veh_crew_sizes={"101": 1, "102": 1},
+        locked_state=locked_state,
+        num_days=14,
+        cycle_dates=cd,
+        ranking_snapshots=partial_snapshots,
+        use_rank_priority_mode=True,
+    )
+    # W1 supply = 4 locked + 3 days * 2 vans = 10 seats:
+    # - WkndClamped clamped to 1 in W1 and 1 in W2 (only Friday is non-weekend available!)
+    # - LockedOverT2 preserves locked_w1=4 despite eff_max=2, and caps at eff_max=2 in W2
+    # - RankedTop (unlocked days 4,5,6 -> max 3 in W1, 5 in W2): gets 3 in W1, 5 in W2
+    # - UnrankedNew (partial fallback after ranked drivers): gets remaining 2 in W1 (10 - 1 - 4 - 3 = 2), 5 in W2 (14 - 1 - 2 - 5 = 6 -> capped at max_wkly=5)
+    assert scaled_rank["WkndClamped"] == (2, 1, 1)
+    assert scaled_rank["LockedOverT2"] == (7, 4, 3)
+    assert scaled_rank["RankedTop"] == (8, 3, 5)
+    assert scaled_rank["UnrankedNew"][1] == 2
+    assert scaled_rank["UnrankedNew"][2] == 5
+
+    # Legacy Fair-Share parity: disabled flag OR empty/None snapshots must match legacy baseline 100%
+    scaled_legacy_baseline = compute_crew_aware_scaled_targets(
+        fleet=fleet,
+        drivers=drivers,
+        veh_crew_sizes={"101": 1, "102": 1},
+        locked_state=locked_state,
+        num_days=14,
+        cycle_dates=cd,
+    )
+    scaled_flag_off = compute_crew_aware_scaled_targets(
+        fleet=fleet,
+        drivers=drivers,
+        veh_crew_sizes={"101": 1, "102": 1},
+        locked_state=locked_state,
+        num_days=14,
+        cycle_dates=cd,
+        ranking_snapshots=partial_snapshots,
+        use_rank_priority_mode=False,
+    )
+    scaled_empty_snaps = compute_crew_aware_scaled_targets(
+        fleet=fleet,
+        drivers=drivers,
+        veh_crew_sizes={"101": 1, "102": 1},
+        locked_state=locked_state,
+        num_days=14,
+        cycle_dates=cd,
+        ranking_snapshots={},
+        use_rank_priority_mode=True,
+    )
+    assert scaled_flag_off == scaled_legacy_baseline
+    assert scaled_empty_snaps == scaled_legacy_baseline
