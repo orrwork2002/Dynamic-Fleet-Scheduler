@@ -79,6 +79,11 @@ from src.models import (
     is_synthetic_slot_status,
     is_worked_driver_lookup_entry,
 )
+from src.ranking_engine import DriverRankingSnapshot
+from src.ranking_store import (
+    _execute_get_ranking_policy,
+    compute_live_ranking_snapshots_db,
+)
 from src.serialization import (
     _deserialize_schedule_result,
     _rebuild_assignments_and_lookups_from_grid,
@@ -530,6 +535,27 @@ def _find_stack_window_conflict(
     return None
 
 
+async def _load_live_ranking_snapshots_for_solve_async(
+    drivers: Sequence[DriverProfile],
+    *,
+    auth_context: AuthContext,
+) -> dict[str, DriverRankingSnapshot] | None:
+    """Loads live DB ranking snapshots for a Manager solve, respecting `D-013c` `policy.enabled`."""
+    await init_db()
+    async with get_db_session() as session:
+        policy = await _execute_get_ranking_policy(
+            session, auth_context=auth_context, seed_if_missing=False
+        )
+        if not policy.enabled:
+            return None
+        return await compute_live_ranking_snapshots_db(
+            session,
+            drivers,
+            auth_context=auth_context,
+            policy_override=policy,
+        )
+
+
 def build_next_block_schedule_for_stack(
     latest_res: ScheduleResult,
     next_start: date,
@@ -542,6 +568,7 @@ def build_next_block_schedule_for_stack(
     published_blocks: Sequence[tuple[str, str, ScheduleResult, bool]] | None = None,
     sync_30d_and_boosts: bool = True,
     solve_immediately: bool = True,
+    ranking_snapshots: Mapping[str, DriverRankingSnapshot] | None = None,
     auth_context: AuthContext | None = None,
 ) -> ScheduleResult:
     """
@@ -549,7 +576,7 @@ def build_next_block_schedule_for_stack(
     schedule block using `FleetScheduleSolver` with cross-block fatigue continuity
     (`preceding_published_block`). Requires Dispatch Manager authorization.
     """
-    require_manager(auth_context)
+    ctx = require_manager(auth_context)
 
     src_fleet = list(fleet) if fleet is not None else list(st.session_state.fleet)
     src_drivers = (
@@ -639,6 +666,24 @@ def build_next_block_schedule_for_stack(
         if published_blocks is not None
         else latest_res
     )
+    resolved_ranking_snapshots: dict[str, DriverRankingSnapshot] | None = None
+    if bool(src_cfg.use_rank_priority_mode):
+        if ranking_snapshots is not None:
+            resolved_ranking_snapshots = dict(ranking_snapshots)
+        else:
+            try:
+                resolved_ranking_snapshots = run_async(
+                    _load_live_ranking_snapshots_for_solve_async(
+                        draft_drivers, auth_context=ctx
+                    )
+                )
+            except (SQLAlchemyError, DatabaseConfigurationError) as exc:
+                logger.warning(
+                    "Unable to load live DB ranking snapshots for stack solve; falling back to Legacy Fair-Share: %s",
+                    exc,
+                )
+                resolved_ranking_snapshots = None
+
     solver = FleetScheduleSolver(
         fleet=draft_fleet,
         drivers=draft_drivers,
@@ -647,6 +692,7 @@ def build_next_block_schedule_for_stack(
         config=src_cfg,
         previous_result=None,
         preceding_published_block=preceding_block,
+        ranking_snapshots=resolved_ranking_snapshots,
     )
     return solver.solve(anchor_to_reference=False)
 

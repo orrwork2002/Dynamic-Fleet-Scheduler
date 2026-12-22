@@ -58,6 +58,11 @@ from src.models import (
     _normalize_crew_size,
     is_synthetic_slot_status,
 )
+from src.ranking_engine import DriverRankingSnapshot
+from src.ranking_store import (
+    _execute_get_ranking_policy,
+    compute_live_ranking_snapshots_db,
+)
 from src.serialization import (
     _rebuild_assignments_and_lookups_from_grid,
     _serialize_schedule_result,
@@ -1081,11 +1086,12 @@ async def _persist_and_sync_state_async(
     3. Commits all ORM config/fleet/driver/email-meta/assignment/active-metadata writes in
        ONE single atomic transaction using `ON CONFLICT DO UPDATE` and `SELECT ... FOR UPDATE`.
     """
-    require_manager(auth_context)
+    ctx = require_manager(auth_context)
     await init_db()
 
     solved_res: ScheduleResult | None = None
     if re_solve:
+        ranking_snapshots: dict[str, DriverRankingSnapshot] | None = None
         # Short read-only session to snapshot prior assignments/metadata, then CLOSE before solve
         async with get_db_session() as read_session:
             prev_meta = await read_session.get(
@@ -1109,6 +1115,18 @@ async def _persist_and_sync_state_async(
             for row in prev_assigns:
                 read_session.expunge(row)
 
+            if bool(target_config.use_rank_priority_mode):
+                ranking_policy = await _execute_get_ranking_policy(
+                    read_session, auth_context=ctx, seed_if_missing=False
+                )
+                if ranking_policy.enabled:
+                    ranking_snapshots = await compute_live_ranking_snapshots_db(
+                        read_session,
+                        target_drivers,
+                        auth_context=ctx,
+                        policy_override=ranking_policy,
+                    )
+
         # DB session is now CLOSED; execute CPU-bound CP-SAT solve off the async event loop
         solver = FleetScheduleSolver(
             fleet=list(target_fleet),
@@ -1119,6 +1137,7 @@ async def _persist_and_sync_state_async(
             previous_result=previous_result,
             previous_assignments=prev_assigns if prev_assigns else None,
             previous_metadata=prev_meta,
+            ranking_snapshots=ranking_snapshots,
         )
         solved_res = await asyncio.to_thread(
             solver.solve, anchor_to_reference=anchor_ref
@@ -1202,6 +1221,15 @@ async def _persist_and_sync_state_async(
             "weight_unaffected_vehicle_change": int(
                 target_config.weight_unaffected_vehicle_change
             ),
+            "use_rank_priority_mode": bool(target_config.use_rank_priority_mode),
+            "weight_tier2_soft_max_excess": int(
+                target_config.weight_tier2_soft_max_excess
+            ),
+            "weight_hard_floor_shortfall": int(
+                target_config.weight_hard_floor_shortfall
+            ),
+            "weight_soft_min_shortfall": int(target_config.weight_soft_min_shortfall),
+            "weight_rank_priority_bonus": int(target_config.weight_rank_priority_bonus),
             "updated_at": now_utc,
         }
         await session.execute(
@@ -1276,6 +1304,9 @@ async def _persist_and_sync_state_async(
                 "status": drv.status,
                 "avail_days_per_wk": len(unique_weekdays),
                 "min_wkly": int(drv.min_wkly),
+                "hard_min_wkly": max(
+                    0, min(int(drv.hard_min_wkly), max(0, int(drv.min_wkly)))
+                ),
                 "max_wkly": int(drv.max_wkly),
                 "target_2wk": int(drv.target_2wk),
                 "target_w1": int(drv.target_w1),

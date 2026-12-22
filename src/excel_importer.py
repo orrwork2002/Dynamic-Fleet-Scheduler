@@ -191,6 +191,7 @@ def import_control_panel_csv(
     drivers: list[DriverProfile] = []
 
     mode = None
+    csv_hard_min_col: int | None = None
     for row in reader:
         if not any(cell.strip() for cell in row):
             continue
@@ -200,10 +201,18 @@ def import_control_panel_csv(
             continue
         elif first_cell.startswith("4. Driver Roster"):
             mode = "drivers"
+            csv_hard_min_col = None
+            continue
+        elif first_cell == "Driver Name":
+            csv_hard_min_col = None
+            for col_i, raw_hdr in enumerate(row):
+                hdr_norm = raw_hdr.strip().lower().replace("_", " ")
+                if "hard" in hdr_norm and ("floor" in hdr_norm or "min" in hdr_norm):
+                    csv_hard_min_col = col_i
+                    break
             continue
         elif first_cell in (
             "Vehicle ID",
-            "Driver Name",
             "Total Required Shifts",
             "Total Scheduled Shifts",
         ):
@@ -236,6 +245,21 @@ def import_control_panel_csv(
             w2_target = int(row[8].strip())
 
             base = default_driver_map.get(name)
+            parsed_hard_min: int | None = None
+            if csv_hard_min_col is not None and len(row) > csv_hard_min_col:
+                raw_hm = row[csv_hard_min_col].strip()
+                if raw_hm:
+                    try:
+                        parsed_hard_min = int(float(raw_hm))
+                    except ValueError:
+                        parsed_hard_min = None
+            if parsed_hard_min is not None:
+                hard_min_val = max(0, min(parsed_hard_min, max(0, min_wk)))
+            elif base is not None:
+                hard_min_val = max(0, min(int(base.hard_min_wkly), max(0, min_wk)))
+            else:
+                hard_min_val = max(0, min(2, max(0, min_wk)))
+
             drivers.append(
                 DriverProfile(
                     name=name,
@@ -262,6 +286,7 @@ def import_control_panel_csv(
                     custom_notes=base.custom_notes if base else "",
                     two_person_qualified=base.two_person_qualified if base else False,
                     is_fill_in=base.is_fill_in if base else False,
+                    hard_min_wkly=hard_min_val,
                 )
             )
 
@@ -628,6 +653,7 @@ def import_schedule_from_excel(
             custom_notes=d.custom_notes,
             two_person_qualified=d.two_person_qualified,
             is_fill_in=d.is_fill_in,
+            hard_min_wkly=d.hard_min_wkly,
         )
         for d in (base_drivers or get_default_drivers())
     ]
@@ -716,6 +742,18 @@ def import_schedule_from_excel(
                 driver_header_row = r_scan
                 break
 
+        hard_min_col: int | None = None
+        for c_scan in range(1, (ws_cp.max_column or 0) + 1):
+            c_hdr = (
+                str(ws_cp.cell(row=driver_header_row, column=c_scan).value or "")
+                .strip()
+                .lower()
+                .replace("_", " ")
+            )
+            if "hard" in c_hdr and ("floor" in c_hdr or "min" in c_hdr):
+                hard_min_col = c_scan
+                break
+
         drv_by_name = {d.name.lower(): d for d in drivers}
         for r_idx in range(driver_header_row + 1, ws_cp.max_row + 1):
             d_name_val = ws_cp.cell(row=r_idx, column=1).value
@@ -729,12 +767,30 @@ def import_schedule_from_excel(
                 min_w = ws_cp.cell(row=r_idx, column=5).value
                 max_w = ws_cp.cell(row=r_idx, column=6).value
                 t_2wk = ws_cp.cell(row=r_idx, column=7).value
-                if isinstance(min_w, (int, float)):
-                    prof.min_wkly = int(min_w)
-                if isinstance(max_w, (int, float)):
-                    prof.max_wkly = int(max_w)
-                if isinstance(t_2wk, (int, float)):
-                    prof.target_2wk = int(t_2wk)
+                if isinstance(min_w, (int, float)) and not isinstance(min_w, bool):
+                    prof.min_wkly = max(0, int(min_w))
+                if isinstance(max_w, (int, float)) and not isinstance(max_w, bool):
+                    prof.max_wkly = max(0, int(max_w))
+                if isinstance(t_2wk, (int, float)) and not isinstance(t_2wk, bool):
+                    prof.target_2wk = max(0, int(t_2wk))
+                parsed_hm: int | None = None
+                if hard_min_col is not None:
+                    raw_hm = ws_cp.cell(row=r_idx, column=hard_min_col).value
+                    if isinstance(raw_hm, (int, float)) and not isinstance(
+                        raw_hm, bool
+                    ):
+                        parsed_hm = int(raw_hm)
+                    elif isinstance(raw_hm, str) and raw_hm.strip():
+                        try:
+                            parsed_hm = int(float(raw_hm.strip()))
+                        except ValueError:
+                            parsed_hm = None
+                effective_hm = (
+                    parsed_hm if parsed_hm is not None else int(prof.hard_min_wkly)
+                )
+                prof.hard_min_wkly = max(
+                    0, min(effective_hm, max(0, int(prof.min_wkly)))
+                )
             else:
                 # Register preserved former schedule drivers listed on Control_Panel
                 _register_preserved_driver(d_name_val)

@@ -823,3 +823,139 @@ def test_importers_preserve_is_fill_in_across_serialization(
     csv_deser_by_name = {d.name: d for d in csv_deser.driver_profiles}
     assert csv_deser_by_name["Alex"].is_fill_in is True
     assert csv_deser_by_name["Jordan"].is_fill_in is False
+
+
+def test_excel_and_csv_import_preserve_parse_and_clamp_hard_min_wkly() -> None:
+    """Task 9: Excel & CSV imports preserve `hard_min_wkly`, parse optional Hard Floor column, and clamp safely against `min_wkly`."""
+    fleet = [
+        VehicleSpec(vehicle_id="101", status="Active", shifts_per_day=2, crew_size=1)
+    ]
+    d_alex = DriverProfile(
+        name="Alex",
+        shift_type="Morning",
+        status="Active",
+        avail_days_per_wk=7,
+        min_wkly=3,
+        max_wkly=5,
+        target_2wk=8,
+        target_w1=4,
+        target_w2=4,
+        hard_min_wkly=1,
+    )
+    d_jordan = DriverProfile(
+        name="Jordan",
+        shift_type="Afternoon",
+        status="Active",
+        avail_days_per_wk=7,
+        min_wkly=3,
+        max_wkly=5,
+        target_2wk=8,
+        target_w1=4,
+        target_w2=4,
+        hard_min_wkly=3,
+    )
+    d_fill = DriverProfile(
+        name="Casey",
+        shift_type="Morning",
+        status="Active",
+        avail_days_per_wk=5,
+        min_wkly=0,
+        max_wkly=4,
+        target_2wk=0,
+        target_w1=0,
+        target_w2=0,
+        is_fill_in=True,
+        hard_min_wkly=0,
+    )
+    drivers = [d_alex, d_jordan, d_fill]
+    sched = _make_schedule(
+        week1_start=date(2026, 10, 25),
+        fleet=fleet,
+        drivers=drivers,
+        grid_lookup={
+            (0, "101", "Morning"): "Alex",
+            (0, "101", "Afternoon"): "Jordan",
+        },
+        driver_lookup={
+            ("Alex", 0): ("Morning", "101"),
+            ("Jordan", 0): ("Afternoon", "101"),
+        },
+    )
+
+    # 1. Workbook without Hard Floor column preserves existing `hard_min_wkly`
+    xlsx_bytes = _export_schedule_to_excel_crew_aware(sched, auth_context=_MANAGER_CTX)
+    imported_no_col = import_schedule_from_excel(
+        xlsx_bytes,
+        base_fleet=fleet,
+        base_drivers=drivers,
+    )
+    floors_no_col = {d.name: d.hard_min_wkly for d in imported_no_col.driver_profiles}
+    assert floors_no_col == {"Alex": 1, "Jordan": 3, "Casey": 0}
+
+    # 2. Workbook WITH optional Hard Floor column parses values and clamps against `min_wkly`
+    wb = openpyxl.load_workbook(io.BytesIO(xlsx_bytes))
+    ws_cp = wb["Control_Panel"]
+    header_row = None
+    for r in range(10, ws_cp.max_row + 1):
+        if (
+            str(ws_cp.cell(row=r, column=1).value or "").strip().lower()
+            == "driver name"
+        ):
+            header_row = r
+            break
+    assert header_row is not None
+    hard_col = (ws_cp.max_column or 10) + 1
+    ws_cp.cell(row=header_row, column=hard_col, value="Hard Floor")
+    floor_overrides = {"alex": 3, "jordan": 1, "casey": 2}
+    for r in range(header_row + 1, ws_cp.max_row + 1):
+        name_val = str(ws_cp.cell(row=r, column=1).value or "").strip().lower()
+        if name_val in floor_overrides:
+            ws_cp.cell(row=r, column=hard_col, value=floor_overrides[name_val])
+    buf = io.BytesIO()
+    wb.save(buf)
+
+    imported_with_col = import_schedule_from_excel(
+        buf.getvalue(),
+        base_fleet=fleet,
+        base_drivers=drivers,
+    )
+    floors_with_col = {
+        d.name: d.hard_min_wkly for d in imported_with_col.driver_profiles
+    }
+    assert floors_with_col == {"Alex": 3, "Jordan": 1, "Casey": 0}
+
+    # 3. Control Panel CSV without Hard Floor preserves base `hard_min_wkly` & clamps Fill-In
+    csv_without_col = (
+        "1. Active Fleet\n"
+        "Vehicle ID;Status;Shifts/Day\n"
+        "101;Active;2\n"
+        "4. Driver Roster\n"
+        "Driver Name;Shift Type;Status;Avail;Min;Max;Target;W1;W2\n"
+        "Alex;Morning;Active;7;3;5;8;4;4\n"
+        "Jordan;Afternoon;Active;7;3;5;8;4;4\n"
+        "Casey;Morning;Active;5;0;4;0;0;0\n"
+    )
+    _, csv_drvs_no_col = import_control_panel_csv(csv_without_col, base_drivers=drivers)
+    assert {d.name: d.hard_min_wkly for d in csv_drvs_no_col} == {
+        "Alex": 1,
+        "Jordan": 3,
+        "Casey": 0,
+    }
+
+    # 4. Control Panel CSV WITH optional Hard Floor column parses & clamps
+    csv_with_col = (
+        "1. Active Fleet\n"
+        "Vehicle ID;Status;Shifts/Day\n"
+        "101;Active;2\n"
+        "4. Driver Roster\n"
+        "Driver Name;Shift Type;Status;Avail;Min;Max;Target;W1;W2;Hard Floor\n"
+        "Alex;Morning;Active;7;3;5;8;4;4;3\n"
+        "Jordan;Afternoon;Active;7;3;5;8;4;4;1\n"
+        "Casey;Morning;Active;5;0;4;0;0;0;2\n"
+    )
+    _, csv_drvs_with_col = import_control_panel_csv(csv_with_col, base_drivers=drivers)
+    assert {d.name: d.hard_min_wkly for d in csv_drvs_with_col} == {
+        "Alex": 3,
+        "Jordan": 1,
+        "Casey": 0,
+    }

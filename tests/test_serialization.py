@@ -877,3 +877,116 @@ def test_fill_in_pure_dataclass_and_serialization_off_streamlit_thread() -> None
 
     with ThreadPoolExecutor(max_workers=1) as pool:
         pool.submit(_worker).result(timeout=10)
+
+
+def test_serialization_round_trips_hard_min_wkly_and_solver_rank_config() -> None:
+    """Task 9: `_serialize_schedule_result` & `_deserialize_schedule_result` preserve `hard_min_wkly` and all 5 `SolverConfig` rank fields with legacy defaults."""
+    fleet = [
+        VehicleSpec(vehicle_id="102", status="Active", shifts_per_day=2, crew_size=1)
+    ]
+    d_low_floor = DriverProfile(
+        name="Alex",
+        shift_type="Morning",
+        status="Active",
+        avail_days_per_wk=7,
+        min_wkly=3,
+        max_wkly=5,
+        target_2wk=8,
+        target_w1=4,
+        target_w2=4,
+        hard_min_wkly=1,
+    )
+    d_high_floor = DriverProfile(
+        name="Morgan",
+        shift_type="Morning",
+        status="Active",
+        avail_days_per_wk=7,
+        min_wkly=3,
+        max_wkly=5,
+        target_2wk=8,
+        target_w1=4,
+        target_w2=4,
+        hard_min_wkly=3,
+    )
+    d_fill_in = DriverProfile(
+        name="Taylor",
+        shift_type="Afternoon",
+        status="Active",
+        avail_days_per_wk=5,
+        min_wkly=0,
+        max_wkly=4,
+        target_2wk=0,
+        target_w1=0,
+        target_w2=0,
+        is_fill_in=True,
+        hard_min_wkly=0,
+    )
+    cfg = SolverConfig(
+        use_rank_priority_mode=False,
+        weight_tier2_soft_max_excess=210000,
+        weight_hard_floor_shortfall=95000,
+        weight_soft_min_shortfall=42000,
+        weight_rank_priority_bonus=5500,
+    )
+    cd = CycleDateConfig(week1_start=date(2026, 10, 25), cycle_length_days=14)
+    res = ScheduleResult(
+        status="OPTIMAL",
+        objective_value=12.5,
+        solve_time_seconds=0.2,
+        fleet=fleet,
+        system_params=SystemConstraintParams(),
+        cycle_dates=cd,
+        driver_profiles=[d_low_floor, d_high_floor, d_fill_in],
+        assignments=[],
+        grid_lookup={(0, "102", "Morning"): "Alex"},
+        driver_lookup={("Alex", 0): ("Morning", "102")},
+        config=cfg,
+    )
+
+    payload = _serialize_schedule_result(res, block_label="Rank Config Round Trip")
+    assert payload["config"]["use_rank_priority_mode"] is False
+    assert payload["config"]["weight_tier2_soft_max_excess"] == 210000
+    assert payload["config"]["weight_hard_floor_shortfall"] == 95000
+    assert payload["config"]["weight_soft_min_shortfall"] == 42000
+    assert payload["config"]["weight_rank_priority_bonus"] == 5500
+    assert {d["name"]: d["hard_min_wkly"] for d in payload["driver_profiles"]} == {
+        "Alex": 1,
+        "Morgan": 3,
+        "Taylor": 0,
+    }
+
+    restored = _deserialize_schedule_result(payload)
+    assert restored.config.use_rank_priority_mode is False
+    assert restored.config.weight_tier2_soft_max_excess == 210000
+    assert restored.config.weight_hard_floor_shortfall == 95000
+    assert restored.config.weight_soft_min_shortfall == 42000
+    assert restored.config.weight_rank_priority_bonus == 5500
+    restored_floors = {d.name: d.hard_min_wkly for d in restored.driver_profiles}
+    assert restored_floors == {"Alex": 1, "Morgan": 3, "Taylor": 0}
+
+    # Legacy payloads omitting `hard_min_wkly` and rank config fields fall back safely
+    legacy_payload = dict(payload)
+    legacy_payload["config"] = {
+        k: v
+        for k, v in payload["config"].items()
+        if k
+        not in {
+            "use_rank_priority_mode",
+            "weight_tier2_soft_max_excess",
+            "weight_hard_floor_shortfall",
+            "weight_soft_min_shortfall",
+            "weight_rank_priority_bonus",
+        }
+    }
+    legacy_payload["driver_profiles"] = [
+        {k: v for k, v in d.items() if k != "hard_min_wkly"}
+        for d in payload["driver_profiles"]
+    ]
+    legacy_restored = _deserialize_schedule_result(legacy_payload)
+    assert legacy_restored.config.use_rank_priority_mode is True
+    assert legacy_restored.config.weight_tier2_soft_max_excess == 180000
+    assert legacy_restored.config.weight_hard_floor_shortfall == 80000
+    assert legacy_restored.config.weight_soft_min_shortfall == 35000
+    assert legacy_restored.config.weight_rank_priority_bonus == 4000
+    legacy_floors = {d.name: d.hard_min_wkly for d in legacy_restored.driver_profiles}
+    assert legacy_floors == {"Alex": 2, "Morgan": 2, "Taylor": 0}

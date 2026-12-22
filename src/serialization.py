@@ -298,6 +298,13 @@ def _serialize_schedule_result(
             "weight_unaffected_vehicle_change": int(
                 res.config.weight_unaffected_vehicle_change
             ),
+            "use_rank_priority_mode": bool(res.config.use_rank_priority_mode),
+            "weight_tier2_soft_max_excess": int(
+                res.config.weight_tier2_soft_max_excess
+            ),
+            "weight_hard_floor_shortfall": int(res.config.weight_hard_floor_shortfall),
+            "weight_soft_min_shortfall": int(res.config.weight_soft_min_shortfall),
+            "weight_rank_priority_bonus": int(res.config.weight_rank_priority_bonus),
         },
         "vehicle_crew_sizes": {
             v.vehicle_id: _get_vehicle_crew_size(
@@ -342,6 +349,7 @@ def _serialize_schedule_result(
                 ),
                 "avail_days_per_wk": int(d.avail_days_per_wk),
                 "min_wkly": int(d.min_wkly),
+                "hard_min_wkly": int(d.hard_min_wkly),
                 "max_wkly": int(d.max_wkly),
                 "target_2wk": int(d.target_2wk),
                 "target_w1": int(d.target_w1),
@@ -620,6 +628,31 @@ def _deserialize_schedule_result(
         weight_unaffected_vehicle_change=int(
             cfg_raw.get("weight_unaffected_vehicle_change", 1400)
         ),
+        use_rank_priority_mode=bool(
+            cfg_raw.get("use_rank_priority_mode", True)
+            if cfg_raw.get("use_rank_priority_mode") is not None
+            else True
+        ),
+        weight_tier2_soft_max_excess=int(
+            cfg_raw.get("weight_tier2_soft_max_excess", 180000)
+            if cfg_raw.get("weight_tier2_soft_max_excess") is not None
+            else 180000
+        ),
+        weight_hard_floor_shortfall=int(
+            cfg_raw.get("weight_hard_floor_shortfall", 80000)
+            if cfg_raw.get("weight_hard_floor_shortfall") is not None
+            else 80000
+        ),
+        weight_soft_min_shortfall=int(
+            cfg_raw.get("weight_soft_min_shortfall", 35000)
+            if cfg_raw.get("weight_soft_min_shortfall") is not None
+            else 35000
+        ),
+        weight_rank_priority_bonus=int(
+            cfg_raw.get("weight_rank_priority_bonus", 4000)
+            if cfg_raw.get("weight_rank_priority_bonus") is not None
+            else 4000
+        ),
     )
 
     fleet_raw = data.get("fleet")
@@ -673,6 +706,9 @@ def _deserialize_schedule_result(
                 custom_notes=str(d.get("custom_notes", "")),
                 two_person_qualified=bool(d.get("two_person_qualified", False)),
                 is_fill_in=bool(d.get("is_fill_in", False)),
+                hard_min_wkly=(
+                    int(d["hard_min_wkly"]) if d.get("hard_min_wkly") is not None else 2
+                ),
             )
             for d in drv_raw
         ]
