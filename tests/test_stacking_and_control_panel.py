@@ -209,7 +209,9 @@ def _build_fixture_state(
         ("unauthenticated", AuthContext.unauthenticated()),
         (
             "driver_no_pin",
-            AuthContext.driver(passcode_version=1, driver_name="Alice", driver_pin_verified=False),
+            AuthContext.driver(
+                passcode_version=1, driver_name="Alice", driver_pin_verified=False
+            ),
         ),
         (
             "driver_with_pin",
@@ -240,7 +242,9 @@ def test_control_panel_denied_for_non_managers(
         cards_called += 1
 
     monkeypatch.setattr(cp_mod, "_render_published_blocks_manager_card", _forbid_card)
-    monkeypatch.setattr(cp_mod, "_render_driver_roster_add_remove_email_manager", _forbid_card)
+    monkeypatch.setattr(
+        cp_mod, "_render_driver_roster_add_remove_email_manager", _forbid_card
+    )
 
     cp_mod._render_control_panel_tab()
 
@@ -260,8 +264,12 @@ def test_control_panel_manager_allowed_excludes_called_out_and_dedupes_email_map
 
     monkeypatch.setattr(cp_mod, "st", fake_st)
     monkeypatch.setattr(cp_mod, "get_current_auth_context", lambda: mgr_ctx)
-    monkeypatch.setattr(cp_mod, "_render_published_blocks_manager_card", lambda **_k: None)
-    monkeypatch.setattr(cp_mod, "_render_driver_roster_add_remove_email_manager", lambda **_k: None)
+    monkeypatch.setattr(
+        cp_mod, "_render_published_blocks_manager_card", lambda **_k: None
+    )
+    monkeypatch.setattr(
+        cp_mod, "_render_driver_roster_add_remove_email_manager", lambda **_k: None
+    )
 
     email_map_calls = 0
 
@@ -350,8 +358,12 @@ def test_control_panel_save_clamps_bounds_and_saves_id5_once(
     )
     monkeypatch.setattr(cp_mod, "st", fake_st)
     monkeypatch.setattr(cp_mod, "get_current_auth_context", lambda: mgr_ctx)
-    monkeypatch.setattr(cp_mod, "_render_published_blocks_manager_card", lambda **_k: None)
-    monkeypatch.setattr(cp_mod, "_render_driver_roster_add_remove_email_manager", lambda **_k: None)
+    monkeypatch.setattr(
+        cp_mod, "_render_published_blocks_manager_card", lambda **_k: None
+    )
+    monkeypatch.setattr(
+        cp_mod, "_render_driver_roster_add_remove_email_manager", lambda **_k: None
+    )
     monkeypatch.setattr(
         cp_mod,
         "_get_driver_email_map",
@@ -373,7 +385,9 @@ def test_control_panel_save_clamps_bounds_and_saves_id5_once(
     def _fake_persist(**kwargs: Any) -> None:
         persist_calls.append(kwargs)
 
-    monkeypatch.setattr(cp_mod, "_save_email_settings_and_log_to_db", _fake_save_settings)
+    monkeypatch.setattr(
+        cp_mod, "_save_email_settings_and_log_to_db", _fake_save_settings
+    )
     monkeypatch.setattr(cp_mod, "run_async", _fake_run_async)
     monkeypatch.setattr(cp_mod, "_persist_and_sync_state", _fake_persist)
 
@@ -384,7 +398,10 @@ def test_control_panel_save_clamps_bounds_and_saves_id5_once(
     assert id5_save_calls[0]["auth_context"] == mgr_ctx
     assert id5_save_calls[0]["custom_emails"]["Alice"] == "alice.new@example.com"
     assert id5_save_calls[0]["vehicle_crew_sizes"] == {"101": 1, "102": 2}
-    assert id5_save_calls[0]["driver_two_person_qualified"] == {"Alice": True, "Bob": False}
+    assert id5_save_calls[0]["driver_two_person_qualified"] == {
+        "Alice": True,
+        "Bob": False,
+    }
 
     assert len(persist_calls) == 1
     assert persist_calls[0]["auth_context"] == mgr_ctx
@@ -416,8 +433,12 @@ def test_control_panel_stack_preserves_original_week1_start_and_attaches_precedi
     )
     monkeypatch.setattr(cp_mod, "st", fake_st)
     monkeypatch.setattr(cp_mod, "get_current_auth_context", lambda: mgr_ctx)
-    monkeypatch.setattr(cp_mod, "_render_published_blocks_manager_card", lambda **_k: None)
-    monkeypatch.setattr(cp_mod, "_render_driver_roster_add_remove_email_manager", lambda **_k: None)
+    monkeypatch.setattr(
+        cp_mod, "_render_published_blocks_manager_card", lambda **_k: None
+    )
+    monkeypatch.setattr(
+        cp_mod, "_render_driver_roster_add_remove_email_manager", lambda **_k: None
+    )
     monkeypatch.setattr(cp_mod, "_get_driver_email_map", dict)
     monkeypatch.setattr(
         cp_mod,
@@ -433,7 +454,9 @@ def test_control_panel_stack_preserves_original_week1_start_and_attaches_precedi
 
         return asyncio.run(coro)
 
-    monkeypatch.setattr(cp_mod, "_save_email_settings_and_log_to_db", _noop_save_settings)
+    monkeypatch.setattr(
+        cp_mod, "_save_email_settings_and_log_to_db", _noop_save_settings
+    )
     monkeypatch.setattr(cp_mod, "run_async", _fake_run_async)
 
     solver_inits: list[dict[str, Any]] = []
@@ -557,10 +580,18 @@ def test_control_panel_delegates_stack_conflict_to_schedule_manager_and_catches_
     )
     monkeypatch.setattr(cp_mod, "st", fake_st)
     monkeypatch.setattr(cp_mod, "get_current_auth_context", lambda: mgr_ctx)
-    monkeypatch.setattr(cp_mod, "_render_published_blocks_manager_card", lambda **_kw: None)
-    monkeypatch.setattr(cp_mod, "_render_driver_roster_add_remove_email_manager", lambda **_kw: None)
-    monkeypatch.setattr(cp_mod, "_get_driver_email_map", lambda: {"Al": "al@example.com"})
-    monkeypatch.setattr(cp_mod, "_save_email_settings_and_log_to_db", lambda **_kw: None)
+    monkeypatch.setattr(
+        cp_mod, "_render_published_blocks_manager_card", lambda **_kw: None
+    )
+    monkeypatch.setattr(
+        cp_mod, "_render_driver_roster_add_remove_email_manager", lambda **_kw: None
+    )
+    monkeypatch.setattr(
+        cp_mod, "_get_driver_email_map", lambda: {"Al": "al@example.com"}
+    )
+    monkeypatch.setattr(
+        cp_mod, "_save_email_settings_and_log_to_db", lambda **_kw: None
+    )
     monkeypatch.setattr(cp_mod, "run_async", lambda coro: coro)
     monkeypatch.setattr(
         cp_mod,
@@ -598,9 +629,15 @@ def test_control_panel_disables_buttons_when_db_degraded_and_preserves_state_on_
     state, _ = _build_fixture_state()
     mgr_ctx = AuthContext.manager("fleet.manager@example.com", passcode_version=1)
     monkeypatch.setattr(cp_mod, "get_current_auth_context", lambda: mgr_ctx)
-    monkeypatch.setattr(cp_mod, "_render_published_blocks_manager_card", lambda **_k: None)
-    monkeypatch.setattr(cp_mod, "_render_driver_roster_add_remove_email_manager", lambda **_k: None)
-    monkeypatch.setattr(cp_mod, "_get_driver_email_map", lambda: {"Alice": "alice@example.com"})
+    monkeypatch.setattr(
+        cp_mod, "_render_published_blocks_manager_card", lambda **_k: None
+    )
+    monkeypatch.setattr(
+        cp_mod, "_render_driver_roster_add_remove_email_manager", lambda **_k: None
+    )
+    monkeypatch.setattr(
+        cp_mod, "_get_driver_email_map", lambda: {"Alice": "alice@example.com"}
+    )
 
     # Case 1: db_read_error=True disables all 4 write/solve buttons
     state["db_read_error"] = True
@@ -628,7 +665,9 @@ def test_control_panel_disables_buttons_when_db_degraded_and_preserves_state_on_
         raise RuntimeError("neon write failed")
 
     monkeypatch.setattr(cp_mod, "_save_email_settings_and_log_to_db", _fail_settings)
-    monkeypatch.setattr(cp_mod, "run_async", lambda coro: __import__("asyncio").run(coro))
+    monkeypatch.setattr(
+        cp_mod, "run_async", lambda coro: __import__("asyncio").run(coro)
+    )
     cp_mod._render_control_panel_tab()
 
     assert len(fake_st_err.errors) == 1
@@ -665,7 +704,9 @@ async def test_reconcile_and_activate_primary_never_resurrects_removed_or_drops_
     mgr_ctx = AuthContext.manager("fleet.manager@example.com", passcode_version=1)
     cd_cur = CycleDateConfig(week1_start=date(2026, 10, 25), cycle_length_days=14)
     cd_stk = CycleDateConfig(week1_start=date(2026, 11, 8), cycle_length_days=14)
-    fleet = [VehicleSpec(vehicle_id="102", status="Active", shifts_per_day=2, crew_size=1)]
+    fleet = [
+        VehicleSpec(vehicle_id="102", status="Active", shifts_per_day=2, crew_size=1)
+    ]
 
     alice_active = DriverProfile(
         name="Alice",
@@ -755,13 +796,17 @@ async def test_reconcile_and_activate_primary_never_resurrects_removed_or_drops_
         stale_stacked_res, active_roster, preserve_active_roster_profiles=False
     )
     assert [d.name for d in reconciled_promote] == ["Alice", "NewHire"]
-    assert reconciled_promote[0].target_2wk == 10  # Keeps stacked block override for active driver
+    assert (
+        reconciled_promote[0].target_2wk == 10
+    )  # Keeps stacked block override for active driver
 
     reconciled_restore = sm._reconcile_driver_profiles_with_active_roster(
         stale_stacked_res, active_roster, preserve_active_roster_profiles=True
     )
     assert [d.name for d in reconciled_restore] == ["Alice", "NewHire"]
-    assert reconciled_restore[0].target_2wk == 8  # Preserves current active roster rules
+    assert (
+        reconciled_restore[0].target_2wk == 8
+    )  # Preserves current active roster rules
     assert reconciled_restore[0].priority_boost is True
 
     # 2. Full DB activation persists RemovedFormer's shift without resurrecting them
@@ -811,14 +856,19 @@ async def test_reconcile_and_activate_primary_never_resurrects_removed_or_drops_
 
     async with session_factory() as verify_sess:
         db_driver_names = {
-            r.name for r in (await verify_sess.execute(select(DriverProfileORM))).scalars().all()
+            r.name
+            for r in (await verify_sess.execute(select(DriverProfileORM)))
+            .scalars()
+            .all()
         }
         assert db_driver_names == {"Alice", "NewHire"}
         assert "RemovedFormer" not in db_driver_names
 
         db_assign_drivers = {
             r.driver
-            for r in (await verify_sess.execute(select(AssignmentRecordORM))).scalars().all()
+            for r in (await verify_sess.execute(select(AssignmentRecordORM)))
+            .scalars()
+            .all()
         }
         assert db_assign_drivers == {"RemovedFormer", "Alice"}
 
@@ -911,20 +961,39 @@ def test_fill_in_ui_save_wiring_across_control_panel_availability_and_add_driver
 
     monkeypatch.setattr(cp_mod, "st", fake_cp_st)
     monkeypatch.setattr(cp_mod, "get_current_auth_context", lambda: mgr_ctx)
-    monkeypatch.setattr(cp_mod, "_render_published_blocks_manager_card", lambda **_k: None)
-    monkeypatch.setattr(cp_mod, "_render_driver_roster_add_remove_email_manager", lambda **_k: None)
-    monkeypatch.setattr(cp_mod, "_get_driver_email_map", lambda: {"Alice": "alice@example.com", "Bob": "bob@example.com"})
+    monkeypatch.setattr(
+        cp_mod, "_render_published_blocks_manager_card", lambda **_k: None
+    )
+    monkeypatch.setattr(
+        cp_mod, "_render_driver_roster_add_remove_email_manager", lambda **_k: None
+    )
+    monkeypatch.setattr(
+        cp_mod,
+        "_get_driver_email_map",
+        lambda: {"Alice": "alice@example.com", "Bob": "bob@example.com"},
+    )
     monkeypatch.setattr(cp_mod, "_save_email_settings_and_log_to_db", _fake_save_email)
     monkeypatch.setattr(cp_mod, "_persist_and_sync_state", _fake_persist_cp)
     monkeypatch.setattr(cp_mod, "run_async", lambda coro: asyncio.run(coro))
 
     cp_mod._render_control_panel_tab()
 
-    assert "Fill-In 🔄" in fake_cp_st.data_editor_calls["cp_drivers_editor"]["df"].columns
-    assert "Fill-In 🔄" in fake_cp_st.data_editor_calls["cp_drivers_editor"]["column_config"]
-    assert saved_email_calls and saved_email_calls[0]["driver_fill_in"] == {"Alice": True, "Bob": False}
+    assert (
+        "Fill-In 🔄" in fake_cp_st.data_editor_calls["cp_drivers_editor"]["df"].columns
+    )
+    assert (
+        "Fill-In 🔄"
+        in fake_cp_st.data_editor_calls["cp_drivers_editor"]["column_config"]
+    )
+    assert saved_email_calls and saved_email_calls[0]["driver_fill_in"] == {
+        "Alice": True,
+        "Bob": False,
+    }
     assert state["driver_fill_in"] == {"Alice": True, "Bob": False}
-    assert {d.name: d.is_fill_in for d in persisted_cp_drivers} == {"Alice": True, "Bob": False}
+    assert {d.name: d.is_fill_in for d in persisted_cp_drivers} == {
+        "Alice": True,
+        "Bob": False,
+    }
 
     # 2. Availability Rules: toggle Bob -> Fill-In 🔄 = True and save
     class _RulesFakeSt(_FakeStreamlit):
@@ -934,7 +1003,13 @@ def test_fill_in_ui_save_wiring_across_control_panel_availability_and_add_driver
         def selectbox(self, _label: str, options: list[Any], **_k: Any) -> Any:
             return options[0]
 
-        def multiselect(self, _label: str, options: list[Any], default: list[Any] | None = None, **_k: Any) -> list[Any]:
+        def multiselect(
+            self,
+            _label: str,
+            options: list[Any],
+            default: list[Any] | None = None,
+            **_k: Any,
+        ) -> list[Any]:
             return list(default or [])
 
         def data_editor(self, df: pd.DataFrame, **kwargs: Any) -> pd.DataFrame:
@@ -953,7 +1028,9 @@ def test_fill_in_ui_save_wiring_across_control_panel_availability_and_add_driver
 
     monkeypatch.setattr(rules_mod, "st", fake_rules_st)
     monkeypatch.setattr(rules_mod, "get_current_auth_context", lambda: mgr_ctx)
-    monkeypatch.setattr(rules_mod, "_render_driver_roster_add_remove_email_manager", lambda **_k: None)
+    monkeypatch.setattr(
+        rules_mod, "_render_driver_roster_add_remove_email_manager", lambda **_k: None
+    )
     monkeypatch.setattr(
         rules_mod,
         "_persist_and_sync_state",
@@ -961,8 +1038,14 @@ def test_fill_in_ui_save_wiring_across_control_panel_availability_and_add_driver
     )
 
     rules_mod._render_availability_rules_tab()
-    assert "Fill-In 🔄" in fake_rules_st.data_editor_calls["rules_matrix_editor"]["df"].columns
-    assert {d.name: d.is_fill_in for d in persisted_rules_drivers} == {"Alice": False, "Bob": True}
+    assert (
+        "Fill-In 🔄"
+        in fake_rules_st.data_editor_calls["rules_matrix_editor"]["df"].columns
+    )
+    assert {d.name: d.is_fill_in for d in persisted_rules_drivers} == {
+        "Alice": False,
+        "Bob": True,
+    }
 
     # 3. Add Driver panel: checking Fill-In Driver 🔄 sets targets/min_wkly/boost to 0/False & is_fill_in=True
     class _AddDriverFakeSt(_FakeStreamlit):
@@ -983,12 +1066,20 @@ def test_fill_in_ui_save_wiring_across_control_panel_availability_and_add_driver
         def selectbox(self, _label: str, options: list[Any], **_k: Any) -> Any:
             return options[0]
 
-        def checkbox(self, _label: str, value: bool = False, key: str = "", **_k: Any) -> bool:
+        def checkbox(
+            self, _label: str, value: bool = False, key: str = "", **_k: Any
+        ) -> bool:
             if "add_drv_fill_in_" in key or "add_drv_boost_" in key:
                 return True
             return value
 
-        def multiselect(self, _label: str, options: list[Any], default: list[Any] | None = None, **_k: Any) -> list[Any]:
+        def multiselect(
+            self,
+            _label: str,
+            options: list[Any],
+            default: list[Any] | None = None,
+            **_k: Any,
+        ) -> list[Any]:
             return list(default or [])
 
     add_state, _ = _build_fixture_state()
@@ -998,7 +1089,9 @@ def test_fill_in_ui_save_wiring_across_control_panel_availability_and_add_driver
     )
     added_profiles: list[DriverProfile] = []
 
-    async def _fake_add_driver(prof: DriverProfile, _email: str, **_kw: Any) -> dict[str, Any]:
+    async def _fake_add_driver(
+        prof: DriverProfile, _email: str, **_kw: Any
+    ) -> dict[str, Any]:
         added_profiles.append(prof)
         return {}
 
@@ -1054,27 +1147,53 @@ async def test_activate_schedule_reconciles_against_authoritative_db_roster_and_
     mgr_ctx = AuthContext.manager("lead@example.com")
     fleet = [VehicleSpec(vehicle_id="801", status="Active", shifts_per_day=2)]
     alex = DriverProfile(
-        name="Alex", shift_type="Morning", status="Active", avail_days_per_wk=5,
-        min_wkly=3, max_wkly=5, target_2wk=8, target_w1=4, target_w2=4,
+        name="Alex",
+        shift_type="Morning",
+        status="Active",
+        avail_days_per_wk=5,
+        min_wkly=3,
+        max_wkly=5,
+        target_2wk=8,
+        target_w1=4,
+        target_w2=4,
     )
     jordan = DriverProfile(
-        name="Jordan", shift_type="Morning", status="Active", avail_days_per_wk=5,
-        min_wkly=3, max_wkly=5, target_2wk=8, target_w1=4, target_w2=4,
+        name="Jordan",
+        shift_type="Morning",
+        status="Active",
+        avail_days_per_wk=5,
+        min_wkly=3,
+        max_wkly=5,
+        target_2wk=8,
+        target_w1=4,
+        target_w2=4,
     )
     morgan = DriverProfile(
-        name="Morgan", shift_type="Afternoon", status="Active", avail_days_per_wk=5,
-        min_wkly=0, max_wkly=5, target_2wk=0, target_w1=0, target_w2=0,
-        two_person_qualified=True, is_fill_in=True,
+        name="Morgan",
+        shift_type="Afternoon",
+        status="Active",
+        avail_days_per_wk=5,
+        min_wkly=0,
+        max_wkly=5,
+        target_2wk=0,
+        target_w1=0,
+        target_w2=0,
+        two_person_qualified=True,
+        is_fill_in=True,
     )
 
-    def _make_res(week1_start: date, res_drivers: list[DriverProfile]) -> ScheduleResult:
+    def _make_res(
+        week1_start: date, res_drivers: list[DriverProfile]
+    ) -> ScheduleResult:
         cd = CycleDateConfig(week1_start=week1_start, cycle_length_days=14)
         return ScheduleResult(
             status="OPTIMAL",
             objective_value=1.0,
             solve_time_seconds=0.05,
             fleet=deepcopy(fleet),
-            system_params=SystemConstraintParams(total_driver_headcount=len(res_drivers)),
+            system_params=SystemConstraintParams(
+                total_driver_headcount=len(res_drivers)
+            ),
             cycle_dates=cd,
             driver_profiles=deepcopy(res_drivers),
             assignments=[],
@@ -1117,7 +1236,9 @@ async def test_activate_schedule_reconciles_against_authoritative_db_roster_and_
         async with session_factory() as sess:
             orig_execute = sess.execute
 
-            async def _wrapped_execute(statement: Any, *args: Any, **kwargs: Any) -> Any:
+            async def _wrapped_execute(
+                statement: Any, *args: Any, **kwargs: Any
+            ) -> Any:
                 compiled_upper = str(
                     statement.compile(compile_kwargs={"literal_binds": True})
                 ).upper()
@@ -1163,8 +1284,12 @@ async def test_activate_schedule_reconciles_against_authoritative_db_roster_and_
         db_names = [
             r.name
             for r in (
-                await verify_sess.execute(select(DriverProfileORM).order_by(DriverProfileORM.name))
-            ).scalars().all()
+                await verify_sess.execute(
+                    select(DriverProfileORM).order_by(DriverProfileORM.name)
+                )
+            )
+            .scalars()
+            .all()
         ]
         assert db_names == ["Jordan", "Morgan"]
         meta5 = await verify_sess.get(ActiveScheduleMetadataORM, EMAIL_SETTINGS_META_ID)
@@ -1190,9 +1315,11 @@ async def test_activate_schedule_reconciles_against_authoritative_db_roster_and_
         db_names2 = [
             r.name
             for r in (
-                await verify_sess2.execute(select(DriverProfileORM).order_by(DriverProfileORM.name))
-            ).scalars().all()
+                await verify_sess2.execute(
+                    select(DriverProfileORM).order_by(DriverProfileORM.name)
+                )
+            )
+            .scalars()
+            .all()
         ]
         assert db_names2 == ["Jordan", "Morgan"]
-
-

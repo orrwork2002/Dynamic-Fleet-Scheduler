@@ -103,8 +103,13 @@ def _make_schedule(
         objective_value=5.0,
         solve_time_seconds=0.1,
         assignments=[],
-        grid_lookup=grid_lookup or {(0, "101", "Morning"): "Alice", (1, "101", "Morning"): "OPEN (Unfilled)"},
-        driver_lookup=driver_lookup or {("Alice", 0): ("Morning", "101"), ("Alice", 1): ("CALLED OUT (Morning)", "101")},
+        grid_lookup=grid_lookup
+        or {(0, "101", "Morning"): "Alice", (1, "101", "Morning"): "OPEN (Unfilled)"},
+        driver_lookup=driver_lookup
+        or {
+            ("Alice", 0): ("Morning", "101"),
+            ("Alice", 1): ("CALLED OUT (Morning)", "101"),
+        },
         fleet=fleet,
         driver_profiles=drivers,
         system_params=SystemConstraintParams(fair_share_target_avg=fair_share),
@@ -134,18 +139,32 @@ def _install_fake_widgets(
     monkeypatch.setattr(st, "write", lambda *_a, **_kw: None)
     monkeypatch.setattr(st, "container", lambda **_kw: _DummyCtx())
     monkeypatch.setattr(st, "expander", lambda *_a, **_kw: _DummyCtx())
-    monkeypatch.setattr(st, "columns", lambda spec: [_DummyCtx() for _ in (range(spec) if isinstance(spec, int) else spec)])
+    monkeypatch.setattr(
+        st,
+        "columns",
+        lambda spec: [
+            _DummyCtx() for _ in (range(spec) if isinstance(spec, int) else spec)
+        ],
+    )
     monkeypatch.setattr(st, "tabs", lambda labels: [_DummyCtx() for _ in labels])
     monkeypatch.setattr(st, "selectbox", lambda _l, options, **_kw: options[0])
     monkeypatch.setattr(st, "checkbox", lambda _l, value=False, **_kw: bool(value))
     monkeypatch.setattr(st, "text_input", lambda _l, value="", **_kw: value)
     monkeypatch.setattr(st, "number_input", lambda _l, value=8, **_kw: value)
-    monkeypatch.setattr(st, "multiselect", lambda _l, options, default=None, **_kw: list(default or []))
+    monkeypatch.setattr(
+        st, "multiselect", lambda _l, options, default=None, **_kw: list(default or [])
+    )
     monkeypatch.setattr(st, "file_uploader", lambda *_a, **_kw: None)
     monkeypatch.setattr(st, "dataframe", lambda *_a, **_kw: None)
-    monkeypatch.setattr(st, "error", lambda msg, **_kw: recorded["errors"].append(str(msg)))
-    monkeypatch.setattr(st, "info", lambda msg, **_kw: recorded["infos"].append(str(msg)))
-    monkeypatch.setattr(st, "success", lambda msg, **_kw: recorded["successes"].append(str(msg)))
+    monkeypatch.setattr(
+        st, "error", lambda msg, **_kw: recorded["errors"].append(str(msg))
+    )
+    monkeypatch.setattr(
+        st, "info", lambda msg, **_kw: recorded["infos"].append(str(msg))
+    )
+    monkeypatch.setattr(
+        st, "success", lambda msg, **_kw: recorded["successes"].append(str(msg))
+    )
 
     def _fake_data_editor(df: Any, **_kw: Any) -> Any:
         recorded["data_editors"].append(df)
@@ -180,8 +199,12 @@ def test_past_schedule_excel_export_cache_hit_and_invalidation(
     res_v1 = _make_schedule(grid_lookup={(0, "101", "Morning"): "Alice"})
     tok_v1 = past_mod._compute_past_schedule_revision_token("rec-1", res_v1)
 
-    first = past_mod._cached_export_past_schedule_excel(tok_v1, res_v1, auth_context=mgr_ctx)
-    second = past_mod._cached_export_past_schedule_excel(tok_v1, res_v1, auth_context=mgr_ctx)
+    first = past_mod._cached_export_past_schedule_excel(
+        tok_v1, res_v1, auth_context=mgr_ctx
+    )
+    second = past_mod._cached_export_past_schedule_excel(
+        tok_v1, res_v1, auth_context=mgr_ctx
+    )
     assert first == b"xlsx-v1"
     assert second == b"xlsx-v1"
     assert export_mock.call_count == 1
@@ -192,18 +215,24 @@ def test_past_schedule_excel_export_cache_hit_and_invalidation(
         AuthContext(role=ROLE_DRIVER, passcode_verified=True, passcode_version=1),
     ):
         with pytest.raises(AuthorizationError):
-            past_mod._cached_export_past_schedule_excel(tok_v1, res_v1, auth_context=denied_ctx)
+            past_mod._cached_export_past_schedule_excel(
+                tok_v1, res_v1, auth_context=denied_ctx
+            )
 
     res_v2 = _make_schedule(grid_lookup={(0, "101", "Morning"): "Bob"})
     tok_v2 = past_mod._compute_past_schedule_revision_token("rec-1", res_v2)
     assert tok_v2 != tok_v1
 
-    third = past_mod._cached_export_past_schedule_excel(tok_v2, res_v2, auth_context=mgr_ctx)
+    third = past_mod._cached_export_past_schedule_excel(
+        tok_v2, res_v2, auth_context=mgr_ctx
+    )
     assert third == b"xlsx-v2"
     assert export_mock.call_count == 2
 
 
-def test_sidebar_and_past_schedule_revision_tokens_invalidate_on_metadata_and_driver_lookup_edits() -> None:
+def test_sidebar_and_past_schedule_revision_tokens_invalidate_on_metadata_and_driver_lookup_edits() -> (
+    None
+):
     """Task 36: Editing driver_lookup, driver metadata, or system_params changes revision tokens."""
     base = _make_schedule(fair_share=10)
     base_sidebar_tok = sidebar_mod._compute_schedule_revision_token(base)
@@ -216,18 +245,29 @@ def test_sidebar_and_past_schedule_revision_tokens_invalidate_on_metadata_and_dr
         fair_share=10,
     )
     assert sidebar_mod._compute_schedule_revision_token(dl_changed) != base_sidebar_tok
-    assert past_mod._compute_past_schedule_revision_token("rec-1", dl_changed) != base_past_tok
+    assert (
+        past_mod._compute_past_schedule_revision_token("rec-1", dl_changed)
+        != base_past_tok
+    )
 
     # 2. DriverProfile metadata change (custom_notes / priority_boost / unavailable_days)
     meta_changed = _make_schedule(fair_share=10)
     meta_changed.driver_profiles[0].custom_notes = "Needs Monday off"
-    assert sidebar_mod._compute_schedule_revision_token(meta_changed) != base_sidebar_tok
-    assert past_mod._compute_past_schedule_revision_token("rec-1", meta_changed) != base_past_tok
+    assert (
+        sidebar_mod._compute_schedule_revision_token(meta_changed) != base_sidebar_tok
+    )
+    assert (
+        past_mod._compute_past_schedule_revision_token("rec-1", meta_changed)
+        != base_past_tok
+    )
 
     # 3. SystemConstraintParams change (fair_share_target_avg)
     sys_changed = _make_schedule(fair_share=12)
     assert sidebar_mod._compute_schedule_revision_token(sys_changed) != base_sidebar_tok
-    assert past_mod._compute_past_schedule_revision_token("rec-1", sys_changed) != base_past_tok
+    assert (
+        past_mod._compute_past_schedule_revision_token("rec-1", sys_changed)
+        != base_past_tok
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -285,10 +325,18 @@ def test_past_schedules_allowed_for_manager_uses_fair_share_benchmark_and_caches
     st.session_state["history_records"] = [rec]
     st.session_state["archive_snapshots_map"] = {}
 
-    monkeypatch.setattr(past_mod, "_reconstruct_schedule_from_history_record", lambda *_a, **_kw: sched)
-    monkeypatch.setattr(past_mod, "_export_schedule_to_excel_crew_aware", lambda _r, **_kw: b"cached-xlsx")
+    monkeypatch.setattr(
+        past_mod, "_reconstruct_schedule_from_history_record", lambda *_a, **_kw: sched
+    )
+    monkeypatch.setattr(
+        past_mod,
+        "_export_schedule_to_excel_crew_aware",
+        lambda _r, **_kw: b"cached-xlsx",
+    )
     monkeypatch.setattr(past_mod, "_render_master_schedule_section", MagicMock())
-    monkeypatch.setattr(past_mod, "_render_individual_driver_schedule_view", MagicMock())
+    monkeypatch.setattr(
+        past_mod, "_render_individual_driver_schedule_view", MagicMock()
+    )
 
     past_mod._render_past_schedules_tab(res=sched, cd=sched.cycle_dates)
 
@@ -310,12 +358,18 @@ def test_components_has_zero_circular_ui_imports_and_preserves_signatures() -> N
     tree = ast.parse(src_path.read_text(encoding="utf-8"))
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom) and node.module:
-            assert not node.module.startswith("src.ui"), f"Circular UI import found: {node.module}"
+            assert not node.module.startswith("src.ui"), (
+                f"Circular UI import found: {node.module}"
+            )
         if isinstance(node, ast.Import):
             for alias in node.names:
-                assert not alias.name.startswith("src.ui"), f"Circular UI import found: {alias.name}"
+                assert not alias.name.startswith("src.ui"), (
+                    f"Circular UI import found: {alias.name}"
+                )
 
-    roster_sig = inspect.signature(components_mod._render_driver_roster_add_remove_email_manager)
+    roster_sig = inspect.signature(
+        components_mod._render_driver_roster_add_remove_email_manager
+    )
     blocks_sig = inspect.signature(components_mod._render_published_blocks_manager_card)
     assert list(roster_sig.parameters.keys()) == ["key_suffix"]
     assert list(blocks_sig.parameters.keys()) == ["key_suffix"]
@@ -342,10 +396,14 @@ def test_components_sanitizes_db_exception_and_never_leaks_connection_string(
         raise OperationalError(
             "SELECT 1",
             {},
-            RuntimeError("postgresql://secret_user:secret_pass@ep-prod.neon.tech/db failed"),
+            RuntimeError(
+                "postgresql://secret_user:secret_pass@ep-prod.neon.tech/db failed"
+            ),
         )
 
-    monkeypatch.setattr(components_mod, "_get_driver_email_map", lambda: {"Alice": "alice@example.com"})
+    monkeypatch.setattr(
+        components_mod, "_get_driver_email_map", lambda: {"Alice": "alice@example.com"}
+    )
     monkeypatch.setattr(components_mod, "_save_email_settings_and_log_to_db", _db_boom)
 
     with caplog.at_level("ERROR"):
@@ -355,7 +413,9 @@ def test_components_sanitizes_db_exception_and_never_leaks_connection_string(
     assert "secret_pass" not in recorded["errors"][0]
     assert "postgresql://" not in recorded["errors"][0]
     assert "database error" in recorded["errors"][0].lower()
-    assert any("Failed to save driver email directory" in r.message for r in caplog.records)
+    assert any(
+        "Failed to save driver email directory" in r.message for r in caplog.records
+    )
 
 
 def test_past_schedules_both_stack_buttons_catch_overlap_value_error(
@@ -388,13 +448,21 @@ def test_past_schedules_both_stack_buttons_catch_overlap_value_error(
 
     # Button 1: Stack archived cycle on top
     _setup_state()
-    rec1 = _install_fake_widgets(monkeypatch, button_clicks={"btn_stack_past_rec-overlap": True})
+    rec1 = _install_fake_widgets(
+        monkeypatch, button_clicks={"btn_stack_past_rec-overlap": True}
+    )
     rerun1 = MagicMock()
     monkeypatch.setattr(st, "rerun", rerun1)
-    monkeypatch.setattr(past_mod, "_reconstruct_schedule_from_history_record", lambda *_a, **_kw: sched)
-    monkeypatch.setattr(past_mod, "_export_schedule_to_excel_crew_aware", lambda _r, **_kw: b"xlsx")
+    monkeypatch.setattr(
+        past_mod, "_reconstruct_schedule_from_history_record", lambda *_a, **_kw: sched
+    )
+    monkeypatch.setattr(
+        past_mod, "_export_schedule_to_excel_crew_aware", lambda _r, **_kw: b"xlsx"
+    )
     monkeypatch.setattr(past_mod, "_render_master_schedule_section", MagicMock())
-    monkeypatch.setattr(past_mod, "_render_individual_driver_schedule_view", MagicMock())
+    monkeypatch.setattr(
+        past_mod, "_render_individual_driver_schedule_view", MagicMock()
+    )
     monkeypatch.setattr(
         past_mod,
         "_add_or_update_stacked_schedule_block",
@@ -407,7 +475,9 @@ def test_past_schedules_both_stack_buttons_catch_overlap_value_error(
 
     # Button 2: Stack imported Excel on top
     _setup_state()
-    rec2 = _install_fake_widgets(monkeypatch, button_clicks={"btn_stack_hist_xlsx": True})
+    rec2 = _install_fake_widgets(
+        monkeypatch, button_clicks={"btn_stack_hist_xlsx": True}
+    )
     rerun2 = MagicMock()
     monkeypatch.setattr(st, "rerun", rerun2)
 
@@ -419,11 +489,19 @@ def test_past_schedules_both_stack_buttons_catch_overlap_value_error(
             return b"fake-xlsx"
 
     monkeypatch.setattr(st, "file_uploader", lambda *_a, **_kw: _FakeUpload())
-    monkeypatch.setattr(past_mod, "import_schedule_from_excel", lambda *_a, **_kw: sched)
-    monkeypatch.setattr(past_mod, "_reconstruct_schedule_from_history_record", lambda *_a, **_kw: sched)
-    monkeypatch.setattr(past_mod, "_export_schedule_to_excel_crew_aware", lambda _r, **_kw: b"xlsx")
+    monkeypatch.setattr(
+        past_mod, "import_schedule_from_excel", lambda *_a, **_kw: sched
+    )
+    monkeypatch.setattr(
+        past_mod, "_reconstruct_schedule_from_history_record", lambda *_a, **_kw: sched
+    )
+    monkeypatch.setattr(
+        past_mod, "_export_schedule_to_excel_crew_aware", lambda _r, **_kw: b"xlsx"
+    )
     monkeypatch.setattr(past_mod, "_render_master_schedule_section", MagicMock())
-    monkeypatch.setattr(past_mod, "_render_individual_driver_schedule_view", MagicMock())
+    monkeypatch.setattr(
+        past_mod, "_render_individual_driver_schedule_view", MagicMock()
+    )
     monkeypatch.setattr(
         past_mod,
         "_add_or_update_stacked_schedule_block",
@@ -442,8 +520,14 @@ def test_components_and_draft_reuse_canonical_next_block_helper_and_gate_session
     from src import schedule_manager as sm
     from src.ui import draft_sandbox_tab as draft_mod
 
-    assert components_mod.build_next_block_schedule_for_stack is sm.build_next_block_schedule_for_stack
-    assert draft_mod.build_next_block_schedule_for_stack is sm.build_next_block_schedule_for_stack
+    assert (
+        components_mod.build_next_block_schedule_for_stack
+        is sm.build_next_block_schedule_for_stack
+    )
+    assert (
+        draft_mod.build_next_block_schedule_for_stack
+        is sm.build_next_block_schedule_for_stack
+    )
     assert not hasattr(components_mod, "_build_next_block_schedule_for_stack")
 
     # Failed DB save in components.py must leave st.session_state["custom_driver_emails"] untouched.
@@ -466,7 +550,9 @@ def test_components_and_draft_reuse_canonical_next_block_helper_and_gate_session
         raise OperationalError("UPDATE", {}, RuntimeError("db unavailable"))
 
     monkeypatch.setattr(st, "data_editor", _edited_df)
-    monkeypatch.setattr(components_mod, "_get_driver_email_map", lambda: dict(original_emails))
+    monkeypatch.setattr(
+        components_mod, "_get_driver_email_map", lambda: dict(original_emails)
+    )
     monkeypatch.setattr(components_mod, "_save_email_settings_and_log_to_db", _db_fail)
 
     components_mod._render_driver_roster_add_remove_email_manager("test")

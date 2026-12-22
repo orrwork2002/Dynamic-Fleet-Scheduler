@@ -175,12 +175,16 @@ def _install_fake_streamlit_widgets(
     monkeypatch.setattr(st, "expander", lambda *_a, **_kw: _DummyCtx())
 
     def _fake_form(key: str, **kw: Any) -> _DummyCtx:
-        recorded["forms"].append({"key": key, "clear_on_submit": bool(kw.get("clear_on_submit", False))})
+        recorded["forms"].append(
+            {"key": key, "clear_on_submit": bool(kw.get("clear_on_submit", False))}
+        )
         return _DummyCtx()
 
     def _fake_form_submit_button(label: str = "Submit", **kw: Any) -> bool:
         disabled = bool(kw.get("disabled", False))
-        recorded["buttons"].append({"label": label, "disabled": disabled, "key": kw.get("key")})
+        recorded["buttons"].append(
+            {"label": label, "disabled": disabled, "key": kw.get("key")}
+        )
         key = str(kw.get("key") or label)
         return bool(clicks.get(key, False) or clicks.get(label, False)) and not disabled
 
@@ -190,14 +194,32 @@ def _install_fake_streamlit_widgets(
     monkeypatch.setattr(st, "file_uploader", lambda *_a, **_kw: None)
     monkeypatch.setattr(st, "slider", lambda _l, _mn, _mx, val, *_a, **_kw: val)
     monkeypatch.setattr(st, "radio", lambda _l, options, **_kw: options[0])
-    monkeypatch.setattr(st, "selectbox", lambda _l, options, index=0, **_kw: options[index])
-    monkeypatch.setattr(st, "columns", lambda spec: [_DummyCtx() for _ in (range(spec) if isinstance(spec, int) else spec)])
+    monkeypatch.setattr(
+        st, "selectbox", lambda _l, options, index=0, **_kw: options[index]
+    )
+    monkeypatch.setattr(
+        st,
+        "columns",
+        lambda spec: [
+            _DummyCtx() for _ in (range(spec) if isinstance(spec, int) else spec)
+        ],
+    )
     monkeypatch.setattr(st, "tabs", lambda labels: [_DummyCtx() for _ in labels])
-    monkeypatch.setattr(st, "error", lambda msg, **_kw: recorded["errors"].append(str(msg)))
-    monkeypatch.setattr(st, "warning", lambda msg, **_kw: recorded["warnings"].append(str(msg)))
-    monkeypatch.setattr(st, "success", lambda msg, **_kw: recorded["successes"].append(str(msg)))
-    monkeypatch.setattr(st, "info", lambda msg, **_kw: recorded["infos"].append(str(msg)))
-    monkeypatch.setattr(st, "markdown", lambda msg, **_kw: recorded["markdown"].append(str(msg)))
+    monkeypatch.setattr(
+        st, "error", lambda msg, **_kw: recorded["errors"].append(str(msg))
+    )
+    monkeypatch.setattr(
+        st, "warning", lambda msg, **_kw: recorded["warnings"].append(str(msg))
+    )
+    monkeypatch.setattr(
+        st, "success", lambda msg, **_kw: recorded["successes"].append(str(msg))
+    )
+    monkeypatch.setattr(
+        st, "info", lambda msg, **_kw: recorded["infos"].append(str(msg))
+    )
+    monkeypatch.setattr(
+        st, "markdown", lambda msg, **_kw: recorded["markdown"].append(str(msg))
+    )
 
     def _fake_checkbox(label: str, value: bool = False, **kw: Any) -> bool:
         key = str(kw.get("key") or label)
@@ -206,12 +228,20 @@ def _install_fake_streamlit_widgets(
         return bool(value)
 
     def _fake_button(label: str, **kw: Any) -> bool:
-        recorded["buttons"].append({"label": label, "disabled": bool(kw.get("disabled", False)), "key": kw.get("key")})
+        recorded["buttons"].append(
+            {
+                "label": label,
+                "disabled": bool(kw.get("disabled", False)),
+                "key": kw.get("key"),
+            }
+        )
         key = str(kw.get("key") or label)
         return bool(clicks.get(key, False)) and not bool(kw.get("disabled", False))
 
     def _fake_download_button(label: str, **kw: Any) -> bool:
-        recorded["download_buttons"].append({"label": label, "file_name": kw.get("file_name")})
+        recorded["download_buttons"].append(
+            {"label": label, "file_name": kw.get("file_name")}
+        )
         return False
 
     monkeypatch.setattr(st, "checkbox", _fake_checkbox)
@@ -254,17 +284,23 @@ def test_driver_with_stale_passcode_version_kicked_out_before_banner(
     st.session_state[SESSION_PASSCODE_VERIFIED_KEY] = True
     st.session_state[SESSION_PASSCODE_VERSION_KEY] = 1
 
-    async def _fake_verify_stale(*_a: Any, session_state: Any = None, **_kw: Any) -> AuthContext:
+    async def _fake_verify_stale(
+        *_a: Any, session_state: Any = None, **_kw: Any
+    ) -> AuthContext:
         assert type(session_state) is dict
         session_state[SESSION_PASSCODE_VERIFIED_KEY] = False
         session_state.pop(SESSION_PASSCODE_VERSION_KEY, None)
-        raise AuthorizationError("The shared app passcode was rotated. Please re-enter the current passcode.")
+        raise AuthorizationError(
+            "The shared app passcode was rotated. Please re-enter the current passcode."
+        )
 
     init_mock = MagicMock()
     banner_mock = MagicMock()
     sidebar_mock = MagicMock()
 
-    monkeypatch.setattr(app_module, "verify_session_passcode_current", _fake_verify_stale)
+    monkeypatch.setattr(
+        app_module, "verify_session_passcode_current", _fake_verify_stale
+    )
     monkeypatch.setattr(app_module, "_init_session_state", init_mock)
     monkeypatch.setattr(app_module, "_render_top_hub_banner", banner_mock)
     monkeypatch.setattr(app_module, "render_sidebar", sidebar_mock)
@@ -311,7 +347,9 @@ def test_transient_db_error_at_gate_does_not_pin_hydrated_session_read_only(
     monkeypatch.setattr(app_module, "render_sidebar", sidebar_mock)
     monkeypatch.setattr(app_module, "_get_published_schedule_blocks", list)
     monkeypatch.setattr(app_module, "_render_master_schedule_section", MagicMock())
-    monkeypatch.setattr(app_module, "_render_individual_driver_schedule_view", MagicMock())
+    monkeypatch.setattr(
+        app_module, "_render_individual_driver_schedule_view", MagicMock()
+    )
     monkeypatch.setattr(app_module, "_render_shift_swap_portal_tab", MagicMock())
 
     app_module.main()
@@ -342,7 +380,11 @@ def test_driver_with_current_passcode_renders_driver_tabs_only(
     async def _fake_verify_ok(*_a: Any, **_kw: Any) -> AuthContext:
         return AuthContext.driver(passcode_version=2)
 
-    init_mock = MagicMock(side_effect=lambda: st.session_state.update({"schedule_result": sample, "db_read_error": False}))
+    init_mock = MagicMock(
+        side_effect=lambda: st.session_state.update(
+            {"schedule_result": sample, "db_read_error": False}
+        )
+    )
     banner_mock = MagicMock()
     sidebar_mock = MagicMock()
     master_mock = MagicMock()
@@ -357,7 +399,9 @@ def test_driver_with_current_passcode_renders_driver_tabs_only(
     monkeypatch.setattr(app_module, "render_sidebar", sidebar_mock)
     monkeypatch.setattr(app_module, "_get_published_schedule_blocks", list)
     monkeypatch.setattr(app_module, "_render_master_schedule_section", master_mock)
-    monkeypatch.setattr(app_module, "_render_individual_driver_schedule_view", indiv_mock)
+    monkeypatch.setattr(
+        app_module, "_render_individual_driver_schedule_view", indiv_mock
+    )
     monkeypatch.setattr(app_module, "_render_shift_swap_portal_tab", swap_mock)
     monkeypatch.setattr(app_module, "_render_control_panel_tab", cp_mock)
 
@@ -396,7 +440,9 @@ def test_manager_renders_manager_tabs_and_surfaces_db_read_error_banner(
     monkeypatch.setattr(app_module, "_render_control_panel_tab", cp_mock)
     monkeypatch.setattr(app_module, "_render_draft_sandbox_tab", draft_mock)
     monkeypatch.setattr(app_module, "_render_master_schedule_section", MagicMock())
-    monkeypatch.setattr(app_module, "_render_individual_driver_schedule_view", MagicMock())
+    monkeypatch.setattr(
+        app_module, "_render_individual_driver_schedule_view", MagicMock()
+    )
     monkeypatch.setattr(app_module, "_render_availability_rules_tab", MagicMock())
     monkeypatch.setattr(app_module, "_render_past_schedules_tab", past_mock)
     monkeypatch.setattr(app_module, "_render_shift_swap_portal_tab", swap_mock)
@@ -434,7 +480,9 @@ def test_sidebar_hides_excel_download_when_unauthenticated(
     assert recorded["download_buttons"] == []
 
 
-@pytest.mark.parametrize("with_pin", [False, True], ids=["driver_no_pin", "driver_with_pin"])
+@pytest.mark.parametrize(
+    "with_pin", [False, True], ids=["driver_no_pin", "driver_with_pin"]
+)
 def test_sidebar_hides_manager_excel_workbook_from_drivers(
     monkeypatch: pytest.MonkeyPatch,
     with_pin: bool,
@@ -482,7 +530,9 @@ def test_sidebar_manager_factory_reset_requires_confirmation_and_degraded_disabl
     st.session_state["db_read_error"] = True
 
     monkeypatch.setattr(
-        sidebar_mod, "_cached_export_schedule_excel", lambda _tok, _res, **_kw: b"xlsx-bytes"
+        sidebar_mod,
+        "_cached_export_schedule_excel",
+        lambda _tok, _res, **_kw: b"xlsx-bytes",
     )
 
     sidebar_mod.render_sidebar(cd=sample.cycle_dates, published_blocks=[])
@@ -510,17 +560,26 @@ def test_sidebar_draft_solve_attaches_only_immediately_preceding_block(
     published_starts: list[date],
     expected_preceding_start: date | None,
 ) -> None:
-    _install_fake_streamlit_widgets(monkeypatch, button_clicks={"🚀 Solve Schedule": True})
+    _install_fake_streamlit_widgets(
+        monkeypatch, button_clicks={"🚀 Solve Schedule": True}
+    )
     monkeypatch.setattr(
         st,
         "radio",
-        lambda _l, options, **kw: "draft" if kw.get("key") == "sidebar_solve_target_radio" else options[0],
+        lambda _l, options, **kw: (
+            "draft" if kw.get("key") == "sidebar_solve_target_radio" else options[0]
+        ),
     )
     monkeypatch.setattr(st, "rerun", MagicMock())
 
     draft_base = _make_sample_schedule(week1_start=date(2027, 1, 3))
     published = [
-        (start.isoformat(), f"Cycle {start}", _make_sample_schedule(week1_start=start), idx == 0)
+        (
+            start.isoformat(),
+            f"Cycle {start}",
+            _make_sample_schedule(week1_start=start),
+            idx == 0,
+        )
         for idx, start in enumerate(published_starts)
     ]
     st.session_state[SESSION_MANAGER_EMAIL_KEY] = "mgr@example.com"
@@ -542,11 +601,15 @@ def test_sidebar_draft_solve_attaches_only_immediately_preceding_block(
             return _make_sample_schedule(week1_start=date(2027, 1, 3))
 
     monkeypatch.setattr(sidebar_mod, "FleetScheduleSolver", _FakeSolver)
-    monkeypatch.setattr(sidebar_mod, "_save_draft_bundle_to_db", MagicMock(return_value=None))
+    monkeypatch.setattr(
+        sidebar_mod, "_save_draft_bundle_to_db", MagicMock(return_value=None)
+    )
     monkeypatch.setattr(sidebar_mod, "run_async", lambda value: value)
     monkeypatch.setattr(sidebar_mod, "_refresh_session_cache_from_db", MagicMock())
     monkeypatch.setattr(
-        sidebar_mod, "_cached_export_schedule_excel", lambda _tok, _res, **_kw: b"xlsx-bytes"
+        sidebar_mod,
+        "_cached_export_schedule_excel",
+        lambda _tok, _res, **_kw: b"xlsx-bytes",
     )
 
     sidebar_mod.render_sidebar(cd=draft_base.cycle_dates, published_blocks=published)
@@ -563,7 +626,9 @@ def test_sidebar_draft_solve_attaches_only_immediately_preceding_block(
 def test_sidebar_revision_token_changes_when_grid_changes() -> None:
     res1 = _make_sample_schedule(grid_lookup={(0, "101", "Morning"): "Alice"})
     res2 = _make_sample_schedule(grid_lookup={(0, "101", "Morning"): "Bob"})
-    assert sidebar_mod._compute_schedule_revision_token(res1) != sidebar_mod._compute_schedule_revision_token(res2)
+    assert sidebar_mod._compute_schedule_revision_token(
+        res1
+    ) != sidebar_mod._compute_schedule_revision_token(res2)
 
 
 # ---------------------------------------------------------------------------
@@ -576,8 +641,26 @@ def test_sidebar_revision_token_changes_when_grid_changes() -> None:
     [
         (AuthContext.unauthenticated(), "Alice", False),
         (AuthContext.driver(passcode_version=1), "Alice", False),
-        (AuthContext.driver(passcode_version=1, driver_name="Bob", driver_pin_verified=True, driver_pin_version=1), "Alice", False),
-        (AuthContext.driver(passcode_version=1, driver_name="Alice", driver_pin_verified=True, driver_pin_version=1), "Alice", True),
+        (
+            AuthContext.driver(
+                passcode_version=1,
+                driver_name="Bob",
+                driver_pin_verified=True,
+                driver_pin_version=1,
+            ),
+            "Alice",
+            False,
+        ),
+        (
+            AuthContext.driver(
+                passcode_version=1,
+                driver_name="Alice",
+                driver_pin_verified=True,
+                driver_pin_version=1,
+            ),
+            "Alice",
+            True,
+        ),
         (AuthContext.manager("mgr@example.com"), "Alice", True),
     ],
 )
@@ -586,7 +669,9 @@ def test_individual_schedule_private_details_role_matrix(
     target_driver: str,
     expected: bool,
 ) -> None:
-    assert indiv_mod._can_view_driver_private_details(target_driver, auth_ctx) is expected
+    assert (
+        indiv_mod._can_view_driver_private_details(target_driver, auth_ctx) is expected
+    )
 
 
 def test_individual_schedule_db_error_logs_and_shows_warning_banner(
@@ -605,10 +690,14 @@ def test_individual_schedule_db_error_logs_and_shows_warning_banner(
     )
 
     assert result == {}
-    assert any("Unable to load personal call-out records" in w for w in recorded["warnings"])
+    assert any(
+        "Unable to load personal call-out records" in w for w in recorded["warnings"]
+    )
 
 
-def test_individual_dataframe_masks_callout_for_unverified_driver_and_fixes_non_sunday_weekday() -> None:
+def test_individual_dataframe_masks_callout_for_unverified_driver_and_fixes_non_sunday_weekday() -> (
+    None
+):
     # 2026-06-03 is a Wednesday (calendar_weekday_idx == 3); Cara is available only on Wednesday (3)
     res = _make_sample_schedule(
         week1_start=date(2026, 6, 3),
@@ -727,11 +816,19 @@ def test_app_passcode_gate_passes_plain_dict_snapshot_and_syncs_grant_and_kickou
     seen_states: list[Any] = []
     rerun_mock = MagicMock()
 
-    monkeypatch.setattr(st, "text_input", lambda _l, **kw: "good-pass" if kw.get("key") == "entry_passcode_input" else "")
-    monkeypatch.setattr(st, "form_submit_button", lambda label, **_kw: "Enter Scheduler" in label)
+    monkeypatch.setattr(
+        st,
+        "text_input",
+        lambda _l, **kw: "good-pass" if kw.get("key") == "entry_passcode_input" else "",
+    )
+    monkeypatch.setattr(
+        st, "form_submit_button", lambda label, **_kw: "Enter Scheduler" in label
+    )
     monkeypatch.setattr(st, "rerun", rerun_mock)
 
-    async def _fake_auth_passcode(candidate: str, *, session_state: Any = None, **_kw: Any) -> tuple[bool, str]:
+    async def _fake_auth_passcode(
+        candidate: str, *, session_state: Any = None, **_kw: Any
+    ) -> tuple[bool, str]:
         seen_states.append(session_state)
         assert candidate == "good-pass"
         assert type(session_state) is dict
@@ -753,7 +850,9 @@ def test_app_passcode_gate_passes_plain_dict_snapshot_and_syncs_grant_and_kickou
     st.session_state[SESSION_DRIVER_PIN_VERSION_KEY] = 1
     verify_states: list[Any] = []
 
-    async def _fake_verify_kickout(*_a: Any, session_state: Any = None, **_kw: Any) -> AuthContext:
+    async def _fake_verify_kickout(
+        *_a: Any, session_state: Any = None, **_kw: Any
+    ) -> AuthContext:
         verify_states.append(session_state)
         assert type(session_state) is dict
         assert session_state is not st.session_state
@@ -764,7 +863,9 @@ def test_app_passcode_gate_passes_plain_dict_snapshot_and_syncs_grant_and_kickou
         session_state.pop(SESSION_DRIVER_PIN_VERSION_KEY, None)
         raise AuthorizationError("Passcode rotated.")
 
-    monkeypatch.setattr(app_module, "verify_session_passcode_current", _fake_verify_kickout)
+    monkeypatch.setattr(
+        app_module, "verify_session_passcode_current", _fake_verify_kickout
+    )
     monkeypatch.setattr(app_module, "_render_entry_passcode_gate", MagicMock())
 
     assert app_module._enforce_entry_passcode_gate() is False
@@ -800,15 +901,23 @@ def _run_main_as_pin_verified_driver(
     def _capture_individual_tab(*_a: Any, **_kw: Any) -> None:
         seen["tab_ctx"] = get_current_auth_context()
 
-    monkeypatch.setattr(app_module, "verify_session_passcode_current", _fake_verify_passcode_ok)
+    monkeypatch.setattr(
+        app_module, "verify_session_passcode_current", _fake_verify_passcode_ok
+    )
     monkeypatch.setattr(auth_mod, "get_driver_pin_status", pin_status_lookup)
-    monkeypatch.setattr(app_module, "_init_session_state", lambda: st.session_state.update({"schedule_result": sample}))
+    monkeypatch.setattr(
+        app_module,
+        "_init_session_state",
+        lambda: st.session_state.update({"schedule_result": sample}),
+    )
     monkeypatch.setattr(app_module, "_inject_custom_ui_styles", MagicMock())
     monkeypatch.setattr(app_module, "_render_top_hub_banner", MagicMock())
     monkeypatch.setattr(app_module, "render_sidebar", MagicMock())
     monkeypatch.setattr(app_module, "_get_published_schedule_blocks", list)
     monkeypatch.setattr(app_module, "_render_master_schedule_section", MagicMock())
-    monkeypatch.setattr(app_module, "_render_individual_driver_schedule_view", _capture_individual_tab)
+    monkeypatch.setattr(
+        app_module, "_render_individual_driver_schedule_view", _capture_individual_tab
+    )
     monkeypatch.setattr(app_module, "_render_shift_swap_portal_tab", MagicMock())
 
     app_module.main()
@@ -820,17 +929,35 @@ def _run_main_as_pin_verified_driver(
     [
         (
             "pin_cleared_by_manager",
-            DriverPinStatus(driver_name="Alice", has_pin=False, pin_version=None, updated_at=None, reset_by="mgr@example.com"),
+            DriverPinStatus(
+                driver_name="Alice",
+                has_pin=False,
+                pin_version=None,
+                updated_at=None,
+                reset_by="mgr@example.com",
+            ),
             True,
         ),
         (
             "pin_replaced_or_re_registered",
-            DriverPinStatus(driver_name="Alice", has_pin=True, pin_version=3, updated_at=None, reset_by=None),
+            DriverPinStatus(
+                driver_name="Alice",
+                has_pin=True,
+                pin_version=3,
+                updated_at=None,
+                reset_by=None,
+            ),
             True,
         ),
         (
             "pin_unchanged",
-            DriverPinStatus(driver_name="Alice", has_pin=True, pin_version=1, updated_at=None, reset_by=None),
+            DriverPinStatus(
+                driver_name="Alice",
+                has_pin=True,
+                pin_version=1,
+                updated_at=None,
+                reset_by=None,
+            ),
             False,
         ),
     ],
@@ -890,7 +1017,9 @@ def test_gate_db_error_during_pin_check_locks_personal_details_but_keeps_shared_
     assert SESSION_DRIVER_NAME_KEY not in st.session_state
     assert SESSION_DRIVER_PIN_VERSION_KEY not in st.session_state
     assert st.session_state[SESSION_PASSCODE_VERIFIED_KEY] is True
-    assert any("couldn't confirm your driver pin" in w.lower() for w in recorded["warnings"])
+    assert any(
+        "couldn't confirm your driver pin" in w.lower() for w in recorded["warnings"]
+    )
     assert st.session_state.get("db_read_error") is False
 
 
@@ -909,9 +1038,17 @@ def test_driver_pin_gate_passes_plain_dict_snapshot_for_verify_and_register(
     monkeypatch.setattr(st, "text_input", lambda *_a, **_kw: "1234")
 
     async def _status_has_pin(_name: str) -> DriverPinStatus:
-        return DriverPinStatus(driver_name="Alice", has_pin=True, pin_version=1, updated_at=None, reset_by=None)
+        return DriverPinStatus(
+            driver_name="Alice",
+            has_pin=True,
+            pin_version=1,
+            updated_at=None,
+            reset_by=None,
+        )
 
-    async def _fake_auth_pin(name: str, pin: str, *, session_state: Any = None, **_kw: Any) -> tuple[bool, str]:
+    async def _fake_auth_pin(
+        name: str, pin: str, *, session_state: Any = None, **_kw: Any
+    ) -> tuple[bool, str]:
         assert name == "Alice"
         assert pin == "1234"
         assert type(session_state) is dict
@@ -928,7 +1065,9 @@ def test_driver_pin_gate_passes_plain_dict_snapshot_for_verify_and_register(
 
     assert st.session_state[SESSION_DRIVER_NAME_KEY] == "Alice"
     assert st.session_state[SESSION_DRIVER_PIN_VERSION_KEY] == 1
-    assert {"key": "indiv_drv_pin_verify_form_Alice", "clear_on_submit": True} in rec1["forms"]
+    assert {"key": "indiv_drv_pin_verify_form_Alice", "clear_on_submit": True} in rec1[
+        "forms"
+    ]
     rerun_mock.assert_called_once()
 
     # 2) register_driver_pin (first-time setup)
@@ -943,9 +1082,17 @@ def test_driver_pin_gate_passes_plain_dict_snapshot_for_verify_and_register(
     monkeypatch.setattr(st, "text_input", lambda *_a, **_kw: "5678")
 
     async def _status_no_pin(_name: str) -> DriverPinStatus:
-        return DriverPinStatus(driver_name="Bob", has_pin=False, pin_version=None, updated_at=None, reset_by=None)
+        return DriverPinStatus(
+            driver_name="Bob",
+            has_pin=False,
+            pin_version=None,
+            updated_at=None,
+            reset_by=None,
+        )
 
-    async def _fake_reg_pin(name: str, pin: str, *, session_state: Any = None, **_kw: Any) -> DriverPinStatus:
+    async def _fake_reg_pin(
+        name: str, pin: str, *, session_state: Any = None, **_kw: Any
+    ) -> DriverPinStatus:
         assert name == "Bob"
         assert pin == "5678"
         assert type(session_state) is dict
@@ -953,7 +1100,13 @@ def test_driver_pin_gate_passes_plain_dict_snapshot_for_verify_and_register(
         assert session_state[SESSION_PASSCODE_VERSION_KEY] == 2
         session_state[SESSION_DRIVER_NAME_KEY] = "Bob"
         session_state[SESSION_DRIVER_PIN_VERSION_KEY] = 1
-        return DriverPinStatus(driver_name="Bob", has_pin=True, pin_version=1, updated_at=None, reset_by=None)
+        return DriverPinStatus(
+            driver_name="Bob",
+            has_pin=True,
+            pin_version=1,
+            updated_at=None,
+            reset_by=None,
+        )
 
     monkeypatch.setattr(indiv_mod, "get_driver_pin_status", _status_no_pin)
     monkeypatch.setattr(indiv_mod, "register_driver_pin", _fake_reg_pin)
@@ -962,7 +1115,9 @@ def test_driver_pin_gate_passes_plain_dict_snapshot_for_verify_and_register(
 
     assert st.session_state[SESSION_DRIVER_NAME_KEY] == "Bob"
     assert st.session_state[SESSION_DRIVER_PIN_VERSION_KEY] == 1
-    assert {"key": "indiv_drv_pin_setup_form_Bob", "clear_on_submit": True} in rec2["forms"]
+    assert {"key": "indiv_drv_pin_setup_form_Bob", "clear_on_submit": True} in rec2[
+        "forms"
+    ]
     rerun_mock2.assert_called_once()
 
 
@@ -997,7 +1152,9 @@ def test_sidebar_auth_forms_clear_on_submit_and_unlock_hydrates_manager_state(
         "mgr_login_email_input": "mgr@example.com",
         "mgr_login_pin_input": "987654",
     }
-    monkeypatch.setattr(st, "text_input", lambda _l, **kw: inputs.get(str(kw.get("key")), ""))
+    monkeypatch.setattr(
+        st, "text_input", lambda _l, **kw: inputs.get(str(kw.get("key")), "")
+    )
     hydrate_calls: list[AuthContext | None] = []
     monkeypatch.setattr(
         sidebar_mod,
@@ -1009,7 +1166,9 @@ def test_sidebar_auth_forms_clear_on_submit_and_unlock_hydrates_manager_state(
 
     sidebar_mod.render_sidebar(cd=sample.cycle_dates, published_blocks=[])
 
-    assert {"key": "sidebar_manager_login_form", "clear_on_submit": True} in recorded["forms"]
+    assert {"key": "sidebar_manager_login_form", "clear_on_submit": True} in recorded[
+        "forms"
+    ]
     assert len(hydrate_calls) == 1
     assert hydrate_calls[0] is not None
     assert hydrate_calls[0].is_manager is True
@@ -1019,10 +1178,15 @@ def test_sidebar_auth_forms_clear_on_submit_and_unlock_hydrates_manager_state(
     # Now in Manager Mode, confirm the passcode rotation form also uses clear_on_submit=True.
     recorded_mgr = _install_fake_streamlit_widgets(monkeypatch)
     monkeypatch.setattr(
-        sidebar_mod, "_cached_export_schedule_excel", lambda _tok, _res, **_kw: b"xlsx-bytes"
+        sidebar_mod,
+        "_cached_export_schedule_excel",
+        lambda _tok, _res, **_kw: b"xlsx-bytes",
     )
     sidebar_mod.render_sidebar(cd=sample.cycle_dates, published_blocks=[])
-    assert {"key": "sidebar_rotate_passcode_form", "clear_on_submit": True} in recorded_mgr["forms"]
+    assert {
+        "key": "sidebar_rotate_passcode_form",
+        "clear_on_submit": True,
+    } in recorded_mgr["forms"]
 
 
 def test_sidebar_freeze_dropdown_save_error_shows_sanitized_error(
@@ -1043,21 +1207,29 @@ def test_sidebar_freeze_dropdown_save_error_shows_sanitized_error(
         st,
         "selectbox",
         lambda label, options, index=0, **_kw: (
-            options[1] if "Effective Date" in label and len(options) > 1 else options[index]
+            options[1]
+            if "Effective Date" in label and len(options) > 1
+            else options[index]
         ),
     )
     monkeypatch.setattr(
         sidebar_mod,
         "_persist_and_sync_state",
-        MagicMock(side_effect=OperationalError("UPDATE", {}, RuntimeError("db offline"))),
+        MagicMock(
+            side_effect=OperationalError("UPDATE", {}, RuntimeError("db offline"))
+        ),
     )
     monkeypatch.setattr(
-        sidebar_mod, "_cached_export_schedule_excel", lambda _tok, _res, **_kw: b"xlsx-bytes"
+        sidebar_mod,
+        "_cached_export_schedule_excel",
+        lambda _tok, _res, **_kw: b"xlsx-bytes",
     )
 
     sidebar_mod.render_sidebar(cd=sample.cycle_dates, published_blocks=[])
 
-    assert any("Unable to save the effective freeze date" in err for err in recorded["errors"])
+    assert any(
+        "Unable to save the effective freeze date" in err for err in recorded["errors"]
+    )
 
 
 def test_individual_schedule_masks_called_out_codriver_for_drivers_and_shows_for_managers(
@@ -1138,7 +1310,10 @@ def test_master_board_blocks_unauthenticated_and_clamps_driver_manager_escalatio
     # Unauthenticated visitor is blocked before rendering any table/HTML.
     recorded_unauth = _install_fake_streamlit_widgets(monkeypatch)
     master_mod._render_master_schedule_section(res=sample, is_manager=True)
-    assert any("passcode verification is required" in w.lower() for w in recorded_unauth["warnings"])
+    assert any(
+        "passcode verification is required" in w.lower()
+        for w in recorded_unauth["warnings"]
+    )
     assert recorded_unauth["markdown"] == []
 
     # Passcode-verified Driver cannot escalate even if caller passes is_manager=True.
@@ -1214,7 +1389,10 @@ def test_driver_init_session_auto_refreshes_on_newer_token_and_tolerates_db_blip
     assert len(refresh_calls) == 1
     assert refresh_calls[0]["token"] == "2026-11-01T10:05:00+00:00|"
     assert refresh_calls[0]["raise_on_primary_error"] is True
-    assert st.session_state["_published_schedule_sync_token"] == "2026-11-01T10:05:00+00:00|"
+    assert (
+        st.session_state["_published_schedule_sync_token"]
+        == "2026-11-01T10:05:00+00:00|"
+    )
     assert st.session_state.get("_schedule_auto_refreshed_notice")
 
     # 3. Transient DB error -> no crash, no extra refresh, db_read_error remains False
@@ -1246,7 +1424,10 @@ def test_sidebar_driver_refresh_button_refreshes_and_handles_errors(
     # Unauthenticated visitor does not see the Refresh Schedule button
     recorded_unauth = _install_fake_streamlit_widgets(monkeypatch)
     sidebar_mod.render_sidebar(cd=sample.cycle_dates, published_blocks=[])
-    assert not any(b["key"] == "sidebar_driver_refresh_schedule" for b in recorded_unauth["buttons"])
+    assert not any(
+        b["key"] == "sidebar_driver_refresh_schedule"
+        for b in recorded_unauth["buttons"]
+    )
 
     # Authenticated Driver clicking Refresh Schedule re-hydrates and triggers st.rerun()
     st.session_state[SESSION_PASSCODE_VERIFIED_KEY] = True
@@ -1263,7 +1444,9 @@ def test_sidebar_driver_refresh_button_refreshes_and_handles_errors(
 
     sidebar_mod.render_sidebar(cd=sample.cycle_dates, published_blocks=[])
 
-    assert any(b["key"] == "sidebar_driver_refresh_schedule" for b in recorded_ok["buttons"])
+    assert any(
+        b["key"] == "sidebar_driver_refresh_schedule" for b in recorded_ok["buttons"]
+    )
     refresh_mock.assert_called_once()
     rerun_mock.assert_called_once()
     assert st.session_state["db_read_error"] is False
@@ -1279,7 +1462,9 @@ def test_sidebar_driver_refresh_button_refreshes_and_handles_errors(
     monkeypatch.setattr(
         sidebar_mod,
         "_refresh_session_cache_from_db",
-        MagicMock(side_effect=OperationalError("SELECT 1", {}, RuntimeError("db down"))),
+        MagicMock(
+            side_effect=OperationalError("SELECT 1", {}, RuntimeError("db down"))
+        ),
     )
 
     sidebar_mod.render_sidebar(cd=sample.cycle_dates, published_blocks=[])
@@ -1303,7 +1488,9 @@ def test_sidebar_driver_refresh_button_refreshes_and_handles_errors(
     sidebar_mod.render_sidebar(cd=sample.cycle_dates, published_blocks=[])
 
     assert any("passcode rotated" in err.lower() for err in recorded_auth_err["errors"])
-    assert not any("unable to refresh" in err.lower() for err in recorded_auth_err["errors"])
+    assert not any(
+        "unable to refresh" in err.lower() for err in recorded_auth_err["errors"]
+    )
     rerun_auth.assert_not_called()
 
 
@@ -1325,14 +1512,18 @@ def test_app_main_displays_one_shot_auto_refresh_notice(
     monkeypatch.setattr(
         app_module,
         "_init_session_state",
-        lambda: st.session_state.update({"schedule_result": sample, "db_read_error": False}),
+        lambda: st.session_state.update(
+            {"schedule_result": sample, "db_read_error": False}
+        ),
     )
     monkeypatch.setattr(app_module, "_inject_custom_ui_styles", MagicMock())
     monkeypatch.setattr(app_module, "_render_top_hub_banner", MagicMock())
     monkeypatch.setattr(app_module, "render_sidebar", MagicMock())
     monkeypatch.setattr(app_module, "_get_published_schedule_blocks", list)
     monkeypatch.setattr(app_module, "_render_master_schedule_section", MagicMock())
-    monkeypatch.setattr(app_module, "_render_individual_driver_schedule_view", MagicMock())
+    monkeypatch.setattr(
+        app_module, "_render_individual_driver_schedule_view", MagicMock()
+    )
     monkeypatch.setattr(app_module, "_render_shift_swap_portal_tab", MagicMock())
 
     app_module.main()
@@ -1362,7 +1553,9 @@ def test_refresh_session_cache_sync_token_and_auth_error_propagation(
     token_v1 = "2026-11-01T10:00:00+00:00|"
     token_v2 = "2026-11-01T10:05:00+00:00|"
 
-    async def _fake_load_ext(*_a: Any, **_kw: Any) -> tuple[Any, list[Any], dict[str, Any], dict[str, Any]]:
+    async def _fake_load_ext(
+        *_a: Any, **_kw: Any
+    ) -> tuple[Any, list[Any], dict[str, Any], dict[str, Any]]:
         return (None, [], {}, {"__published_schedule_version_token__": token_v1})
 
     async def _fake_swaps(*_a: Any, **_kw: Any) -> list[Any]:
@@ -1390,7 +1583,9 @@ def test_refresh_session_cache_sync_token_and_auth_error_propagation(
     monkeypatch.setattr(
         sm_mod,
         "load_persistent_app_state_sync",
-        MagicMock(side_effect=OperationalError("SELECT 1", {}, RuntimeError("primary blip"))),
+        MagicMock(
+            side_effect=OperationalError("SELECT 1", {}, RuntimeError("primary blip"))
+        ),
     )
     sm_mod._refresh_session_cache_from_db(
         auth_context=driver_ctx,
@@ -1456,11 +1651,15 @@ def test_individual_schedule_fill_in_badge_on_demand_kpi_and_pin_gate(
     pin_gate_calls: list[str] = []
     callout_fetch_calls: list[str] = []
 
-    monkeypatch.setattr(st, "markdown", lambda body, **_kw: markdown_drv.append(str(body)))
+    monkeypatch.setattr(
+        st, "markdown", lambda body, **_kw: markdown_drv.append(str(body))
+    )
     monkeypatch.setattr(st, "expander", lambda *_a, **_kw: _DummyCtx())
     monkeypatch.setattr(st, "dataframe", lambda *_a, **_kw: None)
     monkeypatch.setattr(st, "download_button", lambda *_a, **_kw: False)
-    monkeypatch.setattr(indiv_mod, "get_current_auth_context", lambda: driver_unverified_ctx)
+    monkeypatch.setattr(
+        indiv_mod, "get_current_auth_context", lambda: driver_unverified_ctx
+    )
     monkeypatch.setattr(
         indiv_mod,
         "_render_driver_pin_gate",
@@ -1494,7 +1693,9 @@ def test_individual_schedule_fill_in_badge_on_demand_kpi_and_pin_gate(
     markdown_mgr: list[str] = []
     pin_gate_calls.clear()
     callout_fetch_calls.clear()
-    monkeypatch.setattr(st, "markdown", lambda body, **_kw: markdown_mgr.append(str(body)))
+    monkeypatch.setattr(
+        st, "markdown", lambda body, **_kw: markdown_mgr.append(str(body))
+    )
     monkeypatch.setattr(indiv_mod, "get_current_auth_context", lambda: mgr_ctx)
 
     indiv_mod._render_individual_driver_schedule_view(
@@ -1514,7 +1715,9 @@ def test_individual_schedule_fill_in_badge_on_demand_kpi_and_pin_gate(
 
     # 3. Regular driver Bob still shows target ratio & `vs Target` (no Fill-In badge)
     markdown_reg: list[str] = []
-    monkeypatch.setattr(st, "markdown", lambda body, **_kw: markdown_reg.append(str(body)))
+    monkeypatch.setattr(
+        st, "markdown", lambda body, **_kw: markdown_reg.append(str(body))
+    )
     indiv_mod._render_individual_driver_schedule_view(
         res,
         driver_name="Bob",
@@ -1553,11 +1756,17 @@ def test_individual_schedule_unverified_driver_pin_redacts_callout_on_today_high
     captured_dfs: list[Any] = []
     pin_gate_calls: list[str] = []
 
-    monkeypatch.setattr(st, "markdown", lambda body, **_kw: markdown_unverified.append(str(body)))
+    monkeypatch.setattr(
+        st, "markdown", lambda body, **_kw: markdown_unverified.append(str(body))
+    )
     monkeypatch.setattr(st, "expander", lambda *_a, **_kw: _DummyCtx())
-    monkeypatch.setattr(st, "dataframe", lambda styler, **_kw: captured_dfs.append(styler))
+    monkeypatch.setattr(
+        st, "dataframe", lambda styler, **_kw: captured_dfs.append(styler)
+    )
     monkeypatch.setattr(st, "download_button", lambda *_a, **_kw: False)
-    monkeypatch.setattr(indiv_mod, "get_current_auth_context", lambda: driver_unverified_ctx)
+    monkeypatch.setattr(
+        indiv_mod, "get_current_auth_context", lambda: driver_unverified_ctx
+    )
     monkeypatch.setattr(
         indiv_mod,
         "_render_driver_pin_gate",
@@ -1593,9 +1802,15 @@ def test_individual_schedule_unverified_driver_pin_redacts_callout_on_today_high
     )
     markdown_verified: list[str] = []
     pin_gate_calls.clear()
-    monkeypatch.setattr(st, "markdown", lambda body, **_kw: markdown_verified.append(str(body)))
-    monkeypatch.setattr(indiv_mod, "get_current_auth_context", lambda: driver_verified_ctx)
-    monkeypatch.setattr(indiv_mod, "_get_driver_callouts_by_date", lambda *_a, **_kw: {})
+    monkeypatch.setattr(
+        st, "markdown", lambda body, **_kw: markdown_verified.append(str(body))
+    )
+    monkeypatch.setattr(
+        indiv_mod, "get_current_auth_context", lambda: driver_verified_ctx
+    )
+    monkeypatch.setattr(
+        indiv_mod, "_get_driver_callouts_by_date", lambda *_a, **_kw: {}
+    )
 
     indiv_mod._render_individual_driver_schedule_view(
         res,
@@ -1610,5 +1825,3 @@ def test_individual_schedule_unverified_driver_pin_redacts_callout_on_today_high
     assert "cal-card-today" in html_verified
     assert "🚨 CALLED OUT" in html_verified
     assert "Bob" not in html_verified
-
-
