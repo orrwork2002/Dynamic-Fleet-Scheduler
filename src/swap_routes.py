@@ -3274,6 +3274,10 @@ def _validate_callout_excused_category(
     return (True, cleaned)
 
 
+class AttendanceConflictError(ValueError):
+    """Raised when an attendance write conflicts with an existing or concurrently updated record."""
+
+
 class CallOutRecordResponse(BaseModel):
     """Serialized `CallOutRecordORM` representation for the UI and 60-Day Analytics tab."""
 
@@ -3303,6 +3307,7 @@ async def _execute_mark_slot_called_out(
     *,
     is_excused: bool = False,
     incident_category: str | None = None,
+    allow_overwrite_existing: bool = False,
     auth_context: AuthContext | None = None,
 ) -> CallOutRecordResponse:
     """
@@ -3385,6 +3390,17 @@ async def _execute_mark_slot_called_out(
         )
         co_orm = (await session.execute(existing_co_stmt)).scalars().first()
         if co_orm is not None:
+            if not allow_overwrite_existing:
+                existing_label = (
+                    f"Excused ({co_orm.incident_category})"
+                    if co_orm.is_excused
+                    else "Unexcused"
+                )
+                raise AttendanceConflictError(
+                    f"A call-out ({existing_label}) is already logged for {norm_drv} on "
+                    f"{iso_dt} (Van {vehicle_id} {shift}). Refresh and use 1-Click "
+                    "Reclassification to change its classification."
+                )
             co_orm.vacated_to_open = bool(vacate_to_open)
             co_orm.is_excused = validated_excused
             co_orm.incident_category = validated_category
@@ -3548,6 +3564,7 @@ async def _execute_update_call_out_excused(
     day_label: str | None = None,
     week_of: str | None = None,
     vacated_to_open: bool = False,
+    expected_is_excused: bool | None = None,
     session: AsyncSession | None = None,
     auth_context: AuthContext | None = None,
 ) -> CallOutRecordResponse:
@@ -3576,6 +3593,13 @@ async def _execute_update_call_out_excused(
             co_orm = (await db.execute(stmt)).scalars().first()
             if co_orm is None:
                 raise LookupError(f"Call-out record id={record_id} not found.")
+            if expected_is_excused is not None and bool(co_orm.is_excused) != bool(
+                expected_is_excused
+            ):
+                raise AttendanceConflictError(
+                    f"Call-out for {co_orm.driver} on {co_orm.calendar_date} was already "
+                    "updated by another session. Refresh to view the current classification."
+                )
             co_orm.is_excused = validated_excused
             co_orm.incident_category = validated_category
             co_orm.created_at = now_utc
@@ -3608,6 +3632,13 @@ async def _execute_update_call_out_excused(
             )
             co_orm = (await db.execute(nat_stmt)).scalars().first()
             if co_orm is not None:
+                if expected_is_excused is not None and bool(co_orm.is_excused) != bool(
+                    expected_is_excused
+                ):
+                    raise AttendanceConflictError(
+                        f"Call-out for {co_orm.driver} on {co_orm.calendar_date} was already "
+                        "updated by another session. Refresh to view the current classification."
+                    )
                 co_orm.is_excused = validated_excused
                 co_orm.incident_category = validated_category
                 co_orm.created_at = now_utc
@@ -3678,6 +3709,7 @@ async def update_call_out_excused(
     day_label: str | None = None,
     week_of: str | None = None,
     vacated_to_open: bool = False,
+    expected_is_excused: bool | None = None,
     session: AsyncSession | None = None,
     auth_context: AuthContext | None = None,
 ) -> CallOutRecordResponse:
@@ -3695,6 +3727,7 @@ async def update_call_out_excused(
         day_label=day_label,
         week_of=week_of,
         vacated_to_open=vacated_to_open,
+        expected_is_excused=expected_is_excused,
         session=session,
         auth_context=auth_context,
     )

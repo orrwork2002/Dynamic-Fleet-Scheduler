@@ -2288,3 +2288,302 @@ def test_callout_stats_daily_quick_log_email_failure_does_not_mask_saved_callout
         assert any("email" in msg.lower() for msg in st_co.warnings)
     finally:
         asyncio.run(engine.dispose())
+
+
+def test_daily_quick_log_independent_of_analytics_filter_and_blocks_overwrite(
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Daily Quick-Log reads the selected date independently of analytics filters, displays stored classifications, blocks stale repeat overwrites across sessions, and allows deliberate reclassification."""
+    from contextlib import asynccontextmanager
+
+    from sqlalchemy import select
+
+    from src import attendance_service as att_mod
+    from src import swap_routes as swap_mod
+    from src.database import CallOutRecordORM, TardinessRecordORM
+
+    # Hub today = 2026-10-29; future date = 2026-10-30 (day_idx=5); past date = 2026-09-10 (>30d old)
+    state, res = _build_fixture_state(week1_start=date(2026, 10, 25))
+    res.grid_lookup[(5, "101", "Morning")] = "Alice"  # retained future call-out
+    res.grid_lookup[(5, "101", "Afternoon")] = "Bob"  # vacated future call-out
+    res.grid_lookup[(6, "101", "Morning")] = "Alice"  # future tardy (2026-10-31)
+
+    db_file = tmp_path / "qlog_guard.db"
+    engine, maker = _seed_sqlite_schedule_db(db_file, res)
+
+    async def _noop_init() -> None:
+        return None
+
+    @asynccontextmanager
+    async def _fake_session() -> Any:
+        async with maker() as s:
+            yield s
+
+    mgr_ctx = AuthContext.manager("fleet.manager@example.com", passcode_version=1)
+    monkeypatch.setattr(swap_mod, "init_db", _noop_init)
+    monkeypatch.setattr(swap_mod, "get_db_session", _fake_session)
+    monkeypatch.setattr(att_mod, "init_db", _noop_init)
+    monkeypatch.setattr(att_mod, "get_db_session", _fake_session)
+    monkeypatch.setattr(stats_mod, "get_current_auth_context", lambda: mgr_ctx)
+    monkeypatch.setattr(stats_mod, "get_hub_today", lambda: date(2026, 10, 29))
+    monkeypatch.setattr(stats_mod, "run_async", lambda coro: asyncio.run(coro))
+    monkeypatch.setattr(att_mod, "run_async", lambda coro: asyncio.run(coro))
+    monkeypatch.setattr(stats_mod, "_refresh_session_cache_from_db", lambda **_k: None)
+    monkeypatch.setattr(
+        stats_mod, "_notify_eligible_drivers_of_open_shift", lambda *_a, **_k: {}
+    )
+    monkeypatch.setattr(
+        stats_mod,
+        "_get_published_schedule_blocks",
+        lambda: [("2026-10-25", "Primary", res, True)],
+    )
+    monkeypatch.setattr(
+        att_mod,
+        "_get_published_schedule_blocks",
+        lambda: [("2026-10-25", "Primary", res, True)],
+    )
+
+    alice_future_key = "2026-10-30_Alice_101_Morning"
+    bob_future_key = "2026-10-30_Bob_101_Afternoon"
+    alice_tardy_key = "2026-10-31_Alice_101_Morning"
+
+    try:
+        # 1. Log future retained excused call-out (Alice), future vacated excused call-out (Bob),
+        #    future excused tardy (Alice), and an older past excused call-out (>30d ago)
+        st_s1 = _FakeStreamlit(
+            state,
+            date_input_values={"stats_daily_quick_log_date": date(2026, 10, 30)},
+            checkbox_values={
+                "callout_stats_include_future": True,
+                f"qlog_vacate_{alice_future_key}": False,
+            },
+            selectbox_values={
+                f"qlog_class_{alice_future_key}": "Excused — Sick / Medical",
+            },
+            button_clicks={f"btn_qlog_callout_{alice_future_key}": True},
+        )
+        monkeypatch.setattr(stats_mod, "st", st_s1)
+        monkeypatch.setattr(att_mod, "st", st_s1)
+        stats_mod._render_callout_stats_tab()
+        assert st_s1.errors == []
+
+        # Simulate grid update after retained call-out (Alice stays on grid as [CALLED OUT: Alice])
+        from src.models import OPEN_SHIFT_LABEL, _format_called_out_cell
+
+        res.grid_lookup[(5, "101", "Morning")] = _format_called_out_cell("Alice")
+
+        st_s2 = _FakeStreamlit(
+            state,
+            date_input_values={"stats_daily_quick_log_date": date(2026, 10, 30)},
+            checkbox_values={
+                "callout_stats_include_future": True,
+                f"qlog_vacate_{bob_future_key}": True,
+            },
+            selectbox_values={
+                f"qlog_class_{bob_future_key}": "Excused — PTO / Approved Leave",
+            },
+            button_clicks={f"btn_qlog_callout_{bob_future_key}": True},
+        )
+        monkeypatch.setattr(stats_mod, "st", st_s2)
+        monkeypatch.setattr(att_mod, "st", st_s2)
+        stats_mod._render_callout_stats_tab()
+        assert st_s2.errors == []
+        res.grid_lookup[(5, "101", "Afternoon")] = OPEN_SHIFT_LABEL
+
+        st_td = _FakeStreamlit(
+            state,
+            date_input_values={"stats_daily_quick_log_date": date(2026, 10, 31)},
+            checkbox_values={"callout_stats_include_future": True},
+            selectbox_values={
+                f"qlog_class_{alice_tardy_key}": "Excused — Other Approved",
+            },
+            button_clicks={f"btn_qlog_tardy_{alice_tardy_key}": True},
+        )
+        monkeypatch.setattr(stats_mod, "st", st_td)
+        monkeypatch.setattr(att_mod, "st", st_td)
+        stats_mod._render_callout_stats_tab()
+        assert st_td.errors == []
+
+        # Seed a past (>30 days old) excused call-out on 2026-09-10
+        async def _seed_old_past() -> None:
+            async with maker() as s:
+                s.add(
+                    CallOutRecordORM(
+                        week_of="2026-09-06",
+                        day_idx=4,
+                        day_label="Thu 10th",
+                        calendar_date="2026-09-10",
+                        vehicle="101",
+                        shift="Morning",
+                        driver="Alice",
+                        vacated_to_open=True,
+                        is_excused=True,
+                        incident_category="excused_sick",
+                        notes="Old medical",
+                    )
+                )
+                await s.commit()
+
+        asyncio.run(_seed_old_past())
+
+        # 2. Fresh manager session with `include_future=False` inspects 2026-10-30:
+        #    BOTH retained Alice AND vacated Bob must show *Excused Absence*,
+        #    default selectbox must reflect stored category, and Call-Out button must be disabled!
+        st_fresh_off = _FakeStreamlit(
+            _FakeSessionState(dict(state)),
+            date_input_values={"stats_daily_quick_log_date": date(2026, 10, 30)},
+            checkbox_values={"callout_stats_include_future": False},
+        )
+        monkeypatch.setattr(stats_mod, "st", st_fresh_off)
+        monkeypatch.setattr(att_mod, "st", st_fresh_off)
+        stats_mod._render_callout_stats_tab()
+
+        alice_md = next(
+            m for m in st_fresh_off.markdown_calls if m.startswith("**Alice**")
+        )
+        bob_md = next(m for m in st_fresh_off.markdown_calls if m.startswith("**Bob**"))
+        assert alice_md.endswith("*Excused Absence*")
+        assert bob_md.endswith("*Excused Absence*")
+
+        alice_sel = next(
+            c
+            for c in st_fresh_off.selectbox_calls
+            if c["key"] == f"qlog_class_{alice_future_key}"
+        )
+        assert alice_sel["options"][alice_sel["index"]] == "Excused — Sick / Medical"
+        bob_sel = next(
+            c
+            for c in st_fresh_off.selectbox_calls
+            if c["key"] == f"qlog_class_{bob_future_key}"
+        )
+        assert bob_sel["options"][bob_sel["index"]] == "Excused — PTO / Approved Leave"
+
+        alice_btn = next(
+            b
+            for b in st_fresh_off.button_calls
+            if b["key"] == f"btn_qlog_callout_{alice_future_key}"
+        )
+        bob_btn = next(
+            b
+            for b in st_fresh_off.button_calls
+            if b["key"] == f"btn_qlog_callout_{bob_future_key}"
+        )
+        assert alice_btn["disabled"] is True
+        assert bob_btn["disabled"] is True
+
+        # 3. Future tardy with `include_future=False` still shows *Excused Tardy* and disables Tardy button
+        st_tardy_off = _FakeStreamlit(
+            _FakeSessionState(dict(state)),
+            date_input_values={"stats_daily_quick_log_date": date(2026, 10, 31)},
+            checkbox_values={"callout_stats_include_future": False},
+        )
+        monkeypatch.setattr(stats_mod, "st", st_tardy_off)
+        monkeypatch.setattr(att_mod, "st", st_tardy_off)
+        stats_mod._render_callout_stats_tab()
+        tardy_md = next(
+            m for m in st_tardy_off.markdown_calls if m.startswith("**Alice**")
+        )
+        assert tardy_md.endswith("*Excused Tardy*")
+        tardy_btn = next(
+            b
+            for b in st_tardy_off.button_calls
+            if b["key"] == f"btn_qlog_tardy_{alice_tardy_key}"
+        )
+        assert tardy_btn["disabled"] is True
+
+        # 4. Past date (>30d ago) with window_days=30 still shows *Excused Absence*
+        st_past = _FakeStreamlit(
+            _FakeSessionState(dict(state)),
+            date_input_values={"stats_daily_quick_log_date": date(2026, 9, 10)},
+            selectbox_values={"callout_stats_window_days": 30},
+            checkbox_values={"callout_stats_include_future": False},
+        )
+        monkeypatch.setattr(stats_mod, "st", st_past)
+        monkeypatch.setattr(att_mod, "st", st_past)
+        stats_mod._render_callout_stats_tab()
+        past_md = next(m for m in st_past.markdown_calls if m.startswith("**Alice**"))
+        assert past_md.endswith("*Excused Absence*")
+
+        # 5. Stale concurrent session race: even if a second session saw empty state before
+        #    submitting Unexcused, the write path rejects the stale repeat submit and keeps
+        #    Alice's Excused — Sick / Medical record untouched!
+        async def _stale_empty_loader(
+            *_a: Any, **_kw: Any
+        ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+            return ([], [])
+
+        with monkeypatch.context() as mp_stale:
+            res.grid_lookup[(5, "101", "Morning")] = "Alice"
+            mp_stale.setattr(
+                stats_mod, "_db_list_incidents_for_date", _stale_empty_loader
+            )
+            st_stale = _FakeStreamlit(
+                _FakeSessionState(dict(state)),
+                date_input_values={"stats_daily_quick_log_date": date(2026, 10, 30)},
+                checkbox_values={"callout_stats_include_future": False},
+                selectbox_values={f"qlog_class_{alice_future_key}": "Unexcused"},
+                button_clicks={f"btn_qlog_callout_{alice_future_key}": True},
+            )
+            mp_stale.setattr(stats_mod, "st", st_stale)
+            mp_stale.setattr(att_mod, "st", st_stale)
+            stats_mod._render_callout_stats_tab()
+            assert st_stale.errors == []
+            assert any("already logged" in w.lower() for w in st_stale.warnings)
+            res.grid_lookup[(5, "101", "Morning")] = _format_called_out_cell("Alice")
+
+        # 6. Intentional reclassification works even while `include_future=False`
+        reclass_sel = next(
+            c
+            for c in st_fresh_off.selectbox_calls
+            if c["key"] == "callout_stats_reclassify_select"
+        )
+        fmt = reclass_sel["format_func"]
+        alice_rc_idx = next(
+            i
+            for i in reclass_sel["options"]
+            if "2026-10-30" in fmt(i) and "Alice" in fmt(i)
+        )
+        st_reclass = _FakeStreamlit(
+            _FakeSessionState(dict(state)),
+            date_input_values={"stats_daily_quick_log_date": date(2026, 10, 30)},
+            checkbox_values={"callout_stats_include_future": False},
+            selectbox_values={"callout_stats_reclassify_select": alice_rc_idx},
+            button_clicks={"btn_reclassify_excused_toggle": True},
+        )
+        monkeypatch.setattr(stats_mod, "st", st_reclass)
+        monkeypatch.setattr(att_mod, "st", st_reclass)
+        stats_mod._render_callout_stats_tab()
+        assert st_reclass.errors == []
+
+        async def _verify_final() -> tuple[list[Any], list[Any]]:
+            async with maker() as s:
+                cos = (
+                    (
+                        await s.execute(
+                            select(CallOutRecordORM).order_by(
+                                CallOutRecordORM.calendar_date
+                            )
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                tds = (await s.execute(select(TardinessRecordORM))).scalars().all()
+                return list(cos), list(tds)
+
+        cos, tds = asyncio.run(_verify_final())
+        alice_co = next(
+            c for c in cos if c.calendar_date == "2026-10-30" and c.driver == "Alice"
+        )
+        bob_co = next(
+            c for c in cos if c.calendar_date == "2026-10-30" and c.driver == "Bob"
+        )
+        assert alice_co.is_excused is False
+        assert alice_co.incident_category == "unexcused_callout"
+        assert bob_co.is_excused is True
+        assert bob_co.incident_category == "excused_pto"
+        assert len(tds) == 1
+        assert tds[0].is_excused is True
+    finally:
+        asyncio.run(engine.dispose())

@@ -2582,3 +2582,116 @@ async def test_update_call_out_excused_one_click_toggle_and_grid_only_upsert(
     async with session_factory() as verify_sess:
         all_rows = (await verify_sess.execute(select(CallOutRecordORM))).scalars().all()
         assert len(all_rows) == 2
+
+
+@pytest.mark.asyncio
+async def test_mark_slot_called_out_rejects_stale_overwrite_and_reclassify_guards_expected_state(
+    async_db_engine: AsyncEngine,
+) -> None:
+    """Rejects repeat/conflicting call-out writes by default and checks expected state on reclassification."""
+    session_factory = async_sessionmaker(
+        bind=async_db_engine, class_=AsyncSession, expire_on_commit=False
+    )
+
+    @asynccontextmanager
+    async def _db_ctx():
+        async with session_factory() as sess:
+            yield sess
+
+    async with session_factory() as seed_sess:
+        await _seed_basic_roster(seed_sess)
+        seed_sess.add(
+            ActiveScheduleMetadataORM(
+                id=1,
+                status="OPTIMAL",
+                grid_lookup_serialized={
+                    "1|102|Morning": "Alex",
+                    "2|103|Afternoon": "Taylor",
+                },
+                driver_lookup_serialized={},
+                saved_at=datetime.now(UTC),
+            )
+        )
+        await seed_sess.commit()
+
+    with (
+        patch.object(swap_routes_mod, "init_db", AsyncMock()),
+        patch.object(swap_routes_mod, "get_db_session", _db_ctx),
+    ):
+        # 1. Retained excused call-out cannot be silently overwritten by stale Unexcused submit
+        retained = await _execute_mark_slot_called_out(
+            1,
+            "102",
+            "Morning",
+            "Alex",
+            vacate_to_open=False,
+            is_excused=True,
+            incident_category="excused_sick",
+            notes="Doctor note",
+            auth_context=_MGR_CTX,
+        )
+        with pytest.raises(ValueError, match="already logged"):
+            await _execute_mark_slot_called_out(
+                1,
+                "102",
+                "Morning",
+                "Alex",
+                vacate_to_open=False,
+                is_excused=False,
+                auth_context=_MGR_CTX,
+            )
+
+        # 2. Vacated excused call-out also rejects stale repeat submit
+        vacated = await _execute_mark_slot_called_out(
+            2,
+            "103",
+            "Afternoon",
+            "Taylor",
+            vacate_to_open=True,
+            is_excused=True,
+            incident_category="excused_pto",
+            auth_context=_MGR_CTX,
+        )
+        with pytest.raises(ValueError, match="already logged"):
+            await _execute_mark_slot_called_out(
+                2,
+                "103",
+                "Afternoon",
+                "Taylor",
+                vacate_to_open=True,
+                is_excused=False,
+                auth_context=_MGR_CTX,
+            )
+
+        # Verify DB rows were untouched by both rejected submits
+        async with session_factory() as check_sess:
+            co1 = await check_sess.get(CallOutRecordORM, retained.id)
+            co2 = await check_sess.get(CallOutRecordORM, vacated.id)
+            assert co1 is not None
+            assert co1.is_excused is True
+            assert co1.incident_category == "excused_sick"
+            assert co1.vacated_to_open is False
+            assert co2 is not None
+            assert co2.is_excused is True
+            assert co2.incident_category == "excused_pto"
+            assert co2.vacated_to_open is True
+
+        # 3. Deliberate reclassification with matching expected_is_excused succeeds; stale second session fails
+        reclassified = await swap_routes_mod._execute_update_call_out_excused(
+            retained.id,
+            is_excused=False,
+            incident_category="unexcused_callout",
+            expected_is_excused=True,
+            auth_context=_MGR_CTX,
+        )
+        assert reclassified.isExcused is False
+        assert reclassified.incidentCategory == "unexcused_callout"
+
+        with pytest.raises(ValueError, match="already updated|changed"):
+            await swap_routes_mod._execute_update_call_out_excused(
+                retained.id,
+                is_excused=False,
+                incident_category="unexcused_callout",
+                expected_is_excused=True,
+                auth_context=_MGR_CTX,
+            )

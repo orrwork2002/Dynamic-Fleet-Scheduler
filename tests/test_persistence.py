@@ -1460,3 +1460,106 @@ def test_conflicting_attendance_records_match_between_attendance_ui_and_ranking_
         assert db_after.excused_tardies == (1 if not second_excused else 0)
 
     asyncio.run(engine.dispose())
+
+
+@pytest.mark.asyncio
+async def test_record_tardiness_rejects_stale_overwrite_and_date_loader_enforces_rbac(
+    async_db_session: AsyncSession,
+) -> None:
+    """Rejects repeat tardy writes by default, guards stale reclassifications, and enforces RBAC on date loader."""
+    from src import attendance_service as att_mod
+    from src.database import CallOutRecordORM, TardinessRecordORM
+
+    mgr_ctx = AuthContext.manager("fleet.manager@example.com", passcode_version=1)
+    drv_ctx = AuthContext.driver(passcode_version=1)
+    unauth_ctx = AuthContext.unauthenticated()
+
+    created = await att_mod._db_record_tardiness(
+        "2026-11-15",
+        "Alex",
+        "102",
+        "Morning",
+        day_idx=2,
+        week_of="2026-11-13",
+        notes="Approved clinic visit",
+        is_excused=True,
+        incident_category="excused_tardy",
+        session=async_db_session,
+        auth_context=mgr_ctx,
+    )
+
+    # Stale repeat tardy write with default Unexcused must fail and preserve excused_tardy
+    with pytest.raises(ValueError, match="already logged"):
+        await att_mod._db_record_tardiness(
+            "2026-11-15",
+            "Alex",
+            "102",
+            "Morning",
+            day_idx=2,
+            week_of="2026-11-13",
+            is_excused=False,
+            session=async_db_session,
+            auth_context=mgr_ctx,
+        )
+
+    row = await async_db_session.get(TardinessRecordORM, created["id"])
+    assert row is not None
+    assert row.is_excused is True
+    assert row.incident_category == "excused_tardy"
+
+    # Seed a future call-out on the same date and verify date-independent incident loader + RBAC
+    async_db_session.add(
+        CallOutRecordORM(
+            week_of="2026-11-13",
+            day_idx=2,
+            day_label="Sun 15th",
+            calendar_date="2026-11-15",
+            vehicle="103",
+            shift="Afternoon",
+            driver="Taylor",
+            vacated_to_open=True,
+            is_excused=True,
+            incident_category="excused_sick",
+            notes="Clinic",
+        )
+    )
+    await async_db_session.flush()
+
+    for denied in (None, unauth_ctx, drv_ctx):
+        with pytest.raises(AuthorizationError):
+            await att_mod._db_list_incidents_for_date(
+                "2026-11-15",
+                session=async_db_session,
+                auth_context=denied,
+            )
+
+    co_day, td_day = await att_mod._db_list_incidents_for_date(
+        "2026-11-15",
+        session=async_db_session,
+        auth_context=mgr_ctx,
+    )
+    assert len(co_day) == 1
+    assert co_day[0]["driver"] == "Taylor"
+    assert co_day[0]["is_excused"] is True
+    assert co_day[0]["incident_category"] == "excused_sick"
+    assert len(td_day) == 1
+    assert td_day[0]["driver"] == "Alex"
+    assert td_day[0]["is_excused"] is True
+
+    # Deliberate reclassification with matching expected_is_excused succeeds; stale second toggle fails
+    updated = await att_mod.update_tardiness_excused(
+        created["id"],
+        is_excused=False,
+        expected_is_excused=True,
+        session=async_db_session,
+        auth_context=mgr_ctx,
+    )
+    assert updated["isExcused"] is False
+    with pytest.raises(ValueError, match="already updated|changed"):
+        await att_mod.update_tardiness_excused(
+            created["id"],
+            is_excused=False,
+            expected_is_excused=True,
+            session=async_db_session,
+            auth_context=mgr_ctx,
+        )
