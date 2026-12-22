@@ -1243,6 +1243,16 @@ async def test_e2e_scenario_5_d003_cross_layer_privacy_and_rbac_denial(
         system_params=sample_res.system_params,
         config=sample_res.config,
     )
+    for _smtp_env_key in (
+        "SMTP_HOST",
+        "SMTP_PORT",
+        "SMTP_USER",
+        "SMTP_PASSWORD",
+        "SMTP_FROM",
+        "SMTP_FROM_EMAIL",
+    ):
+        monkeypatch.delenv(_smtp_env_key, raising=False)
+    monkeypatch.setattr("src.email_service._read_st_secret", lambda _k: None)
     with patch("smtplib.SMTP", _CapturingSMTP):
         email_outcome = _notify_eligible_drivers_of_open_shift(
             open_res,
