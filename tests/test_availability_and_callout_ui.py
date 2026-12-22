@@ -2201,3 +2201,90 @@ def test_availability_rules_degrades_gracefully_when_rankings_unavailable(
     assert all(str(v) == "—" for v in rendered_df["Shift Rank"])
     assert all(str(v) == "—" for v in rendered_df["Tier"])
     assert all(str(v) == "—" for v in rendered_df["Eff Min–Max"])
+
+
+def test_callout_stats_daily_quick_log_email_failure_does_not_mask_saved_callout(
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When open-shift broadcast email raises after DB commit, call-out stays saved, session cache still refreshes, and UI warns without reporting a save failure."""
+    from contextlib import asynccontextmanager
+
+    from sqlalchemy import select
+
+    from src import attendance_service as att_mod
+    from src import swap_routes as swap_mod
+    from src.database import CallOutRecordORM
+
+    state, res = _build_fixture_state(week1_start=date(2026, 10, 25))
+    res.grid_lookup[(4, "101", "Morning")] = "Alice"
+
+    db_file = tmp_path / "qlog_email_fail.db"
+    engine, maker = _seed_sqlite_schedule_db(db_file, res)
+
+    async def _noop_init() -> None:
+        return None
+
+    @asynccontextmanager
+    async def _fake_session() -> Any:
+        async with maker() as s:
+            yield s
+
+    refresh_calls: list[dict[str, Any]] = []
+    mgr_ctx = AuthContext.manager("fleet.manager@example.com", passcode_version=1)
+    monkeypatch.setattr(swap_mod, "init_db", _noop_init)
+    monkeypatch.setattr(swap_mod, "get_db_session", _fake_session)
+    monkeypatch.setattr(att_mod, "init_db", _noop_init)
+    monkeypatch.setattr(att_mod, "get_db_session", _fake_session)
+    monkeypatch.setattr(stats_mod, "get_current_auth_context", lambda: mgr_ctx)
+    monkeypatch.setattr(stats_mod, "get_hub_today", lambda: date(2026, 10, 29))
+    monkeypatch.setattr(stats_mod, "run_async", lambda coro: asyncio.run(coro))
+    monkeypatch.setattr(att_mod, "run_async", lambda coro: asyncio.run(coro))
+    monkeypatch.setattr(
+        stats_mod,
+        "_refresh_session_cache_from_db",
+        lambda **kw: refresh_calls.append(kw),
+    )
+    monkeypatch.setattr(
+        stats_mod,
+        "_get_published_schedule_blocks",
+        lambda: [("2026-10-25", "Primary", res, True)],
+    )
+    monkeypatch.setattr(
+        att_mod,
+        "_get_published_schedule_blocks",
+        lambda: [("2026-10-25", "Primary", res, True)],
+    )
+
+    def _boom_notify(*_a: Any, **_kw: Any) -> dict[str, Any]:
+        raise OSError("SMTP relay unreachable")
+
+    monkeypatch.setattr(
+        stats_mod, "_notify_eligible_drivers_of_open_shift", _boom_notify
+    )
+
+    alice_row_key = "2026-10-29_Alice_101_Morning"
+    st_co = _FakeStreamlit(
+        state,
+        date_input_values={"stats_daily_quick_log_date": date(2026, 10, 29)},
+        selectbox_values={f"qlog_class_{alice_row_key}": "Excused — Sick / Medical"},
+        checkbox_values={f"qlog_vacate_{alice_row_key}": True},
+        button_clicks={f"btn_qlog_callout_{alice_row_key}": True},
+    )
+    monkeypatch.setattr(stats_mod, "st", st_co)
+    monkeypatch.setattr(att_mod, "st", st_co)
+
+    try:
+        stats_mod._render_callout_stats_tab()
+
+        async def _count_rows() -> int:
+            async with maker() as s:
+                return len((await s.execute(select(CallOutRecordORM))).scalars().all())
+
+        assert asyncio.run(_count_rows()) == 1
+        assert len(refresh_calls) == 1
+        assert st_co.errors == []
+        assert any("logged" in msg.lower() for msg in st_co.successes)
+        assert any("email" in msg.lower() for msg in st_co.warnings)
+    finally:
+        asyncio.run(engine.dispose())

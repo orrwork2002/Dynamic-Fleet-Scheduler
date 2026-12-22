@@ -392,24 +392,43 @@ def _render_callout_stats_tab() -> None:
                                     auth_context=auth_ctx,
                                 )
                             )
+                            email_warning = False
                             if q_vacate and is_live_row:
-                                target_res = _resolve_block_res_for_row(
-                                    row, all_blocks, primary_res
-                                )
-                                published_blocks = _get_published_schedule_blocks()
-                                _notify_eligible_drivers_of_open_shift(
-                                    target_res,
-                                    day_idx=int(row["day_idx"]),
-                                    vehicle_id=str(row["vehicle"]),
-                                    raw_shift=str(row["shift_key"]),
-                                    reason_context=REDACTED_OPEN_SHIFT_BROADCAST_CONTEXT,
-                                    blocks_list=published_blocks,
-                                    auth_context=auth_ctx,
-                                    active_roster=list(
-                                        st.session_state.get("drivers") or []
-                                    ),
-                                )
+                                try:
+                                    target_res = _resolve_block_res_for_row(
+                                        row, all_blocks, primary_res
+                                    )
+                                    published_blocks = _get_published_schedule_blocks()
+                                    _notify_eligible_drivers_of_open_shift(
+                                        target_res,
+                                        day_idx=int(row["day_idx"]),
+                                        vehicle_id=str(row["vehicle"]),
+                                        raw_shift=str(row["shift_key"]),
+                                        reason_context=REDACTED_OPEN_SHIFT_BROADCAST_CONTEXT,
+                                        blocks_list=published_blocks,
+                                        auth_context=auth_ctx,
+                                        active_roster=list(
+                                            st.session_state.get("drivers") or []
+                                        ),
+                                    )
+                                except (
+                                    OSError,
+                                    RuntimeError,
+                                    ValueError,
+                                    SQLAlchemyError,
+                                    DatabaseConfigurationError,
+                                ):
+                                    logger.exception(
+                                        "Call-out saved, but open-shift broadcast email failed for %s on %s",
+                                        row.get("driver"),
+                                        quick_log_iso,
+                                    )
+                                    email_warning = True
                             _refresh_session_cache_from_db(auth_context=auth_ctx)
+                            if email_warning:
+                                st.warning(
+                                    "Call-out saved, but the open-shift alert email could not be sent."
+                                )
                             st.success(
                                 f"Logged **{'Excused Absence' if q_excused else 'Call-Out'}** "
                                 f"for **{row['driver']}** on **{co_rec.calendarDate}**."
@@ -696,19 +715,40 @@ def _render_callout_stats_tab() -> None:
                             auth_context=auth_ctx,
                         )
                     )
+                    email_warning = False
                     if vacate_bool and resolved_shift_info.get("is_live"):
-                        published_blocks = _get_published_schedule_blocks()
-                        _notify_eligible_drivers_of_open_shift(
-                            resolved_shift_info["block_res"],
-                            day_idx=c_day_idx,
-                            vehicle_id=chosen_van,
-                            raw_shift=c_shf_key,
-                            reason_context=REDACTED_OPEN_SHIFT_BROADCAST_CONTEXT,
-                            blocks_list=published_blocks,
-                            auth_context=auth_ctx,
-                            active_roster=list(st.session_state.get("drivers") or []),
-                        )
+                        try:
+                            published_blocks = _get_published_schedule_blocks()
+                            _notify_eligible_drivers_of_open_shift(
+                                resolved_shift_info["block_res"],
+                                day_idx=c_day_idx,
+                                vehicle_id=chosen_van,
+                                raw_shift=c_shf_key,
+                                reason_context=REDACTED_OPEN_SHIFT_BROADCAST_CONTEXT,
+                                blocks_list=published_blocks,
+                                auth_context=auth_ctx,
+                                active_roster=list(
+                                    st.session_state.get("drivers") or []
+                                ),
+                            )
+                        except (
+                            OSError,
+                            RuntimeError,
+                            ValueError,
+                            SQLAlchemyError,
+                            DatabaseConfigurationError,
+                        ):
+                            logger.exception(
+                                "Call-out saved, but open-shift broadcast email failed for %s on %s",
+                                sel_driver,
+                                c_cal_dt,
+                            )
+                            email_warning = True
                     _refresh_session_cache_from_db(auth_context=auth_ctx)
+                    if email_warning:
+                        st.warning(
+                            "Call-out saved, but the open-shift alert email could not be sent."
+                        )
                     st.success(
                         f"Recorded **Call-Out** for **{sel_driver}** on **{co_rec.calendarDate}** "
                         f"({c_shf_key}, Van {chosen_van}) — Note: *{co_rec.notes or '—'}*"
