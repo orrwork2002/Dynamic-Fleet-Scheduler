@@ -42,17 +42,15 @@ from src.ranking_engine import (
     DriverRankOverride,
     RankingMetricSpec,
     RankingPolicyConfig,
-    build_proposed_preview_metrics,
     evaluate_driver_rankings,
     export_ranking_stats_csv,
     format_metric_contribution_summary,
-    get_proposed_default_metrics,
+    get_default_ranking_metrics,
     parse_ranking_stats_csv,
 )
 from src.ranking_store import (
     SessionFactory,
     apply_driver_ranking_value_changes,
-    apply_proposed_ranking_metrics,
     bulk_upsert_driver_ranking_values,
     bulk_upsert_ranking_metrics,
     delete_driver_rank_override,
@@ -82,10 +80,8 @@ _CONTRIBUTION_STATUS_LABELS: dict[str, str] = {
 
 __all__ = [
     "_acknowledge_legacy_review_action",
-    "_apply_proposed_metrics_action",
     "_build_driver_matrix_df",
     "_build_performance_breakdown_df",
-    "_build_proposed_preview_comparison_df",
     "_build_shift_leaderboard_df",
     "_clamp_hard_min_wkly",
     "_clear_rank_override_action",
@@ -190,7 +186,7 @@ def _load_rankings_tab_bundle(
     ctx = _require_rankings_manager(auth_context)
     if db_degraded:
         policy = RankingPolicyConfig()
-        metrics = get_proposed_default_metrics()
+        metrics = get_default_ranking_metrics()
         custom_values: dict[tuple[str, str], float] = {}
         overrides: list[DriverRankOverride] = []
         attendance: dict[str, DriverAttendanceSummary] = {}
@@ -514,29 +510,6 @@ def _clear_rank_override_action(
     return cleared
 
 
-def _apply_proposed_metrics_action(
-    existing_metrics: Iterable[RankingMetricSpec] | None = None,
-    *,
-    auth_context: AuthContext | None | object = _UNSET_AUTH_CONTEXT,
-    session_factory: SessionFactory | None = None,
-) -> list[RankingMetricSpec]:
-    """Explicit Manager opt-in to apply the proposed 50/30/20 metric definitions atomically.
-
-    Locks and reads authoritative DB metric rows inside one transaction (ignoring any stale
-    pre-render `existing_metrics` snapshot) without altering driver values or schedules.
-    """
-    _ = existing_metrics
-    ctx = _require_rankings_manager(auth_context)
-    _ensure_not_db_degraded()
-    saved = run_async(
-        apply_proposed_ranking_metrics(
-            auth_context=ctx, session_factory=session_factory
-        )
-    )
-    _clear_ranking_rerun_memo()
-    return saved
-
-
 def _format_rank_preview(
     snap: DriverRankingSnapshot | None,
 ) -> tuple[str, str, str, str]:
@@ -644,45 +617,6 @@ def _build_performance_breakdown_df(
     return pd.DataFrame(rows)
 
 
-def _build_proposed_preview_comparison_df(
-    current_snapshots: Mapping[str, DriverRankingSnapshot],
-    proposed_snapshots: Mapping[str, DriverRankingSnapshot],
-    shift_type: str,
-) -> pd.DataFrame:
-    """Compares current configured rankings against the read-only proposed 50/30/20 preview."""
-    proposed_shift = sorted(
-        (s for s in proposed_snapshots.values() if s.shift_type == shift_type),
-        key=lambda s: (s.final_shift_rank, s.driver_name.lower()),
-    )
-    rows: list[dict[str, Any]] = []
-    for prop in proposed_shift:
-        cur = current_snapshots.get(prop.driver_name)
-        cur_rank = (
-            int(cur.final_shift_rank) if cur is not None else int(prop.final_shift_rank)
-        )
-        prop_rank = int(prop.final_shift_rank)
-        rank_delta = cur_rank - prop_rank
-        rank_delta_lbl = f"{rank_delta:+d}" if rank_delta != 0 else "0"
-        cur_score = round(float(cur.performance_score), 2) if cur is not None else 0.0
-        prop_score = round(float(prop.performance_score), 2)
-        score_delta = round(prop_score - cur_score, 2)
-        rows.append(
-            {
-                "Driver": prop.driver_name,
-                "Tier": _format_tier_label(prop),
-                "Reliability %": f"{prop.attendance_reliability_pct:.1f}%",
-                "Current Rank": cur_rank,
-                "Proposed Rank": prop_rank,
-                "Rank Δ": rank_delta_lbl,
-                "Current Perf Score": cur_score,
-                "Proposed Perf Score": prop_score,
-                "Score Δ": f"{score_delta:+.2f}",
-                "Proposed Breakdown": format_metric_contribution_summary(prop),
-            }
-        )
-    return pd.DataFrame(rows)
-
-
 def _render_rankings_tab(
     *,
     auth_context: AuthContext | None | object = _UNSET_AUTH_CONTEXT,
@@ -717,7 +651,7 @@ def _render_rankings_tab(
     )
 
     try:
-        policy, metrics, custom_values, overrides, attendance, snapshots = (
+        policy, metrics, custom_values, overrides, _attendance, snapshots = (
             _load_rankings_tab_bundle(
                 drivers,
                 auth_context=ctx,
@@ -1218,7 +1152,7 @@ def _render_rankings_tab(
     st.divider()
 
     # ------------------------------------------------------------------
-    # 5. Live Morning & Afternoon Leaderboards + Breakdown + Read-Only Preview
+    # 5. Live Morning & Afternoon Leaderboards + Breakdown
     # ------------------------------------------------------------------
     st.markdown("### 4. Live Per-Shift Leaderboards & Performance Breakdown")
     st.caption(
@@ -1258,109 +1192,6 @@ def _render_rankings_tab(
                 st.info("No Afternoon metric breakdown rows available.")
             else:
                 st.dataframe(pm_bd_df, width="stretch", hide_index=True)
-
-    with st.expander(
-        "🔍 Preview & Optional Apply: Proposed Hierarchical Configuration (50/30/20)",
-        expanded=False,
-    ):
-        st.caption(
-            "Preview how the proposed default weights (`shifts_finished_early` 50% lower "
-            "`percent_0_100`, `on_time_pct` 30% higher `percent_0_100`, `speed_percentage` "
-            "20% lower `fleet_minmax`, availability disabled, attendance Tier Gate only) "
-            "rank the current fleet **without** modifying saved weights or published schedules."
-        )
-        preview_proposed = bool(
-            st.checkbox(
-                "Show Read-Only Proposed Configuration Preview",
-                value=False,
-                key="ranking_preview_proposed_cfg",
-            )
-        )
-        if preview_proposed:
-            proposed_metrics = build_proposed_preview_metrics(metrics)
-            proposed_snapshots = evaluate_driver_rankings(
-                drivers,
-                policy=policy,
-                metrics=proposed_metrics,
-                attendance_by_driver=attendance,
-                custom_values=custom_values,
-                overrides=overrides,
-            )
-            sample_prop_snap = next(iter(proposed_snapshots.values()), None)
-            no_data_proposed = (
-                [
-                    c.metric_key
-                    for c in sample_prop_snap.metric_contributions
-                    if c.status == "no_data"
-                ]
-                if sample_prop_snap is not None
-                else []
-            )
-            insufficient_proposed = (
-                [
-                    c.metric_key
-                    for c in sample_prop_snap.metric_contributions
-                    if c.status == "insufficient_samples"
-                ]
-                if sample_prop_snap is not None
-                else []
-            )
-            skip_notices: list[str] = []
-            if no_data_proposed:
-                skip_notices.append(
-                    f"No active-driver values are entered yet for `{', '.join(no_data_proposed)}`"
-                )
-            if insufficient_proposed:
-                skip_notices.append(
-                    f"Fewer than 2 active drivers have values for `{', '.join(insufficient_proposed)}`"
-                )
-            if skip_notices:
-                st.info(
-                    f"{'; '.join(skip_notices)}. Skipped metrics are automatically excluded "
-                    "from the Performance Score denominator until sufficient data is imported."
-                )
-            pv_am, pv_pm = st.tabs(["🌅 Morning Preview", "🌆 Afternoon Preview"])
-            with pv_am:
-                am_cmp = _build_proposed_preview_comparison_df(
-                    snapshots, proposed_snapshots, "Morning"
-                )
-                if am_cmp.empty:
-                    st.info("No Morning shift drivers to preview.")
-                else:
-                    st.dataframe(am_cmp, width="stretch", hide_index=True)
-            with pv_pm:
-                pm_cmp = _build_proposed_preview_comparison_df(
-                    snapshots, proposed_snapshots, "Afternoon"
-                )
-                if pm_cmp.empty:
-                    st.info("No Afternoon shift drivers to preview.")
-                else:
-                    st.dataframe(pm_cmp, width="stretch", hide_index=True)
-
-        if st.button(
-            "✨ Apply Proposed Metric Weights (Metrics Only — Schedules Untouched)",
-            key="ranking_btn_apply_proposed_preset",
-            disabled=db_degraded,
-        ):
-            try:
-                _apply_proposed_metrics_action(
-                    auth_context=ctx, session_factory=session_factory
-                )
-                st.success(
-                    "Applied proposed 50/30/20 metric definitions (existing driver values "
-                    "and published schedules were not modified)."
-                )
-                st.rerun()
-            except (AuthorizationError, ValueError, RuntimeError) as exc:
-                st.error(f"Could not apply proposed metric configuration: {exc}")
-            except (
-                SQLAlchemyError,
-                DatabaseConfigurationError,
-                OSError,
-                TimeoutError,
-            ):
-                logger.exception("Failed to apply proposed ranking metrics preset.")
-                st.error("Unable to apply proposed metric configuration right now.")
 
     st.divider()
 

@@ -74,7 +74,6 @@ from src.ranking_store import (
     _execute_upsert_driver_rank_override,
     _execute_upsert_driver_ranking_value,
     _execute_upsert_ranking_metric,
-    apply_proposed_ranking_metrics,
     bulk_upsert_driver_ranking_values,
     compute_live_ranking_snapshots_db,
     delete_driver_rank_override,
@@ -1496,16 +1495,16 @@ async def test_rankings_bundle_single_session_and_atomic_bulk_writes_with_rbac(
 
 
 @pytest.mark.asyncio
-async def test_seeding_preserves_existing_legacy_weights_and_never_resurrects_deleted_custom_metrics(
+async def test_seeding_upgrades_untouched_legacy_defaults_and_preserves_custom_weights(
     async_db_engine: AsyncEngine,
 ) -> None:
-    """Existing configured weights are never silently overwritten, deleted custom metrics stay deleted, and legacy attendance weight is excluded at evaluation time."""
+    """Untouched legacy 50/25/25 defaults auto-upgrade to 50/30/20, while customized weights are never overwritten and deleted custom metrics stay deleted."""
     session_factory = async_sessionmaker(
         bind=async_db_engine, class_=AsyncSession, expire_on_commit=False
     )
 
-    # Simulate an existing pre-upgrade DB with legacy 50/25/25 built-in weights
-    legacy_specs = [
+    # 1. Untouched pre-upgrade DB with legacy 50/25/25 built-in weights -> auto-upgrades to 50/30/20
+    legacy_default_specs = [
         RankingMetricSpec(
             metric_key=BUILTIN_METRIC_ATTENDANCE_RELIABILITY,
             display_name="Attendance Reliability %",
@@ -1537,47 +1536,105 @@ async def test_seeding_preserves_existing_legacy_weights_and_never_resurrects_de
             display_order=3,
         ),
     ]
-    for spec in legacy_specs:
+    for spec in legacy_default_specs:
         await upsert_ranking_metric(
             spec, auth_context=_MGR_CTX, session_factory=session_factory
         )
 
-    # Re-seeding MUST NOT overwrite legacy weights or inject shifts_finished_early/speed_percentage
-    after_seed = await seed_default_ranking_metrics(
+    upgraded = await seed_default_ranking_metrics(
         auth_context=_MGR_CTX, session_factory=session_factory
     )
-    by_key = {m.metric_key: m for m in after_seed}
-    assert set(by_key.keys()) == {
-        BUILTIN_METRIC_ATTENDANCE_RELIABILITY,
+    up_by_key = {m.metric_key: m for m in upgraded}
+    assert set(up_by_key.keys()) == {
+        "shifts_finished_early",
         BUILTIN_METRIC_ON_TIME,
+        "speed_percentage",
         BUILTIN_METRIC_AVAIL_DAYS,
+        BUILTIN_METRIC_ATTENDANCE_RELIABILITY,
     }
-    assert by_key[BUILTIN_METRIC_ATTENDANCE_RELIABILITY].weight == 50.0
-    assert by_key[BUILTIN_METRIC_ATTENDANCE_RELIABILITY].is_active is True
-    assert by_key[BUILTIN_METRIC_ON_TIME].weight == 25.0
-    assert by_key[BUILTIN_METRIC_AVAIL_DAYS].weight == 25.0
-    assert by_key[BUILTIN_METRIC_AVAIL_DAYS].is_active is True
+    assert up_by_key["shifts_finished_early"].weight == 50.0
+    assert up_by_key["shifts_finished_early"].is_active is True
+    assert up_by_key[BUILTIN_METRIC_ON_TIME].weight == 30.0
+    assert up_by_key[BUILTIN_METRIC_ON_TIME].is_active is True
+    assert up_by_key["speed_percentage"].weight == 20.0
+    assert up_by_key["speed_percentage"].is_active is True
+    assert up_by_key[BUILTIN_METRIC_AVAIL_DAYS].is_active is False
+    assert up_by_key[BUILTIN_METRIC_AVAIL_DAYS].weight == 0.0
+    assert up_by_key[BUILTIN_METRIC_ATTENDANCE_RELIABILITY].is_active is False
+    assert up_by_key[BUILTIN_METRIC_ATTENDANCE_RELIABILITY].weight == 0.0
 
-    # Even with legacy attendance weight=50 untouched in DB, evaluation excludes attendance from Performance Score
-    drivers = [
-        _make_driver("Alex", shift_type="Morning", avail_days=5),
-        _make_driver("Taylor", shift_type="Morning", avail_days=5),
-    ]
-    snaps = await compute_live_ranking_snapshots_db(
-        None,
-        drivers,
-        auth_context=_MGR_CTX,
-        attendance_by_driver={
-            "Alex": DriverAttendanceSummary("Alex", total_scheduled_shifts=20),
-            "Taylor": DriverAttendanceSummary(
-                "Taylor", total_scheduled_shifts=20, unexcused_callouts=1
-            ),  # 95% Tier 1
-        },
-        session_factory=session_factory,
-    )
-    assert snaps["Alex"].performance_score == snaps["Taylor"].performance_score
+    # 2. Customized existing DB (manager altered weights) MUST NOT be overwritten, and legacy attendance weight is still excluded at evaluation time
+    custom_engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    try:
+        async with custom_engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        custom_sf = async_sessionmaker(
+            bind=custom_engine, class_=AsyncSession, expire_on_commit=False
+        )
+        custom_specs = [
+            RankingMetricSpec(
+                metric_key=BUILTIN_METRIC_ATTENDANCE_RELIABILITY,
+                display_name="Attendance Reliability %",
+                weight=50.0,
+                is_builtin=True,
+                is_active=True,
+                display_order=1,
+            ),
+            RankingMetricSpec(
+                metric_key=BUILTIN_METRIC_ON_TIME,
+                display_name="On-Time Arrival %",
+                weight=40.0,
+                is_builtin=True,
+                is_active=True,
+                display_order=2,
+            ),
+            RankingMetricSpec(
+                metric_key=BUILTIN_METRIC_AVAIL_DAYS,
+                display_name="Available Days / Wk",
+                weight=10.0,
+                is_builtin=True,
+                is_active=True,
+                display_order=3,
+            ),
+        ]
+        for spec in custom_specs:
+            await upsert_ranking_metric(
+                spec, auth_context=_MGR_CTX, session_factory=custom_sf
+            )
 
-    # Verify deleting a seeded default custom metric on a fresh DB is never resurrected
+        after_seed = await seed_default_ranking_metrics(
+            auth_context=_MGR_CTX, session_factory=custom_sf
+        )
+        by_key = {m.metric_key: m for m in after_seed}
+        assert set(by_key.keys()) == {
+            BUILTIN_METRIC_ATTENDANCE_RELIABILITY,
+            BUILTIN_METRIC_ON_TIME,
+            BUILTIN_METRIC_AVAIL_DAYS,
+        }
+        assert by_key[BUILTIN_METRIC_ON_TIME].weight == 40.0
+        assert by_key[BUILTIN_METRIC_AVAIL_DAYS].weight == 10.0
+
+        drivers = [
+            _make_driver("Alex", shift_type="Morning", avail_days=5),
+            _make_driver("Taylor", shift_type="Morning", avail_days=5),
+        ]
+        snaps = await compute_live_ranking_snapshots_db(
+            None,
+            drivers,
+            auth_context=_MGR_CTX,
+            attendance_by_driver={
+                "Alex": DriverAttendanceSummary("Alex", total_scheduled_shifts=20),
+                "Taylor": DriverAttendanceSummary(
+                    "Taylor", total_scheduled_shifts=20, unexcused_callouts=1
+                ),  # 95% Tier 1
+            },
+            session_factory=custom_sf,
+        )
+        assert snaps["Alex"].performance_score == snaps["Taylor"].performance_score
+    finally:
+        await custom_engine.dispose()
+
+    # 3. Deleting a seeded default custom metric on a fresh DB is never resurrected
     fresh_engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     try:
         async with fresh_engine.begin() as conn:
@@ -1601,80 +1658,3 @@ async def test_seeding_preserves_existing_legacy_weights_and_never_resurrects_de
         assert all(m.metric_key != "speed_percentage" for m in reseeded)
     finally:
         await fresh_engine.dispose()
-
-
-@pytest.mark.asyncio
-async def test_apply_proposed_ranking_metrics_atomic_rbac_deactivates_live_extras_without_resurrection(
-    async_db_engine: AsyncEngine,
-) -> None:
-    """`apply_proposed_ranking_metrics` enforces fail-closed Manager RBAC, deactivates all live custom metrics atomically, preserves stored values, and never resurrects deleted metrics."""
-    session_factory = async_sessionmaker(
-        bind=async_db_engine, class_=AsyncSession, expire_on_commit=False
-    )
-
-    for bad_ctx in (
-        None,
-        AuthContext.unauthenticated(),
-        AuthContext.driver(passcode_version=1),
-    ):
-        with pytest.raises(AuthorizationError):
-            await apply_proposed_ranking_metrics(
-                auth_context=bad_ctx, session_factory=session_factory
-            )
-
-    await upsert_ranking_metric(
-        RankingMetricSpec(
-            metric_key="concurrent_safety",
-            display_name="Concurrent Safety",
-            weight=40.0,
-            is_builtin=False,
-            is_active=True,
-            display_order=1,
-        ),
-        auth_context=_MGR_CTX,
-        session_factory=session_factory,
-    )
-    await upsert_ranking_metric(
-        RankingMetricSpec(
-            metric_key="deleted_metric",
-            display_name="Deleted Metric",
-            weight=15.0,
-            is_builtin=False,
-            is_active=True,
-            display_order=2,
-        ),
-        auth_context=_MGR_CTX,
-        session_factory=session_factory,
-    )
-    await bulk_upsert_driver_ranking_values(
-        {("Alex", "concurrent_safety"): 94.0},
-        auth_context=_MGR_CTX,
-        session_factory=session_factory,
-    )
-    assert (
-        await delete_ranking_metric(
-            "deleted_metric", auth_context=_MGR_CTX, session_factory=session_factory
-        )
-        is True
-    )
-
-    saved = await apply_proposed_ranking_metrics(
-        auth_context=_MGR_CTX, session_factory=session_factory
-    )
-    by_key = {m.metric_key: m for m in saved}
-    assert by_key["shifts_finished_early"].weight == 50.0
-    assert by_key["shifts_finished_early"].is_active is True
-    assert by_key[BUILTIN_METRIC_ON_TIME].weight == 30.0
-    assert by_key[BUILTIN_METRIC_ON_TIME].is_active is True
-    assert by_key["speed_percentage"].weight == 20.0
-    assert by_key["speed_percentage"].is_active is True
-    assert by_key[BUILTIN_METRIC_AVAIL_DAYS].is_active is False
-    assert by_key[BUILTIN_METRIC_ATTENDANCE_RELIABILITY].is_active is False
-    assert by_key["concurrent_safety"].is_active is False
-    assert by_key["concurrent_safety"].weight == 0.0
-    assert "deleted_metric" not in by_key
-
-    preserved = await list_driver_ranking_values(
-        auth_context=_MGR_CTX, session_factory=session_factory
-    )
-    assert preserved[("Alex", "concurrent_safety")] == 94.0

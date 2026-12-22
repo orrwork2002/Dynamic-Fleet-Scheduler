@@ -23,14 +23,13 @@ from src.ranking_engine import (
     DriverRankOverride,
     RankingMetricSpec,
     RankingPolicyConfig,
-    build_proposed_preview_metrics,
     compute_effective_weekly_bounds,
     compute_reliability_metrics,
     evaluate_driver_rankings,
     export_ranking_stats_csv,
     format_metric_contribution_summary,
     get_default_builtin_metrics,
-    get_proposed_default_metrics,
+    get_default_ranking_metrics,
     normalize_metric_values,
     parse_ranking_stats_csv,
     resolve_shift_ranks,
@@ -424,12 +423,12 @@ def test_csv_parse_and_export_bom_nan_rejection_and_formula_escaping() -> None:
     assert lines[1] == "'=EvilDriver,-2.5"
 
 
-def test_proposed_default_config_and_no_hardcoded_custom_keys_in_ranking_logic() -> (
+def test_default_hierarchical_metrics_and_no_hardcoded_custom_keys_in_ranking_logic() -> (
     None
 ):
-    """Verifies proposed 50/30/20 defaults, disabled availability, and zero hardcoded custom keys in scoring logic."""
-    proposed = get_proposed_default_metrics()
-    by_key = {m.metric_key: m for m in proposed}
+    """Verifies default 50/30/20 weights, disabled availability, and zero hardcoded custom keys in scoring logic."""
+    defaults = get_default_ranking_metrics()
+    by_key = {m.metric_key: m for m in defaults}
 
     assert set(by_key.keys()) == {
         "shifts_finished_early",
@@ -479,19 +478,18 @@ def test_proposed_default_config_and_no_hardcoded_custom_keys_in_ranking_logic()
             assert "shifts_finished_early" not in literals
             assert "speed_percentage" not in literals
 
-    # Preview helper preserves extra existing custom metrics as disabled without losing them
-    extra = RankingMetricSpec(
-        metric_key="safety_score",
-        display_name="Safety Score",
-        weight=40.0,
-        is_builtin=False,
-        is_active=True,
+    # evaluate_driver_rankings(metrics=None) uses the default 50/30/20 metrics out of the box
+    default_snaps = evaluate_driver_rankings(
+        [_make_driver("Fast"), _make_driver("Slow")],
+        custom_values={
+            ("Fast", "shifts_finished_early"): 5.0,
+            ("Slow", "shifts_finished_early"): 40.0,
+            ("Fast", "speed_percentage"): 0.5,
+            ("Slow", "speed_percentage"): 4.5,
+        },
     )
-    preview = build_proposed_preview_metrics([*get_default_builtin_metrics(), extra])
-    preview_by_key = {m.metric_key: m for m in preview}
-    assert preview_by_key["safety_score"].is_active is False
-    assert preview_by_key["safety_score"].weight == 0.0
-    assert preview_by_key["shifts_finished_early"].weight == 50.0
+    assert default_snaps["Fast"].performance_score == 97.5
+    assert default_snaps["Slow"].performance_score == 60.0
 
 
 def test_hierarchical_tier1_always_outranks_tier2_under_automated_ranking() -> None:
@@ -522,7 +520,7 @@ def test_hierarchical_tier1_always_outranks_tier2_under_automated_ranking() -> N
     }
     snaps = evaluate_driver_rankings(
         drivers,
-        metrics=get_proposed_default_metrics(),
+        metrics=get_default_ranking_metrics(),
         attendance_by_driver=attendance,
         custom_values=custom_values,
     )
@@ -545,7 +543,7 @@ def test_hierarchical_tier1_always_outranks_tier2_under_automated_ranking() -> N
     # Manual override can still override automated tier ordering without changing Tier 2 bounds
     overridden = evaluate_driver_rankings(
         drivers,
-        metrics=get_proposed_default_metrics(),
+        metrics=get_default_ranking_metrics(),
         attendance_by_driver=attendance,
         custom_values=custom_values,
         overrides=[
@@ -582,7 +580,7 @@ def test_95pct_superior_performer_outranks_100pct_inferior_performer_within_tier
     }
     snaps = evaluate_driver_rankings(
         drivers,
-        metrics=get_proposed_default_metrics(),
+        metrics=get_default_ranking_metrics(),
         attendance_by_driver=attendance,
         custom_values=custom_values,
     )
@@ -632,7 +630,7 @@ def test_within_tier_attendance_changes_do_not_affect_performance_score_and_brea
             is_active=True,
             display_order=1,
         ),
-        *get_proposed_default_metrics()[:-1],
+        *get_default_ranking_metrics()[:-1],
     ]
 
     att_run1 = {
@@ -648,7 +646,7 @@ def test_within_tier_attendance_changes_do_not_affect_performance_score_and_brea
         "Beta": DriverAttendanceSummary("Beta", total_scheduled_shifts=20),  # 100%
     }
 
-    for metric_set in (get_proposed_default_metrics(), legacy_weighted_metrics):
+    for metric_set in (get_default_ranking_metrics(), legacy_weighted_metrics):
         snaps1 = evaluate_driver_rankings(
             drivers,
             metrics=metric_set,
@@ -692,7 +690,7 @@ def test_speeding_normalization_rewards_lower_percentages_and_edge_cases() -> No
         _make_driver("Fast", avail_days=7),
         _make_driver("Unmeasured", avail_days=6),
     ]
-    metrics = get_proposed_default_metrics()
+    metrics = get_default_ranking_metrics()
     # Tie shifts_finished_early and on_time_pct across all drivers so speeding decides order
     custom_values = {
         ("Smooth", "shifts_finished_early"): 10.0,
@@ -815,7 +813,7 @@ def test_hierarchical_ranking_is_deterministic_across_input_permutations() -> No
     base_overrides = [
         DriverRankOverride("Maya", manual_rank=2, override_reason="Trainer"),
     ]
-    base_metrics = get_proposed_default_metrics()
+    base_metrics = get_default_ranking_metrics()
 
     ref = evaluate_driver_rankings(
         base_drivers,
@@ -870,7 +868,7 @@ def test_inactive_drivers_excluded_from_fleet_minmax_medians_and_shift_ranks() -
         ("ActiveT2", "speed_percentage"): 0.5,
         ("InactiveSpeeder", "speed_percentage"): 25.0,
     }
-    metrics = get_proposed_default_metrics()
+    metrics = get_default_ranking_metrics()
 
     without_inactive = evaluate_driver_rankings(
         [active_1, active_2, active_t2],
@@ -932,7 +930,7 @@ def test_alias_driver_names_resolve_attendance_custom_stats_overrides_and_csv_ex
     """Roster drivers with DRIVER_NAME_ALIASES names match attendance, custom stats, overrides, and CSV exports."""
     alias_drv = _make_driver("Avry", shift_type="Morning")
     peer_drv = _make_driver("Bob", shift_type="Morning")
-    metrics = get_proposed_default_metrics()
+    metrics = get_default_ranking_metrics()
 
     snaps = evaluate_driver_rankings(
         [alias_drv, peer_drv],

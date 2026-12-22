@@ -76,7 +76,7 @@ from src.ranking_engine import (
     NORM_MODE_PERCENT_0_100,
     RankingMetricSpec,
     RankingPolicyConfig,
-    get_proposed_default_metrics,
+    get_default_ranking_metrics,
 )
 from src.ranking_store import (
     bulk_upsert_driver_ranking_values,
@@ -1412,7 +1412,7 @@ async def test_e2e_scenario_6_hierarchical_ranking_priority_and_surplus_allocati
         session_factory=session_factory,
     )
     await bulk_upsert_ranking_metrics(
-        get_proposed_default_metrics(),
+        get_default_ranking_metrics(),
         auth_context=_MGR_CTX,
         session_factory=session_factory,
     )

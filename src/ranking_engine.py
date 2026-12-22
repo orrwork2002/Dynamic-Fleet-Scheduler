@@ -326,12 +326,12 @@ def get_default_builtin_metrics() -> list[RankingMetricSpec]:
     ]
 
 
-def get_proposed_default_metrics() -> list[RankingMetricSpec]:
-    """Returns the proposed hierarchical default metric configuration template.
+def get_default_ranking_metrics() -> list[RankingMetricSpec]:
+    """Returns the default hierarchical 50/30/20 metric configuration.
 
-    Used strictly for fresh-DB default seeding and non-destructive UI previews; the ranking
-    evaluation logic never hardcodes custom metric keys and treats these identically to any
-    manager-configured custom metrics.
+    Used for default seeding and fallback evaluation; the ranking evaluation logic never
+    hardcodes custom metric keys and treats these identically to any manager-configured
+    custom metrics.
     """
     return [
         RankingMetricSpec(
@@ -385,38 +385,6 @@ def get_proposed_default_metrics() -> list[RankingMetricSpec]:
             display_order=5,
         ),
     ]
-
-
-def build_proposed_preview_metrics(
-    existing_metrics: Iterable[RankingMetricSpec],
-) -> list[RankingMetricSpec]:
-    """Builds a non-destructive preview metric list applying the proposed 50/30/20 template.
-
-    Any additional manager-defined custom metrics already present in `existing_metrics` are
-    preserved as inactive (`weight=0.0, is_active=False`) so previews never discard existing
-    metric definitions or driver stats.
-    """
-    proposed = get_proposed_default_metrics()
-    proposed_keys = {m.metric_key for m in proposed}
-    next_order = max((m.display_order for m in proposed), default=0) + 1
-    extras: list[RankingMetricSpec] = []
-    for spec in sorted(existing_metrics, key=lambda m: (m.display_order, m.metric_key)):
-        if spec.metric_key in proposed_keys:
-            continue
-        extras.append(
-            RankingMetricSpec(
-                metric_key=spec.metric_key,
-                display_name=spec.display_name,
-                weight=0.0,
-                direction=spec.direction,
-                normalization_mode=spec.normalization_mode,
-                is_builtin=spec.is_builtin,
-                is_active=False,
-                display_order=next_order,
-            )
-        )
-        next_order += 1
-    return [*proposed, *extras]
 
 
 def format_metric_contribution_summary(snap: DriverRankingSnapshot) -> str:
@@ -681,7 +649,7 @@ def evaluate_driver_rankings(
     """
     active_policy = policy if policy is not None else RankingPolicyConfig()
     metric_list = (
-        list(metrics) if metrics is not None else get_default_builtin_metrics()
+        list(metrics) if metrics is not None else get_default_ranking_metrics()
     )
     metric_list.sort(key=lambda m: (m.display_order, m.metric_key))
 
