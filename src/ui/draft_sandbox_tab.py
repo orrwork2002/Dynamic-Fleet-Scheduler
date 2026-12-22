@@ -57,6 +57,7 @@ from src.models import (
     is_worked_driver_lookup_entry,
     normalize_driver_name,
 )
+from src.ranking_engine import DriverRankingSnapshot
 from src.schedule_diff import (
     DriverScheduleComparison,
     ScheduleDiffReport,
@@ -67,6 +68,7 @@ from src.schedule_manager import (
     _activate_schedule_result_as_primary,
     _add_or_update_stacked_schedule_block,
     _get_published_schedule_blocks,
+    _load_live_ranking_snapshots_for_solve_async,
     _reconcile_driver_profiles_with_active_roster,
     _refresh_session_cache_from_db,
     build_next_block_schedule_for_stack,
@@ -82,9 +84,11 @@ from src.ui.board_dialogs import board_flash_notice_key
 from src.ui.components import (
     _render_published_blocks_manager_card,
 )
+from src.ui.control_panel_tab import _format_rank_preview
 from src.ui.individual_schedule import _render_individual_driver_schedule_view
 from src.ui.interactive_board import InteractiveBoardSaveEvent
 from src.ui.master_board import _render_master_schedule_section
+from src.ui.rankings_tab import _clamp_hard_min_wkly
 from src.ui.sidebar import _compute_schedule_revision_token
 
 logger = logging.getLogger(__name__)
@@ -285,6 +289,32 @@ def _default_grounding_day_label(
     return FULL_CYCLE_GROUNDING_OPTION
 
 
+def _load_ranking_snapshots_safe(
+    drivers: Sequence[DriverProfile],
+    *,
+    auth_context: AuthContext,
+    db_degraded: bool,
+) -> dict[str, DriverRankingSnapshot] | None:
+    """Loads live ranking snapshots for Draft previews/solves, degrading gracefully if unavailable."""
+    if db_degraded:
+        return None
+    try:
+        return run_async(
+            _load_live_ranking_snapshots_for_solve_async(
+                drivers, auth_context=auth_context
+            )
+        )
+    except (
+        SQLAlchemyError,
+        DatabaseConfigurationError,
+        OSError,
+        TimeoutError,
+        RuntimeError,
+    ) as exc:
+        logger.warning("Ranking snapshots unavailable in Draft Sandbox: %s", exc)
+        return None
+
+
 def _build_draft_driver_editor_column_config() -> dict[str, Any]:
     """Returns `st.data_editor` column configuration enforcing a Morning/Afternoon Shift dropdown."""
     return {
@@ -299,6 +329,13 @@ def _build_draft_driver_editor_column_config() -> dict[str, Any]:
         ),
         "Min Wknd Off": st.column_config.NumberColumn(
             "Min Wknd Off", min_value=0, max_value=2, step=1
+        ),
+        "Hard Floor": st.column_config.NumberColumn(
+            "Hard Floor",
+            min_value=0,
+            max_value=7,
+            step=1,
+            help="Minimum weekly shifts protected for this driver even in Tier 2 (clamped <= Min Wkly).",
         ),
         "Min Wkly": st.column_config.NumberColumn(
             "Min Wkly", min_value=0, max_value=7, step=1
@@ -1778,6 +1815,16 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
                 or (sel_freeze_cutoff > 0),
                 key="draft_preserve_chk",
             )
+            draft_use_rank_priority = st.checkbox(
+                "Rank-Prioritized Shift Allocation (Draft A/B Toggle)",
+                value=bool(draft_res.config.use_rank_priority_mode),
+                key="draft_use_rank_priority_chk",
+                help=(
+                    "ON: Solve this Draft using live DB driver rankings, Two-Tier reliability "
+                    "bounds, and Hard Floors (when Ranking Policy is enabled in 🏆 Driver Rankings & Priority). "
+                    "OFF: Solve in Legacy Fair-Share mode for side-by-side A/B comparison (`D-013c`)."
+                ),
+            )
 
         with sc1:
             g_day_options = _build_grounding_day_options(preview_draft_cd)
@@ -1853,12 +1900,26 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
             freeze_cutoff=int(sel_freeze_cutoff),
             lock_source=preview_lock_src,
         )
+        preview_snapshots = (
+            _load_ranking_snapshots_safe(
+                list(draft_res.driver_profiles),
+                auth_context=auth_ctx,
+                db_degraded=db_degraded,
+            )
+            or {}
+        )
         preview_scaled_targets = compute_crew_aware_scaled_targets(
             fleet=preview_fleet_specs,
             drivers=draft_res.driver_profiles,
             veh_crew_sizes=preview_crew_map,
             locked_state=preview_locked_state,
             num_days=preview_cycle_len,
+            ranking_snapshots=(
+                preview_snapshots
+                if (draft_use_rank_priority and preview_snapshots)
+                else None
+            ),
+            use_rank_priority_mode=bool(draft_use_rank_priority and preview_snapshots),
         )
 
         st.markdown(
@@ -1877,6 +1938,9 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
             )
             eff_2wk_t, _, _ = preview_scaled_targets.get(
                 d.name, (int(d.target_2wk), int(d.target_w1), int(d.target_w2))
+            )
+            rank_lbl, tier_lbl, eff_bounds_lbl = _format_rank_preview(
+                preview_snapshots.get(d.name)
             )
             draft_drv_rows.append(
                 {
@@ -1897,6 +1961,10 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
                     "Sat": 6 in avail_s,
                     "Consecutive": bool(d.require_consecutive_days),
                     "Min Wknd Off": int(d.min_weekend_days_off),
+                    "Shift Rank": rank_lbl,
+                    "Tier": tier_lbl,
+                    "Eff Min–Max": eff_bounds_lbl,
+                    "Hard Floor": int(d.hard_min_wkly),
                     "Min Wkly": int(d.min_wkly),
                     "Max Wkly": int(d.max_wkly),
                     "2-Wk Target": int(d.target_2wk),
@@ -1915,6 +1983,9 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
             height=520,
             disabled=[
                 "Driver Name",
+                "Shift Rank",
+                "Tier",
+                "Eff Min–Max",
                 "Scaled 2-Wk Target",
                 "Locked (< Cutoff)",
                 "Draft Actual",
@@ -2034,6 +2105,10 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
                 clamped_min_wkly, clamped_max_wkly = _clamp_weekly_shift_bounds(
                     int(r["Min Wkly"]), int(r["Max Wkly"]), avail_cnt
                 )
+                clamped_hard_min_wkly = _clamp_hard_min_wkly(
+                    r.get("Hard Floor", old_d.hard_min_wkly),
+                    clamped_min_wkly,
+                )
                 new_d_drivers.append(
                     _set_driver_fill_in_attr(
                         _set_driver_qualified_attr(
@@ -2044,6 +2119,7 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
                                 avail_days_per_wk=avail_cnt,
                                 min_wkly=clamped_min_wkly,
                                 max_wkly=clamped_max_wkly,
+                                hard_min_wkly=clamped_hard_min_wkly,
                                 target_2wk=int(r["2-Wk Target"]),
                                 target_w1=int(r["W1 Target"]),
                                 target_w2=int(r["W2 Target"]),
@@ -2068,6 +2144,7 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
             new_d_cfg.time_limit_seconds = float(draft_solve_time)
             new_d_cfg.enforce_exact_weekly_targets = bool(draft_strict_wk)
             new_d_cfg.preserve_existing_schedule = bool(draft_preserve)
+            new_d_cfg.use_rank_priority_mode = bool(draft_use_rank_priority)
             new_d_cfg.freeze_before_day_idx = chosen_cutoff
 
             # Merge locked days (< chosen_cutoff) from effective_lock_src into reference schedule before solving
@@ -2078,6 +2155,15 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
             )
 
             if solve_draft_now:
+                draft_ranking_snapshots = (
+                    _load_ranking_snapshots_safe(
+                        new_d_drivers,
+                        auth_context=auth_ctx,
+                        db_degraded=db_degraded,
+                    )
+                    if bool(new_d_cfg.use_rank_priority_mode)
+                    else None
+                )
                 solver = FleetScheduleSolver(
                     fleet=new_d_fleet,
                     drivers=new_d_drivers,
@@ -2089,6 +2175,7 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
                         if (chosen_cutoff > 0 or draft_preserve)
                         else None
                     ),
+                    ranking_snapshots=draft_ranking_snapshots,
                 )
                 solver.preceding_published_block = (
                     find_immediately_preceding_published_block(
@@ -2254,6 +2341,8 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
             and preview_crew_map == crew_map_sc
             and preview_fleet_specs == draft_res.fleet
             and preview_cycle_len == draft_cycle_len
+            and bool(draft_use_rank_priority)
+            == bool(draft_res.config.use_rank_priority_mode)
         ):
             scaled_sc = preview_scaled_targets
         else:
@@ -2263,6 +2352,14 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
                 veh_crew_sizes=crew_map_sc,
                 locked_state=locked_state,
                 num_days=draft_cycle_len,
+                ranking_snapshots=(
+                    preview_snapshots
+                    if (draft_res.config.use_rank_priority_mode and preview_snapshots)
+                    else None
+                ),
+                use_rank_priority_mode=bool(
+                    draft_res.config.use_rank_priority_mode and preview_snapshots
+                ),
             )
         score_rows = []
         for d in draft_res.driver_profiles:
