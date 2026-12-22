@@ -2090,9 +2090,15 @@ def test_draft_sandbox_hard_floor_save_clamping_and_rank_preview_columns(
 
         assert "draft_drivers_editor" in captured_editors
         drv_df, disabled_cols = captured_editors["draft_drivers_editor"]
-        for col in ("Shift Rank", "Tier", "Eff Min–Max", "Hard Floor"):
+        for col in (
+            "Shift Rank",
+            "Tier",
+            "Performance Score",
+            "Eff Min–Max",
+            "Hard Floor",
+        ):
             assert col in drv_df.columns
-        for ro_col in ("Shift Rank", "Tier", "Eff Min–Max"):
+        for ro_col in ("Shift Rank", "Tier", "Performance Score", "Eff Min–Max"):
             assert ro_col in disabled_cols
         assert "Hard Floor" not in disabled_cols
 
@@ -2118,6 +2124,7 @@ def test_draft_sandbox_hard_floor_save_clamping_and_rank_preview_columns(
         degraded_df, _ = captured_editors["draft_drivers_editor"]
         assert set(degraded_df["Shift Rank"]) == {"—"}
         assert set(degraded_df["Tier"]) == {"—"}
+        assert set(degraded_df["Performance Score"]) == {"—"}
         assert set(degraded_df["Eff Min–Max"]) == {"—"}
     finally:
         loop.run_until_complete(engine.dispose())

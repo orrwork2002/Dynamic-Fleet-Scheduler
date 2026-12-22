@@ -371,8 +371,10 @@ def render_sidebar(
                 key="sidebar_use_rank_priority_mode",
                 help=(
                     "When enabled (and Ranking Policy is ON in 🏆 Driver Rankings & Priority), "
-                    "solves protect Hard Floors, apply Two-Tier reliability bounds, and award "
-                    "surplus/preferred shifts by shift rank (`D-013c`)."
+                    "solves group drivers by Attendance Priority Tier (Tier 1 before Tier 2), "
+                    "rank within each tier by Performance Score, protect Hard Floors, apply "
+                    "Two-Tier reliability bounds, and award surplus/preferred shifts by shift "
+                    "rank (`D-013c`)."
                 ),
             )
             anchor_ref = st.checkbox(

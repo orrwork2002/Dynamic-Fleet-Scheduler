@@ -84,11 +84,14 @@ from src.ui.board_dialogs import board_flash_notice_key
 from src.ui.components import (
     _render_published_blocks_manager_card,
 )
-from src.ui.control_panel_tab import _format_rank_preview
 from src.ui.individual_schedule import _render_individual_driver_schedule_view
 from src.ui.interactive_board import InteractiveBoardSaveEvent
 from src.ui.master_board import _render_master_schedule_section
-from src.ui.rankings_tab import _clamp_hard_min_wkly, _ranking_rerun_cache_key
+from src.ui.rankings_tab import (
+    _clamp_hard_min_wkly,
+    _format_rank_preview,
+    _ranking_rerun_cache_key,
+)
 from src.ui.sidebar import _compute_schedule_revision_token
 
 logger = logging.getLogger(__name__)
@@ -1959,8 +1962,10 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
                 value=bool(draft_res.config.use_rank_priority_mode),
                 key="draft_use_rank_priority_chk",
                 help=(
-                    "ON: Solve this Draft using live DB driver rankings, Two-Tier reliability "
-                    "bounds, and Hard Floors (when Ranking Policy is enabled in 🏆 Driver Rankings & Priority). "
+                    "ON: Solve this Draft using hierarchical driver rankings — Attendance "
+                    "Priority Tiers (Tier 1 before Tier 2, scaled bounds, Hard Floors) with "
+                    "within-tier Performance Scores (when Ranking Policy is enabled in "
+                    "🏆 Driver Rankings & Priority). "
                     "OFF: Solve in Legacy Fair-Share mode for side-by-side A/B comparison (`D-013c`)."
                 ),
             )
@@ -2079,7 +2084,7 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
             eff_2wk_t, _, _ = preview_scaled_targets.get(
                 d.name, (int(d.target_2wk), int(d.target_w1), int(d.target_w2))
             )
-            rank_lbl, tier_lbl, eff_bounds_lbl = _format_rank_preview(
+            rank_lbl, tier_lbl, perf_score_lbl, eff_bounds_lbl = _format_rank_preview(
                 preview_snapshots.get(d.name)
             )
             draft_drv_rows.append(
@@ -2103,6 +2108,7 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
                     "Min Wknd Off": int(d.min_weekend_days_off),
                     "Shift Rank": rank_lbl,
                     "Tier": tier_lbl,
+                    "Performance Score": perf_score_lbl,
                     "Eff Min–Max": eff_bounds_lbl,
                     "Hard Floor": int(d.hard_min_wkly),
                     "Min Wkly": int(d.min_wkly),
@@ -2125,6 +2131,7 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
                 "Driver Name",
                 "Shift Rank",
                 "Tier",
+                "Performance Score",
                 "Eff Min–Max",
                 "Scaled 2-Wk Target",
                 "Locked (< Cutoff)",

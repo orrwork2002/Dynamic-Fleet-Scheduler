@@ -52,7 +52,11 @@ from src.ui.components import (
     _render_driver_roster_add_remove_email_manager,
     _render_published_blocks_manager_card,
 )
-from src.ui.rankings_tab import _clamp_hard_min_wkly, _ranking_rerun_cache_key
+from src.ui.rankings_tab import (
+    _clamp_hard_min_wkly,
+    _format_rank_preview,
+    _ranking_rerun_cache_key,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -93,19 +97,6 @@ def _load_ranking_snapshots_safe(
     ) as exc:
         logger.warning("Ranking snapshots unavailable in Control Panel: %s", exc)
         return None
-
-
-def _format_rank_preview(snap: DriverRankingSnapshot | None) -> tuple[str, str, str]:
-    """Formats read-only `(Shift Rank, Tier, Eff Min–Max)` preview strings."""
-    if snap is None:
-        return ("—", "—", "—")
-    pin_suffix = " 📌" if snap.is_manually_overridden else ""
-    grace_suffix = " (Grace)" if snap.in_grace_period else ""
-    return (
-        f"#{snap.final_shift_rank}{pin_suffix}",
-        f"Tier {snap.tier}{grace_suffix}",
-        f"{snap.eff_min_wkly}–{snap.eff_max_wkly}",
-    )
 
 
 def _clamp_weekly_bounds(
@@ -260,7 +251,7 @@ def _render_control_panel_tab(
         )
         tot_act = w1 + w2
         var = tot_act - prof.target_2wk
-        rank_lbl, tier_lbl, eff_bounds_lbl = _format_rank_preview(
+        rank_lbl, tier_lbl, perf_score_lbl, eff_bounds_lbl = _format_rank_preview(
             preview_snapshots.get(prof.name)
         )
         cp_driver_rows.append(
@@ -279,6 +270,7 @@ def _render_control_panel_tab(
                 "Available Weekdays": prof.available_weekdays_label,
                 "Shift Rank": rank_lbl,
                 "Tier": tier_lbl,
+                "Performance Score": perf_score_lbl,
                 "Eff Min–Max": eff_bounds_lbl,
                 "Hard Floor": int(prof.hard_min_wkly),
                 "Min Wkly": int(prof.min_wkly),
@@ -307,6 +299,7 @@ def _render_control_panel_tab(
             "Available Weekdays",
             "Shift Rank",
             "Tier",
+            "Performance Score",
             "Eff Min–Max",
             "W1 Actual",
             "W2 Actual",

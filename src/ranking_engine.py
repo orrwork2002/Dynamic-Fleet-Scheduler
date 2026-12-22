@@ -1,4 +1,8 @@
-"""Pure Python weighted driver ranking, Two-Tier reliability bounds, and safe CSV I/O.
+"""Pure Python hierarchical driver ranking, Two-Tier reliability bounds, and safe CSV I/O.
+
+Attendance reliability determines scheduling priority tiers (Tier 1 before Tier 2) and
+breaks exact Performance Score ties, while active performance metrics (excluding
+attendance reliability) compute each driver's weighted Performance Score within their tier.
 
 Zero `streamlit` and zero SQLAlchemy/DB imports — safe for headless solver threads,
 async background loops, and deterministic unit testing (`D-013`).
@@ -43,6 +47,11 @@ TIER1_THRESHOLD_PRESETS: tuple[float, ...] = (100.0, 95.0, 90.0)
 NEUTRAL_NORMALIZED_SCORE: float = 50.0
 _FORMULA_MARKER_CHARS: tuple[str, ...] = ("=", "+", "-", "@")
 _FORMULA_INJECTION_PREFIXES: tuple[str, ...] = ("=", "+", "-", "@", "\t", "\r", "\n")
+
+
+def _canonical_driver_key(name: str) -> str:
+    """Returns the case-insensitive canonical alias key for driver-name lookups."""
+    return normalize_driver_name(name).strip().lower()
 
 
 def _require_finite_float(value: float, field_name: str) -> float:
@@ -211,8 +220,26 @@ class DriverRankOverride:
 
 
 @dataclass(frozen=True)
+class MetricContribution:
+    """Weighted contribution breakdown for one metric on a single driver's Performance Score."""
+
+    metric_key: str
+    display_name: str
+    direction: str
+    normalization_mode: str
+    configured_weight: float
+    effective_weight_share: float
+    raw_value: float | None
+    imputed_value: float
+    normalized_score: float
+    weighted_points: float
+    was_imputed: bool = False
+    status: str = "scored"
+
+
+@dataclass(frozen=True)
 class DriverRankingSnapshot:
-    """Computed ranking, reliability tier, and effective weekly bounds for one driver."""
+    """Computed hierarchical ranking, reliability tier, and effective weekly bounds for one driver."""
 
     driver_name: str
     shift_type: str
@@ -240,6 +267,12 @@ class DriverRankingSnapshot:
     eff_max_wkly: int
     raw_metric_values: dict[str, float] = field(default_factory=dict)
     normalized_metric_scores: dict[str, float] = field(default_factory=dict)
+    metric_contributions: tuple[MetricContribution, ...] = ()
+
+    @property
+    def performance_score(self) -> float:
+        """Within-tier weighted Performance Score (`0.0..100.0`), excluding attendance reliability."""
+        return self.composite_score
 
 
 @dataclass(frozen=True)
@@ -253,22 +286,27 @@ class CsvStatsImportResult:
 
 
 def get_default_builtin_metrics() -> list[RankingMetricSpec]:
-    """Returns the 3 default built-in metrics seeded in `ranking_metric_definitions`."""
+    """Returns the 3 protected built-in metric definitions.
+
+    Attendance reliability is kept inactive (`weight=0.0`) because it governs Tier 1/Tier 2
+    priority and tie-breaking rather than the weighted Performance Score; availability is
+    kept disabled by default; punctuality (`on_time_pct`) defaults to weight 30.
+    """
     return [
         RankingMetricSpec(
             metric_key=BUILTIN_METRIC_ATTENDANCE_RELIABILITY,
-            display_name="Attendance Reliability %",
-            weight=50.0,
+            display_name="Attendance Reliability % (Tier Gate)",
+            weight=0.0,
             direction=DIRECTION_HIGHER_IS_BETTER,
             normalization_mode=NORM_MODE_PERCENT_0_100,
             is_builtin=True,
-            is_active=True,
-            display_order=1,
+            is_active=False,
+            display_order=5,
         ),
         RankingMetricSpec(
             metric_key=BUILTIN_METRIC_ON_TIME,
             display_name="On-Time Arrival %",
-            weight=25.0,
+            weight=30.0,
             direction=DIRECTION_HIGHER_IS_BETTER,
             normalization_mode=NORM_MODE_PERCENT_0_100,
             is_builtin=True,
@@ -278,14 +316,107 @@ def get_default_builtin_metrics() -> list[RankingMetricSpec]:
         RankingMetricSpec(
             metric_key=BUILTIN_METRIC_AVAIL_DAYS,
             display_name="Available Days / Wk",
-            weight=25.0,
+            weight=0.0,
             direction=DIRECTION_HIGHER_IS_BETTER,
             normalization_mode=NORM_MODE_FLEET_MINMAX,
             is_builtin=True,
+            is_active=False,
+            display_order=4,
+        ),
+    ]
+
+
+def get_default_ranking_metrics() -> list[RankingMetricSpec]:
+    """Returns the default hierarchical 50/30/20 metric configuration.
+
+    Used for default seeding and fallback evaluation; the ranking evaluation logic never
+    hardcodes custom metric keys and treats these identically to any manager-configured
+    custom metrics.
+    """
+    return [
+        RankingMetricSpec(
+            metric_key="shifts_finished_early",
+            display_name="Shifts Finished Early %",
+            weight=50.0,
+            direction=DIRECTION_LOWER_IS_BETTER,
+            normalization_mode=NORM_MODE_PERCENT_0_100,
+            is_builtin=False,
+            is_active=True,
+            display_order=1,
+        ),
+        RankingMetricSpec(
+            metric_key=BUILTIN_METRIC_ON_TIME,
+            display_name="On-Time Arrival %",
+            weight=30.0,
+            direction=DIRECTION_HIGHER_IS_BETTER,
+            normalization_mode=NORM_MODE_PERCENT_0_100,
+            is_builtin=True,
+            is_active=True,
+            display_order=2,
+        ),
+        RankingMetricSpec(
+            metric_key="speed_percentage",
+            display_name="Speeding %",
+            weight=20.0,
+            direction=DIRECTION_LOWER_IS_BETTER,
+            normalization_mode=NORM_MODE_FLEET_MINMAX,
+            is_builtin=False,
             is_active=True,
             display_order=3,
         ),
+        RankingMetricSpec(
+            metric_key=BUILTIN_METRIC_AVAIL_DAYS,
+            display_name="Available Days / Wk",
+            weight=0.0,
+            direction=DIRECTION_HIGHER_IS_BETTER,
+            normalization_mode=NORM_MODE_FLEET_MINMAX,
+            is_builtin=True,
+            is_active=False,
+            display_order=4,
+        ),
+        RankingMetricSpec(
+            metric_key=BUILTIN_METRIC_ATTENDANCE_RELIABILITY,
+            display_name="Attendance Reliability % (Tier Gate)",
+            weight=0.0,
+            direction=DIRECTION_HIGHER_IS_BETTER,
+            normalization_mode=NORM_MODE_PERCENT_0_100,
+            is_builtin=True,
+            is_active=False,
+            display_order=5,
+        ),
     ]
+
+
+def format_metric_contribution_summary(snap: DriverRankingSnapshot) -> str:
+    """Formats a concise human-readable summary of weighted Performance Score contributions."""
+    if not snap.metric_contributions:
+        return "—"
+    scored_parts: list[str] = []
+    skipped_labels: list[str] = []
+    for contrib in snap.metric_contributions:
+        if contrib.status in ("scored", "imputed", "zero_spread"):
+            tag = ""
+            if contrib.status == "imputed":
+                tag = " [imputed]"
+            elif contrib.status == "zero_spread":
+                tag = " [neutral]"
+            weight_pct = contrib.effective_weight_share * 100.0
+            scored_parts.append(
+                f"{contrib.display_name}: {contrib.weighted_points:.1f} "
+                f"({contrib.normalized_score:.0f}×{weight_pct:.0f}%{tag})"
+            )
+        elif contrib.status == "no_data":
+            skipped_labels.append(f"{contrib.display_name} [no data]")
+        elif contrib.status == "insufficient_samples":
+            skipped_labels.append(f"{contrib.display_name} [<2 samples]")
+    if not scored_parts:
+        if skipped_labels:
+            return f"Neutral 50.0 ({', '.join(skipped_labels)})"
+        return "Neutral 50.0 (no active performance metrics)"
+    summary = " + ".join(scored_parts)
+    if skipped_labels:
+        summary = f"{summary} | Skipped: {', '.join(skipped_labels)}"
+    return summary
 
 
 def compute_reliability_metrics(
@@ -456,7 +587,9 @@ def resolve_shift_ranks(
     pinned: list[tuple[int, int, str, str]] = []
     unpinned: list[str] = []
     for name in ordered_driver_names:
-        override = overrides_by_lower_name.get(name.lower())
+        override = overrides_by_lower_name.get(
+            _canonical_driver_key(name)
+        ) or overrides_by_lower_name.get(name.strip().lower())
         if override is not None:
             clamped_pin = max(1, min(k, int(override.manual_rank)))
             pinned.append((clamped_pin, computed_rank_map[name], name.lower(), name))
@@ -497,34 +630,49 @@ def evaluate_driver_rankings(
     custom_values: Mapping[tuple[str, str], float] | None = None,
     overrides: Iterable[DriverRankOverride] | None = None,
 ) -> dict[str, DriverRankingSnapshot]:
-    """Evaluates weighted scores, Two-Tier bounds, and per-shift ranks for all drivers.
+    """Evaluates hierarchical Two-Tier driver rankings and within-tier Performance Scores.
 
-    - Fleet-wide metric normalization (`fleet_minmax` & median imputation) runs across all
-      evaluated drivers.
-    - Per-shift ranking groups drivers by `shift_type` (`Morning` `#1..N`, `Afternoon` `#1..M`).
+    - Primary priority is determined by attendance reliability tier (`Tier 1` before `Tier 2`,
+      preserving grace period, Tier 2 linear scaling, and Hard Floors).
+    - Within each tier, active performance metrics (strictly excluding
+      `attendance_reliability_pct`) are normalized fleet-wide (`percent_0_100` /
+      `fleet_minmax`) and combined into a `0..100` Performance Score.
+    - Per-shift automated ranking sorts by:
+      1. Attendance tier ascending (`1` before `2`)
+      2. Performance score descending
+      3. Attendance reliability descending
+      4. Driver name ascending (case-insensitive deterministic tie-breaker)
+    - Inactive drivers (`status != "Active"`) are excluded so deactivated roster rows never
+      skew fleet-wide `fleet_minmax` bounds/medians or occupy Tier 1 Grace shift ranks.
     - Manual rank overrides pin `final_shift_rank` ONLY (`D-013c`) without altering `tier`,
       `eff_min_wkly`, or `eff_max_wkly`.
     """
     active_policy = policy if policy is not None else RankingPolicyConfig()
     metric_list = (
-        list(metrics) if metrics is not None else get_default_builtin_metrics()
+        list(metrics) if metrics is not None else get_default_ranking_metrics()
     )
     metric_list.sort(key=lambda m: (m.display_order, m.metric_key))
 
-    driver_list = list(drivers)
+    driver_list = [
+        drv for drv in drivers if str(drv.status or "").strip().lower() == "active"
+    ]
     if not driver_list:
         return {}
+
+    drv_norm_key_by_name: dict[str, str] = {
+        drv.name: _canonical_driver_key(drv.name) for drv in driver_list
+    }
 
     att_lookup: dict[str, DriverAttendanceSummary] = {}
     if attendance_by_driver:
         for key_name, summary in attendance_by_driver.items():
-            att_lookup[normalize_driver_name(key_name).lower()] = summary
-            att_lookup[normalize_driver_name(summary.driver_name).lower()] = summary
+            att_lookup[_canonical_driver_key(key_name)] = summary
+            att_lookup[_canonical_driver_key(summary.driver_name)] = summary
 
     custom_lookup: dict[tuple[str, str], float] = {}
     if custom_values:
         for (raw_drv, raw_metric), raw_val in custom_values.items():
-            norm_drv = normalize_driver_name(raw_drv).lower()
+            norm_drv = _canonical_driver_key(raw_drv)
             clean_metric = raw_metric.strip()
             custom_lookup[(norm_drv, clean_metric)] = _require_finite_float(
                 raw_val, f"{clean_metric}[{raw_drv}]"
@@ -533,7 +681,7 @@ def evaluate_driver_rankings(
     override_lookup: dict[str, DriverRankOverride] = {}
     if overrides:
         for ov in overrides:
-            override_lookup[ov.driver_name.lower()] = ov
+            override_lookup[_canonical_driver_key(ov.driver_name)] = ov
 
     # 1. Per-driver attendance reliability & Two-Tier weekly bounds
     reliability_by_driver: dict[str, tuple[float, float, int]] = {}
@@ -542,8 +690,9 @@ def evaluate_driver_rankings(
     avail_days_by_driver: dict[str, int] = {}
 
     for drv in driver_list:
+        drv_norm_key = drv_norm_key_by_name[drv.name]
         summary = att_lookup.get(
-            drv.name.lower(), DriverAttendanceSummary(driver_name=drv.name)
+            drv_norm_key, DriverAttendanceSummary(driver_name=drv.name)
         )
         summary_by_driver[drv.name] = summary
         rel_pct, on_time_pct, eff_sched = compute_reliability_metrics(
@@ -565,12 +714,18 @@ def evaluate_driver_rankings(
         )
         avail_days_by_driver[drv.name] = avail_days
 
-    # 2. Fleet-wide hybrid normalization for every active metric
-    active_metrics = [m for m in metric_list if m.is_active]
+    # 2. Fleet-wide hybrid normalization for active performance metrics
+    # Attendance reliability is unconditionally excluded from Performance Score because it
+    # already governs Tier 1/Tier 2 primary priority and tie-breaker #3.
     raw_matrix: dict[str, dict[str, float]] = {drv.name: {} for drv in driver_list}
     norm_matrix: dict[str, dict[str, float]] = {drv.name: {} for drv in driver_list}
+    raw_observed_by_metric: dict[str, dict[str, float | None]] = {}
+    imputed_by_metric: dict[str, dict[str, float]] = {}
+    norm_by_metric: dict[str, dict[str, float]] = {}
+    metric_status_by_key: dict[str, str] = {}
+    scored_metrics: list[RankingMetricSpec] = []
 
-    for spec in active_metrics:
+    for spec in metric_list:
         per_driver_raw: dict[str, float | None] = {}
         for drv in driver_list:
             rel_pct, on_time_pct, _ = reliability_by_driver[drv.name]
@@ -582,30 +737,129 @@ def evaluate_driver_rankings(
                 per_driver_raw[drv.name] = float(avail_days_by_driver[drv.name])
             else:
                 per_driver_raw[drv.name] = custom_lookup.get(
-                    (drv.name.lower(), spec.metric_key)
+                    (drv_norm_key_by_name[drv.name], spec.metric_key)
                 )
+        raw_observed_by_metric[spec.metric_key] = per_driver_raw
 
+        if spec.metric_key == BUILTIN_METRIC_ATTENDANCE_RELIABILITY:
+            metric_status_by_key[spec.metric_key] = "excluded_tier_gate"
+            imputed_by_metric[spec.metric_key] = {
+                drv.name: reliability_by_driver[drv.name][0] for drv in driver_list
+            }
+            norm_by_metric[spec.metric_key] = {
+                drv.name: reliability_by_driver[drv.name][0] for drv in driver_list
+            }
+            continue
+
+        if not spec.is_active or spec.weight <= 0.0:
+            metric_status_by_key[spec.metric_key] = "disabled"
+            disabled_imputed: dict[str, float] = {}
+            for drv in driver_list:
+                obs_val = per_driver_raw[drv.name]
+                disabled_imputed[drv.name] = (
+                    float(obs_val) if obs_val is not None else NEUTRAL_NORMALIZED_SCORE
+                )
+            imputed_by_metric[spec.metric_key] = disabled_imputed
+            norm_by_metric[spec.metric_key] = {drv.name: 0.0 for drv in driver_list}
+            continue
+
+        present_count = sum(1 for val in per_driver_raw.values() if val is not None)
         imputed, normalized = normalize_metric_values(spec, per_driver_raw)
+        imputed_by_metric[spec.metric_key] = imputed
+        norm_by_metric[spec.metric_key] = normalized
+
+        if present_count == 0:
+            metric_status_by_key[spec.metric_key] = "no_data"
+            continue
+
+        if spec.normalization_mode == NORM_MODE_FLEET_MINMAX and present_count < 2:
+            # Need at least 2 observed drivers to establish a fleet min-max spread.
+            metric_status_by_key[spec.metric_key] = "insufficient_samples"
+            continue
+
         for drv in driver_list:
             raw_matrix[drv.name][spec.metric_key] = imputed[drv.name]
             norm_matrix[drv.name][spec.metric_key] = normalized[drv.name]
 
-    # 3. Composite weighted score per driver
-    weighted_metrics = [m for m in active_metrics if m.weight > 0.0]
-    total_weight = sum(m.weight for m in weighted_metrics)
-    composite_by_driver: dict[str, float] = {}
+        if spec.normalization_mode == NORM_MODE_FLEET_MINMAX and math.isclose(
+            max(imputed.values()),
+            min(imputed.values()),
+            rel_tol=0.0,
+            abs_tol=1e-12,
+        ):
+            metric_status_by_key[spec.metric_key] = "zero_spread"
+        else:
+            metric_status_by_key[spec.metric_key] = "scored"
+        scored_metrics.append(spec)
+
+    # 3. Weighted Performance Score & per-metric contribution breakdown per driver
+    total_weight = sum(m.weight for m in scored_metrics)
+    scored_keys = {m.metric_key for m in scored_metrics}
+    performance_by_driver: dict[str, float] = {}
+    contributions_by_driver: dict[str, tuple[MetricContribution, ...]] = {}
+
     for drv in driver_list:
         if total_weight <= 0.0:
-            composite_by_driver[drv.name] = NEUTRAL_NORMALIZED_SCORE
+            performance_by_driver[drv.name] = NEUTRAL_NORMALIZED_SCORE
         else:
             weighted_sum = sum(
-                norm_matrix[drv.name][m.metric_key] * m.weight for m in weighted_metrics
+                norm_matrix[drv.name][m.metric_key] * m.weight for m in scored_metrics
             )
-            composite_by_driver[drv.name] = round(
+            performance_by_driver[drv.name] = round(
                 max(0.0, min(100.0, weighted_sum / total_weight)), 4
             )
 
-    # 4. Per-shift ranking & deterministic manual override resolution
+        drv_contribs: list[MetricContribution] = []
+        for spec in metric_list:
+            m_status = metric_status_by_key[spec.metric_key]
+            obs_raw_val: float | None = raw_observed_by_metric[spec.metric_key][
+                drv.name
+            ]
+            imp_val = imputed_by_metric[spec.metric_key][drv.name]
+            norm_val = norm_by_metric[spec.metric_key][drv.name]
+            if spec.metric_key in scored_keys and total_weight > 0.0:
+                share = spec.weight / total_weight
+                pts = round(norm_val * share, 4)
+                was_imp = obs_raw_val is None
+                drv_status = (
+                    "imputed" if (m_status == "scored" and was_imp) else m_status
+                )
+                drv_contribs.append(
+                    MetricContribution(
+                        metric_key=spec.metric_key,
+                        display_name=spec.display_name,
+                        direction=spec.direction,
+                        normalization_mode=spec.normalization_mode,
+                        configured_weight=spec.weight,
+                        effective_weight_share=round(share, 6),
+                        raw_value=obs_raw_val,
+                        imputed_value=imp_val,
+                        normalized_score=norm_val,
+                        weighted_points=pts,
+                        was_imputed=was_imp,
+                        status=drv_status,
+                    )
+                )
+            else:
+                drv_contribs.append(
+                    MetricContribution(
+                        metric_key=spec.metric_key,
+                        display_name=spec.display_name,
+                        direction=spec.direction,
+                        normalization_mode=spec.normalization_mode,
+                        configured_weight=spec.weight,
+                        effective_weight_share=0.0,
+                        raw_value=obs_raw_val,
+                        imputed_value=imp_val,
+                        normalized_score=norm_val,
+                        weighted_points=0.0,
+                        was_imputed=False,
+                        status=m_status,
+                    )
+                )
+        contributions_by_driver[drv.name] = tuple(drv_contribs)
+
+    # 4. Per-shift hierarchical ranking & deterministic manual override resolution
     by_shift: dict[str, list[DriverProfile]] = {}
     for drv in driver_list:
         by_shift.setdefault(drv.shift_type, []).append(drv)
@@ -615,10 +869,14 @@ def evaluate_driver_rankings(
     for shift_drivers in by_shift.values():
         shift_drivers.sort(
             key=lambda d: (
-                -composite_by_driver[d.name],
-                bounds_by_driver[d.name][0],  # Tier 1 before Tier 2 on exact score tie
-                -reliability_by_driver[d.name][0],
-                d.name.lower(),
+                bounds_by_driver[d.name][
+                    0
+                ],  # 1. Attendance tier ascending (1 before 2)
+                -performance_by_driver[d.name],  # 2. Performance score descending
+                -reliability_by_driver[d.name][
+                    0
+                ],  # 3. Attendance reliability descending
+                d.name.lower(),  # 4. Existing deterministic tie-breaker
             )
         )
         ordered_names = [d.name for d in shift_drivers]
@@ -633,7 +891,7 @@ def evaluate_driver_rankings(
         summary = summary_by_driver[drv.name]
         rel_pct, on_time_pct, eff_sched = reliability_by_driver[drv.name]
         tier, in_grace, eff_min, eff_max = bounds_by_driver[drv.name]
-        drv_override = override_lookup.get(drv.name.lower())
+        drv_override = override_lookup.get(drv_norm_key_by_name[drv.name])
         snapshots[drv.name] = DriverRankingSnapshot(
             driver_name=drv.name,
             shift_type=drv.shift_type,
@@ -648,7 +906,7 @@ def evaluate_driver_rankings(
             attendance_reliability_pct=rel_pct,
             on_time_pct=on_time_pct,
             available_days_per_wk=avail_days_by_driver[drv.name],
-            composite_score=composite_by_driver[drv.name],
+            composite_score=performance_by_driver[drv.name],
             computed_shift_rank=computed_ranks[drv.name],
             final_shift_rank=final_ranks[drv.name],
             is_manually_overridden=drv_override is not None,
@@ -663,6 +921,7 @@ def evaluate_driver_rankings(
             eff_max_wkly=eff_max,
             raw_metric_values=dict(raw_matrix[drv.name]),
             normalized_metric_scores=dict(norm_matrix[drv.name]),
+            metric_contributions=contributions_by_driver[drv.name],
         )
     return snapshots
 
@@ -807,7 +1066,7 @@ def export_ranking_stats_csv(
     val_lookup: dict[tuple[str, str], float] = {}
     if custom_values:
         for (raw_drv, raw_metric), raw_val in custom_values.items():
-            val_lookup[(normalize_driver_name(raw_drv).lower(), raw_metric.strip())] = (
+            val_lookup[(_canonical_driver_key(raw_drv), raw_metric.strip())] = (
                 _require_finite_float(raw_val, f"{raw_metric}[{raw_drv}]")
             )
 
@@ -817,9 +1076,10 @@ def export_ranking_stats_csv(
         ["driver_name", *(sanitize_csv_text_cell(m.metric_key) for m in metric_list)]
     )
     for drv in drivers:
+        drv_norm_key = _canonical_driver_key(drv.name)
         row: list[str] = [sanitize_csv_text_cell(drv.name)]
         for metric in metric_list:
-            val = val_lookup.get((drv.name.lower(), metric.metric_key))
+            val = val_lookup.get((drv_norm_key, metric.metric_key))
             row.append("" if val is None else f"{val:g}")
         writer.writerow(row)
     return buf.getvalue()

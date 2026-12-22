@@ -35,7 +35,11 @@ from src.schedule_manager import (
 )
 from src.state_persistence import _persist_and_sync_state
 from src.ui.components import _render_driver_roster_add_remove_email_manager
-from src.ui.rankings_tab import _clamp_hard_min_wkly, _ranking_rerun_cache_key
+from src.ui.rankings_tab import (
+    _clamp_hard_min_wkly,
+    _format_rank_preview,
+    _ranking_rerun_cache_key,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -81,19 +85,6 @@ def _load_ranking_snapshots_safe(
     ) as exc:
         logger.warning("Ranking snapshots unavailable in Availability Rules: %s", exc)
         return {}
-
-
-def _format_rank_preview(snap: DriverRankingSnapshot | None) -> tuple[str, str, str]:
-    """Formats read-only `(Shift Rank, Tier, Eff Min–Max)` preview strings."""
-    if snap is None:
-        return ("—", "—", "—")
-    pin_suffix = " 📌" if snap.is_manually_overridden else ""
-    grace_suffix = " (Grace)" if snap.in_grace_period else ""
-    return (
-        f"#{snap.final_shift_rank}{pin_suffix}",
-        f"Tier {snap.tier}{grace_suffix}",
-        f"{snap.eff_min_wkly}–{snap.eff_max_wkly}",
-    )
 
 
 def _clear_pto_widget_keys(session_state: object) -> None:
@@ -161,7 +152,7 @@ def _render_availability_rules_tab(
     rule_rows = []
     for d in st.session_state.drivers:
         avail_set = set(d.available_weekdays)
-        rank_lbl, tier_lbl, eff_bounds_lbl = _format_rank_preview(
+        rank_lbl, tier_lbl, perf_score_lbl, eff_bounds_lbl = _format_rank_preview(
             preview_snapshots.get(d.name)
         )
         rule_rows.append(
@@ -184,6 +175,7 @@ def _render_availability_rules_tab(
                 "Min Weekend Days Off (0-2)": int(d.min_weekend_days_off),
                 "Shift Rank": rank_lbl,
                 "Tier": tier_lbl,
+                "Performance Score": perf_score_lbl,
                 "Eff Min–Max": eff_bounds_lbl,
                 "Hard Floor": int(d.hard_min_wkly),
                 "Min Wkly": int(d.min_wkly),
@@ -201,7 +193,13 @@ def _render_availability_rules_tab(
         width="stretch",
         hide_index=True,
         height=650,
-        disabled=["Driver Name", "Shift Rank", "Tier", "Eff Min–Max"],
+        disabled=[
+            "Driver Name",
+            "Shift Rank",
+            "Tier",
+            "Performance Score",
+            "Eff Min–Max",
+        ],
         column_config={
             "Shift": st.column_config.SelectboxColumn(
                 "Shift", options=["Morning", "Afternoon"], required=True

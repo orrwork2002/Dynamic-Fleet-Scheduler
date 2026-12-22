@@ -49,7 +49,13 @@ from src.models import (
     normalize_raw_shift,
 )
 from src.ranking_engine import (
+    BUILTIN_METRIC_ATTENDANCE_RELIABILITY,
+    BUILTIN_METRIC_AVAIL_DAYS,
     BUILTIN_METRIC_KEYS,
+    BUILTIN_METRIC_ON_TIME,
+    DIRECTION_HIGHER_IS_BETTER,
+    NORM_MODE_FLEET_MINMAX,
+    NORM_MODE_PERCENT_0_100,
     DriverAttendanceSummary,
     DriverRankingSnapshot,
     DriverRankOverride,
@@ -57,6 +63,7 @@ from src.ranking_engine import (
     RankingPolicyConfig,
     evaluate_driver_rankings,
     get_default_builtin_metrics,
+    get_default_ranking_metrics,
 )
 from src.serialization import _parse_start_date_from_cycle_label
 
@@ -400,41 +407,131 @@ async def update_ranking_policy(
 # ==============================================================================
 
 
+def _is_untouched_legacy_default_metrics(
+    existing_by_key: Mapping[str, RankingMetricDefinitionORM | RankingMetricSpec],
+) -> bool:
+    """Returns True iff `ranking_metric_definitions` holds only the untouched pre-hierarchical 50/25/25 defaults."""
+    if set(existing_by_key.keys()) != BUILTIN_METRIC_KEYS:
+        return False
+    att = existing_by_key[BUILTIN_METRIC_ATTENDANCE_RELIABILITY]
+    ot = existing_by_key[BUILTIN_METRIC_ON_TIME]
+    avail = existing_by_key[BUILTIN_METRIC_AVAIL_DAYS]
+    return (
+        bool(att.is_active)
+        and math.isclose(float(att.weight), 50.0, abs_tol=1e-9)
+        and att.direction == DIRECTION_HIGHER_IS_BETTER
+        and att.normalization_mode == NORM_MODE_PERCENT_0_100
+        and bool(ot.is_active)
+        and math.isclose(float(ot.weight), 25.0, abs_tol=1e-9)
+        and ot.direction == DIRECTION_HIGHER_IS_BETTER
+        and ot.normalization_mode == NORM_MODE_PERCENT_0_100
+        and bool(avail.is_active)
+        and math.isclose(float(avail.weight), 25.0, abs_tol=1e-9)
+        and avail.direction == DIRECTION_HIGHER_IS_BETTER
+        and avail.normalization_mode == NORM_MODE_FLEET_MINMAX
+    )
+
+
+def _resolve_read_only_metrics(
+    metrics: list[RankingMetricSpec],
+) -> list[RankingMetricSpec]:
+    """Substitutes default 50/30/20 metrics in memory for unseeded or untouched legacy 50/25/25 DBs."""
+    if not metrics or _is_untouched_legacy_default_metrics(
+        {m.metric_key: m for m in metrics}
+    ):
+        return get_default_ranking_metrics()
+    return metrics
+
+
 async def _execute_seed_default_ranking_metrics(
     session: AsyncSession,
     *,
     auth_context: AuthContext | None = None,
 ) -> list[RankingMetricSpec]:
-    """Idempotently seeds the 3 default built-in metrics without overwriting existing rows."""
+    """Idempotently seeds default 50/30/20 ranking metrics while preserving manager customizations.
+
+    - Fresh/empty table: seeds the default 50/30/20 hierarchical configuration (3 built-ins
+      plus editable defaults `shifts_finished_early` and `speed_percentage`).
+    - Untouched legacy 50/25/25 defaults: upgrades those 3 rows in-place and adds the 2 default
+      performance metrics so existing deployments transition cleanly to 50/30/20.
+    - Customized table: ensures only missing protected built-in keys exist, never overwriting
+      manager-edited weights or resurrecting deleted custom metrics.
+    """
     _require_explicit_manager(auth_context)
-    existing_keys = set(
-        (await session.execute(select(RankingMetricDefinitionORM.metric_key)))
+    existing_rows = (
+        (
+            await session.execute(
+                select(RankingMetricDefinitionORM)
+                .order_by(RankingMetricDefinitionORM.metric_key)
+                .with_for_update()
+            )
+        )
         .scalars()
         .all()
     )
+    existing_by_key = {r.metric_key: r for r in existing_rows}
     now_utc = datetime.now(UTC)
-    for spec in get_default_builtin_metrics():
-        if spec.metric_key in existing_keys:
-            continue
-        row = RankingMetricDefinitionORM(
-            metric_key=spec.metric_key,
-            display_name=spec.display_name,
-            is_builtin=True,
-            is_active=spec.is_active,
-            weight=spec.weight,
-            direction=spec.direction,
-            normalization_mode=spec.normalization_mode,
-            display_order=spec.display_order,
-            created_at=now_utc,
-            updated_at=now_utc,
+
+    if _is_untouched_legacy_default_metrics(existing_by_key):
+        for spec in get_default_ranking_metrics():
+            existing_row = existing_by_key.get(spec.metric_key)
+            if existing_row is not None:
+                existing_row.display_name = spec.display_name
+                existing_row.is_builtin = bool(spec.is_builtin)
+                existing_row.is_active = spec.is_active
+                existing_row.weight = spec.weight
+                existing_row.direction = spec.direction
+                existing_row.normalization_mode = spec.normalization_mode
+                existing_row.display_order = spec.display_order
+                existing_row.updated_at = now_utc
+            else:
+                new_row = RankingMetricDefinitionORM(
+                    metric_key=spec.metric_key,
+                    display_name=spec.display_name,
+                    is_builtin=bool(spec.is_builtin),
+                    is_active=spec.is_active,
+                    weight=spec.weight,
+                    direction=spec.direction,
+                    normalization_mode=spec.normalization_mode,
+                    display_order=spec.display_order,
+                    created_at=now_utc,
+                    updated_at=now_utc,
+                )
+                try:
+                    async with session.begin_nested():
+                        session.add(new_row)
+                        await session.flush()
+                except IntegrityError:
+                    continue
+        await session.flush()
+    else:
+        seed_specs = (
+            get_default_ranking_metrics()
+            if not existing_by_key
+            else get_default_builtin_metrics()
         )
-        try:
-            async with session.begin_nested():
-                session.add(row)
-                await session.flush()
-        except IntegrityError:
-            # Another concurrent caller inserted the same built-in key first
-            continue
+        for spec in seed_specs:
+            if spec.metric_key in existing_by_key:
+                continue
+            row = RankingMetricDefinitionORM(
+                metric_key=spec.metric_key,
+                display_name=spec.display_name,
+                is_builtin=bool(spec.is_builtin),
+                is_active=spec.is_active,
+                weight=spec.weight,
+                direction=spec.direction,
+                normalization_mode=spec.normalization_mode,
+                display_order=spec.display_order,
+                created_at=now_utc,
+                updated_at=now_utc,
+            )
+            try:
+                async with session.begin_nested():
+                    session.add(row)
+                    await session.flush()
+            except IntegrityError:
+                # Another concurrent caller inserted the same key first
+                continue
 
     stmt = select(RankingMetricDefinitionORM).order_by(
         RankingMetricDefinitionORM.display_order,
@@ -1495,11 +1592,11 @@ async def compute_live_ranking_snapshots_db(
                 db, auth_context=ctx, seed_if_missing=False
             )
         )
-        metrics = await _execute_list_ranking_metrics(
-            db, auth_context=ctx, seed_defaults=False
+        metrics = _resolve_read_only_metrics(
+            await _execute_list_ranking_metrics(
+                db, auth_context=ctx, seed_defaults=False
+            )
         )
-        if not metrics:
-            metrics = get_default_builtin_metrics()
         custom_values = await _execute_list_driver_ranking_values(db, auth_context=ctx)
         overrides = await _execute_list_driver_rank_overrides(db, auth_context=ctx)
         attendance = (
@@ -1584,11 +1681,11 @@ async def load_rankings_bundle_db(
         policy = await _execute_get_ranking_policy(
             db, auth_context=ctx, seed_if_missing=seed_defaults
         )
-        metrics = await _execute_list_ranking_metrics(
-            db, auth_context=ctx, seed_defaults=seed_defaults
+        metrics = _resolve_read_only_metrics(
+            await _execute_list_ranking_metrics(
+                db, auth_context=ctx, seed_defaults=seed_defaults
+            )
         )
-        if not metrics:
-            metrics = get_default_builtin_metrics()
         custom_values = await _execute_list_driver_ranking_values(db, auth_context=ctx)
         overrides = await _execute_list_driver_rank_overrides(db, auth_context=ctx)
         attendance = await _load_db_attendance_summaries(

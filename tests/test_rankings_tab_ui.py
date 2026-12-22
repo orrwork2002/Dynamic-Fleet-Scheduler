@@ -782,7 +782,58 @@ def test_leaderboard_df_matches_engine_order() -> None:
     pm_df = rt_mod._build_shift_leaderboard_df(snaps, "Afternoon")
     assert list(am_df["Final Rank"]) == [1, 2]
     assert list(pm_df["Driver"]) == ["Cara"]
+    assert "Performance Score" in am_df.columns
+    assert "Composite Score" not in am_df.columns
+    assert "Weighted Breakdown" in am_df.columns
     assert date.today() is not None
+
+
+def test_rankings_tab_default_weights_and_contribution_breakdown(
+    monkeypatch: pytest.MonkeyPatch,
+    async_db_engine: Any,
+) -> None:
+    """Verifies default 50/30/20 metrics, Performance Score terminology, Role column, and weighted contribution breakdown with no redundant preview/apply widgets."""
+    sf = _make_session_factory(async_db_engine)
+    mgr = _mgr_ctx()
+
+    rec = _install_fake_widgets(monkeypatch)
+    rt_mod._render_rankings_tab(auth_context=mgr, session_factory=sf)
+    assert rec["errors"] == []
+
+    # Metrics editor shows default 50/30/20 weights and Role column distinguishing Tier Gate vs Performance Metric
+    metrics_editor_df = rec["data_editors"]["ranking_metrics_editor"]
+    assert "Role" in metrics_editor_df.columns
+    att_role = metrics_editor_df.loc[
+        metrics_editor_df["Metric Key"] == BUILTIN_METRIC_ATTENDANCE_RELIABILITY, "Role"
+    ].iloc[0]
+    assert "Tier Gate" in str(att_role)
+    weights_by_key = dict(
+        zip(
+            metrics_editor_df["Metric Key"],
+            metrics_editor_df["Weight"],
+            strict=True,
+        )
+    )
+    assert weights_by_key["shifts_finished_early"] == 50.0
+    assert weights_by_key["on_time_pct"] == 30.0
+    assert weights_by_key["speed_percentage"] == 20.0
+    assert weights_by_key["available_days_per_wk"] == 0.0
+    assert weights_by_key[BUILTIN_METRIC_ATTENDANCE_RELIABILITY] == 0.0
+
+    # Leaderboards use Performance Score + Weighted Breakdown; Breakdown table renders cleanly
+    am_lb = rec["dataframes"][0]
+    assert "Performance Score" in am_lb.columns
+    assert "Composite Score" not in am_lb.columns
+    assert "Weighted Breakdown" in am_lb.columns
+
+    am_bd = rec["dataframes"][2]
+    assert {"Metric", "Weighted Points", "Effective Weight %", "Status"}.issubset(
+        am_bd.columns
+    )
+    assert any("Tier Priority Gate" in str(s) for s in am_bd["Status"])
+
+    # No redundant proposed-preview apply button rendered
+    assert all(b["key"] != "ranking_btn_apply_proposed_preset" for b in rec["buttons"])
 
 
 def test_rankings_tab_bundle_uses_single_session_and_rerun_memo_deduplicates_previews(
@@ -1105,3 +1156,148 @@ def test_rankings_matrix_save_atomic_rollback_on_roster_and_metric_failures(
         )
     finally:
         asyncio.run(engine.dispose())
+
+
+def test_rankings_tab_metrics_save_guards_and_alias_matrix_round_trip(
+    monkeypatch: pytest.MonkeyPatch,
+    async_db_engine: Any,
+) -> None:
+    """Verifies attendance weight save normalization, null cell guards on metrics save, and alias matrix round-trip."""
+    sf = _make_session_factory(async_db_engine)
+    mgr = _mgr_ctx()
+
+    rec_init = _install_fake_widgets(monkeypatch)
+    rt_mod._render_rankings_tab(auth_context=mgr, session_factory=sf)
+    assert rec_init["errors"] == []
+
+    # 1. Attempting to enable/weight attendance_reliability_pct via editor normalizes to Inactive/0
+    #    and persists a one-shot flash notice across st.rerun() (cleared on display and on logout)
+    editor_df = rec_init["data_editors"]["ranking_metrics_editor"].copy()
+    att_mask = editor_df["Metric Key"] == BUILTIN_METRIC_ATTENDANCE_RELIABILITY
+    editor_df.loc[att_mask, "Active"] = True
+    editor_df.loc[att_mask, "Weight"] = 50.0
+    rec_att = _install_fake_widgets(
+        monkeypatch,
+        button_clicks={"ranking_btn_save_metrics": True},
+        edited_overrides={"ranking_metrics_editor": editor_df},
+    )
+    rt_mod._render_rankings_tab(auth_context=mgr, session_factory=sf)
+    assert rec_att["errors"] == []
+    assert rec_att["rerun_count"] == 1
+    assert "Stage 1 Tier Priority" in str(
+        st.session_state.get("ranking_metrics_flash_info", "")
+    )
+    # Next rerun displays the flash notice once above the editor and consumes it
+    rec_att_rerun = _install_fake_widgets(monkeypatch)
+    rt_mod._render_rankings_tab(auth_context=mgr, session_factory=sf)
+    assert rec_att_rerun["errors"] == []
+    assert any("Stage 1 Tier Priority" in msg for msg in rec_att_rerun["infos"])
+    assert "ranking_metrics_flash_info" not in st.session_state
+    # Subsequent render does not repeat the consumed notice
+    rec_att_third = _install_fake_widgets(monkeypatch)
+    rt_mod._render_rankings_tab(auth_context=mgr, session_factory=sf)
+    assert not any("Stage 1 Tier Priority" in msg for msg in rec_att_third["infos"])
+    # Logout purges any pending flash notice (`ranking_` prefix)
+    st.session_state["ranking_metrics_flash_info"] = "pending notice"
+    logout_manager(session_state=st.session_state)
+    assert "ranking_metrics_flash_info" not in st.session_state
+    saved_att = next(
+        m
+        for m in asyncio.run(
+            list_ranking_metrics(
+                auth_context=mgr, seed_defaults=False, session_factory=sf
+            )
+        )
+        if m.metric_key == BUILTIN_METRIC_ATTENDANCE_RELIABILITY
+    )
+    assert saved_att.is_active is False
+    assert saved_att.weight == 0.0
+
+    # 2. Null/non-finite Display Name, Weight, or Order in metrics editor surfaces clean error
+    #    (never saves "None" or crashes with TypeError/OverflowError)
+    bad_editor = editor_df.copy()
+    bad_editor["Weight"] = bad_editor["Weight"].astype(object)
+    bad_editor.loc[bad_editor["Metric Key"] == "on_time_pct", "Weight"] = None
+    rec_bad_w = _install_fake_widgets(
+        monkeypatch,
+        button_clicks={"ranking_btn_save_metrics": True},
+        edited_overrides={"ranking_metrics_editor": bad_editor},
+    )
+    rt_mod._render_rankings_tab(auth_context=mgr, session_factory=sf)
+    assert any("Weight" in e for e in rec_bad_w["errors"])
+
+    for bad_att_weight in (float("inf"), -5.0):
+        bad_att_weight_editor = editor_df.copy()
+        bad_att_weight_editor.loc[att_mask, "Weight"] = bad_att_weight
+        rec_bad_att_w = _install_fake_widgets(
+            monkeypatch,
+            button_clicks={"ranking_btn_save_metrics": True},
+            edited_overrides={"ranking_metrics_editor": bad_att_weight_editor},
+        )
+        rt_mod._render_rankings_tab(auth_context=mgr, session_factory=sf)
+        assert any("non-negative finite" in e.lower() for e in rec_bad_att_w["errors"])
+
+    for bad_order in (float("inf"), float("-inf"), 1.5, 10**400):
+        bad_order_editor = editor_df.copy()
+        bad_order_editor["Order"] = bad_order_editor["Order"].astype(object)
+        bad_order_editor.loc[
+            bad_order_editor["Metric Key"] == "on_time_pct", "Order"
+        ] = bad_order
+        rec_bad_order = _install_fake_widgets(
+            monkeypatch,
+            button_clicks={"ranking_btn_save_metrics": True},
+            edited_overrides={"ranking_metrics_editor": bad_order_editor},
+        )
+        rt_mod._render_rankings_tab(auth_context=mgr, session_factory=sf)
+        assert any(
+            "could not save metric definitions" in e.lower()
+            for e in rec_bad_order["errors"]
+        )
+
+    bad_name_editor = editor_df.copy()
+    bad_name_editor.loc[
+        bad_name_editor["Metric Key"] == "on_time_pct", "Display Name"
+    ] = None
+    rec_bad_name = _install_fake_widgets(
+        monkeypatch,
+        button_clicks={"ranking_btn_save_metrics": True},
+        edited_overrides={"ranking_metrics_editor": bad_name_editor},
+    )
+    rt_mod._render_rankings_tab(auth_context=mgr, session_factory=sf)
+    assert any("display_name" in e for e in rec_bad_name["errors"])
+
+    # 3. Alias driver name resolves stored custom values and Hard Floor edits in driver matrix
+    alias_drv = DriverProfile(
+        name="Avry",
+        shift_type="Morning",
+        status="Active",
+        avail_days_per_wk=5,
+        min_wkly=3,
+        max_wkly=5,
+        target_2wk=8,
+        target_w1=4,
+        target_w2=4,
+        hard_min_wkly=2,
+        available_weekdays=[1, 2, 3, 4, 5],
+    )
+    custom_spec = RankingMetricSpec(
+        metric_key="shifts_finished_early",
+        display_name="Shifts Finished Early %",
+        weight=50.0,
+        is_builtin=False,
+    )
+    alias_df = rt_mod._build_driver_matrix_df(
+        [alias_drv], [custom_spec], {("Avery", "shifts_finished_early"): 14.0}
+    )
+    assert alias_df.iloc[0]["shifts_finished_early"] == 14.0
+    alias_df.loc[0, "Hard Floor"] = 3
+    updated_drvs, _ = rt_mod._save_driver_matrix_action(
+        alias_df,
+        [alias_drv],
+        [custom_spec],
+        {("Avery", "shifts_finished_early"): 14.0},
+        auth_context=mgr,
+        session_factory=sf,
+        persist_drivers=False,
+    )
+    assert updated_drvs[0].hard_min_wkly == 3

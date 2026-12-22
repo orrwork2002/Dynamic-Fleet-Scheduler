@@ -29,6 +29,7 @@ from src.database import DatabaseConfigurationError
 from src.history_store import run_async
 from src.models import DriverProfile, normalize_driver_name
 from src.ranking_engine import (
+    BUILTIN_METRIC_ATTENDANCE_RELIABILITY,
     BUILTIN_METRIC_KEYS,
     DIRECTION_HIGHER_IS_BETTER,
     DIRECTION_LOWER_IS_BETTER,
@@ -43,7 +44,8 @@ from src.ranking_engine import (
     RankingPolicyConfig,
     evaluate_driver_rankings,
     export_ranking_stats_csv,
-    get_default_builtin_metrics,
+    format_metric_contribution_summary,
+    get_default_ranking_metrics,
     parse_ranking_stats_csv,
 )
 from src.ranking_store import (
@@ -65,14 +67,27 @@ _UNSET_AUTH_CONTEXT = object()
 _DIRECTION_OPTIONS: list[str] = [DIRECTION_HIGHER_IS_BETTER, DIRECTION_LOWER_IS_BETTER]
 _NORM_MODE_OPTIONS: list[str] = [NORM_MODE_FLEET_MINMAX, NORM_MODE_PERCENT_0_100]
 _CUSTOM_METRIC_KEY_RE = re.compile(r"^[a-zA-Z0-9_]+$")
+_METRICS_FLASH_INFO_KEY: str = "ranking_metrics_flash_info"
+
+_CONTRIBUTION_STATUS_LABELS: dict[str, str] = {
+    "scored": "Scored",
+    "imputed": "Imputed (Fleet Median)",
+    "zero_spread": "Identical Values (Neutral 50)",
+    "no_data": "No Data (Skipped)",
+    "insufficient_samples": "Insufficient Samples (<2, Skipped)",
+    "disabled": "Disabled",
+    "excluded_tier_gate": "Tier Priority Gate (Excluded)",
+}
 
 __all__ = [
     "_acknowledge_legacy_review_action",
     "_build_driver_matrix_df",
+    "_build_performance_breakdown_df",
     "_build_shift_leaderboard_df",
     "_clamp_hard_min_wkly",
     "_clear_rank_override_action",
     "_delete_ranking_metric_action",
+    "_format_rank_preview",
     "_import_ranking_csv_action",
     "_load_rankings_tab_bundle",
     "_render_rankings_tab",
@@ -172,7 +187,7 @@ def _load_rankings_tab_bundle(
     ctx = _require_rankings_manager(auth_context)
     if db_degraded:
         policy = RankingPolicyConfig()
-        metrics = get_default_builtin_metrics()
+        metrics = get_default_ranking_metrics()
         custom_values: dict[tuple[str, str], float] = {}
         overrides: list[DriverRankOverride] = []
         attendance: dict[str, DriverAttendanceSummary] = {}
@@ -292,11 +307,12 @@ def _build_driver_matrix_df(
 ) -> pd.DataFrame:
     """Builds the editable Driver Custom-Stat & Hard Floor matrix dataframe."""
     val_lookup = {
-        (normalize_driver_name(drv).lower(), key.strip()): float(val)
+        (normalize_driver_name(drv).strip().lower(), key.strip()): float(val)
         for (drv, key), val in custom_values.items()
     }
     rows: list[dict[str, Any]] = []
     for drv in drivers:
+        drv_norm_key = normalize_driver_name(drv.name).strip().lower()
         row: dict[str, Any] = {
             "Driver Name": drv.name,
             "Shift": drv.shift_type,
@@ -310,9 +326,7 @@ def _build_driver_matrix_df(
             "Hard Floor": _clamp_hard_min_wkly(drv.hard_min_wkly, drv.min_wkly),
         }
         for metric in custom_metrics:
-            row[metric.metric_key] = val_lookup.get(
-                (drv.name.lower(), metric.metric_key)
-            )
+            row[metric.metric_key] = val_lookup.get((drv_norm_key, metric.metric_key))
         rows.append(row)
     return pd.DataFrame(rows)
 
@@ -332,14 +346,18 @@ def _save_driver_matrix_action(
     _ensure_not_db_degraded()
 
     existing_lower = {
-        (normalize_driver_name(drv).lower(), key.strip()): (drv, float(val))
+        (normalize_driver_name(drv).strip().lower(), key.strip()): (drv, float(val))
         for (drv, key), val in existing_custom_values.items()
     }
-    driver_by_lower = {d.name.lower(): d for d in drivers}
+    driver_by_lower = {
+        normalize_driver_name(d.name).strip().lower(): d for d in drivers
+    }
     custom_keys = [m.metric_key for m in custom_metrics if not m.is_builtin]
 
     updated_drivers: list[DriverProfile] = [deepcopy(d) for d in drivers]
-    updated_by_lower = {d.name.lower(): d for d in updated_drivers}
+    updated_by_lower = {
+        normalize_driver_name(d.name).strip().lower(): d for d in updated_drivers
+    }
     drivers_changed = False
 
     upserts: dict[tuple[str, str], float] = {}
@@ -493,23 +511,41 @@ def _clear_rank_override_action(
     return cleared
 
 
+def _format_rank_preview(
+    snap: DriverRankingSnapshot | None,
+) -> tuple[str, str, str, str]:
+    """Formats read-only `(Shift Rank, Tier, Performance Score, Eff Min–Max)` preview strings."""
+    if snap is None:
+        return ("—", "—", "—", "—")
+    pin_suffix = " 📌" if snap.is_manually_overridden else ""
+    grace_suffix = " (Grace)" if snap.in_grace_period else ""
+    return (
+        f"#{snap.final_shift_rank}{pin_suffix}",
+        f"Tier {snap.tier}{grace_suffix}",
+        f"{snap.performance_score:.1f}",
+        f"{snap.eff_min_wkly}–{snap.eff_max_wkly}",
+    )
+
+
+def _format_tier_label(snap: DriverRankingSnapshot) -> str:
+    if snap.tier == 1 and snap.in_grace_period:
+        return "Tier 1 (Grace)"
+    if snap.tier == 1:
+        return "Tier 1"
+    return "Tier 2"
+
+
 def _build_shift_leaderboard_df(
     snapshots: Mapping[str, DriverRankingSnapshot],
     shift_type: str,
 ) -> pd.DataFrame:
-    """Formats sorted per-shift leaderboard rows for Morning or Afternoon."""
+    """Formats sorted per-shift hierarchical leaderboard rows for Morning or Afternoon."""
     shift_snaps = sorted(
         (s for s in snapshots.values() if s.shift_type == shift_type),
         key=lambda s: (s.final_shift_rank, s.driver_name.lower()),
     )
     rows: list[dict[str, Any]] = []
     for snap in shift_snaps:
-        if snap.tier == 1 and snap.in_grace_period:
-            tier_label = "Tier 1 (Grace)"
-        elif snap.tier == 1:
-            tier_label = "Tier 1"
-        else:
-            tier_label = "Tier 2"
         override_badge = (
             f"📌 #{snap.manual_rank}: {snap.override_reason}"
             if snap.is_manually_overridden
@@ -520,15 +556,65 @@ def _build_shift_leaderboard_df(
                 "Final Rank": int(snap.final_shift_rank),
                 "Computed Rank": int(snap.computed_shift_rank),
                 "Driver": snap.driver_name,
-                "Composite Score": round(float(snap.composite_score), 2),
-                "Tier": tier_label,
+                "Tier": _format_tier_label(snap),
                 "Reliability %": f"{snap.attendance_reliability_pct:.1f}%",
+                "Performance Score": round(float(snap.performance_score), 2),
+                "Weighted Breakdown": format_metric_contribution_summary(snap),
                 "Eff Sched": int(snap.effective_scheduled_shifts),
                 "Eff Min–Max": f"{snap.eff_min_wkly}–{snap.eff_max_wkly}",
                 "Hard Floor": int(snap.hard_min_wkly),
                 "Override": override_badge,
             }
         )
+    return pd.DataFrame(rows)
+
+
+def _build_performance_breakdown_df(
+    snapshots: Mapping[str, DriverRankingSnapshot],
+    shift_type: str,
+) -> pd.DataFrame:
+    """Builds a detailed per-driver weighted metric contribution table for one shift."""
+    shift_snaps = sorted(
+        (s for s in snapshots.values() if s.shift_type == shift_type),
+        key=lambda s: (s.final_shift_rank, s.driver_name.lower()),
+    )
+    rows: list[dict[str, Any]] = []
+    for snap in shift_snaps:
+        tier_label = _format_tier_label(snap)
+        for contrib in snap.metric_contributions:
+            raw_display = (
+                "— (Imputed)"
+                if contrib.raw_value is None and contrib.was_imputed
+                else ("—" if contrib.raw_value is None else f"{contrib.raw_value:.2f}")
+            )
+            norm_display = (
+                f"{contrib.normalized_score:.1f}"
+                if contrib.status
+                in ("scored", "imputed", "zero_spread", "excluded_tier_gate")
+                else "—"
+            )
+            rows.append(
+                {
+                    "Final Rank": int(snap.final_shift_rank),
+                    "Driver": snap.driver_name,
+                    "Tier": tier_label,
+                    "Performance Score": round(float(snap.performance_score), 2),
+                    "Metric": contrib.display_name,
+                    "Direction": (
+                        "Lower is better"
+                        if contrib.direction == DIRECTION_LOWER_IS_BETTER
+                        else "Higher is better"
+                    ),
+                    "Normalization": contrib.normalization_mode,
+                    "Raw Value": raw_display,
+                    "Normalized (0–100)": norm_display,
+                    "Effective Weight %": f"{contrib.effective_weight_share * 100.0:.1f}%",
+                    "Weighted Points": round(float(contrib.weighted_points), 2),
+                    "Status": _CONTRIBUTION_STATUS_LABELS.get(
+                        contrib.status, contrib.status
+                    ),
+                }
+            )
     return pd.DataFrame(rows)
 
 
@@ -556,9 +642,13 @@ def _render_rankings_tab(
     drivers: list[DriverProfile] = list(st.session_state.get("drivers") or [])
     st.subheader("🏆 Driver Rankings & Priority")
     st.caption(
-        "Manager-only weighted ranking model, Two-Tier attendance reliability bounds, custom "
-        "performance metrics, per-driver Hard Floors, and deterministic manual shift-rank pins. "
-        "Ranking scores and override notes are never exposed to drivers or `.ics` exports."
+        "Manager-only hierarchical ranking model: **Stage 1 (Attendance Priority)** assigns "
+        "Tier 1 vs. Tier 2 scheduling priority groups (all Tier 1 drivers outrank Tier 2 unless "
+        "manually overridden) and scales Tier 2 bounds above Hard Floors; **Stage 2 (Performance "
+        "Score)** ranks drivers within each tier using weighted productivity, punctuality, "
+        "speeding, and custom metrics (attendance reliability is excluded from Performance Score "
+        "and used only as the tier gate and exact-score tie-breaker). Ranking scores and override "
+        "notes are never exposed to drivers or `.ics` exports."
     )
 
     try:
@@ -627,9 +717,14 @@ def _render_rankings_tab(
                     st.error("Unable to save acknowledgement right now.")
 
     # ------------------------------------------------------------------
-    # 2. Two-Tier Attendance Reliability Policy Bar
+    # 2. Stage 1 — Attendance Priority & Two-Tier Reliability Gate
     # ------------------------------------------------------------------
-    st.markdown("### 1. Two-Tier Attendance Reliability Policy")
+    st.markdown("### 1. Attendance Priority & Two-Tier Reliability Gate")
+    st.caption(
+        "Controls primary scheduling priority groups: drivers meeting the Tier 1 threshold "
+        "(or inside the new-driver grace period) automatically outrank Tier 2 drivers unless "
+        "manually pinned. Attendance reliability also breaks exact Performance Score ties."
+    )
     p_c1, p_c2, p_c3, p_c4, p_c5, p_c6 = st.columns([1.0, 1.15, 1.0, 0.9, 0.85, 0.85])
     with p_c1:
         policy_enabled = bool(
@@ -733,17 +828,32 @@ def _render_rankings_tab(
     st.divider()
 
     # ------------------------------------------------------------------
-    # 3. Weighted Stats Editor (Built-In + Custom Metrics)
+    # 3. Stage 2 — Performance Scoring Metrics (Within-Tier Weights)
     # ------------------------------------------------------------------
-    st.markdown("### 2. Weighted Ranking Stats")
+    st.markdown("### 2. Performance Scoring Metrics (Within-Tier Weights)")
     st.caption(
-        "Built-in metrics are protected and cannot be deleted. Add custom numeric metrics "
-        "(e.g., `on_time_delivery_pct`, `safety_score`) to weight alongside attendance."
+        "Active metrics below compute each driver's **Performance Score (0–100)** to rank "
+        "drivers within their Attendance Tier. `attendance_reliability_pct` is automatically "
+        "excluded from Performance Score because it governs Tier 1/Tier 2 priority and "
+        "tie-breaking. Built-in metrics cannot be deleted; add or configure custom metrics "
+        "(e.g., `shifts_finished_early`, `speed_percentage`, `safety_score`) as needed."
     )
+    metrics_flash_info = st.session_state.pop(_METRICS_FLASH_INFO_KEY, None)
+    if isinstance(metrics_flash_info, str) and metrics_flash_info.strip():
+        st.info(metrics_flash_info)
     metric_rows = [
         {
             "Metric Key": m.metric_key,
             "Display Name": m.display_name,
+            "Role": (
+                "Tier Gate (Excluded)"
+                if m.metric_key == BUILTIN_METRIC_ATTENDANCE_RELIABILITY
+                else (
+                    "Performance Metric"
+                    if (m.is_active and m.weight > 0.0)
+                    else "Disabled"
+                )
+            ),
             "Built-In": bool(m.is_builtin),
             "Active": bool(m.is_active),
             "Weight": float(m.weight),
@@ -757,7 +867,7 @@ def _render_rankings_tab(
         pd.DataFrame(metric_rows),
         width="stretch",
         hide_index=True,
-        disabled=["Metric Key", "Built-In"],
+        disabled=["Metric Key", "Role", "Built-In"],
         column_config={
             "Direction": st.column_config.SelectboxColumn(
                 "Direction", options=_DIRECTION_OPTIONS, required=True
@@ -781,27 +891,71 @@ def _render_rankings_tab(
     ):
         try:
             updated_specs: list[RankingMetricSpec] = []
+            att_gate_normalized = False
             for _, mrow in edited_metrics_df.iterrows():
-                m_key = str(mrow["Metric Key"]).strip()
+                raw_key = mrow["Metric Key"]
+                m_key = "" if pd.isna(raw_key) else str(raw_key).strip()
+                raw_disp = mrow["Display Name"]
+                disp_name = "" if pd.isna(raw_disp) else str(raw_disp).strip()
+                raw_weight = mrow["Weight"]
+                if pd.isna(raw_weight) or isinstance(raw_weight, bool):
+                    raise ValueError(f"Weight for metric {m_key!r} must be a number.")
+                weight_val = float(raw_weight)
+                if not math.isfinite(weight_val) or weight_val < 0.0:
+                    raise ValueError(
+                        f"Weight for metric {m_key!r} must be a non-negative finite number."
+                    )
+                raw_order = mrow["Order"]
+                if pd.isna(raw_order) or isinstance(raw_order, bool):
+                    raise ValueError(f"Order for metric {m_key!r} must be an integer.")
+                order_float = float(raw_order)
+                if not math.isfinite(order_float) or not order_float.is_integer():
+                    raise ValueError(
+                        f"Order for metric {m_key!r} must be a finite integer."
+                    )
+                order_val = int(order_float)
+                raw_dir = mrow["Direction"]
+                dir_val = "" if pd.isna(raw_dir) else str(raw_dir).strip()
+                raw_norm = mrow["Normalization"]
+                norm_val = "" if pd.isna(raw_norm) else str(raw_norm).strip()
+                active_val = bool(mrow["Active"])
+                if m_key == BUILTIN_METRIC_ATTENDANCE_RELIABILITY:
+                    if active_val or weight_val > 0.0:
+                        att_gate_normalized = True
+                    active_val = False
+                    weight_val = 0.0
                 updated_specs.append(
                     RankingMetricSpec(
                         metric_key=m_key,
-                        display_name=str(mrow["Display Name"]).strip(),
-                        weight=float(mrow["Weight"]),
-                        direction=str(mrow["Direction"]).strip(),
-                        normalization_mode=str(mrow["Normalization"]).strip(),
+                        display_name=disp_name,
+                        weight=weight_val,
+                        direction=dir_val,
+                        normalization_mode=norm_val,
                         is_builtin=(m_key in BUILTIN_METRIC_KEYS)
                         or bool(mrow["Built-In"]),
-                        is_active=bool(mrow["Active"]),
-                        display_order=int(mrow["Order"]),
+                        is_active=active_val,
+                        display_order=order_val,
                     )
                 )
             _save_ranking_metrics_action(
                 updated_specs, auth_context=ctx, session_factory=session_factory
             )
+            if att_gate_normalized:
+                st.session_state[_METRICS_FLASH_INFO_KEY] = (
+                    "`attendance_reliability_pct` governs Stage 1 Tier Priority and "
+                    "tie-breaking only, so it was saved as Inactive (weight 0)."
+                )
+            else:
+                st.session_state.pop(_METRICS_FLASH_INFO_KEY, None)
             st.success("Saved ranking metric weights and definitions.")
             st.rerun()
-        except (AuthorizationError, ValueError, RuntimeError) as exc:
+        except (
+            AuthorizationError,
+            OverflowError,
+            TypeError,
+            ValueError,
+            RuntimeError,
+        ) as exc:
             st.error(f"Could not save metric definitions: {exc}")
         except (SQLAlchemyError, DatabaseConfigurationError, OSError, TimeoutError):
             logger.exception("Failed to save ranking metric definitions.")
@@ -1019,9 +1173,14 @@ def _render_rankings_tab(
     st.divider()
 
     # ------------------------------------------------------------------
-    # 5. Live Morning & Afternoon Leaderboards
+    # 5. Live Morning & Afternoon Leaderboards + Breakdown
     # ------------------------------------------------------------------
-    st.markdown("### 4. Live Per-Shift Leaderboards")
+    st.markdown("### 4. Live Per-Shift Leaderboards & Performance Breakdown")
+    st.caption(
+        "Automated order per shift: **1) Attendance Tier** (Tier 1 before Tier 2) → "
+        "**2) Performance Score** (descending) → **3) Attendance Reliability %** (descending) → "
+        "**4) Driver Name**. Manual pins override final rank only."
+    )
     lb_am, lb_pm = st.tabs(["🌅 Morning Shift", "🌆 Afternoon Shift"])
     with lb_am:
         am_df = _build_shift_leaderboard_df(snapshots, "Morning")
@@ -1036,6 +1195,25 @@ def _render_rankings_tab(
         else:
             st.dataframe(pm_df, width="stretch", hide_index=True)
 
+    with st.expander("📊 Weighted Performance Contribution Breakdown", expanded=False):
+        st.caption(
+            "Shows each metric's raw input, normalization mode, 0–100 normalized score, "
+            "effective weight share, and weighted points contributing to Performance Score."
+        )
+        bd_am, bd_pm = st.tabs(["🌅 Morning Breakdown", "🌆 Afternoon Breakdown"])
+        with bd_am:
+            am_bd_df = _build_performance_breakdown_df(snapshots, "Morning")
+            if am_bd_df.empty:
+                st.info("No Morning metric breakdown rows available.")
+            else:
+                st.dataframe(am_bd_df, width="stretch", hide_index=True)
+        with bd_pm:
+            pm_bd_df = _build_performance_breakdown_df(snapshots, "Afternoon")
+            if pm_bd_df.empty:
+                st.info("No Afternoon metric breakdown rows available.")
+            else:
+                st.dataframe(pm_bd_df, width="stretch", hide_index=True)
+
     st.divider()
 
     # ------------------------------------------------------------------
@@ -1043,8 +1221,9 @@ def _render_rankings_tab(
     # ------------------------------------------------------------------
     st.markdown("### 5. Manual Rank Overrides (`D-013c`)")
     st.caption(
-        "Manual rank overrides pin **`final_shift_rank` only** — they do not alter a "
-        "driver's reliability **Tier** or Tier 2 **Effective Min–Max** bounds."
+        "Manual rank overrides pin **`final_shift_rank` only** (including overriding automated "
+        "Tier 1 → Tier 2 ordering when explicitly needed) — they do not alter a driver's "
+        "attendance **Tier** or Tier 2 **Effective Min–Max** bounds."
     )
     driver_names = sorted(d.name for d in drivers)
     if driver_names:
