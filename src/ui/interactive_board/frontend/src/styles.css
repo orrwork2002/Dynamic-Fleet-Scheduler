@@ -505,6 +505,101 @@ button.iboard-seat-slot {
   color: #ffffff;
 }
 
+.iboard-quick-log-btn {
+  appearance: none;
+  border: 1px solid var(--border-subtle);
+  background: rgba(15, 23, 42, 0.55);
+  color: var(--text-secondary);
+  border-radius: 4px;
+  padding: 0 6px;
+  font-size: 0.85rem;
+  font-weight: 700;
+  line-height: 1.2;
+  cursor: pointer;
+  min-width: 24px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition:
+    background-color 0.12s ease,
+    border-color 0.12s ease,
+    color 0.12s ease;
+}
+
+.iboard-quick-log-btn:hover:not(:disabled) {
+  background: rgba(56, 189, 248, 0.22);
+  border-color: rgba(56, 189, 248, 0.55);
+  color: #f8fafc;
+}
+
+.iboard-quick-log-btn:focus-visible {
+  outline: 2px solid #38bdf8;
+  outline-offset: 1px;
+}
+
+.iboard-context-menu {
+  position: fixed;
+  z-index: 1000;
+  min-width: 220px;
+  max-width: 280px;
+  background: var(--bg-header);
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  padding: 6px;
+  box-shadow: 0 14px 32px rgba(0, 0, 0, 0.55);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.iboard-context-menu-header {
+  padding: 5px 8px 6px 8px;
+  font-size: 0.72rem;
+  font-weight: 700;
+  color: var(--text-muted);
+  border-bottom: 1px solid var(--border-subtle);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.iboard-context-menu-item {
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-primary);
+  border-radius: 7px;
+  padding: 8px 10px;
+  font-size: 0.78rem;
+  font-weight: 700;
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  transition:
+    background-color 0.12s ease,
+    border-color 0.12s ease;
+}
+
+.iboard-context-menu-item-callout:hover {
+  background: var(--callout-bg);
+  border-color: var(--callout-border);
+  color: var(--callout-text);
+}
+
+.iboard-context-menu-item-tardy:hover {
+  background: var(--pm-bg);
+  border-color: rgba(245, 158, 11, 0.5);
+  color: var(--pm-text);
+}
+
+.iboard-context-menu-item:focus-visible {
+  outline: 2px solid #38bdf8;
+  outline-offset: -1px;
+}
+
 .iboard-drag-overlay {
   padding: 6px 12px;
   border-radius: 8px;
