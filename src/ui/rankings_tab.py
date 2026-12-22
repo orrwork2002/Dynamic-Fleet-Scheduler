@@ -52,6 +52,7 @@ from src.ranking_engine import (
 from src.ranking_store import (
     SessionFactory,
     apply_driver_ranking_value_changes,
+    apply_proposed_ranking_metrics,
     bulk_upsert_driver_ranking_values,
     bulk_upsert_ranking_metrics,
     delete_driver_rank_override,
@@ -309,11 +310,12 @@ def _build_driver_matrix_df(
 ) -> pd.DataFrame:
     """Builds the editable Driver Custom-Stat & Hard Floor matrix dataframe."""
     val_lookup = {
-        (normalize_driver_name(drv).lower(), key.strip()): float(val)
+        (normalize_driver_name(drv).strip().lower(), key.strip()): float(val)
         for (drv, key), val in custom_values.items()
     }
     rows: list[dict[str, Any]] = []
     for drv in drivers:
+        drv_norm_key = normalize_driver_name(drv.name).strip().lower()
         row: dict[str, Any] = {
             "Driver Name": drv.name,
             "Shift": drv.shift_type,
@@ -327,9 +329,7 @@ def _build_driver_matrix_df(
             "Hard Floor": _clamp_hard_min_wkly(drv.hard_min_wkly, drv.min_wkly),
         }
         for metric in custom_metrics:
-            row[metric.metric_key] = val_lookup.get(
-                (drv.name.lower(), metric.metric_key)
-            )
+            row[metric.metric_key] = val_lookup.get((drv_norm_key, metric.metric_key))
         rows.append(row)
     return pd.DataFrame(rows)
 
@@ -349,14 +349,18 @@ def _save_driver_matrix_action(
     _ensure_not_db_degraded()
 
     existing_lower = {
-        (normalize_driver_name(drv).lower(), key.strip()): (drv, float(val))
+        (normalize_driver_name(drv).strip().lower(), key.strip()): (drv, float(val))
         for (drv, key), val in existing_custom_values.items()
     }
-    driver_by_lower = {d.name.lower(): d for d in drivers}
+    driver_by_lower = {
+        normalize_driver_name(d.name).strip().lower(): d for d in drivers
+    }
     custom_keys = [m.metric_key for m in custom_metrics if not m.is_builtin]
 
     updated_drivers: list[DriverProfile] = [deepcopy(d) for d in drivers]
-    updated_by_lower = {d.name.lower(): d for d in updated_drivers}
+    updated_by_lower = {
+        normalize_driver_name(d.name).strip().lower(): d for d in updated_drivers
+    }
     drivers_changed = False
 
     upserts: dict[tuple[str, str], float] = {}
@@ -511,18 +515,22 @@ def _clear_rank_override_action(
 
 
 def _apply_proposed_metrics_action(
-    existing_metrics: Iterable[RankingMetricSpec],
+    existing_metrics: Iterable[RankingMetricSpec] | None = None,
     *,
     auth_context: AuthContext | None | object = _UNSET_AUTH_CONTEXT,
     session_factory: SessionFactory | None = None,
 ) -> list[RankingMetricSpec]:
-    """Explicit Manager opt-in to apply the proposed 50/30/20 metric definitions without altering schedules."""
+    """Explicit Manager opt-in to apply the proposed 50/30/20 metric definitions atomically.
+
+    Locks and reads authoritative DB metric rows inside one transaction (ignoring any stale
+    pre-render `existing_metrics` snapshot) without altering driver values or schedules.
+    """
+    _ = existing_metrics
     ctx = _require_rankings_manager(auth_context)
     _ensure_not_db_degraded()
-    proposed_specs = build_proposed_preview_metrics(existing_metrics)
     saved = run_async(
-        bulk_upsert_ranking_metrics(
-            proposed_specs, auth_context=ctx, session_factory=session_factory
+        apply_proposed_ranking_metrics(
+            auth_context=ctx, session_factory=session_factory
         )
     )
     _clear_ranking_rerun_memo()
@@ -945,27 +953,54 @@ def _render_rankings_tab(
     ):
         try:
             updated_specs: list[RankingMetricSpec] = []
+            att_gate_normalized = False
             for _, mrow in edited_metrics_df.iterrows():
-                m_key = str(mrow["Metric Key"]).strip()
+                raw_key = mrow["Metric Key"]
+                m_key = "" if pd.isna(raw_key) else str(raw_key).strip()
+                raw_disp = mrow["Display Name"]
+                disp_name = "" if pd.isna(raw_disp) else str(raw_disp).strip()
+                raw_weight = mrow["Weight"]
+                if pd.isna(raw_weight) or isinstance(raw_weight, bool):
+                    raise ValueError(f"Weight for metric {m_key!r} must be a number.")
+                weight_val = float(raw_weight)
+                raw_order = mrow["Order"]
+                if pd.isna(raw_order) or isinstance(raw_order, bool):
+                    raise ValueError(f"Order for metric {m_key!r} must be an integer.")
+                order_val = int(raw_order)
+                raw_dir = mrow["Direction"]
+                dir_val = "" if pd.isna(raw_dir) else str(raw_dir).strip()
+                raw_norm = mrow["Normalization"]
+                norm_val = "" if pd.isna(raw_norm) else str(raw_norm).strip()
+                active_val = bool(mrow["Active"])
+                if m_key == BUILTIN_METRIC_ATTENDANCE_RELIABILITY:
+                    if active_val or weight_val > 0.0:
+                        att_gate_normalized = True
+                    active_val = False
+                    weight_val = 0.0
                 updated_specs.append(
                     RankingMetricSpec(
                         metric_key=m_key,
-                        display_name=str(mrow["Display Name"]).strip(),
-                        weight=float(mrow["Weight"]),
-                        direction=str(mrow["Direction"]).strip(),
-                        normalization_mode=str(mrow["Normalization"]).strip(),
+                        display_name=disp_name,
+                        weight=weight_val,
+                        direction=dir_val,
+                        normalization_mode=norm_val,
                         is_builtin=(m_key in BUILTIN_METRIC_KEYS)
                         or bool(mrow["Built-In"]),
-                        is_active=bool(mrow["Active"]),
-                        display_order=int(mrow["Order"]),
+                        is_active=active_val,
+                        display_order=order_val,
                     )
                 )
             _save_ranking_metrics_action(
                 updated_specs, auth_context=ctx, session_factory=session_factory
             )
+            if att_gate_normalized:
+                st.info(
+                    "`attendance_reliability_pct` governs Stage 1 Tier Priority and tie-breaking "
+                    "only, so it was saved as Inactive (weight 0)."
+                )
             st.success("Saved ranking metric weights and definitions.")
             st.rerun()
-        except (AuthorizationError, ValueError, RuntimeError) as exc:
+        except (AuthorizationError, TypeError, ValueError, RuntimeError) as exc:
             st.error(f"Could not save metric definitions: {exc}")
         except (SQLAlchemyError, DatabaseConfigurationError, OSError, TimeoutError):
             logger.exception("Failed to save ranking metric definitions.")
@@ -1225,7 +1260,7 @@ def _render_rankings_tab(
                 st.dataframe(pm_bd_df, width="stretch", hide_index=True)
 
     with st.expander(
-        "🔍 Preview Proposed Hierarchical Configuration (50/30/20 — Read-Only)",
+        "🔍 Preview & Optional Apply: Proposed Hierarchical Configuration (50/30/20)",
         expanded=False,
     ):
         st.caption(
@@ -1251,18 +1286,38 @@ def _render_rankings_tab(
                 custom_values=custom_values,
                 overrides=overrides,
             )
-            missing_proposed = [
-                m.metric_key
-                for m in proposed_metrics
-                if not m.is_builtin
-                and m.is_active
-                and not any(k == m.metric_key for (_, k) in custom_values)
-            ]
-            if missing_proposed:
+            sample_prop_snap = next(iter(proposed_snapshots.values()), None)
+            no_data_proposed = (
+                [
+                    c.metric_key
+                    for c in sample_prop_snap.metric_contributions
+                    if c.status == "no_data"
+                ]
+                if sample_prop_snap is not None
+                else []
+            )
+            insufficient_proposed = (
+                [
+                    c.metric_key
+                    for c in sample_prop_snap.metric_contributions
+                    if c.status == "insufficient_samples"
+                ]
+                if sample_prop_snap is not None
+                else []
+            )
+            skip_notices: list[str] = []
+            if no_data_proposed:
+                skip_notices.append(
+                    f"No active-driver values are entered yet for `{', '.join(no_data_proposed)}`"
+                )
+            if insufficient_proposed:
+                skip_notices.append(
+                    f"Fewer than 2 active drivers have values for `{', '.join(insufficient_proposed)}`"
+                )
+            if skip_notices:
                 st.info(
-                    "No driver values are entered yet for "
-                    f"`{', '.join(missing_proposed)}`. Unpopulated metrics are automatically "
-                    "skipped from the Performance Score denominator until data is imported."
+                    f"{'; '.join(skip_notices)}. Skipped metrics are automatically excluded "
+                    "from the Performance Score denominator until sufficient data is imported."
                 )
             pv_am, pv_pm = st.tabs(["🌅 Morning Preview", "🌆 Afternoon Preview"])
             with pv_am:
@@ -1289,7 +1344,7 @@ def _render_rankings_tab(
         ):
             try:
                 _apply_proposed_metrics_action(
-                    metrics, auth_context=ctx, session_factory=session_factory
+                    auth_context=ctx, session_factory=session_factory
                 )
                 st.success(
                     "Applied proposed 50/30/20 metric definitions (existing driver values "

@@ -1249,3 +1249,157 @@ def test_rankings_matrix_save_atomic_rollback_on_roster_and_metric_failures(
         )
     finally:
         asyncio.run(engine.dispose())
+
+
+def test_apply_proposed_ignores_stale_snapshot_and_metrics_save_and_preview_notices(
+    monkeypatch: pytest.MonkeyPatch,
+    async_db_engine: Any,
+) -> None:
+    """Verifies atomic proposed-apply ignores stale lists, attendance weight save normalization/null guards, accurate skipped preview notices, and alias matrix round-trip."""
+    sf = _make_session_factory(async_db_engine)
+    mgr = _mgr_ctx()
+
+    # 1. Seed DB with an extra active metric; pass a stale list mentioning a deleted metric and omitting concurrent_extra
+    rt_mod._save_ranking_metrics_action(
+        [
+            RankingMetricSpec(
+                metric_key="concurrent_extra",
+                display_name="Concurrent Extra",
+                weight=45.0,
+                is_builtin=False,
+                is_active=True,
+                display_order=1,
+            )
+        ],
+        auth_context=mgr,
+        session_factory=sf,
+    )
+    stale_snapshot = [
+        RankingMetricSpec(
+            metric_key="already_deleted_metric",
+            display_name="Already Deleted",
+            weight=20.0,
+            is_builtin=False,
+            is_active=True,
+            display_order=1,
+        )
+    ]
+    rt_mod._apply_proposed_metrics_action(
+        stale_snapshot, auth_context=mgr, session_factory=sf
+    )
+    metrics_after = {
+        m.metric_key: m
+        for m in asyncio.run(
+            list_ranking_metrics(
+                auth_context=mgr, seed_defaults=False, session_factory=sf
+            )
+        )
+    }
+    assert metrics_after["concurrent_extra"].is_active is False
+    assert metrics_after["concurrent_extra"].weight == 0.0
+    assert "already_deleted_metric" not in metrics_after
+
+    # 2. Preview notice reflects evaluated proposed_snapshots (orphaned former driver -> no_data; 1 active sample -> insufficient_samples)
+    asyncio.run(
+        rt_mod.bulk_upsert_driver_ranking_values(
+            {
+                ("FormerDriver", "shifts_finished_early"): 12.0,
+                ("Alice", "speed_percentage"): 1.5,
+            },
+            auth_context=mgr,
+            session_factory=sf,
+        )
+    )
+    rec_prev = _install_fake_widgets(
+        monkeypatch, inputs={"ranking_preview_proposed_cfg": True}
+    )
+    rt_mod._render_rankings_tab(auth_context=mgr, session_factory=sf)
+    assert any(
+        "shifts_finished_early" in msg and "speed_percentage" in msg
+        for msg in rec_prev["infos"]
+    )
+
+    # 3. Attempting to enable/weight attendance_reliability_pct via editor normalizes to Inactive/0 with info notice
+    editor_df = rec_prev["data_editors"]["ranking_metrics_editor"].copy()
+    att_mask = editor_df["Metric Key"] == BUILTIN_METRIC_ATTENDANCE_RELIABILITY
+    editor_df.loc[att_mask, "Active"] = True
+    editor_df.loc[att_mask, "Weight"] = 50.0
+    rec_att = _install_fake_widgets(
+        monkeypatch,
+        button_clicks={"ranking_btn_save_metrics": True},
+        edited_overrides={"ranking_metrics_editor": editor_df},
+    )
+    rt_mod._render_rankings_tab(auth_context=mgr, session_factory=sf)
+    assert rec_att["errors"] == []
+    assert any("Stage 1 Tier Priority" in msg for msg in rec_att["infos"])
+    saved_att = next(
+        m
+        for m in asyncio.run(
+            list_ranking_metrics(
+                auth_context=mgr, seed_defaults=False, session_factory=sf
+            )
+        )
+        if m.metric_key == BUILTIN_METRIC_ATTENDANCE_RELIABILITY
+    )
+    assert saved_att.is_active is False
+    assert saved_att.weight == 0.0
+
+    # 4. Null Display Name / Weight in metrics editor surfaces clean error (never saves "None" or crashes with TypeError)
+    bad_editor = editor_df.copy()
+    bad_editor["Weight"] = bad_editor["Weight"].astype(object)
+    bad_editor.loc[bad_editor["Metric Key"] == "on_time_pct", "Weight"] = None
+    rec_bad_w = _install_fake_widgets(
+        monkeypatch,
+        button_clicks={"ranking_btn_save_metrics": True},
+        edited_overrides={"ranking_metrics_editor": bad_editor},
+    )
+    rt_mod._render_rankings_tab(auth_context=mgr, session_factory=sf)
+    assert any("Weight" in e for e in rec_bad_w["errors"])
+
+    bad_name_editor = editor_df.copy()
+    bad_name_editor.loc[
+        bad_name_editor["Metric Key"] == "on_time_pct", "Display Name"
+    ] = None
+    rec_bad_name = _install_fake_widgets(
+        monkeypatch,
+        button_clicks={"ranking_btn_save_metrics": True},
+        edited_overrides={"ranking_metrics_editor": bad_name_editor},
+    )
+    rt_mod._render_rankings_tab(auth_context=mgr, session_factory=sf)
+    assert any("display_name" in e for e in rec_bad_name["errors"])
+
+    # 5. Alias driver name resolves stored custom values and Hard Floor edits in driver matrix
+    alias_drv = DriverProfile(
+        name="Avry",
+        shift_type="Morning",
+        status="Active",
+        avail_days_per_wk=5,
+        min_wkly=3,
+        max_wkly=5,
+        target_2wk=8,
+        target_w1=4,
+        target_w2=4,
+        hard_min_wkly=2,
+        available_weekdays=[1, 2, 3, 4, 5],
+    )
+    custom_spec = RankingMetricSpec(
+        metric_key="shifts_finished_early",
+        display_name="Shifts Finished Early %",
+        weight=50.0,
+        is_builtin=False,
+    )
+    alias_df = rt_mod._build_driver_matrix_df(
+        [alias_drv], [custom_spec], {("Avery", "shifts_finished_early"): 14.0}
+    )
+    assert alias_df.iloc[0]["shifts_finished_early"] == 14.0
+    alias_df.loc[0, "Hard Floor"] = 3
+    updated_drvs, _ = rt_mod._save_driver_matrix_action(
+        alias_df,
+        [alias_drv],
+        [custom_spec],
+        {("Avery", "shifts_finished_early"): 14.0},
+        auth_context=mgr,
+        session_factory=sf,
+        persist_drivers=False,
+    )
+    assert updated_drvs[0].hard_min_wkly == 3
