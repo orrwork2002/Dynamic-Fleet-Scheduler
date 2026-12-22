@@ -70,3 +70,11 @@
   - `eb35a9b48ab5` — `style: format legacy serialization and excel modules` (`4 files, +517/-151`, AST-identical)
   - `b17d625c6b58` — `feat(persistence): propagate hard_min_wkly, rank config, and live DB ranking snapshots across persistence, serialization, stack builds, and Excel import` (`7 files, +921/-9`)
 - **Verification & Gates:** Red TDD (`5 failed, 70 passed`) → Python Stage 2 (`run_checks.py --full-suite --security --format-check`, 28 targets: `590 passed, 15 skipped`, test count `553 → 605`; live PG skipped/unverified; thread-isolated `_bg_loop` DB ranking load verified under `_ForbiddenSessionState`); `_evidence.py check` & `_receipt.py check --scoped` PASS (27 changed source targets, clean tree).
+
+### Wave 5 Complete — Live Board Right-Click / Touch Quick-Log Attendance & Dual-Stack Gate (Tasks 10–12)
+- **Models & Routing:** Task 10 (`board-ui-hel`, `gemini-helium-high`, 14/14 turns), Tasks 11–12 (`board-py-neon`, `gemini-4-neon-medium`, 41/41 turns), read-only verifier (`audit-carbon`, `gemini-4-carbon-medium`), coordinator (`gemini-4-neon-xhigh`) — all verified `ROUTING PASS` (`#53`).
+- **Commits & Stats (`feat/driver-rankings-excused-attendance`, after Wave 4 handoff `9d5035223230`):**
+  - `b6708bd945e5` — Task 10 frontend context menu, touch `⋮` trigger, Vitest tests & committed Vite bundle (`9 files, +700/-82`, `package.json`/`package-lock.json` untouched)
+  - `3f7896223291` — Task 11 `canQuickLogAttendance` payload gate & `InteractiveBoardAttendanceEvent` parser (`4 files, +407/-4`, zero `streamlit` in `src/board_actions.py`)
+  - `3a24434fcebe` — Task 12 Manager-only `attendance_quick_log_dialog` (redacted open-shift emails) & Live Master Board dispatch (`4 files, +897/-2`)
+- **Verification & Gates:** Task 11 Red (`4 failed`) → Stage 1 (`33 passed`); Task 12 Red (`5 failed`) → Stage 1 (`34 passed`); Dual-Stack Stage 2 at `3a24434fcebe`: Python (`599 passed, 15 skipped`, 35 targets, test count `553 → 614`), TypeScript (`run_ts_checks.py --full-suite --security --build`: `24 passed, 0 skipped`, 4 targets; `npm run format:check` PASS; `git diff --exit-code src/ui/interactive_board/frontend/build/` PASS; note `--audit` flagged only pre-existing untouched devDependency advisory `parse5`/`jsdom` `GHSA-wp8c-jm64-5g84`); `_evidence.py check` (Python + TS) & `_receipt.py check --scoped` (39 targets) PASS.
