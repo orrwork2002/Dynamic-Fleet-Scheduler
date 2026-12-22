@@ -35,7 +35,7 @@ from src.schedule_manager import (
 )
 from src.state_persistence import _persist_and_sync_state
 from src.ui.components import _render_driver_roster_add_remove_email_manager
-from src.ui.rankings_tab import _clamp_hard_min_wkly
+from src.ui.rankings_tab import _clamp_hard_min_wkly, _ranking_rerun_cache_key
 
 logger = logging.getLogger(__name__)
 
@@ -49,16 +49,28 @@ def _load_ranking_snapshots_safe(
     *,
     auth_context: AuthContext,
     db_degraded: bool,
+    use_rerun_cache: bool = True,
 ) -> dict[str, DriverRankingSnapshot]:
     """Loads live ranking snapshots for previews, degrading gracefully if unavailable."""
     if db_degraded:
         return {}
+    memo = st.session_state.get("_ranking_rerun_memo") if use_rerun_cache else None
+    cache_key = (
+        _ranking_rerun_cache_key(drivers, auth_context)
+        if isinstance(memo, dict)
+        else None
+    )
+    if isinstance(memo, dict) and cache_key in memo:
+        cached = memo[cache_key]
+        return dict(cached) if cached else {}
     try:
         loaded = run_async(
             _load_live_ranking_snapshots_for_solve_async(
                 drivers, auth_context=auth_context
             )
         )
+        if isinstance(memo, dict) and cache_key is not None:
+            memo[cache_key] = loaded
         return dict(loaded) if loaded else {}
     except (
         SQLAlchemyError,

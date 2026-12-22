@@ -273,33 +273,37 @@ def main() -> None:
             ]
         )
 
-        with tab_cp:
-            _render_control_panel_tab()
-        with tab_draft:
-            _render_draft_sandbox_tab()
-        with tab_master:
-            _render_master_schedule_section(
-                st.session_state.get("schedule_result"),
-                published_blocks=published_blocks,
-                key_prefix="mgr_master",
-                board_mode="manager_live_edit",
-            )
-        with tab_indiv:
-            _render_individual_driver_schedule_view(
-                st.session_state.get("schedule_result"),
-                published_blocks=published_blocks,
-                key_prefix="mgr_indiv",
-            )
-        with tab_rules:
-            _render_availability_rules_tab()
-        with tab_history:
-            _render_past_schedules_tab()
-        with tab_swaps:
-            _render_shift_swap_portal_tab(is_manager=True)
-        with tab_stats:
-            _render_callout_stats_tab()
-        with tab_rankings:
-            _render_rankings_tab()
+        st.session_state["_ranking_rerun_memo"] = {}
+        try:
+            with tab_cp:
+                _render_control_panel_tab()
+            with tab_draft:
+                _render_draft_sandbox_tab()
+            with tab_master:
+                _render_master_schedule_section(
+                    st.session_state.get("schedule_result"),
+                    published_blocks=published_blocks,
+                    key_prefix="mgr_master",
+                    board_mode="manager_live_edit",
+                )
+            with tab_indiv:
+                _render_individual_driver_schedule_view(
+                    st.session_state.get("schedule_result"),
+                    published_blocks=published_blocks,
+                    key_prefix="mgr_indiv",
+                )
+            with tab_rules:
+                _render_availability_rules_tab()
+            with tab_history:
+                _render_past_schedules_tab()
+            with tab_swaps:
+                _render_shift_swap_portal_tab(is_manager=True)
+            with tab_stats:
+                _render_callout_stats_tab()
+            with tab_rankings:
+                _render_rankings_tab()
+        finally:
+            st.session_state.pop("_ranking_rerun_memo", None)
 
 
 if __name__ == "__main__":

@@ -774,3 +774,89 @@ def test_leaderboard_df_matches_engine_order() -> None:
     assert list(am_df["Final Rank"]) == [1, 2]
     assert list(pm_df["Driver"]) == ["Cara"]
     assert date.today() is not None
+
+
+def test_rankings_tab_bundle_uses_single_session_and_rerun_memo_deduplicates_previews(
+    async_db_engine: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verifies `_load_rankings_tab_bundle` opens 1 DB session, `_save_ranking_metrics_action` rolls back atomically, and per-rerun memo avoids repeated preview DB hits without staling solves."""
+    from contextlib import asynccontextmanager
+
+    from src.ui import availability_rules_tab as rules_mod
+    from src.ui import control_panel_tab as cp_mod
+    from src.ui import draft_sandbox_tab as draft_mod
+
+    sf = _make_session_factory(async_db_engine)
+    mgr = _mgr_ctx()
+    drivers = _make_drivers()
+    sessions_opened = 0
+
+    @asynccontextmanager
+    async def _counting_sf():
+        nonlocal sessions_opened
+        sessions_opened += 1
+        async with sf() as s:
+            yield s
+
+    monkeypatch.setattr(rt_mod, "run_async", lambda coro: asyncio.run(coro))
+    st.session_state["db_read_error"] = False
+
+    # 1. Single-session bundle load (1 instead of 5)
+    sessions_opened = 0
+    _pol, _met, _vals, _ovs, _att, snaps = rt_mod._load_rankings_tab_bundle(
+        drivers, auth_context=mgr, session_factory=_counting_sf
+    )
+    assert sessions_opened == 1
+    assert set(snaps.keys()) == {"Alice", "Bob", "Cara"}
+
+    # 2. Atomic multi-metric save rollback when 2nd metric is invalid
+    with pytest.raises(ValueError, match="display_name|metric_key"):
+        rt_mod._save_ranking_metrics_action(
+            [
+                RankingMetricSpec("valid_atomic_m", "Valid Atomic", weight=10.0),
+                RankingMetricSpec("bad_atomic_m", "y" * 200, weight=5.0),
+            ],
+            auth_context=mgr,
+            session_factory=_counting_sf,
+        )
+    _pol2, metrics_after, *_ = rt_mod._load_rankings_tab_bundle(
+        drivers, auth_context=mgr, session_factory=_counting_sf
+    )
+    assert all(m.metric_key != "valid_atomic_m" for m in metrics_after)
+
+    # 3. Per-rerun memo shares preview load across all 3 tabs (1 load instead of 3),
+    #    while `use_rerun_cache=False` (used by actual solves) always reloads fresh!
+    load_calls = 0
+
+    async def _counting_load(drvs: Any, **_kw: Any) -> dict[str, Any]:
+        nonlocal load_calls
+        load_calls += 1
+        return evaluate_driver_rankings(drvs)
+
+    for mod in (cp_mod, rules_mod, draft_mod):
+        monkeypatch.setattr(
+            mod, "_load_live_ranking_snapshots_for_solve_async", _counting_load
+        )
+        monkeypatch.setattr(mod, "run_async", lambda coro: asyncio.run(coro))
+
+    st.session_state["_ranking_rerun_memo"] = {}
+    try:
+        cp_mod._load_ranking_snapshots_safe(
+            drivers, auth_context=mgr, db_degraded=False
+        )
+        rules_mod._load_ranking_snapshots_safe(
+            drivers, auth_context=mgr, db_degraded=False
+        )
+        draft_mod._load_ranking_snapshots_safe(
+            drivers, auth_context=mgr, db_degraded=False
+        )
+        assert load_calls == 1
+
+        # Solve path bypasses memo and always reads fresh
+        cp_mod._load_ranking_snapshots_safe(
+            drivers, auth_context=mgr, db_degraded=False, use_rerun_cache=False
+        )
+        assert load_calls == 2
+    finally:
+        st.session_state.pop("_ranking_rerun_memo", None)

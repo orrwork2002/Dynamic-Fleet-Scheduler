@@ -52,7 +52,7 @@ from src.ui.components import (
     _render_driver_roster_add_remove_email_manager,
     _render_published_blocks_manager_card,
 )
-from src.ui.rankings_tab import _clamp_hard_min_wkly
+from src.ui.rankings_tab import _clamp_hard_min_wkly, _ranking_rerun_cache_key
 
 logger = logging.getLogger(__name__)
 
@@ -62,16 +62,28 @@ def _load_ranking_snapshots_safe(
     *,
     auth_context: AuthContext,
     db_degraded: bool,
+    use_rerun_cache: bool = True,
 ) -> dict[str, DriverRankingSnapshot] | None:
     """Loads live ranking snapshots for previews/solves, degrading gracefully if unavailable."""
     if db_degraded:
         return None
+    memo = st.session_state.get("_ranking_rerun_memo") if use_rerun_cache else None
+    cache_key = (
+        _ranking_rerun_cache_key(drivers, auth_context)
+        if isinstance(memo, dict)
+        else None
+    )
+    if isinstance(memo, dict) and cache_key in memo:
+        return memo[cache_key]
     try:
-        return run_async(
+        result = run_async(
             _load_live_ranking_snapshots_for_solve_async(
                 drivers, auth_context=auth_context
             )
         )
+        if isinstance(memo, dict) and cache_key is not None:
+            memo[cache_key] = result
+        return result
     except (
         SQLAlchemyError,
         DatabaseConfigurationError,
@@ -487,6 +499,7 @@ def _render_control_panel_tab(
                         new_drivers,
                         auth_context=auth_ctx,
                         db_degraded=db_degraded,
+                        use_rerun_cache=False,
                     )
                     if bool(st.session_state.config.use_rank_priority_mode)
                     else None
@@ -522,6 +535,7 @@ def _render_control_panel_tab(
                         new_drivers,
                         auth_context=auth_ctx,
                         db_degraded=db_degraded,
+                        use_rerun_cache=False,
                     )
                     if bool(st.session_state.config.use_rank_priority_mode)
                     else None

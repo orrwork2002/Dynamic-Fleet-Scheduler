@@ -88,7 +88,7 @@ from src.ui.control_panel_tab import _format_rank_preview
 from src.ui.individual_schedule import _render_individual_driver_schedule_view
 from src.ui.interactive_board import InteractiveBoardSaveEvent
 from src.ui.master_board import _render_master_schedule_section
-from src.ui.rankings_tab import _clamp_hard_min_wkly
+from src.ui.rankings_tab import _clamp_hard_min_wkly, _ranking_rerun_cache_key
 from src.ui.sidebar import _compute_schedule_revision_token
 
 logger = logging.getLogger(__name__)
@@ -294,16 +294,28 @@ def _load_ranking_snapshots_safe(
     *,
     auth_context: AuthContext,
     db_degraded: bool,
+    use_rerun_cache: bool = True,
 ) -> dict[str, DriverRankingSnapshot] | None:
     """Loads live ranking snapshots for Draft previews/solves, degrading gracefully if unavailable."""
     if db_degraded:
         return None
+    memo = st.session_state.get("_ranking_rerun_memo") if use_rerun_cache else None
+    cache_key = (
+        _ranking_rerun_cache_key(drivers, auth_context)
+        if isinstance(memo, dict)
+        else None
+    )
+    if isinstance(memo, dict) and cache_key in memo:
+        return memo[cache_key]
     try:
-        return run_async(
+        result = run_async(
             _load_live_ranking_snapshots_for_solve_async(
                 drivers, auth_context=auth_context
             )
         )
+        if isinstance(memo, dict) and cache_key is not None:
+            memo[cache_key] = result
+        return result
     except (
         SQLAlchemyError,
         DatabaseConfigurationError,
@@ -2288,6 +2300,7 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
                         new_d_drivers,
                         auth_context=auth_ctx,
                         db_degraded=db_degraded,
+                        use_rerun_cache=False,
                     )
                     if bool(new_d_cfg.use_rank_priority_mode)
                     else None

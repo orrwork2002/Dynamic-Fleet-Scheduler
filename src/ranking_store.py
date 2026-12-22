@@ -84,7 +84,9 @@ __all__ = [
     "_execute_upsert_driver_rank_override",
     "_execute_upsert_driver_ranking_value",
     "_execute_upsert_ranking_metric",
+    "apply_driver_ranking_value_changes",
     "bulk_upsert_driver_ranking_values",
+    "bulk_upsert_ranking_metrics",
     "compute_live_ranking_snapshots_db",
     "delete_driver_rank_override",
     "delete_driver_ranking_value",
@@ -94,6 +96,7 @@ __all__ = [
     "list_driver_ranking_values",
     "list_ranking_metrics",
     "load_db_attendance_summaries",
+    "load_rankings_bundle_db",
     "seed_default_ranking_metrics",
     "update_ranking_policy",
     "upsert_driver_rank_override",
@@ -581,6 +584,27 @@ async def upsert_ranking_metric(
 
     async def _op(db: AsyncSession) -> RankingMetricSpec:
         return await _execute_upsert_ranking_metric(db, spec, auth_context=ctx)
+
+    return await _run_write(_op, session=session, session_factory=session_factory)
+
+
+async def bulk_upsert_ranking_metrics(
+    specs: Sequence[RankingMetricSpec],
+    *,
+    auth_context: AuthContext | None = None,
+    session: AsyncSession | None = None,
+    session_factory: SessionFactory | None = None,
+) -> list[RankingMetricSpec]:
+    """Atomically upserts multiple ranking metric definitions inside one transaction."""
+    ctx = _require_explicit_manager(auth_context)
+
+    async def _op(db: AsyncSession) -> list[RankingMetricSpec]:
+        saved: list[RankingMetricSpec] = []
+        for spec in specs:
+            saved.append(
+                await _execute_upsert_ranking_metric(db, spec, auth_context=ctx)
+            )
+        return saved
 
     return await _run_write(_op, session=session, session_factory=session_factory)
 
@@ -1496,4 +1520,90 @@ async def compute_live_ranking_snapshots_db(
             overrides=overrides,
         )
 
+    return await _run_read(_op, session=session, session_factory=session_factory)
+
+
+async def apply_driver_ranking_value_changes(
+    upserts: Mapping[tuple[str, str], float],
+    deletes: Sequence[tuple[str, str]],
+    *,
+    auth_context: AuthContext | None = None,
+    session: AsyncSession | None = None,
+    session_factory: SessionFactory | None = None,
+) -> dict[tuple[str, str], float]:
+    """Atomically applies custom ranking value upserts and deletes in one transaction."""
+    ctx = _require_explicit_manager(auth_context)
+
+    async def _op(db: AsyncSession) -> dict[tuple[str, str], float]:
+        persisted = (
+            await _execute_bulk_upsert_driver_ranking_values(
+                db, upserts, auth_context=ctx
+            )
+            if upserts
+            else {}
+        )
+        for drv_name, metric_key in deletes:
+            await _execute_delete_driver_ranking_value(
+                db, drv_name, metric_key, auth_context=ctx
+            )
+        return persisted
+
+    return await _run_write(_op, session=session, session_factory=session_factory)
+
+
+async def load_rankings_bundle_db(
+    drivers: Sequence[DriverProfile],
+    *,
+    auth_context: AuthContext | None = None,
+    as_of_date: date | None = None,
+    seed_defaults: bool = True,
+    session: AsyncSession | None = None,
+    session_factory: SessionFactory | None = None,
+) -> tuple[
+    RankingPolicyConfig,
+    list[RankingMetricSpec],
+    dict[tuple[str, str], float],
+    list[DriverRankOverride],
+    dict[str, DriverAttendanceSummary],
+    dict[str, DriverRankingSnapshot],
+]:
+    """Loads all persisted ranking inputs and computes snapshots in a single DB session."""
+    ctx = _require_explicit_manager(auth_context)
+    driver_list = list(drivers)
+
+    async def _op(
+        db: AsyncSession,
+    ) -> tuple[
+        RankingPolicyConfig,
+        list[RankingMetricSpec],
+        dict[tuple[str, str], float],
+        list[DriverRankOverride],
+        dict[str, DriverAttendanceSummary],
+        dict[str, DriverRankingSnapshot],
+    ]:
+        policy = await _execute_get_ranking_policy(
+            db, auth_context=ctx, seed_if_missing=seed_defaults
+        )
+        metrics = await _execute_list_ranking_metrics(
+            db, auth_context=ctx, seed_defaults=seed_defaults
+        )
+        if not metrics:
+            metrics = get_default_builtin_metrics()
+        custom_values = await _execute_list_driver_ranking_values(db, auth_context=ctx)
+        overrides = await _execute_list_driver_rank_overrides(db, auth_context=ctx)
+        attendance = await _load_db_attendance_summaries(
+            db, lookback_days=policy.lookback_days, as_of_date=as_of_date
+        )
+        snapshots = evaluate_driver_rankings(
+            driver_list,
+            policy=policy,
+            metrics=metrics,
+            attendance_by_driver=attendance,
+            custom_values=custom_values,
+            overrides=overrides,
+        )
+        return policy, metrics, custom_values, overrides, attendance, snapshots
+
+    if seed_defaults:
+        return await _run_write(_op, session=session, session_factory=session_factory)
     return await _run_read(_op, session=session, session_factory=session_factory)

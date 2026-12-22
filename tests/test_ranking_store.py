@@ -1343,3 +1343,140 @@ async def test_compute_live_ranking_snapshots_db_unwraps_real_archive_snapshots_
     assert snaps["Taylor"].unexcused_callouts == 1
     assert snaps["Taylor"].in_grace_period is False
     assert snaps["Taylor"].tier == 2
+
+
+@pytest.mark.asyncio
+async def test_rankings_bundle_single_session_and_atomic_bulk_writes_with_rbac(
+    async_db_engine: AsyncEngine,
+) -> None:
+    """Verifies single-session `load_rankings_bundle_db`, atomic `bulk_upsert_ranking_metrics` & `apply_driver_ranking_value_changes`, and fail-closed RBAC."""
+    from contextlib import asynccontextmanager
+
+    from src.ranking_store import (
+        apply_driver_ranking_value_changes,
+        bulk_upsert_ranking_metrics,
+        load_rankings_bundle_db,
+    )
+
+    base_factory = async_sessionmaker(
+        bind=async_db_engine, class_=AsyncSession, expire_on_commit=False
+    )
+    sessions_opened = 0
+
+    @asynccontextmanager
+    async def _counting_sf():
+        nonlocal sessions_opened
+        sessions_opened += 1
+        async with base_factory() as s:
+            yield s
+
+    drivers = [_make_driver("Alex"), _make_driver("Taylor")]
+
+    # Fail-closed RBAC for None, Unauthenticated, and Driver across all 3 helpers
+    for denied_ctx in (None, _UNAUTH_CTX, AuthContext.driver(passcode_version=1)):
+        with pytest.raises(AuthorizationError):
+            await load_rankings_bundle_db(
+                drivers, auth_context=denied_ctx, session_factory=_counting_sf
+            )
+        with pytest.raises(AuthorizationError):
+            await bulk_upsert_ranking_metrics(
+                [RankingMetricSpec("safety", "Safety", weight=10.0)],
+                auth_context=denied_ctx,
+                session_factory=_counting_sf,
+            )
+        with pytest.raises(AuthorizationError):
+            await apply_driver_ranking_value_changes(
+                {("Alex", "safety"): 90.0},
+                [],
+                auth_context=denied_ctx,
+                session_factory=_counting_sf,
+            )
+
+    # 1. Single-session bundle read (1 session instead of 5)
+    sessions_opened = 0
+    (
+        policy,
+        metrics,
+        custom_vals,
+        overrides,
+        attendance,
+        snaps,
+    ) = await load_rankings_bundle_db(
+        drivers, auth_context=_MGR_CTX, session_factory=_counting_sf
+    )
+    assert sessions_opened == 1
+    assert policy.enabled is True
+    assert len(metrics) == 3
+    assert custom_vals == {}
+    assert overrides == []
+    assert isinstance(attendance, dict)
+    assert set(snaps.keys()) == {"Alex", "Taylor"}
+
+    # 2. Atomic bulk_upsert_ranking_metrics: invalid 2nd metric rolls back 1st metric!
+    sessions_opened = 0
+    with pytest.raises(ValueError, match="display_name|metric_key"):
+        await bulk_upsert_ranking_metrics(
+            [
+                RankingMetricSpec("good_metric", "Good Metric", weight=10.0),
+                RankingMetricSpec("bad_metric", "x" * 200, weight=5.0),
+            ],
+            auth_context=_MGR_CTX,
+            session_factory=_counting_sf,
+        )
+    assert sessions_opened == 1
+    listed_after_fail = await list_ranking_metrics(
+        auth_context=_MGR_CTX, seed_defaults=False, session_factory=base_factory
+    )
+    assert all(m.metric_key != "good_metric" for m in listed_after_fail)
+
+    # Valid bulk metric upsert succeeds in 1 session
+    sessions_opened = 0
+    saved_metrics = await bulk_upsert_ranking_metrics(
+        [
+            RankingMetricSpec("safety_score", "Safety", weight=20.0),
+            RankingMetricSpec("quality_score", "Quality", weight=10.0),
+        ],
+        auth_context=_MGR_CTX,
+        session_factory=_counting_sf,
+    )
+    assert sessions_opened == 1
+    assert [m.metric_key for m in saved_metrics] == ["safety_score", "quality_score"]
+
+    # 3. Atomic apply_driver_ranking_value_changes: upserts + deletes in 1 session, rolls back on error
+    await apply_driver_ranking_value_changes(
+        {("Alex", "safety_score"): 95.0, ("Taylor", "safety_score"): 80.0},
+        [],
+        auth_context=_MGR_CTX,
+        session_factory=_counting_sf,
+    )
+    sessions_opened = 0
+    with pytest.raises(ValueError, match="Unknown ranking metric_key"):
+        await apply_driver_ranking_value_changes(
+            {("Alex", "nonexistent_key"): 50.0},
+            [("Taylor", "safety_score")],
+            auth_context=_MGR_CTX,
+            session_factory=_counting_sf,
+        )
+    assert sessions_opened == 1
+    vals_after_rollback = await list_driver_ranking_values(
+        auth_context=_MGR_CTX, session_factory=base_factory
+    )
+    assert vals_after_rollback[("Taylor", "safety_score")] == 80.0
+
+    # Valid combined upsert + delete commits in 1 session
+    sessions_opened = 0
+    persisted = await apply_driver_ranking_value_changes(
+        {("Alex", "quality_score"): 88.0},
+        [("Taylor", "safety_score")],
+        auth_context=_MGR_CTX,
+        session_factory=_counting_sf,
+    )
+    assert sessions_opened == 1
+    assert persisted == {("Alex", "quality_score"): 88.0}
+    final_vals = await list_driver_ranking_values(
+        auth_context=_MGR_CTX, session_factory=base_factory
+    )
+    assert final_vals == {
+        ("Alex", "safety_score"): 95.0,
+        ("Alex", "quality_score"): 88.0,
+    }

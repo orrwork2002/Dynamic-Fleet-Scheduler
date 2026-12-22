@@ -48,18 +48,14 @@ from src.ranking_engine import (
 )
 from src.ranking_store import (
     SessionFactory,
+    apply_driver_ranking_value_changes,
     bulk_upsert_driver_ranking_values,
+    bulk_upsert_ranking_metrics,
     delete_driver_rank_override,
-    delete_driver_ranking_value,
     delete_ranking_metric,
-    get_ranking_policy,
-    list_driver_rank_overrides,
-    list_driver_ranking_values,
-    list_ranking_metrics,
-    load_db_attendance_summaries,
+    load_rankings_bundle_db,
     update_ranking_policy,
     upsert_driver_rank_override,
-    upsert_ranking_metric,
 )
 from src.state_persistence import _persist_and_sync_state
 
@@ -126,6 +122,38 @@ def _clamp_hard_min_wkly(raw_hard_min: object, min_wkly: int) -> int:
     return max(0, min(round(numeric), safe_min))
 
 
+def _ranking_rerun_cache_key(
+    drivers: Sequence[DriverProfile],
+    auth_context: AuthContext,
+) -> tuple[Any, ...]:
+    """Builds a fingerprint key for sharing preview snapshots across tabs within one `app.py` rerun."""
+    return (
+        auth_context.role,
+        auth_context.manager_email,
+        tuple(
+            (
+                d.name,
+                d.shift_type,
+                d.status,
+                int(d.min_wkly),
+                int(d.max_wkly),
+                int(d.hard_min_wkly),
+                int(d.avail_days_per_wk),
+                tuple(sorted(d.available_weekdays)),
+                bool(d.is_fill_in),
+            )
+            for d in drivers
+        ),
+    )
+
+
+def _clear_ranking_rerun_memo() -> None:
+    """Clears the current rerun's preview memo after any ranking mutation."""
+    memo = st.session_state.get("_ranking_rerun_memo")
+    if isinstance(memo, dict):
+        memo.clear()
+
+
 def _load_rankings_tab_bundle(
     drivers: Sequence[DriverProfile],
     *,
@@ -140,7 +168,7 @@ def _load_rankings_tab_bundle(
     dict[str, DriverAttendanceSummary],
     dict[str, DriverRankingSnapshot],
 ]:
-    """Loads persisted ranking inputs and computes live per-shift snapshots."""
+    """Loads persisted ranking inputs and computes live per-shift snapshots in one DB session."""
     ctx = _require_rankings_manager(auth_context)
     if db_degraded:
         policy = RankingPolicyConfig()
@@ -148,44 +176,24 @@ def _load_rankings_tab_bundle(
         custom_values: dict[tuple[str, str], float] = {}
         overrides: list[DriverRankOverride] = []
         attendance: dict[str, DriverAttendanceSummary] = {}
-    else:
-        policy = run_async(
-            get_ranking_policy(auth_context=ctx, session_factory=session_factory)
+        snapshots = evaluate_driver_rankings(
+            drivers,
+            policy=policy,
+            metrics=metrics,
+            attendance_by_driver=attendance,
+            custom_values=custom_values,
+            overrides=overrides,
         )
-        metrics = run_async(
-            list_ranking_metrics(
-                auth_context=ctx,
-                seed_defaults=True,
-                session_factory=session_factory,
-            )
-        )
-        custom_values = run_async(
-            list_driver_ranking_values(
-                auth_context=ctx, session_factory=session_factory
-            )
-        )
-        overrides = run_async(
-            list_driver_rank_overrides(
-                auth_context=ctx, session_factory=session_factory
-            )
-        )
-        attendance = run_async(
-            load_db_attendance_summaries(
-                lookback_days=policy.lookback_days,
-                auth_context=ctx,
-                session_factory=session_factory,
-            )
-        )
+        return policy, metrics, custom_values, overrides, attendance, snapshots
 
-    snapshots = evaluate_driver_rankings(
-        drivers,
-        policy=policy,
-        metrics=metrics,
-        attendance_by_driver=attendance,
-        custom_values=custom_values,
-        overrides=overrides,
+    return run_async(
+        load_rankings_bundle_db(
+            drivers,
+            auth_context=ctx,
+            seed_defaults=True,
+            session_factory=session_factory,
+        )
     )
-    return policy, metrics, custom_values, overrides, attendance, snapshots
 
 
 def _save_ranking_policy_action(
@@ -205,11 +213,13 @@ def _save_ranking_policy_action(
         min_scheduled_shifts_for_tier2=policy.min_scheduled_shifts_for_tier2,
         legacy_review_acknowledged=policy.legacy_review_acknowledged,
     )
-    return run_async(
+    saved_policy = run_async(
         update_ranking_policy(
             validated, auth_context=ctx, session_factory=session_factory
         )
     )
+    _clear_ranking_rerun_memo()
+    return saved_policy
 
 
 def _acknowledge_legacy_review_action(
@@ -229,11 +239,13 @@ def _acknowledge_legacy_review_action(
         min_scheduled_shifts_for_tier2=current_policy.min_scheduled_shifts_for_tier2,
         legacy_review_acknowledged=True,
     )
-    return run_async(
+    saved_policy = run_async(
         update_ranking_policy(
             updated, auth_context=ctx, session_factory=session_factory
         )
     )
+    _clear_ranking_rerun_memo()
+    return saved_policy
 
 
 def _save_ranking_metrics_action(
@@ -244,15 +256,12 @@ def _save_ranking_metrics_action(
 ) -> list[RankingMetricSpec]:
     ctx = _require_rankings_manager(auth_context)
     _ensure_not_db_degraded()
-    saved: list[RankingMetricSpec] = []
-    for spec in specs:
-        saved.append(
-            run_async(
-                upsert_ranking_metric(
-                    spec, auth_context=ctx, session_factory=session_factory
-                )
-            )
+    saved = run_async(
+        bulk_upsert_ranking_metrics(
+            list(specs), auth_context=ctx, session_factory=session_factory
         )
+    )
+    _clear_ranking_rerun_memo()
     return saved
 
 
@@ -384,21 +393,13 @@ def _save_driver_matrix_action(
             upserts[(drv_name, metric_key)] = num_val
 
     persisted_values: dict[tuple[str, str], float] = {}
-    if upserts:
+    if upserts or deletes:
         persisted_values = run_async(
-            bulk_upsert_driver_ranking_values(
-                upserts, auth_context=ctx, session_factory=session_factory
+            apply_driver_ranking_value_changes(
+                upserts, deletes, auth_context=ctx, session_factory=session_factory
             )
         )
-    for drv_name, metric_key in deletes:
-        run_async(
-            delete_driver_ranking_value(
-                drv_name,
-                metric_key,
-                auth_context=ctx,
-                session_factory=session_factory,
-            )
-        )
+    _clear_ranking_rerun_memo()
 
     if persist_drivers and drivers_changed:
         _persist_and_sync_state(
