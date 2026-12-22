@@ -1858,3 +1858,72 @@ def test_alembic_0004_upgrade_downgrade_upgrade_backfill_survival_and_metadata_p
             assert hard_mins_after == {"Alex": 2, "FillInPat": 0}
     finally:
         eng.dispose()
+
+
+def test_alembic_0004_succeeds_after_init_db_precreated_ranking_tables_sqlite(
+    tmp_path: Path,
+) -> None:
+    """Running app startup (`Base.metadata.create_all`) before `alembic upgrade head` must not fail 0004."""
+    db_file = tmp_path / "alembic_0004_after_create_all.db"
+    sync_url = f"sqlite:///{db_file.as_posix()}"
+    async_url = f"sqlite+aiosqlite:///{db_file.as_posix()}"
+    cfg = _make_alembic_config(async_url)
+
+    # 1. Start at 0003 with populated rows
+    command.upgrade(cfg, _REV_0003)
+    eng = _create_sqlite_engine_with_fk_enforcement(sync_url)
+    try:
+        with eng.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO driver_profiles "
+                    "(name, shift_type, status, avail_days_per_wk, min_wkly, max_wkly, target_2wk, "
+                    "target_w1, target_w2, require_consecutive_days, min_weekend_days_off, "
+                    "max_consecutive_days, priority_boost, previous_cycle_shifts, "
+                    "last_30_days_shifts, custom_notes, roster_order) VALUES "
+                    "('Alex', 'Morning', 'Active', 7, 3, 5, 8, 4, 4, 0, 0, 5, 0, 8, 16, '', 0), "
+                    "('FillInPat', 'Afternoon', 'Active', 7, 0, 2, 0, 0, 0, 0, 0, 5, 0, 0, 0, '', 1)"
+                )
+            )
+        # 2. Simulate running `streamlit run app.py` (`init_db()` -> `Base.metadata.create_all`)
+        #    BEFORE running `alembic upgrade head`: creates the 4 ranking tables while leaving
+        #    `driver_profiles.hard_min_wkly` and `call_out_records.is_excused` absent.
+        db_mod.Base.metadata.create_all(eng)
+        insp_before = inspect(eng)
+        assert _RANKING_TABLES.issubset(set(insp_before.get_table_names()))
+        assert "hard_min_wkly" not in {
+            c["name"] for c in insp_before.get_columns("driver_profiles")
+        }
+    finally:
+        eng.dispose()
+
+    # 3. `alembic upgrade head` must succeed cleanly and finish all 0004 columns/backfills/indexes
+    command.upgrade(cfg, "head")
+    eng = _create_sqlite_engine_with_fk_enforcement(sync_url)
+    try:
+        insp_after = inspect(eng)
+        assert _RANKING_TABLES.issubset(set(insp_after.get_table_names()))
+        assert "hard_min_wkly" in {
+            c["name"] for c in insp_after.get_columns("driver_profiles")
+        }
+        assert "is_excused" in {
+            c["name"] for c in insp_after.get_columns("call_out_records")
+        }
+        assert "is_excused" in {
+            c["name"] for c in insp_after.get_columns("tardiness_records")
+        }
+        with eng.connect() as conn:
+            assert (
+                conn.execute(
+                    text("SELECT version_num FROM alembic_version")
+                ).scalar_one()
+                == _REV_0004
+            )
+            hard_mins = dict(
+                conn.execute(
+                    text("SELECT name, hard_min_wkly FROM driver_profiles")
+                ).all()
+            )
+            assert hard_mins == {"Alex": 2, "FillInPat": 0}
+    finally:
+        eng.dispose()

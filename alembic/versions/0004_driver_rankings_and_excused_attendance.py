@@ -68,6 +68,44 @@ def _apply_pg_ddl_timeouts() -> None:
         op.execute(sa.text("SET statement_timeout = '30s'"))
 
 
+def _existing_tables_online() -> set[str]:
+    """Returns existing table names in online mode; empty set in offline `--sql` mode."""
+    if op.get_context().as_sql:
+        return set()
+    return set(sa.inspect(op.get_bind()).get_table_names())
+
+
+def _index_exists_online(table_name: str, index_name: str) -> bool:
+    """Returns True if `index_name` already exists on `table_name` in online mode."""
+    ctx = op.get_context()
+    if ctx.as_sql:
+        return False
+    bind = op.get_bind()
+    if ctx.dialect.name == "postgresql":
+        found = bind.execute(
+            sa.text(
+                "SELECT 1 FROM pg_indexes "
+                "WHERE schemaname = current_schema() "
+                "AND tablename = :tbl AND indexname = :idx"
+            ),
+            {"tbl": table_name, "idx": index_name},
+        ).scalar()
+        return found is not None
+    if ctx.dialect.name == "sqlite":
+        found = bind.execute(
+            sa.text(
+                "SELECT 1 FROM sqlite_master "
+                "WHERE type = 'index' AND tbl_name = :tbl AND name = :idx"
+            ),
+            {"tbl": table_name, "idx": index_name},
+        ).scalar()
+        return found is not None
+    return any(
+        idx.get("name") == index_name
+        for idx in sa.inspect(bind).get_indexes(table_name)
+    )
+
+
 def upgrade() -> None:
     """Applies the deltas-only 0004 driver ranking and excused attendance migration."""
     _apply_pg_ddl_timeouts()
@@ -379,236 +417,256 @@ def upgrade() -> None:
                 _TARDINESS_PARITY_CHECK,
             )
 
-    # 5. Create 4 normalized ranking tables (zero cascading FK to driver_profiles.name)
-    op.create_table(
-        "ranking_policy_configs",
-        sa.Column("id", sa.Integer(), nullable=False),
-        sa.Column(
-            "enabled",
-            sa.Boolean(),
-            server_default=sa.text("true"),
-            nullable=False,
-        ),
-        sa.Column(
-            "tier1_reliability_threshold",
-            sa.Float(),
-            server_default=sa.text("95.0"),
-            nullable=False,
-        ),
-        sa.Column(
-            "tier2_floor_reliability_pct",
-            sa.Float(),
-            server_default=sa.text("70.0"),
-            nullable=False,
-        ),
-        sa.Column(
-            "tardy_weight",
-            sa.Float(),
-            server_default=sa.text("0.5"),
-            nullable=False,
-        ),
-        sa.Column(
-            "lookback_days",
-            sa.Integer(),
-            server_default=sa.text("60"),
-            nullable=False,
-        ),
-        sa.Column(
-            "min_scheduled_shifts_for_tier2",
-            sa.Integer(),
-            server_default=sa.text("5"),
-            nullable=False,
-        ),
-        sa.Column(
-            "legacy_review_acknowledged",
-            sa.Boolean(),
-            server_default=sa.text("false"),
-            nullable=False,
-        ),
-        sa.Column(
-            "updated_by",
-            sa.String(length=128),
-            server_default=sa.text("'system'"),
-            nullable=False,
-        ),
-        sa.Column(
-            "updated_at",
-            sa.DateTime(timezone=True),
-            server_default=sa.func.now(),
-            nullable=False,
-        ),
-        sa.CheckConstraint("id = 1", name="ck_ranking_policy_configs_singleton"),
-        sa.CheckConstraint(
-            "tier1_reliability_threshold >= 0.0 AND tier1_reliability_threshold <= 100.0",
-            name="ck_ranking_policy_tier1_threshold_range",
-        ),
-        sa.CheckConstraint(
-            "tier2_floor_reliability_pct >= 0.0 AND tier2_floor_reliability_pct <= 100.0",
-            name="ck_ranking_policy_tier2_floor_range",
-        ),
-        sa.CheckConstraint(
-            "tier2_floor_reliability_pct < tier1_reliability_threshold",
-            name="ck_ranking_policy_tier2_below_tier1",
-        ),
-        sa.CheckConstraint(
-            "tardy_weight >= 0.0",
-            name="ck_ranking_policy_tardy_weight_non_neg",
-        ),
-        sa.CheckConstraint(
-            "lookback_days >= 1",
-            name="ck_ranking_policy_lookback_days_pos",
-        ),
-        sa.CheckConstraint(
-            "min_scheduled_shifts_for_tier2 >= 0",
-            name="ck_ranking_policy_min_shifts_non_neg",
-        ),
-        sa.PrimaryKeyConstraint("id", name="pk_ranking_policy_configs"),
-    )
+    # 5. Create 4 normalized ranking tables (zero cascading FK to driver_profiles.name).
+    #    Skip tables/indexes already created by app startup `init_db()` (`Base.metadata.create_all`)
+    #    when `streamlit run app.py` ran before `alembic upgrade head`.
+    existing_tables = _existing_tables_online()
 
-    op.create_table(
-        "ranking_metric_definitions",
-        sa.Column("metric_key", sa.String(length=64), nullable=False),
-        sa.Column("display_name", sa.String(length=128), nullable=False),
-        sa.Column(
-            "is_builtin",
-            sa.Boolean(),
-            server_default=sa.text("false"),
-            nullable=False,
-        ),
-        sa.Column(
-            "is_active",
-            sa.Boolean(),
-            server_default=sa.text("true"),
-            nullable=False,
-        ),
-        sa.Column(
-            "weight",
-            sa.Float(),
-            server_default=sa.text("0.0"),
-            nullable=False,
-        ),
-        sa.Column(
-            "direction",
-            sa.String(length=16),
-            server_default=sa.text("'higher_is_better'"),
-            nullable=False,
-        ),
-        sa.Column(
-            "normalization_mode",
-            sa.String(length=24),
-            server_default=sa.text("'fleet_minmax'"),
-            nullable=False,
-        ),
-        sa.Column(
-            "display_order",
-            sa.Integer(),
-            server_default=sa.text("0"),
-            nullable=False,
-        ),
-        sa.Column(
-            "created_at",
-            sa.DateTime(timezone=True),
-            server_default=sa.func.now(),
-            nullable=False,
-        ),
-        sa.Column(
-            "updated_at",
-            sa.DateTime(timezone=True),
-            server_default=sa.func.now(),
-            nullable=False,
-        ),
-        sa.CheckConstraint(
-            "weight >= 0.0", name="ck_ranking_metric_defs_weight_non_neg"
-        ),
-        sa.CheckConstraint(
-            "direction IN ('higher_is_better', 'lower_is_better')",
-            name="ck_ranking_metric_defs_direction",
-        ),
-        sa.CheckConstraint(
-            "normalization_mode IN ('percent_0_100', 'fleet_minmax')",
-            name="ck_ranking_metric_defs_norm_mode",
-        ),
-        sa.PrimaryKeyConstraint("metric_key", name="pk_ranking_metric_definitions"),
-    )
-    op.create_index(
-        "ix_ranking_metric_defs_order",
-        "ranking_metric_definitions",
-        ["display_order", "metric_key"],
-        unique=False,
-    )
+    if "ranking_policy_configs" not in existing_tables:
+        op.create_table(
+            "ranking_policy_configs",
+            sa.Column("id", sa.Integer(), nullable=False),
+            sa.Column(
+                "enabled",
+                sa.Boolean(),
+                server_default=sa.text("true"),
+                nullable=False,
+            ),
+            sa.Column(
+                "tier1_reliability_threshold",
+                sa.Float(),
+                server_default=sa.text("95.0"),
+                nullable=False,
+            ),
+            sa.Column(
+                "tier2_floor_reliability_pct",
+                sa.Float(),
+                server_default=sa.text("70.0"),
+                nullable=False,
+            ),
+            sa.Column(
+                "tardy_weight",
+                sa.Float(),
+                server_default=sa.text("0.5"),
+                nullable=False,
+            ),
+            sa.Column(
+                "lookback_days",
+                sa.Integer(),
+                server_default=sa.text("60"),
+                nullable=False,
+            ),
+            sa.Column(
+                "min_scheduled_shifts_for_tier2",
+                sa.Integer(),
+                server_default=sa.text("5"),
+                nullable=False,
+            ),
+            sa.Column(
+                "legacy_review_acknowledged",
+                sa.Boolean(),
+                server_default=sa.text("false"),
+                nullable=False,
+            ),
+            sa.Column(
+                "updated_by",
+                sa.String(length=128),
+                server_default=sa.text("'system'"),
+                nullable=False,
+            ),
+            sa.Column(
+                "updated_at",
+                sa.DateTime(timezone=True),
+                server_default=sa.func.now(),
+                nullable=False,
+            ),
+            sa.CheckConstraint("id = 1", name="ck_ranking_policy_configs_singleton"),
+            sa.CheckConstraint(
+                "tier1_reliability_threshold >= 0.0 AND tier1_reliability_threshold <= 100.0",
+                name="ck_ranking_policy_tier1_threshold_range",
+            ),
+            sa.CheckConstraint(
+                "tier2_floor_reliability_pct >= 0.0 AND tier2_floor_reliability_pct <= 100.0",
+                name="ck_ranking_policy_tier2_floor_range",
+            ),
+            sa.CheckConstraint(
+                "tier2_floor_reliability_pct < tier1_reliability_threshold",
+                name="ck_ranking_policy_tier2_below_tier1",
+            ),
+            sa.CheckConstraint(
+                "tardy_weight >= 0.0",
+                name="ck_ranking_policy_tardy_weight_non_neg",
+            ),
+            sa.CheckConstraint(
+                "lookback_days >= 1",
+                name="ck_ranking_policy_lookback_days_pos",
+            ),
+            sa.CheckConstraint(
+                "min_scheduled_shifts_for_tier2 >= 0",
+                name="ck_ranking_policy_min_shifts_non_neg",
+            ),
+            sa.PrimaryKeyConstraint("id", name="pk_ranking_policy_configs"),
+        )
 
-    op.create_table(
-        "driver_ranking_values",
-        sa.Column("driver_name", sa.String(length=64), nullable=False),
-        sa.Column("metric_key", sa.String(length=64), nullable=False),
-        sa.Column("numeric_value", sa.Float(), nullable=False),
-        sa.Column(
-            "updated_by",
-            sa.String(length=128),
-            server_default=sa.text("'system'"),
-            nullable=False,
-        ),
-        sa.Column(
-            "updated_at",
-            sa.DateTime(timezone=True),
-            server_default=sa.func.now(),
-            nullable=False,
-        ),
-        sa.ForeignKeyConstraint(
+    if "ranking_metric_definitions" not in existing_tables:
+        op.create_table(
+            "ranking_metric_definitions",
+            sa.Column("metric_key", sa.String(length=64), nullable=False),
+            sa.Column("display_name", sa.String(length=128), nullable=False),
+            sa.Column(
+                "is_builtin",
+                sa.Boolean(),
+                server_default=sa.text("false"),
+                nullable=False,
+            ),
+            sa.Column(
+                "is_active",
+                sa.Boolean(),
+                server_default=sa.text("true"),
+                nullable=False,
+            ),
+            sa.Column(
+                "weight",
+                sa.Float(),
+                server_default=sa.text("0.0"),
+                nullable=False,
+            ),
+            sa.Column(
+                "direction",
+                sa.String(length=16),
+                server_default=sa.text("'higher_is_better'"),
+                nullable=False,
+            ),
+            sa.Column(
+                "normalization_mode",
+                sa.String(length=24),
+                server_default=sa.text("'fleet_minmax'"),
+                nullable=False,
+            ),
+            sa.Column(
+                "display_order",
+                sa.Integer(),
+                server_default=sa.text("0"),
+                nullable=False,
+            ),
+            sa.Column(
+                "created_at",
+                sa.DateTime(timezone=True),
+                server_default=sa.func.now(),
+                nullable=False,
+            ),
+            sa.Column(
+                "updated_at",
+                sa.DateTime(timezone=True),
+                server_default=sa.func.now(),
+                nullable=False,
+            ),
+            sa.CheckConstraint(
+                "weight >= 0.0", name="ck_ranking_metric_defs_weight_non_neg"
+            ),
+            sa.CheckConstraint(
+                "direction IN ('higher_is_better', 'lower_is_better')",
+                name="ck_ranking_metric_defs_direction",
+            ),
+            sa.CheckConstraint(
+                "normalization_mode IN ('percent_0_100', 'fleet_minmax')",
+                name="ck_ranking_metric_defs_norm_mode",
+            ),
+            sa.PrimaryKeyConstraint("metric_key", name="pk_ranking_metric_definitions"),
+        )
+    if not _index_exists_online(
+        "ranking_metric_definitions", "ix_ranking_metric_defs_order"
+    ):
+        op.create_index(
+            "ix_ranking_metric_defs_order",
+            "ranking_metric_definitions",
+            ["display_order", "metric_key"],
+            unique=False,
+        )
+
+    if "driver_ranking_values" not in existing_tables:
+        op.create_table(
+            "driver_ranking_values",
+            sa.Column("driver_name", sa.String(length=64), nullable=False),
+            sa.Column("metric_key", sa.String(length=64), nullable=False),
+            sa.Column("numeric_value", sa.Float(), nullable=False),
+            sa.Column(
+                "updated_by",
+                sa.String(length=128),
+                server_default=sa.text("'system'"),
+                nullable=False,
+            ),
+            sa.Column(
+                "updated_at",
+                sa.DateTime(timezone=True),
+                server_default=sa.func.now(),
+                nullable=False,
+            ),
+            sa.ForeignKeyConstraint(
+                ["metric_key"],
+                ["ranking_metric_definitions.metric_key"],
+                name="fk_driver_ranking_values_metric_key",
+                ondelete="CASCADE",
+            ),
+            sa.PrimaryKeyConstraint(
+                "driver_name", "metric_key", name="pk_driver_ranking_values"
+            ),
+        )
+    if not _index_exists_online(
+        "driver_ranking_values", "ix_driver_ranking_values_driver_name"
+    ):
+        op.create_index(
+            "ix_driver_ranking_values_driver_name",
+            "driver_ranking_values",
+            ["driver_name"],
+            unique=False,
+        )
+    if not _index_exists_online(
+        "driver_ranking_values", "ix_driver_ranking_values_metric_key"
+    ):
+        op.create_index(
+            "ix_driver_ranking_values_metric_key",
+            "driver_ranking_values",
             ["metric_key"],
-            ["ranking_metric_definitions.metric_key"],
-            name="fk_driver_ranking_values_metric_key",
-            ondelete="CASCADE",
-        ),
-        sa.PrimaryKeyConstraint(
-            "driver_name", "metric_key", name="pk_driver_ranking_values"
-        ),
-    )
-    op.create_index(
-        "ix_driver_ranking_values_driver_name",
-        "driver_ranking_values",
-        ["driver_name"],
-        unique=False,
-    )
-    op.create_index(
-        "ix_driver_ranking_values_metric_key",
-        "driver_ranking_values",
-        ["metric_key"],
-        unique=False,
-    )
+            unique=False,
+        )
 
-    op.create_table(
-        "driver_rank_overrides",
-        sa.Column("driver_name", sa.String(length=64), nullable=False),
-        sa.Column("manual_rank", sa.Integer(), nullable=False),
-        sa.Column("override_reason", sa.Text(), nullable=False),
-        sa.Column(
-            "updated_by",
-            sa.String(length=128),
-            server_default=sa.text("'system'"),
-            nullable=False,
-        ),
-        sa.Column(
-            "updated_at",
-            sa.DateTime(timezone=True),
-            server_default=sa.func.now(),
-            nullable=False,
-        ),
-        sa.CheckConstraint(
-            "manual_rank >= 1", name="ck_driver_rank_overrides_manual_rank_pos"
-        ),
-        sa.CheckConstraint(
-            "length(trim(override_reason)) > 0",
-            name="ck_driver_rank_overrides_reason_non_empty",
-        ),
-        sa.PrimaryKeyConstraint("driver_name", name="pk_driver_rank_overrides"),
-    )
-    op.create_index(
-        "uq_driver_rank_overrides_lower_name",
-        "driver_rank_overrides",
-        [sa.text("lower(driver_name)")],
-        unique=True,
-    )
+    if "driver_rank_overrides" not in existing_tables:
+        op.create_table(
+            "driver_rank_overrides",
+            sa.Column("driver_name", sa.String(length=64), nullable=False),
+            sa.Column("manual_rank", sa.Integer(), nullable=False),
+            sa.Column("override_reason", sa.Text(), nullable=False),
+            sa.Column(
+                "updated_by",
+                sa.String(length=128),
+                server_default=sa.text("'system'"),
+                nullable=False,
+            ),
+            sa.Column(
+                "updated_at",
+                sa.DateTime(timezone=True),
+                server_default=sa.func.now(),
+                nullable=False,
+            ),
+            sa.CheckConstraint(
+                "manual_rank >= 1", name="ck_driver_rank_overrides_manual_rank_pos"
+            ),
+            sa.CheckConstraint(
+                "length(trim(override_reason)) > 0",
+                name="ck_driver_rank_overrides_reason_non_empty",
+            ),
+            sa.PrimaryKeyConstraint("driver_name", name="pk_driver_rank_overrides"),
+        )
+    if not _index_exists_online(
+        "driver_rank_overrides", "uq_driver_rank_overrides_lower_name"
+    ):
+        op.create_index(
+            "uq_driver_rank_overrides_lower_name",
+            "driver_rank_overrides",
+            [sa.text("lower(driver_name)")],
+            unique=True,
+        )
 
 
 def downgrade() -> None:
