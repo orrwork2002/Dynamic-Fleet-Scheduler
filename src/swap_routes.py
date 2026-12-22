@@ -3511,6 +3511,7 @@ async def _execute_list_call_out_records(
         )
         stmt = select(CallOutRecordORM).order_by(
             CallOutRecordORM.calendar_date.desc(),
+            CallOutRecordORM.created_at.desc(),
             CallOutRecordORM.id.desc(),
         )
         if week_of:
@@ -3577,6 +3578,7 @@ async def _execute_update_call_out_excused(
                 raise LookupError(f"Call-out record id={record_id} not found.")
             co_orm.is_excused = validated_excused
             co_orm.incident_category = validated_category
+            co_orm.created_at = now_utc
             if notes is not None:
                 co_orm.notes = notes.strip()
         else:
@@ -3608,6 +3610,7 @@ async def _execute_update_call_out_excused(
             if co_orm is not None:
                 co_orm.is_excused = validated_excused
                 co_orm.incident_category = validated_category
+                co_orm.created_at = now_utc
                 if notes is not None:
                     co_orm.notes = notes.strip()
             else:

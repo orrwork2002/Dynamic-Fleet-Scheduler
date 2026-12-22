@@ -207,6 +207,7 @@ async def _db_list_tardiness_records(
     async def _run(db: AsyncSession) -> list[dict[str, Any]]:
         stmt = select(TardinessRecordORM).order_by(
             TardinessRecordORM.calendar_date.desc(),
+            TardinessRecordORM.created_at.desc(),
             TardinessRecordORM.id.desc(),
         )
         rows = (await db.execute(stmt)).scalars().all()
@@ -323,6 +324,7 @@ async def _db_update_tardiness_excused(
 
         tardy_orm.is_excused = validated_excused
         tardy_orm.incident_category = validated_category
+        tardy_orm.created_at = datetime.now(UTC)
         if notes is not None:
             tardy_orm.notes = notes.strip()
 
@@ -813,7 +815,9 @@ def _compute_rolling_callout_metrics(
                             },
                         )
 
-    for co_rec in db_callouts:
+    # Iterate ascending (oldest -> newest) so the latest (created_at, id) wins per slot,
+    # matching `src/ranking_store.py:_load_db_attendance_summaries`.
+    for co_rec in reversed(db_callouts):
         cal_iso = co_rec.calendarDate[:10]
         try:
             co_dt = date.fromisoformat(cal_iso)
@@ -861,7 +865,7 @@ def _compute_rolling_callout_metrics(
             "created_at": co_rec.createdAt,
         }
 
-    for td_rec in db_tardies:
+    for td_rec in reversed(db_tardies):
         cal_iso = str(td_rec["calendarDate"])[:10]
         try:
             td_dt = date.fromisoformat(cal_iso)

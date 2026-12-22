@@ -1316,13 +1316,18 @@ async def _load_db_attendance_summaries(
             callout_slots=callout_slots,
         )
 
-    # 3. Authoritative DB call-out ledger (overrides grid-only excused flag)
+    # 3. Authoritative DB call-out ledger (oldest -> newest so latest decision wins deterministically)
     co_rows = (
         (
             await session.execute(
-                select(CallOutRecordORM).where(
+                select(CallOutRecordORM)
+                .where(
                     CallOutRecordORM.calendar_date >= start_iso,
                     CallOutRecordORM.calendar_date <= end_iso,
+                )
+                .order_by(
+                    CallOutRecordORM.created_at.asc(),
+                    CallOutRecordORM.id.asc(),
                 )
             )
         )
@@ -1344,13 +1349,18 @@ async def _load_db_attendance_summaries(
         scheduled_slots[slot_key] = norm_drv
         callout_slots[slot_key] = bool(co.is_excused)
 
-    # 4. Authoritative DB tardiness ledger
+    # 4. Authoritative DB tardiness ledger (oldest -> newest so latest decision wins deterministically)
     td_rows = (
         (
             await session.execute(
-                select(TardinessRecordORM).where(
+                select(TardinessRecordORM)
+                .where(
                     TardinessRecordORM.calendar_date >= start_iso,
                     TardinessRecordORM.calendar_date <= end_iso,
+                )
+                .order_by(
+                    TardinessRecordORM.created_at.asc(),
+                    TardinessRecordORM.id.asc(),
                 )
             )
         )

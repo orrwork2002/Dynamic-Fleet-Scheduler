@@ -1232,3 +1232,231 @@ def test_list_scheduled_shifts_for_date_and_excused_rolling_metrics(
     assert rows_by_drv["Alex"]["Effective Scheduled Shifts"] == 4
     assert rows_by_drv["Taylor"]["Attendance Reliability %"] == 75.0
     assert rows_by_drv["Taylor"]["Unexcused Call-Outs"] == 1
+
+
+@pytest.mark.parametrize(
+    ("first_excused", "second_excused"),
+    [(False, True), (True, False)],
+    ids=["unexcused_then_excused", "excused_then_unexcused"],
+)
+def test_conflicting_attendance_records_match_between_attendance_ui_and_ranking_store_in_both_orders(
+    tmp_path: Path,
+    fake_session_state: AttrDict,
+    first_excused: bool,
+    second_excused: bool,
+) -> None:
+    """Conflicting records on the same (date, driver, base_shift) across vehicles resolve deterministically to the latest (created_at, id) in BOTH attendance_service and ranking_store."""
+    from contextlib import asynccontextmanager
+    from datetime import UTC, date, datetime, timedelta
+    from typing import Any
+    from unittest.mock import AsyncMock, patch
+
+    import streamlit as st
+    from sqlalchemy.ext.asyncio import (
+        AsyncSession,
+        async_sessionmaker,
+        create_async_engine,
+    )
+
+    from src import attendance_service as att_mod
+    from src import ranking_store as rs_mod
+    from src import swap_routes as sr_mod
+    from src.auth import AuthContext
+    from src.database import (
+        Base,
+        CallOutRecordORM,
+        CycleDateConfigORM,
+        TardinessRecordORM,
+    )
+    from src.models import (
+        CycleDateConfig,
+        DriverProfile,
+        ScheduleResult,
+        SolverConfig,
+        SystemConstraintParams,
+        VehicleSpec,
+    )
+
+    db_path = tmp_path / f"conflict_{first_excused}_{second_excused}.db"
+    engine = create_async_engine(f"sqlite+aiosqlite:///{db_path.as_posix()}")
+    maker = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    mgr_ctx = AuthContext.manager("fleet.manager@example.com")
+
+    @asynccontextmanager
+    async def _db_ctx():
+        async with maker() as s:
+            yield s
+
+    t1 = datetime(2026, 10, 26, 10, 0, 0, tzinfo=UTC)
+    t2 = t1 + timedelta(minutes=5)
+
+    async def _seed() -> tuple[int, int]:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        async with maker() as s:
+            s.add(
+                CycleDateConfigORM(
+                    id=1, week1_start=date(2026, 10, 25), cycle_length_days=14
+                )
+            )
+            co1 = CallOutRecordORM(
+                week_of="2026-10-25",
+                day_idx=1,
+                day_label="Mon 26th",
+                calendar_date="2026-10-26",
+                vehicle="101",
+                shift="Morning",
+                driver="Alex",
+                is_excused=first_excused,
+                incident_category="excused_sick"
+                if first_excused
+                else "unexcused_callout",
+                created_at=t1,
+            )
+            co2 = CallOutRecordORM(
+                week_of="2026-10-25",
+                day_idx=1,
+                day_label="Mon 26th",
+                calendar_date="2026-10-26",
+                vehicle="102",
+                shift="Morning",
+                driver="Alex",
+                is_excused=second_excused,
+                incident_category="excused_sick"
+                if second_excused
+                else "unexcused_callout",
+                created_at=t2,
+            )
+            td1 = TardinessRecordORM(
+                week_of="2026-10-25",
+                day_idx=2,
+                day_label="Tue 27th",
+                calendar_date="2026-10-27",
+                vehicle="101",
+                shift="Morning",
+                driver="Alex",
+                is_excused=first_excused,
+                incident_category="excused_tardy"
+                if first_excused
+                else "unexcused_tardy",
+                created_at=t1,
+            )
+            td2 = TardinessRecordORM(
+                week_of="2026-10-25",
+                day_idx=2,
+                day_label="Tue 27th",
+                calendar_date="2026-10-27",
+                vehicle="102",
+                shift="Morning",
+                driver="Alex",
+                is_excused=second_excused,
+                incident_category="excused_tardy"
+                if second_excused
+                else "unexcused_tardy",
+                created_at=t2,
+            )
+            s.add_all([co1, co2, td1, td2])
+            await s.commit()
+            return int(co1.id), int(td1.id)
+
+    co1_id, td1_id = asyncio.run(_seed())
+    cd = CycleDateConfig(week1_start=date(2026, 10, 25), cycle_length_days=14)
+    fleet = [
+        VehicleSpec(vehicle_id="101", status="Active", shifts_per_day=2),
+        VehicleSpec(vehicle_id="102", status="Active", shifts_per_day=2),
+    ]
+    drivers = [
+        DriverProfile(
+            name="Alex",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=7,
+            min_wkly=3,
+            max_wkly=5,
+            target_2wk=8,
+            target_w1=4,
+            target_w2=4,
+        )
+    ]
+    res = ScheduleResult(
+        status="OPTIMAL",
+        objective_value=0.0,
+        solve_time_seconds=0.1,
+        fleet=fleet,
+        system_params=SystemConstraintParams(),
+        cycle_dates=cd,
+        driver_profiles=drivers,
+        assignments=[],
+        grid_lookup={},
+        driver_lookup={},
+        config=SolverConfig(),
+    )
+    fake_session_state.fleet = fleet
+    fake_session_state.drivers = drivers
+    fake_session_state.schedule_result = res
+    fake_session_state.stacked_blocks_raw = []
+    fake_session_state.history_records = []
+    fake_session_state.archive_snapshots_map = {}
+
+    async def _load_rank_summary() -> Any:
+        async with maker() as s:
+            return await rs_mod._load_db_attendance_summaries(
+                s, lookback_days=60, as_of_date=date(2026, 10, 29)
+            )
+
+    with (
+        patch.object(st, "session_state", fake_session_state),
+        patch.object(att_mod, "_pacific_today", return_value=date(2026, 10, 29)),
+        patch.object(sr_mod, "init_db", AsyncMock()),
+        patch.object(sr_mod, "get_db_session", _db_ctx),
+        patch.object(att_mod, "init_db", AsyncMock()),
+        patch.object(att_mod, "get_db_session", _db_ctx),
+        patch.object(att_mod, "run_async", side_effect=asyncio.run),
+    ):
+        ui_metrics = att_mod._compute_rolling_callout_metrics(
+            window_days=60, include_future_cycle_days=False, auth_context=mgr_ctx
+        )
+        db_sums = asyncio.run(_load_rank_summary())
+
+        # Second (latest) record must win in BOTH Attendance UI and Ranking Store
+        ui_alex = ui_metrics["attendance_summaries"]["Alex"]
+        db_alex = db_sums["Alex"]
+        assert ui_alex == db_alex
+        assert db_alex.excused_callouts == (1 if second_excused else 0)
+        assert db_alex.unexcused_callouts == (0 if second_excused else 1)
+        assert db_alex.excused_tardies == (1 if second_excused else 0)
+        assert db_alex.unexcused_tardies == (0 if second_excused else 1)
+
+        # Reclassifying the OLDER row (co1, td1) bumps its created_at so it becomes the latest decision in BOTH layers!
+        async def _reclass_older() -> None:
+            async with maker() as s:
+                await sr_mod._execute_update_call_out_excused(
+                    co1_id,
+                    is_excused=not second_excused,
+                    incident_category="excused_pto"
+                    if not second_excused
+                    else "unexcused_callout",
+                    session=s,
+                    auth_context=mgr_ctx,
+                )
+                await att_mod._db_update_tardiness_excused(
+                    td1_id,
+                    is_excused=not second_excused,
+                    incident_category="excused_tardy"
+                    if not second_excused
+                    else "unexcused_tardy",
+                    session=s,
+                    auth_context=mgr_ctx,
+                )
+                await s.commit()
+
+        asyncio.run(_reclass_older())
+        ui_after = att_mod._compute_rolling_callout_metrics(
+            window_days=60, include_future_cycle_days=False, auth_context=mgr_ctx
+        )["attendance_summaries"]["Alex"]
+        db_after = asyncio.run(_load_rank_summary())["Alex"]
+        assert ui_after == db_after
+        assert db_after.excused_callouts == (1 if not second_excused else 0)
+        assert db_after.excused_tardies == (1 if not second_excused else 0)
+
+    asyncio.run(engine.dispose())
