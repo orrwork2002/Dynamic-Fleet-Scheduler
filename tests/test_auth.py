@@ -1448,3 +1448,67 @@ def test_logout_and_clear_manager_state_purge_daily_quick_log_and_excused_keys(
             f"{key} was not purged by _clear_manager_only_session_state()"
         )
     assert clear_state["fleet"] == ["102"]
+
+
+def test_logout_and_clear_manager_state_purge_residual_flash_smtp_and_editor_keys(
+    fake_session_state: AttrDict,
+) -> None:
+    """D-003: Both `logout_manager` and `_clear_manager_only_session_state` scrub residual manager flash notices, live-edit keys, editors, and SMTP fields without clearing Driver keys."""
+    from src.schedule_manager import _clear_manager_only_session_state
+
+    residual_manager_keys = {
+        "_iboard_flash_notice::mgr_master": "Logged **Excused — Sick / Medical** for **Alex**",
+        "_iboard_flash_notice::draft_board": "Draft saved",
+        "_iboard_pending_live_edit": {"edits": []},
+        "_iboard_live_edit_conflict::mgr_master_dlg_0": "conflict",
+        "_iboard_last_event_id::mgr_master_iboard_0": "evt-1",
+        "mgr_callout_notes_input": "Private medical note",
+        "mgr_login_email_input": "fleet.manager@example.com",
+        "cp_drivers_editor": {"edited_rows": {}},
+        "rules_matrix_editor": {"edited_rows": {}},
+        "draft_drivers_editor": {"edited_rows": {}},
+        "draft_pto_staged_map": {"Alex": [1]},
+        "btn_stats_submit_incident": True,
+        "btn_revert_callout_record": True,
+        "add_drv_email_cp": "driver@example.com",
+        "drv_email_dir_editor_cp": {"Alex": "alex@example.com"},
+        "email_blast_subject": "Internal blast",
+        "ui_smtp_host": "smtp.internal.example",
+        "ui_smtp_user": "dispatch@internal.example",
+        "ui_smtp_pw": "secret-smtp-password",
+        "ui_smtp_from": "dispatch@internal.example",
+        "smtp_password": "secret-smtp-password",
+        "swap_requests": [{"id": "s1", "notes": "private"}],
+    }
+    driver_safe_keys = {
+        "fleet": ["101"],
+        "driver_master_master_hl_driver": "ALL",
+        "_iboard_flash_notice::driver_master": "Pickup submitted",
+    }
+
+    # 1. logout_manager
+    fake_session_state[SESSION_MANAGER_EMAIL_KEY] = "ops.lead@example.com"
+    fake_session_state.update(residual_manager_keys)
+    fake_session_state.update(driver_safe_keys)
+
+    logout_manager(session_state=fake_session_state)
+
+    assert fake_session_state[SESSION_MANAGER_EMAIL_KEY] is None
+    assert fake_session_state["draft_payload"] is None
+    for key in residual_manager_keys:
+        assert key not in fake_session_state, f"{key} survived logout_manager()"
+    for key, val in driver_safe_keys.items():
+        assert fake_session_state[key] == val
+
+    # 2. _clear_manager_only_session_state
+    clear_state = AttrDict({**residual_manager_keys, **driver_safe_keys})
+    with patch.object(st, "session_state", clear_state):
+        _clear_manager_only_session_state()
+
+    assert clear_state["draft_payload"] is None
+    for key in residual_manager_keys:
+        assert key not in clear_state, (
+            f"{key} survived _clear_manager_only_session_state()"
+        )
+    for key, val in driver_safe_keys.items():
+        assert clear_state[key] == val

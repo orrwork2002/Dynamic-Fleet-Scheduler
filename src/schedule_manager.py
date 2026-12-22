@@ -20,7 +20,7 @@ from src.auth import (
     AuthorizationError,
     _get_manager_auth_config,
     get_current_auth_context,
-    purge_manager_ranking_session_keys,
+    purge_manager_only_session_keys,
     require_manager,
 )
 from src.database import (
@@ -182,16 +182,7 @@ async def _save_json_meta_row_locked(
 
 def _clear_manager_only_session_state() -> None:
     """Purges manager-only datasets and legacy secret keys from non-manager sessions."""
-    st.session_state.draft_payload = None
-    st.session_state.archive_snapshots_map = {}
-    st.session_state.history_records = []
-    st.session_state.pop("_draft_schedule_saved_at", None)
-    st.session_state.pop("custom_driver_emails", None)
-    st.session_state.pop("persisted_smtp_config", None)
-    st.session_state.pop("email_dispatch_log", None)
-    st.session_state.pop("designated_manager_emails", None)
-    st.session_state.pop("manager_access_pin", None)
-    purge_manager_ranking_session_keys()
+    purge_manager_only_session_keys()
 
 
 def _resolve_grounded_from_day_idx(
