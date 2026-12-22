@@ -66,7 +66,9 @@ def _render_control_panel_tab(
     try:
         auth_ctx = require_manager(get_current_auth_context())
     except AuthorizationError:
-        st.error("Manager access required to view or edit the Interactive Control Panel.")
+        st.error(
+            "Manager access required to view or edit the Interactive Control Panel."
+        )
         return
 
     res = res if res is not None else st.session_state.schedule_result
@@ -94,7 +96,11 @@ def _render_control_panel_tab(
                 "Shifts/Day": int(v.shifts_per_day),
                 "Grounded From": (
                     f"Day {v.grounded_from_day_idx} ({cd.day_labels[v.grounded_from_day_idx][2]})"
-                    if (not v.is_active and v.grounded_from_day_idx is not None and v.grounded_from_day_idx < len(cd.day_labels))
+                    if (
+                        not v.is_active
+                        and v.grounded_from_day_idx is not None
+                        and v.grounded_from_day_idx < len(cd.day_labels)
+                    )
                     else ("All Cycle" if not v.is_active else "—")
                 ),
                 "2-Week Demand (Auto)": v.two_week_shift_demand,
@@ -161,7 +167,9 @@ def _render_control_panel_tab(
                 value=int(sp_cur.max_shifts_per_driver_day),
             )
 
-    st.subheader("4. Driver Roster, Email Directory & Priority Shift Allocator (Editable)")
+    st.subheader(
+        "4. Driver Roster, Email Directory & Priority Shift Allocator (Editable)"
+    )
     _render_driver_roster_add_remove_email_manager(key_suffix="cp_tab")
     driver_email_map = _get_driver_email_map()
     horizon_days = max(1, int(cd.cycle_length_days))
@@ -188,7 +196,9 @@ def _render_control_panel_tab(
                 "Email Address": driver_email_map.get(prof.name, ""),
                 "Shift Type": prof.shift_type,
                 "Status": prof.status,
-                "2-Person Qualified 👥": _is_driver_two_person_qualified(prof, result=res),
+                "2-Person Qualified 👥": _is_driver_two_person_qualified(
+                    prof, result=res
+                ),
                 "Fill-In 🔄": _is_driver_fill_in(prof, result=res),
                 "Priority Boost ⭐": bool(prof.priority_boost),
                 "Last 30d Shifts": int(prof.last_30_days_shifts),
@@ -203,7 +213,9 @@ def _render_control_panel_tab(
                 "W2 Actual": w2,
                 "Total Actual": tot_act,
                 "Variance": var,
-                "Allocation Status": "✅ Priority Met" if var == 0 else f"⚠️ Variance ({var:+d})",
+                "Allocation Status": "✅ Priority Met"
+                if var == 0
+                else f"⚠️ Variance ({var:+d})",
             }
         )
 
@@ -363,9 +375,7 @@ def _render_control_panel_tab(
         updated_two_person_qualified = {
             d.name: _is_driver_two_person_qualified(d) for d in new_drivers
         }
-        updated_fill_in = {
-            d.name: _is_driver_fill_in(d) for d in new_drivers
-        }
+        updated_fill_in = {d.name: _is_driver_fill_in(d) for d in new_drivers}
         try:
             run_async(
                 _save_email_settings_and_log_to_db(
@@ -378,7 +388,9 @@ def _render_control_panel_tab(
             )
             st.session_state["custom_driver_emails"] = updated_cp_emails
             st.session_state["vehicle_crew_sizes"] = updated_crew_sizes
-            st.session_state["driver_two_person_qualified"] = updated_two_person_qualified
+            st.session_state["driver_two_person_qualified"] = (
+                updated_two_person_qualified
+            )
             st.session_state["driver_fill_in"] = updated_fill_in
 
             if solve_cp_and_stack:

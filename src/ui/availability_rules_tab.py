@@ -34,7 +34,9 @@ def _clear_pto_widget_keys(session_state: object) -> None:
     """Pops stale `rules_pto_multiselect_*` keys so widgets reinitialize from persisted PTO."""
     if not hasattr(session_state, "keys") or not hasattr(session_state, "pop"):
         return
-    for key in [k for k in list(session_state.keys()) if str(k).startswith(_PTO_WIDGET_PREFIX)]:
+    for key in [
+        k for k in list(session_state.keys()) if str(k).startswith(_PTO_WIDGET_PREFIX)
+    ]:
         session_state.pop(key, None)
 
 
@@ -64,7 +66,9 @@ def _render_availability_rules_tab(
     try:
         auth_ctx = require_manager(get_current_auth_context())
     except AuthorizationError:
-        st.error("Manager access required to view or edit Driver Availability & Custom Rules.")
+        st.error(
+            "Manager access required to view or edit Driver Availability & Custom Rules."
+        )
         return
 
     res = res if res is not None else st.session_state.schedule_result
@@ -75,7 +79,9 @@ def _render_availability_rules_tab(
         st.warning(
             "Database connection is currently degraded. Availability & Rules save actions are temporarily disabled."
         )
-    st.subheader("🗓️ Edit Specific Available Days (Sun–Sat), Custom Driver Rules & 30-Day History")
+    st.subheader(
+        "🗓️ Edit Specific Available Days (Sun–Sat), Custom Driver Rules & 30-Day History"
+    )
     _render_driver_roster_add_remove_email_manager(key_suffix="rules_tab")
     st.caption(
         "Check/uncheck exact days of the week each driver is available (`Sun`..`Sat`), adjust **Last 30d Shifts**, enable **Consecutive Days (No Gaps)** or **Min Weekend Days Off**, or check **Priority Boost ⭐**."
@@ -122,13 +128,25 @@ def _render_availability_rules_tab(
             "Shift": st.column_config.SelectboxColumn(
                 "Shift", options=["Morning", "Afternoon"], required=True
             ),
-            "2-Person Qualified 👥": st.column_config.CheckboxColumn("2-Person Qualified 👥", default=False),
+            "2-Person Qualified 👥": st.column_config.CheckboxColumn(
+                "2-Person Qualified 👥", default=False
+            ),
             "Fill-In 🔄": st.column_config.CheckboxColumn("Fill-In 🔄", default=False),
-            "Priority Boost ⭐": st.column_config.CheckboxColumn("Priority Boost ⭐", default=False),
-            "Last 30d Shifts": st.column_config.NumberColumn("Last 30d Shifts", min_value=0, max_value=31, step=1),
-            "Consecutive Days (No Gaps)": st.column_config.CheckboxColumn("Consecutive (No Gaps)", default=False),
-            "Min Weekend Days Off (0-2)": st.column_config.NumberColumn("Min Wknd Off", min_value=0, max_value=2, step=1),
-            "2-Wk Target": st.column_config.NumberColumn("2-Wk Target", min_value=0, max_value=14, step=1),
+            "Priority Boost ⭐": st.column_config.CheckboxColumn(
+                "Priority Boost ⭐", default=False
+            ),
+            "Last 30d Shifts": st.column_config.NumberColumn(
+                "Last 30d Shifts", min_value=0, max_value=31, step=1
+            ),
+            "Consecutive Days (No Gaps)": st.column_config.CheckboxColumn(
+                "Consecutive (No Gaps)", default=False
+            ),
+            "Min Weekend Days Off (0-2)": st.column_config.NumberColumn(
+                "Min Wknd Off", min_value=0, max_value=2, step=1
+            ),
+            "2-Wk Target": st.column_config.NumberColumn(
+                "2-Wk Target", min_value=0, max_value=14, step=1
+            ),
         },
         key="rules_matrix_editor",
     )
@@ -145,8 +163,7 @@ def _render_availability_rules_tab(
         )
         pto_prof = next(d for d in st.session_state.drivers if d.name == sel_pto_driver)
         day_options = {
-            f"{lbl} ({iso}) [Day {idx}]": idx
-            for idx, _, lbl, iso in cd.day_labels
+            f"{lbl} ({iso}) [Day {idx}]": idx for idx, _, lbl, iso in cd.day_labels
         }
         initial_pto_days = set(
             staged_pto_map.get(sel_pto_driver, pto_prof.unavailable_days)
@@ -236,7 +253,9 @@ def _render_availability_rules_tab(
             name = str(r["Driver Name"])
             avail_wkdays = [
                 idx
-                for idx, day_col in enumerate(["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"])
+                for idx, day_col in enumerate(
+                    ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+                )
                 if bool(r[day_col])
             ]
             vehs = [
@@ -268,7 +287,9 @@ def _render_availability_rules_tab(
                             preferred_vehicles=vehs,
                             available_weekdays=avail_wkdays,
                             unavailable_days=unavail_dates,
-                            require_consecutive_days=bool(r["Consecutive Days (No Gaps)"]),
+                            require_consecutive_days=bool(
+                                r["Consecutive Days (No Gaps)"]
+                            ),
                             min_weekend_days_off=int(r["Min Weekend Days Off (0-2)"]),
                             max_consecutive_days=old_map[name].max_consecutive_days,
                             priority_boost=bool(r["Priority Boost ⭐"]),
@@ -296,7 +317,9 @@ def _render_availability_rules_tab(
             )
             st.rerun()
         except AuthorizationError:
-            st.error("Manager access required to save Driver Availability & Custom Rules.")
+            st.error(
+                "Manager access required to save Driver Availability & Custom Rules."
+            )
         except Exception:
             logger.exception("Failed to save Driver Availability & Custom Rules")
             st.error(

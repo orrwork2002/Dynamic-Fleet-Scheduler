@@ -95,7 +95,9 @@ def _render_callout_stats_tab() -> None:
     try:
         auth_ctx = require_manager(get_current_auth_context())
     except AuthorizationError:
-        st.error("Manager access required to view or manage Call-Out & Reliability Stats.")
+        st.error(
+            "Manager access required to view or manage Call-Out & Reliability Stats."
+        )
         return
 
     db_degraded = bool(st.session_state.get("db_read_error", False))
@@ -113,10 +115,22 @@ def _render_callout_stats_tab() -> None:
         all_blocks: list[tuple[str, ScheduleResult, bool]] = []
     else:
         try:
-            all_blocks = _collect_all_schedule_blocks_for_analytics(auth_context=auth_ctx)
-        except (SQLAlchemyError, DatabaseConfigurationError, OSError, TimeoutError, RuntimeError):
-            logger.exception("Failed to collect schedule blocks for attendance analytics.")
-            st.warning("Unable to load attendance schedule blocks right now. Please try refreshing in a moment.")
+            all_blocks = _collect_all_schedule_blocks_for_analytics(
+                auth_context=auth_ctx
+            )
+        except (
+            SQLAlchemyError,
+            DatabaseConfigurationError,
+            OSError,
+            TimeoutError,
+            RuntimeError,
+        ):
+            logger.exception(
+                "Failed to collect schedule blocks for attendance analytics."
+            )
+            st.warning(
+                "Unable to load attendance schedule blocks right now. Please try refreshing in a moment."
+            )
             return
     primary_res: ScheduleResult = st.session_state.schedule_result
     driver_names = [d.name for d in primary_res.driver_profiles]
@@ -226,7 +240,10 @@ def _render_callout_stats_tab() -> None:
             active_vans = [v.vehicle_id for v in primary_res.fleet] or ["—"]
             default_van = (
                 resolved_shift_info["vehicle"]
-                if (resolved_shift_info and resolved_shift_info["vehicle"] in active_vans)
+                if (
+                    resolved_shift_info
+                    and resolved_shift_info["vehicle"] in active_vans
+                )
                 else active_vans[0]
             )
             chosen_van = st.selectbox(
@@ -249,7 +266,8 @@ def _render_callout_stats_tab() -> None:
             )
 
         is_unmatched_callout = (incident_mode != "tardy") and (
-            resolved_shift_info is None or not bool(resolved_shift_info.get("is_live", False))
+            resolved_shift_info is None
+            or not bool(resolved_shift_info.get("is_live", False))
         )
         if is_unmatched_callout:
             st.warning(
@@ -349,7 +367,9 @@ def _render_callout_stats_tab() -> None:
             "📅 Rolling Lookback Window:",
             options=[30, 60, 90],
             index=1,
-            format_func=lambda d: f"Last {d} Days (Standard)" if d == 60 else f"Last {d} Days",
+            format_func=lambda d: (
+                f"Last {d} Days (Standard)" if d == 60 else f"Last {d} Days"
+            ),
             key="callout_stats_window_days",
         )
     with ctrl_col2:
@@ -380,7 +400,9 @@ def _render_callout_stats_tab() -> None:
         )
 
     if db_degraded:
-        st.info("Rolling attendance analytics are paused while the database connection is degraded.")
+        st.info(
+            "Rolling attendance analytics are paused while the database connection is degraded."
+        )
         return
 
     try:
@@ -389,9 +411,17 @@ def _render_callout_stats_tab() -> None:
             include_future_cycle_days=bool(include_future),
             auth_context=auth_ctx,
         )
-    except (SQLAlchemyError, DatabaseConfigurationError, OSError, TimeoutError, RuntimeError):
+    except (
+        SQLAlchemyError,
+        DatabaseConfigurationError,
+        OSError,
+        TimeoutError,
+        RuntimeError,
+    ):
         logger.exception("Failed to compute rolling call-out metrics.")
-        st.warning("Unable to load rolling attendance analytics right now. Please try refreshing in a moment.")
+        st.warning(
+            "Unable to load rolling attendance analytics right now. Please try refreshing in a moment."
+        )
         return
 
     st.markdown(
@@ -429,17 +459,35 @@ def _render_callout_stats_tab() -> None:
 
     driver_rows = list(metrics["driver_rows"])
     if sort_mode == "callout_pct_desc":
-        driver_rows.sort(key=lambda r: (-float(r["Call-Out %"]), -int(r["Call-Outs"]), str(r["Driver"])))
+        driver_rows.sort(
+            key=lambda r: (
+                -float(r["Call-Out %"]),
+                -int(r["Call-Outs"]),
+                str(r["Driver"]),
+            )
+        )
     elif sort_mode == "tardy_pct_desc":
-        driver_rows.sort(key=lambda r: (-float(r["Tardy %"]), -int(r["Tardies"]), str(r["Driver"])))
+        driver_rows.sort(
+            key=lambda r: (-float(r["Tardy %"]), -int(r["Tardies"]), str(r["Driver"]))
+        )
     elif sort_mode == "tardies_desc":
-        driver_rows.sort(key=lambda r: (-int(r["Tardies"]), -float(r["Tardy %"]), str(r["Driver"])))
+        driver_rows.sort(
+            key=lambda r: (-int(r["Tardies"]), -float(r["Tardy %"]), str(r["Driver"]))
+        )
     elif sort_mode == "callouts_desc":
-        driver_rows.sort(key=lambda r: (-int(r["Call-Outs"]), -float(r["Call-Out %"]), str(r["Driver"])))
+        driver_rows.sort(
+            key=lambda r: (
+                -int(r["Call-Outs"]),
+                -float(r["Call-Out %"]),
+                str(r["Driver"]),
+            )
+        )
     else:
         driver_rows.sort(key=lambda r: str(r["Driver"]))
 
-    st.markdown(f"#### 👤 Individual Driver Call-Out & Tardiness Breakdown (Last {metrics['window_days']} Days)")
+    st.markdown(
+        f"#### 👤 Individual Driver Call-Out & Tardiness Breakdown (Last {metrics['window_days']} Days)"
+    )
     driver_df = pd.DataFrame(driver_rows)
     st.dataframe(
         _style_driver_callout_dataframe(driver_df),
@@ -477,7 +525,9 @@ def _render_callout_stats_tab() -> None:
                 {
                     "Date": ev["calendar_date"],
                     "Day": ev["day_label"],
-                    "Type": "⏱️ Tardy" if ev["incident_type"] == "Tardy" else "🚨 Call-Out",
+                    "Type": "⏱️ Tardy"
+                    if ev["incident_type"] == "Tardy"
+                    else "🚨 Call-Out",
                     "Driver": ev["driver"],
                     "Shift": ev["shift_key"],
                     "Vehicle": f"Van {ev['vehicle']}",
@@ -489,7 +539,9 @@ def _render_callout_stats_tab() -> None:
         )
         st.dataframe(event_df, width="stretch", hide_index=True)
 
-        with st.expander("🛠️ Remove a Tardiness Record or Revert a Call-Out", expanded=False):
+        with st.expander(
+            "🛠️ Remove a Tardiness Record or Revert a Call-Out", expanded=False
+        ):
             rev_c1, rev_c2, rev_c3 = st.columns([2.1, 1.1, 0.9])
             with rev_c1:
                 sel_ev_idx = st.selectbox(
@@ -555,9 +607,13 @@ def _render_callout_stats_tab() -> None:
                             )
                         st.rerun()
                     except AuthorizationError:
-                        st.error("Manager access required to remove or revert incidents.")
+                        st.error(
+                            "Manager access required to remove or revert incidents."
+                        )
                     except Exception:
-                        logger.exception("Failed to remove or revert attendance incident")
+                        logger.exception(
+                            "Failed to remove or revert attendance incident"
+                        )
                         st.error(
                             "Unable to remove or revert the incident right now. Please check the server logs and try again."
                         )
