@@ -54,7 +54,9 @@ def _make_driver(
     is_fill_in: bool = False,
     custom_notes: str = "",
 ) -> DriverProfile:
-    wkdays = available_weekdays if available_weekdays is not None else [0, 1, 2, 3, 4, 5, 6]
+    wkdays = (
+        available_weekdays if available_weekdays is not None else [0, 1, 2, 3, 4, 5, 6]
+    )
     return DriverProfile(
         name=name,
         shift_type=shift_type,
@@ -86,8 +88,12 @@ def _make_schedule(
         fleet
         if fleet is not None
         else [
-            VehicleSpec(vehicle_id="101", status="Active", shifts_per_day=2, crew_size=1),
-            VehicleSpec(vehicle_id="102", status="Active", shifts_per_day=2, crew_size=1),
+            VehicleSpec(
+                vehicle_id="101", status="Active", shifts_per_day=2, crew_size=1
+            ),
+            VehicleSpec(
+                vehicle_id="102", status="Active", shifts_per_day=2, crew_size=1
+            ),
         ]
     )
     d_list = (
@@ -104,7 +110,9 @@ def _make_schedule(
         solve_time_seconds=0.1,
         fleet=v_list,
         system_params=SystemConstraintParams(),
-        cycle_dates=CycleDateConfig(week1_start=week1_start, cycle_length_days=cycle_length_days),
+        cycle_dates=CycleDateConfig(
+            week1_start=week1_start, cycle_length_days=cycle_length_days
+        ),
         driver_profiles=d_list,
         assignments=assignments or [],
         grid_lookup=grid_lookup or {},
@@ -170,7 +178,9 @@ def test_import_rejects_unknown_driver_and_double_booking() -> None:
     wb_unk.save(buf_unk)
 
     with pytest.raises(ValueError, match="Unknown driver"):
-        import_schedule_from_excel(buf_unk.getvalue(), base_fleet=fleet, base_drivers=drivers)
+        import_schedule_from_excel(
+            buf_unk.getvalue(), base_fleet=fleet, base_drivers=drivers
+        )
 
     # Case 2: Same-day double-booking (Alex assigned to both Van 101 and Van 102 on Day 0)
     wb_dup = openpyxl.Workbook()
@@ -188,7 +198,9 @@ def test_import_rejects_unknown_driver_and_double_booking() -> None:
     wb_dup.save(buf_dup)
 
     with pytest.raises(ValueError, match="Double-booking"):
-        import_schedule_from_excel(buf_dup.getvalue(), base_fleet=fleet, base_drivers=drivers)
+        import_schedule_from_excel(
+            buf_dup.getvalue(), base_fleet=fleet, base_drivers=drivers
+        )
 
 
 def test_import_control_panel_csv_separates_path_from_raw_str(tmp_path: Path) -> None:
@@ -211,7 +223,9 @@ def test_import_control_panel_csv_separates_path_from_raw_str(tmp_path: Path) ->
 
     # Passing the filesystem path as a plain `str` treats it as raw CSV text (does NOT read file)
     fleet_str, _ = import_control_panel_csv(str(csv_file))
-    assert len(fleet_str) == 7  # fell back to default fleet because raw path string had no rows
+    assert (
+        len(fleet_str) == 7
+    )  # fell back to default fleet because raw path string had no rows
 
 
 def test_import_rejects_oversized_path_via_stat_and_spoofed_zip_header(
@@ -227,7 +241,9 @@ def test_import_rejects_oversized_path_via_stat_and_spoofed_zip_header(
 
     def _forbid_open(self: Path, *args: object, **kwargs: object) -> object:
         if self in (oversized_xlsx, oversized_csv):
-            raise AssertionError("Oversized file should be rejected via stat() before open()")
+            raise AssertionError(
+                "Oversized file should be rejected via stat() before open()"
+            )
         return orig_open(self, *args, **kwargs)  # type: ignore[arg-type]
 
     monkeypatch.setattr(Path, "open", _forbid_open)
@@ -265,9 +281,13 @@ def test_import_rejects_oversized_path_via_stat_and_spoofed_zip_header(
         import_schedule_from_excel(bomb_bytes, max_uncompressed_bytes=4096)
 
 
-def test_import_standalone_feb29_infers_leap_year_and_populates_called_out_driver_lookup() -> None:
+def test_import_standalone_feb29_infers_leap_year_and_populates_called_out_driver_lookup() -> (
+    None
+):
     """Standalone sheet without Control_Panel infers a leap year for 29-Feb and populates called-out driver_lookup."""
-    fleet = [VehicleSpec(vehicle_id="101", status="Active", shifts_per_day=2, crew_size=1)]
+    fleet = [
+        VehicleSpec(vehicle_id="101", status="Active", shifts_per_day=2, crew_size=1)
+    ]
     drivers = [
         _make_driver("Alex Rivera", shift_type="Morning"),
         _make_driver("Jordan", shift_type="Afternoon"),
@@ -292,7 +312,9 @@ def test_import_standalone_feb29_infers_leap_year_and_populates_called_out_drive
         buf.getvalue(),
         base_fleet=fleet,
         base_drivers=drivers,
-        base_cycle_dates=CycleDateConfig(week1_start=date(2026, 2, 1), cycle_length_days=14),
+        base_cycle_dates=CycleDateConfig(
+            week1_start=date(2026, 2, 1), cycle_length_days=14
+        ),
     )
     assert imported.cycle_dates.week1_start == date(2028, 2, 28)
     assert imported.cycle_dates.day_labels[1][3] == "2028-02-29"
@@ -309,7 +331,7 @@ def test_import_standalone_feb29_infers_leap_year_and_populates_called_out_drive
 def test_export_neutralizes_formula_injection_and_sanitizes_sheet_titles() -> None:
     """Leading =, +, -, @, \\t, \\r are neutralized while intentional formulas remain intact."""
     evil_drivers = [
-        _make_driver("=CMD|'/C calc'!A0", custom_notes="+HYPERLINK(\"http://evil\")"),
+        _make_driver("=CMD|'/C calc'!A0", custom_notes='+HYPERLINK("http://evil")'),
         _make_driver("@SUM(1+1)", shift_type="Afternoon"),
         _make_driver("-2+3", shift_type="Morning"),
         _make_driver("Bad:Name/With*[Chars]?12345678901234567890"),
@@ -340,7 +362,9 @@ def test_export_neutralizes_formula_injection_and_sanitizes_sheet_titles() -> No
 
     # Control_Panel neutralizes injected driver names/notes but keeps real SUM/IF formulas
     ws_cp = wb["Control_Panel"]
-    assert ws_cp["D13"].value == "=SUM(D6:D6)" or str(ws_cp["D7"].value).startswith("=SUM(")
+    assert ws_cp["D13"].value == "=SUM(D6:D6)" or str(ws_cp["D7"].value).startswith(
+        "=SUM("
+    )
     driver_cells = [
         str(ws_cp.cell(row=r, column=1).value or "")
         for r in range(1, ws_cp.max_row + 1)
@@ -363,7 +387,12 @@ def test_export_neutralizes_formula_injection_and_sanitizes_sheet_titles() -> No
 def test_feb29_leap_year_and_nine_vehicle_crew_round_trip() -> None:
     """Feb 29 leap year, 9 vehicles (>7), crew_size=2, and two_person_qualified round-trip cleanly."""
     fleet = [
-        VehicleSpec(vehicle_id=str(101 + i), status="Active", shifts_per_day=2, crew_size=(2 if i == 0 else 1))
+        VehicleSpec(
+            vehicle_id=str(101 + i),
+            status="Active",
+            shifts_per_day=2,
+            crew_size=(2 if i == 0 else 1),
+        )
         for i in range(9)
     ]
     drivers = [
@@ -445,7 +474,9 @@ def test_export_non_sunday_weekdays_called_out_and_short_cycle() -> None:
     # Control_Panel W1 actual count excludes called-out shift (0, not 1)
     ws_cp = wb["Control_Panel"]
     wed_row = next(
-        r for r in range(1, ws_cp.max_row + 1) if ws_cp.cell(row=r, column=1).value == "WedOnly"
+        r
+        for r in range(1, ws_cp.max_row + 1)
+        if ws_cp.cell(row=r, column=1).value == "WedOnly"
     )
     assert ws_cp.cell(row=wed_row, column=8).value == 0
 
@@ -481,7 +512,9 @@ def test_export_schedule_to_excel_enforces_manager_rbac_all_roles() -> None:
     assert crew_bytes[:2] == b"PK"
 
 
-def test_export_empty_roster_avoids_circular_sum_and_sanitizes_31_char_sheet_titles() -> None:
+def test_export_empty_roster_avoids_circular_sum_and_sanitizes_31_char_sheet_titles() -> (
+    None
+):
     """Empty rosters emit literal 0 totals (no circular =SUM) and 31-char titles strip trailing apostrophes/control chars."""
     empty_sched = _make_schedule(fleet=[], drivers=[])
     empty_bytes = export_schedule_to_excel(empty_sched, auth_context=_MANAGER_CTX)
@@ -489,13 +522,17 @@ def test_export_empty_roster_avoids_circular_sum_and_sanitizes_31_char_sheet_tit
     ws_cp = wb_empty["Control_Panel"]
 
     fleet_total_row = next(
-        r for r in range(1, ws_cp.max_row + 1) if ws_cp.cell(row=r, column=1).value == "Total Required Shifts"
+        r
+        for r in range(1, ws_cp.max_row + 1)
+        if ws_cp.cell(row=r, column=1).value == "Total Required Shifts"
     )
     assert ws_cp.cell(row=fleet_total_row, column=4).value == 0
     assert ws_cp.cell(row=fleet_total_row, column=5).value == 0
 
     driver_total_row = next(
-        r for r in range(1, ws_cp.max_row + 1) if ws_cp.cell(row=r, column=1).value == "Total Scheduled Shifts"
+        r
+        for r in range(1, ws_cp.max_row + 1)
+        if ws_cp.cell(row=r, column=1).value == "Total Scheduled Shifts"
     )
     for col_idx in (7, 8, 9, 10, 11):
         val = ws_cp.cell(row=driver_total_row, column=col_idx).value
@@ -571,7 +608,10 @@ def test_ics_crlf_injection_75_octet_folding_vtimezone_called_out_and_seat2() ->
     unfolded_lines = ics_text.replace("\r\n ", "").split("\r\n")
     assert unfolded_lines.count("BEGIN:VEVENT") == 1
     assert not any(ln.startswith("SUMMARY:Injected") for ln in unfolded_lines)
-    assert any(r"\nBEGIN:VEVENT\nSUMMARY:Injected\;Evil\,Event\\Slash" in ln for ln in unfolded_lines)
+    assert any(
+        r"\nBEGIN:VEVENT\nSUMMARY:Injected\;Evil\,Event\\Slash" in ln
+        for ln in unfolded_lines
+    )
 
     # Afternoon (Seat 2) resolves to Afternoon time window, NOT Morning fallback
     pm_start, pm_end, pm_hours = SHIFT_TIME_WINDOWS["Afternoon"]
@@ -580,7 +620,9 @@ def test_ics_crlf_injection_75_octet_folding_vtimezone_called_out_and_seat2() ->
 
     # Every physical line in the .ics output must be <= 75 UTF-8 octets (RFC 5545 §3.1)
     for raw_line in ics_text.split("\r\n"):
-        assert len(raw_line.encode("utf-8")) <= 75, f"Line exceeds 75 octets: {raw_line!r}"
+        assert len(raw_line.encode("utf-8")) <= 75, (
+            f"Line exceeds 75 octets: {raw_line!r}"
+        )
 
     # Google Calendar links also skip called-out shifts and resolve Seat 2 time window
     gcal_links = _build_google_calendar_event_Links(blocks, injected_name)
@@ -595,7 +637,9 @@ def test_calendar_exports_mask_called_out_co_driver_for_non_managers() -> None:
         _make_driver("Alex", shift_type="Morning", two_person_qualified=True),
         _make_driver("Jordan", shift_type="Morning", two_person_qualified=True),
     ]
-    fleet = [VehicleSpec(vehicle_id="101", status="Active", shifts_per_day=2, crew_size=2)]
+    fleet = [
+        VehicleSpec(vehicle_id="101", status="Active", shifts_per_day=2, crew_size=2)
+    ]
     sched = _make_schedule(
         week1_start=date(2026, 10, 25),
         fleet=fleet,
@@ -637,11 +681,15 @@ def test_calendar_exports_mask_called_out_co_driver_for_non_managers() -> None:
     # Manager view retains full attribution
     mgr_ics = _generate_driver_ics_calendar(blocks, "Alex", mask_callout_names=False)
     assert "CALLED OUT: Jordan" in mgr_ics.replace("\r\n ", "")
-    mgr_gcal = _build_google_calendar_event_Links(blocks, "Alex", mask_callout_names=False)
+    mgr_gcal = _build_google_calendar_event_Links(
+        blocks, "Alex", mask_callout_names=False
+    )
     assert "CALLED OUT: Jordan" in mgr_gcal[0]["vehicle"]
 
 
-def test_excel_export_and_reimport_preserves_removed_alex_a_without_rewriting_and_rejects_typos() -> None:
+def test_excel_export_and_reimport_preserves_removed_alex_a_without_rewriting_and_rejects_typos() -> (
+    None
+):
     """
     Verifies:
     1. Exporting a schedule after removing `'Alex A'` (while `'Alex N'` stays active) still
@@ -775,4 +823,3 @@ def test_importers_preserve_is_fill_in_across_serialization(
     csv_deser_by_name = {d.name: d for d in csv_deser.driver_profiles}
     assert csv_deser_by_name["Alex"].is_fill_in is True
     assert csv_deser_by_name["Jordan"].is_fill_in is False
-
