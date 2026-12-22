@@ -276,11 +276,13 @@ def _delete_ranking_metric_action(
     clean_key = str(metric_key or "").strip()
     if clean_key in BUILTIN_METRIC_KEYS:
         raise ValueError(f"Built-in ranking metric {clean_key!r} cannot be deleted.")
-    return run_async(
+    deleted = run_async(
         delete_ranking_metric(
             clean_key, auth_context=ctx, session_factory=session_factory
         )
     )
+    _clear_ranking_rerun_memo()
+    return deleted
 
 
 def _build_driver_matrix_df(
@@ -393,20 +395,25 @@ def _save_driver_matrix_action(
             upserts[(drv_name, metric_key)] = num_val
 
     persisted_values: dict[tuple[str, str], float] = {}
-    if upserts or deletes:
+    if persist_drivers and drivers_changed:
+        # Commit Hard Floor roster edits and custom metric upserts/deletes in one transaction
+        _persist_and_sync_state(
+            re_solve=False,
+            driver_updates=updated_drivers,
+            ranking_value_upserts=upserts or None,
+            ranking_value_deletes=deletes or None,
+            auth_context=ctx,
+            session_factory=session_factory,
+        )
+        persisted_values = dict(upserts)
+        _clear_ranking_rerun_memo()
+    elif upserts or deletes:
         persisted_values = run_async(
             apply_driver_ranking_value_changes(
                 upserts, deletes, auth_context=ctx, session_factory=session_factory
             )
         )
-    _clear_ranking_rerun_memo()
-
-    if persist_drivers and drivers_changed:
-        _persist_and_sync_state(
-            re_solve=False,
-            driver_updates=updated_drivers,
-            auth_context=ctx,
-        )
+        _clear_ranking_rerun_memo()
 
     return updated_drivers, persisted_values
 
@@ -435,6 +442,7 @@ def _import_ranking_csv_action(
                 session_factory=session_factory,
             )
         )
+        _clear_ranking_rerun_memo()
     return parsed
 
 
@@ -453,7 +461,7 @@ def _save_rank_override_action(
         raise ValueError(
             "A non-empty override reason is required to pin a driver's shift rank."
         )
-    return run_async(
+    saved = run_async(
         upsert_driver_rank_override(
             driver_name,
             int(manual_rank),
@@ -462,6 +470,8 @@ def _save_rank_override_action(
             session_factory=session_factory,
         )
     )
+    _clear_ranking_rerun_memo()
+    return saved
 
 
 def _clear_rank_override_action(
@@ -472,13 +482,15 @@ def _clear_rank_override_action(
 ) -> bool:
     ctx = _require_rankings_manager(auth_context)
     _ensure_not_db_degraded()
-    return run_async(
+    cleared = run_async(
         delete_driver_rank_override(
             driver_name,
             auth_context=ctx,
             session_factory=session_factory,
         )
     )
+    _clear_ranking_rerun_memo()
+    return cleared
 
 
 def _build_shift_leaderboard_df(

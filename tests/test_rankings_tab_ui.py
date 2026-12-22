@@ -563,12 +563,12 @@ def test_rankings_tab_matrix_hard_floor_clamping_and_custom_stat_persistence(
             },
         ]
     )
-    persist_calls: list[list[DriverProfile]] = []
-    monkeypatch.setattr(
-        rt_mod,
-        "_persist_and_sync_state",
-        lambda **kw: persist_calls.append(list(kw["driver_updates"])),
-    )
+    from sqlalchemy import select
+
+    from src import state_persistence as sp_mod
+    from src.database import DriverProfileORM
+
+    monkeypatch.setattr(sp_mod, "run_async", lambda coro: asyncio.run(coro))
 
     rec = _install_fake_widgets(
         monkeypatch,
@@ -577,12 +577,21 @@ def test_rankings_tab_matrix_hard_floor_clamping_and_custom_stat_persistence(
     )
     rt_mod._render_rankings_tab(auth_context=mgr, session_factory=sf)
     assert rec["errors"] == []
-    assert len(persist_calls) == 1
 
-    saved_by_name = {d.name: d for d in persist_calls[0]}
-    assert saved_by_name["Alice"].hard_min_wkly == 3  # clamped to min_wkly=3
-    assert saved_by_name["Bob"].hard_min_wkly == 0  # clamped to >= 0
-    assert saved_by_name["Cara"].hard_min_wkly == 0  # Fill-In min_wkly=0 -> 0
+    async def _load_db_floors() -> dict[str, int]:
+        async with sf() as db:
+            rows = (await db.execute(select(DriverProfileORM))).scalars().all()
+            return {r.name: int(r.hard_min_wkly) for r in rows}
+
+    db_floors = asyncio.run(_load_db_floors())
+    assert db_floors["Alice"] == 3  # clamped to min_wkly=3
+    assert db_floors["Bob"] == 0  # clamped to >= 0
+    assert db_floors["Cara"] == 0  # Fill-In min_wkly=0 -> 0
+
+    saved_by_name = {d.name: d for d in st.session_state["drivers"]}
+    assert saved_by_name["Alice"].hard_min_wkly == 3
+    assert saved_by_name["Bob"].hard_min_wkly == 0
+    assert saved_by_name["Cara"].hard_min_wkly == 0
 
     stored_vals = asyncio.run(
         list_driver_ranking_values(auth_context=mgr, session_factory=sf)
@@ -860,3 +869,239 @@ def test_rankings_tab_bundle_uses_single_session_and_rerun_memo_deduplicates_pre
         assert load_calls == 2
     finally:
         st.session_state.pop("_ranking_rerun_memo", None)
+
+
+def test_rankings_matrix_save_atomic_rollback_on_roster_and_metric_failures(
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Rejecting either the roster floor write or the metric value write rolls back the entire combined save."""
+    import sqlite3
+    from contextlib import asynccontextmanager, closing
+
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    from src import database as db_mod
+    from src import email_service as email_mod
+    from src import history_store as hs_mod
+    from src import ranking_store as rs_mod
+    from src import schedule_manager as sm_mod
+    from src import state_persistence as sp_mod
+    from src import swap_routes as sr_mod
+    from src.database import Base
+    from src.models import (
+        CycleDateConfig,
+        SolverConfig,
+        SystemConstraintParams,
+        VehicleSpec,
+    )
+    from src.ranking_store import bulk_upsert_driver_ranking_values
+
+    db_file = tmp_path / "atomic_matrix.db"
+    db_url = f"sqlite+aiosqlite:///{db_file.as_posix()}"
+    engine = create_async_engine(db_url, future=True)
+    sf = async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)
+
+    async def _noop_init() -> None:
+        return None
+
+    @asynccontextmanager
+    async def _db_ctx() -> Any:
+        async with sf() as session:
+            try:
+                yield session
+            except Exception:
+                await session.rollback()
+                raise
+
+    def _query_db(sql_text: str) -> list[tuple[Any, ...]]:
+        with closing(sqlite3.connect(db_file, timeout=8)) as conn, conn:
+            return conn.execute(sql_text).fetchall()
+
+    def _snapshot_independent_db() -> tuple[
+        list[tuple[Any, ...]], list[tuple[Any, ...]]
+    ]:
+        floors = _query_db(
+            "SELECT name, hard_min_wkly FROM driver_profiles ORDER BY name"
+        )
+        vals = _query_db(
+            "SELECT driver_name, metric_key, numeric_value "
+            "FROM driver_ranking_values ORDER BY driver_name, metric_key"
+        )
+        return floors, vals
+
+    mgr = _mgr_ctx()
+    drivers = _make_drivers()
+    fleet = [VehicleSpec(vehicle_id="101", status="Active", shifts_per_day=2)]
+
+    async def _seed() -> None:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        async with sf() as sess:
+            await hs_mod.save_persistent_app_state(
+                fleet=fleet,
+                drivers=drivers,
+                system_params=SystemConstraintParams(),
+                cycle_dates=CycleDateConfig(week1_start=date(2026, 10, 25)),
+                config=SolverConfig(),
+                schedule_result=None,
+                session=sess,
+                auth_context=mgr,
+            )
+            await sess.commit()
+
+    asyncio.run(_seed())
+    for mod in (db_mod, email_mod, hs_mod, sp_mod, rs_mod, sm_mod, sr_mod):
+        if hasattr(mod, "init_db"):
+            monkeypatch.setattr(mod, "init_db", _noop_init)
+        if hasattr(mod, "get_db_session"):
+            monkeypatch.setattr(mod, "get_db_session", _db_ctx)
+    monkeypatch.setattr(rt_mod, "run_async", lambda coro: asyncio.run(coro))
+    monkeypatch.setattr(sp_mod, "run_async", lambda coro: asyncio.run(coro))
+    monkeypatch.setattr(sm_mod, "run_async", lambda coro: asyncio.run(coro))
+
+    st.session_state["fleet"] = fleet
+    st.session_state["drivers"] = list(drivers)
+    st.session_state["system_params"] = SystemConstraintParams()
+    st.session_state["cycle_dates"] = CycleDateConfig(week1_start=date(2026, 10, 25))
+    st.session_state["config"] = SolverConfig()
+    st.session_state["schedule_result"] = None
+    st.session_state["db_read_error"] = False
+    st.session_state["passcode_authenticated"] = True
+    st.session_state["is_manager_mode"] = True
+    st.session_state["manager_email"] = "mgr@example.com"
+
+    try:
+        rt_mod._save_ranking_metrics_action(
+            [
+                RankingMetricSpec(
+                    metric_key="audit_score",
+                    display_name="Audit Score",
+                    weight=20.0,
+                    direction=DIRECTION_HIGHER_IS_BETTER,
+                    normalization_mode=NORM_MODE_FLEET_MINMAX,
+                )
+            ],
+            auth_context=mgr,
+        )
+        asyncio.run(
+            bulk_upsert_driver_ranking_values(
+                {("Bob", "audit_score"): 50.0},
+                auth_context=mgr,
+            )
+        )
+
+        baseline_floors, baseline_vals = _snapshot_independent_db()
+        assert baseline_floors == [("Alice", 2), ("Bob", 2), ("Cara", 0)]
+        assert baseline_vals == [("Bob", "audit_score", 50.0)]
+
+        edited_df = pd.DataFrame(
+            [
+                {
+                    "Driver Name": "Alice",
+                    "Shift": "Morning",
+                    "Avail Days": 5,
+                    "Min Wkly": 3,
+                    "Max Wkly": 5,
+                    "Hard Floor": 3,
+                    "audit_score": 77.0,
+                },
+                {
+                    "Driver Name": "Bob",
+                    "Shift": "Morning",
+                    "Avail Days": 5,
+                    "Min Wkly": 4,
+                    "Max Wkly": 5,
+                    "Hard Floor": 2,
+                    "audit_score": float("nan"),  # deletes Bob's existing 50.0
+                },
+                {
+                    "Driver Name": "Cara",
+                    "Shift": "Afternoon",
+                    "Avail Days": 3,
+                    "Min Wkly": 0,
+                    "Max Wkly": 3,
+                    "Hard Floor": 0,
+                    "audit_score": float("nan"),
+                },
+            ]
+        )
+
+        # 1. Reject roster write -> custom stat upsert AND deletion must both roll back
+        for op in ("INSERT", "UPDATE"):
+            _query_db(
+                f"CREATE TRIGGER reject_roster_{op} BEFORE {op} ON driver_profiles "
+                "WHEN NEW.name='Alice' AND NEW.hard_min_wkly=3 "
+                "BEGIN SELECT RAISE(ABORT, 'simulated roster failure'); END"
+            )
+        rec_roster_fail = _install_fake_widgets(
+            monkeypatch,
+            button_clicks={"ranking_btn_save_matrix": True},
+            edited_overrides={"ranking_driver_matrix_editor": edited_df},
+        )
+        rt_mod._render_rankings_tab(auth_context=mgr)
+        assert any("unable to save" in e.lower() for e in rec_roster_fail["errors"])
+        assert _snapshot_independent_db() == (baseline_floors, baseline_vals)
+        assert (
+            next(
+                d.hard_min_wkly
+                for d in st.session_state["drivers"]
+                if d.name == "Alice"
+            )
+            == 2
+        )
+
+        for op in ("INSERT", "UPDATE"):
+            _query_db(f"DROP TRIGGER reject_roster_{op}")
+
+        # 2. Reject metric value write -> Hard Floor roster write AND deletion must roll back
+        for op in ("INSERT", "UPDATE"):
+            _query_db(
+                f"CREATE TRIGGER reject_metric_{op} BEFORE {op} ON driver_ranking_values "
+                "WHEN NEW.driver_name='Alice' AND NEW.metric_key='audit_score' "
+                "BEGIN SELECT RAISE(ABORT, 'simulated metric failure'); END"
+            )
+        rec_metric_fail = _install_fake_widgets(
+            monkeypatch,
+            button_clicks={"ranking_btn_save_matrix": True},
+            edited_overrides={"ranking_driver_matrix_editor": edited_df},
+        )
+        rt_mod._render_rankings_tab(auth_context=mgr)
+        assert any("unable to save" in e.lower() for e in rec_metric_fail["errors"])
+        assert _snapshot_independent_db() == (baseline_floors, baseline_vals)
+        assert (
+            next(
+                d.hard_min_wkly
+                for d in st.session_state["drivers"]
+                if d.name == "Alice"
+            )
+            == 2
+        )
+
+        for op in ("INSERT", "UPDATE"):
+            _query_db(f"DROP TRIGGER reject_metric_{op}")
+
+        # 3. Successful combined control commits floor + upsert + delete together
+        control_df = edited_df.copy()
+        control_df.loc[control_df["Driver Name"] == "Alice", "audit_score"] = 85.0
+        rec_ok = _install_fake_widgets(
+            monkeypatch,
+            button_clicks={"ranking_btn_save_matrix": True},
+            edited_overrides={"ranking_driver_matrix_editor": control_df},
+        )
+        rt_mod._render_rankings_tab(auth_context=mgr)
+        assert rec_ok["errors"] == []
+        assert any("saved" in s.lower() for s in rec_ok["successes"])
+        after_floors, after_vals = _snapshot_independent_db()
+        assert after_floors == [("Alice", 3), ("Bob", 2), ("Cara", 0)]
+        assert after_vals == [("Alice", "audit_score", 85.0)]
+        assert (
+            next(
+                d.hard_min_wkly
+                for d in st.session_state["drivers"]
+                if d.name == "Alice"
+            )
+            == 3
+        )
+    finally:
+        asyncio.run(engine.dispose())

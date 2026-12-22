@@ -5,7 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from collections.abc import Sequence
+from collections.abc import AsyncGenerator, Mapping, Sequence
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import Any
 
@@ -60,7 +61,9 @@ from src.models import (
 )
 from src.ranking_engine import DriverRankingSnapshot
 from src.ranking_store import (
+    SessionFactory,
     _execute_get_ranking_policy,
+    apply_driver_ranking_value_changes,
     compute_live_ranking_snapshots_db,
 )
 from src.serialization import (
@@ -1061,6 +1064,23 @@ def _parse_driver_serialized_to_tuples(
     return parsed
 
 
+@asynccontextmanager
+async def _persist_session_scope(
+    session_factory: SessionFactory | None = None,
+) -> AsyncGenerator[AsyncSession, None]:
+    """Yields a transactional `AsyncSession` with explicit rollback on error."""
+    if session_factory is None:
+        async with get_db_session() as session:
+            yield session
+        return
+    async with session_factory() as session:
+        try:
+            yield session
+        except Exception:
+            await session.rollback()
+            raise
+
+
 async def _persist_and_sync_state_async(
     *,
     re_solve: bool,
@@ -1076,6 +1096,9 @@ async def _persist_and_sync_state_async(
     previous_result: ScheduleResult | None = None,
     auth_context: AuthContext | None = None,
     expected_saved_at: datetime | None = None,
+    ranking_value_upserts: Mapping[tuple[str, str], float] | None = None,
+    ranking_value_deletes: Sequence[tuple[str, str]] | None = None,
+    session_factory: SessionFactory | None = None,
 ) -> ScheduleResult | None:
     """
     Async implementation of `_persist_and_sync_state`:
@@ -1083,17 +1106,19 @@ async def _persist_and_sync_state_async(
     2. When `re_solve=True`, reads prior assignments/metadata in a short read-only session,
        closes that session completely, and runs `solver.solve()` off `_bg_loop` via
        `asyncio.to_thread` with ZERO open DB transactions.
-    3. Commits all ORM config/fleet/driver/email-meta/assignment/active-metadata writes in
-       ONE single atomic transaction using `ON CONFLICT DO UPDATE` and `SELECT ... FOR UPDATE`.
+    3. Commits all ORM config/fleet/driver/email-meta/assignment/active-metadata and optional
+       custom ranking value writes in ONE single atomic transaction using `ON CONFLICT DO UPDATE`
+       and `SELECT ... FOR UPDATE`.
     """
     ctx = require_manager(auth_context)
-    await init_db()
+    if session_factory is None:
+        await init_db()
 
     solved_res: ScheduleResult | None = None
     if re_solve:
         ranking_snapshots: dict[str, DriverRankingSnapshot] | None = None
         # Short read-only session to snapshot prior assignments/metadata, then CLOSE before solve
-        async with get_db_session() as read_session:
+        async with _persist_session_scope(session_factory) as read_session:
             prev_meta = await read_session.get(
                 ActiveScheduleMetadataORM, PRIMARY_ACTIVE_META_ID
             )
@@ -1144,7 +1169,7 @@ async def _persist_and_sync_state_async(
         )
 
     now_utc = datetime.now(UTC)
-    async with get_db_session() as session:
+    async with _persist_session_scope(session_factory) as session:
         # 1. Atomic upsert on SystemConstraintParamsORM (id=1)
         sp_vals: dict[str, Any] = {
             "max_shifts_per_driver_day": int(
@@ -1552,6 +1577,15 @@ async def _persist_and_sync_state_async(
             driver_fill_in=effective_driver_fill_in,
         )
 
+        # 8. Optional custom ranking metric upserts/deletes inside the same atomic commit
+        if ranking_value_upserts or ranking_value_deletes:
+            await apply_driver_ranking_value_changes(
+                ranking_value_upserts or {},
+                ranking_value_deletes or (),
+                auth_context=ctx,
+                session=session,
+            )
+
         await session.commit()
 
     return solved_res
@@ -1568,10 +1602,14 @@ def _persist_and_sync_state(
     *,
     auth_context: AuthContext | None = None,
     expected_saved_at: datetime | None = None,
+    ranking_value_upserts: Mapping[tuple[str, str], float] | None = None,
+    ranking_value_deletes: Sequence[tuple[str, str]] | None = None,
+    session_factory: SessionFactory | None = None,
 ) -> None:
     """
     Synchronizes modified fleet specs, driver profiles, system constraint parameters,
-    cycle dates, solver config, and active schedule metadata in a single atomic transaction.
+    cycle dates, solver config, active schedule metadata, and optional custom ranking
+    metric edits in a single atomic transaction.
     When `re_solve=True`, executes CP-SAT off `_bg_loop` outside any DB session before
     opening the commit transaction. Requires Dispatch Manager authorization.
     """
@@ -1625,6 +1663,9 @@ def _persist_and_sync_state(
             previous_result=prev_result_snapshot,
             auth_context=ctx,
             expected_saved_at=expected_saved_at,
+            ranking_value_upserts=ranking_value_upserts,
+            ranking_value_deletes=ranking_value_deletes,
+            session_factory=session_factory,
         )
     )
 
@@ -1632,6 +1673,9 @@ def _persist_and_sync_state(
     st.session_state["driver_two_person_qualified"] = updated_driver_qual
     st.session_state["driver_fill_in"] = updated_driver_fill_in
 
-    from src.schedule_manager import _refresh_session_cache_from_db
+    if session_factory is None:
+        from src.schedule_manager import _refresh_session_cache_from_db
 
-    _refresh_session_cache_from_db(auth_context=ctx)
+        _refresh_session_cache_from_db(auth_context=ctx)
+    else:
+        st.session_state["drivers"] = list(target_drivers)
