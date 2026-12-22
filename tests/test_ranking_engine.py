@@ -393,6 +393,16 @@ def test_csv_parse_and_export_bom_nan_rejection_and_formula_escaping() -> None:
     assert sanitize_csv_text_cell("-1+1").startswith("'-")
     assert sanitize_csv_text_cell("@import").startswith("'@")
     assert sanitize_csv_text_cell("\tTab").startswith("'\t")
+    for ws_formula in (
+        " =SUM(1,1)",
+        "   +cmd|' /C calc'!A0",
+        " -2+3",
+        " @SUM(A1:A2)",
+        "\n=1+1",
+        "\u00a0=1+1",
+    ):
+        assert sanitize_csv_text_cell(ws_formula) == f"'{ws_formula}"
+    assert sanitize_csv_text_cell("  Alex") == "  Alex"
 
     custom_metric = RankingMetricSpec(
         metric_key="delta_metric",

@@ -41,7 +41,8 @@ VALID_NORMALIZATION_MODES: frozenset[str] = frozenset(
 
 TIER1_THRESHOLD_PRESETS: tuple[float, ...] = (100.0, 95.0, 90.0)
 NEUTRAL_NORMALIZED_SCORE: float = 50.0
-_FORMULA_INJECTION_PREFIXES: tuple[str, ...] = ("=", "+", "-", "@", "\t", "\r")
+_FORMULA_MARKER_CHARS: tuple[str, ...] = ("=", "+", "-", "@")
+_FORMULA_INJECTION_PREFIXES: tuple[str, ...] = ("=", "+", "-", "@", "\t", "\r", "\n")
 
 
 def _require_finite_float(value: float, field_name: str) -> float:
@@ -667,9 +668,11 @@ def evaluate_driver_rankings(
 
 
 def sanitize_csv_text_cell(value: object) -> str:
-    """Escapes CSV formula-injection prefixes on text cells without altering numeric cells."""
+    """Escapes CSV formula-injection prefixes (including whitespace-prefixed formulas) without altering numeric cells."""
     text_val = "" if value is None else str(value)
-    if text_val.startswith(_FORMULA_INJECTION_PREFIXES):
+    if text_val.startswith(_FORMULA_INJECTION_PREFIXES) or text_val.lstrip().startswith(
+        _FORMULA_MARKER_CHARS
+    ):
         return f"'{text_val}"
     return text_val
 
