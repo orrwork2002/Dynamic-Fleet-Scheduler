@@ -68,11 +68,74 @@ def _apply_pg_ddl_timeouts() -> None:
         op.execute(sa.text("SET statement_timeout = '30s'"))
 
 
+_EXPECTED_RANKING_TABLE_COLUMNS: dict[str, frozenset[str]] = {
+    "ranking_policy_configs": frozenset(
+        {
+            "id",
+            "enabled",
+            "tier1_reliability_threshold",
+            "tier2_floor_reliability_pct",
+            "tardy_weight",
+            "lookback_days",
+            "min_scheduled_shifts_for_tier2",
+            "legacy_review_acknowledged",
+            "updated_by",
+            "updated_at",
+        }
+    ),
+    "ranking_metric_definitions": frozenset(
+        {
+            "metric_key",
+            "display_name",
+            "is_builtin",
+            "is_active",
+            "weight",
+            "direction",
+            "normalization_mode",
+            "display_order",
+            "created_at",
+            "updated_at",
+        }
+    ),
+    "driver_ranking_values": frozenset(
+        {
+            "driver_name",
+            "metric_key",
+            "numeric_value",
+            "updated_by",
+            "updated_at",
+        }
+    ),
+    "driver_rank_overrides": frozenset(
+        {
+            "driver_name",
+            "manual_rank",
+            "override_reason",
+            "updated_by",
+            "updated_at",
+        }
+    ),
+}
+
+
 def _existing_tables_online() -> set[str]:
     """Returns existing table names in online mode; empty set in offline `--sql` mode."""
     if op.get_context().as_sql:
         return set()
     return set(sa.inspect(op.get_bind()).get_table_names())
+
+
+def _assert_existing_ranking_table_columns_match(table_name: str) -> None:
+    """Fails fast if a pre-existing ranking table is missing expected 0004 columns."""
+    expected = _EXPECTED_RANKING_TABLE_COLUMNS[table_name]
+    actual = {c["name"] for c in sa.inspect(op.get_bind()).get_columns(table_name)}
+    missing = sorted(expected - actual)
+    if missing:
+        raise RuntimeError(
+            f"Pre-existing table {table_name!r} is incompatible with revision {revision!r} "
+            f"(missing column(s): {', '.join(missing)}). Drop or back up the legacy table "
+            "before re-running `alembic upgrade head`."
+        )
 
 
 def _index_exists_online(table_name: str, index_name: str) -> bool:
@@ -507,6 +570,8 @@ def upgrade() -> None:
             ),
             sa.PrimaryKeyConstraint("id", name="pk_ranking_policy_configs"),
         )
+    else:
+        _assert_existing_ranking_table_columns_match("ranking_policy_configs")
 
     if "ranking_metric_definitions" not in existing_tables:
         op.create_table(
@@ -574,6 +639,8 @@ def upgrade() -> None:
             ),
             sa.PrimaryKeyConstraint("metric_key", name="pk_ranking_metric_definitions"),
         )
+    else:
+        _assert_existing_ranking_table_columns_match("ranking_metric_definitions")
     if not _index_exists_online(
         "ranking_metric_definitions", "ix_ranking_metric_defs_order"
     ):
@@ -612,6 +679,8 @@ def upgrade() -> None:
                 "driver_name", "metric_key", name="pk_driver_ranking_values"
             ),
         )
+    else:
+        _assert_existing_ranking_table_columns_match("driver_ranking_values")
     if not _index_exists_online(
         "driver_ranking_values", "ix_driver_ranking_values_driver_name"
     ):
@@ -658,6 +727,8 @@ def upgrade() -> None:
             ),
             sa.PrimaryKeyConstraint("driver_name", name="pk_driver_rank_overrides"),
         )
+    else:
+        _assert_existing_ranking_table_columns_match("driver_rank_overrides")
     if not _index_exists_online(
         "driver_rank_overrides", "uq_driver_rank_overrides_lower_name"
     ):

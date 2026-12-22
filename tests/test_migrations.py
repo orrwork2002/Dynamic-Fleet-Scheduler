@@ -1927,3 +1927,30 @@ def test_alembic_0004_succeeds_after_init_db_precreated_ranking_tables_sqlite(
             assert hard_mins == {"Alex": 2, "FillInPat": 0}
     finally:
         eng.dispose()
+
+
+def test_alembic_0004_fails_fast_on_incompatible_preexisting_ranking_table_sqlite(
+    tmp_path: Path,
+) -> None:
+    """Migration 0004 must reject a pre-existing prototype ranking table missing required columns."""
+    db_file = tmp_path / "alembic_0004_incompatible_proto.db"
+    sync_url = f"sqlite:///{db_file.as_posix()}"
+    async_url = f"sqlite+aiosqlite:///{db_file.as_posix()}"
+    cfg = _make_alembic_config(async_url)
+
+    command.upgrade(cfg, _REV_0003)
+    eng = _create_sqlite_engine_with_fk_enforcement(sync_url)
+    try:
+        with eng.begin() as conn:
+            conn.execute(
+                text(
+                    "CREATE TABLE ranking_policy_configs ("
+                    "id INTEGER NOT NULL PRIMARY KEY, "
+                    "enabled BOOLEAN NOT NULL DEFAULT true)"
+                )
+            )
+    finally:
+        eng.dispose()
+
+    with pytest.raises(RuntimeError, match="tier1_reliability_threshold"):
+        command.upgrade(cfg, "head")
