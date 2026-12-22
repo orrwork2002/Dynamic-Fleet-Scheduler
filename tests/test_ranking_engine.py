@@ -832,3 +832,142 @@ def test_hierarchical_ranking_is_deterministic_across_input_permutations() -> No
         overrides=list(reversed(base_overrides)),
     )
     assert ref == rev
+
+
+def test_inactive_drivers_excluded_from_fleet_minmax_medians_and_shift_ranks() -> None:
+    """Inactive roster drivers never distort fleet_minmax/medians, steal Tier 1 Grace ranks, or populate skipped metric matrices."""
+    active_1 = _make_driver("Active1", shift_type="Morning")
+    active_2 = _make_driver("Active2", shift_type="Morning")
+    active_t2 = _make_driver("ActiveT2", shift_type="Morning")
+    inactive_outlier = DriverProfile(
+        name="InactiveSpeeder",
+        shift_type="Morning",
+        status="Inactive",
+        avail_days_per_wk=5,
+        min_wkly=3,
+        max_wkly=5,
+        target_2wk=8,
+        target_w1=4,
+        target_w2=4,
+        available_weekdays=[1, 2, 3, 4, 5],
+        hard_min_wkly=2,
+    )
+    attendance = {
+        "Active1": DriverAttendanceSummary("Active1", total_scheduled_shifts=20),
+        "Active2": DriverAttendanceSummary(
+            "Active2", total_scheduled_shifts=20, unexcused_callouts=1
+        ),
+        "ActiveT2": DriverAttendanceSummary(
+            "ActiveT2", total_scheduled_shifts=20, unexcused_callouts=2
+        ),
+    }
+    custom_values = {
+        ("Active1", "shifts_finished_early"): 15.0,
+        ("Active2", "shifts_finished_early"): 10.0,
+        ("ActiveT2", "shifts_finished_early"): 5.0,
+        ("Active1", "speed_percentage"): 0.5,
+        ("Active2", "speed_percentage"): 3.0,
+        ("ActiveT2", "speed_percentage"): 0.5,
+        ("InactiveSpeeder", "speed_percentage"): 25.0,
+    }
+    metrics = get_proposed_default_metrics()
+
+    without_inactive = evaluate_driver_rankings(
+        [active_1, active_2, active_t2],
+        metrics=metrics,
+        attendance_by_driver=attendance,
+        custom_values=custom_values,
+    )
+    with_inactive = evaluate_driver_rankings(
+        [active_1, active_2, active_t2, inactive_outlier],
+        metrics=metrics,
+        attendance_by_driver=attendance,
+        custom_values=custom_values,
+    )
+
+    assert "InactiveSpeeder" not in with_inactive
+    assert with_inactive == without_inactive
+    assert with_inactive["Active1"].final_shift_rank == 1
+    assert with_inactive["Active2"].final_shift_rank == 2
+    assert with_inactive["ActiveT2"].final_shift_rank == 3
+    assert with_inactive["Active2"].normalized_metric_scores["speed_percentage"] == 0.0
+
+    # An Inactive driver's stored value must NOT satisfy fleet_minmax's >=2 sample rule
+    single_active_speed = evaluate_driver_rankings(
+        [active_1, active_2, inactive_outlier],
+        metrics=metrics,
+        attendance_by_driver=attendance,
+        custom_values={
+            ("Active1", "speed_percentage"): 1.0,
+            ("InactiveSpeeder", "speed_percentage"): 25.0,
+        },
+    )
+    spd_contrib = next(
+        c
+        for c in single_active_speed["Active1"].metric_contributions
+        if c.metric_key == "speed_percentage"
+    )
+    assert spd_contrib.status == "insufficient_samples"
+    # Skipped metrics must not fabricate synthetic 50.0 entries in raw/normalized dicts
+    assert "speed_percentage" not in single_active_speed["Active1"].raw_metric_values
+    assert (
+        "speed_percentage"
+        not in single_active_speed["Active1"].normalized_metric_scores
+    )
+    assert (
+        "shifts_finished_early" not in single_active_speed["Active1"].raw_metric_values
+    )
+    assert (
+        "shifts_finished_early"
+        not in single_active_speed["Active1"].normalized_metric_scores
+    )
+
+    # All-inactive roster returns empty snapshots cleanly
+    assert evaluate_driver_rankings([inactive_outlier], metrics=metrics) == {}
+
+
+def test_alias_driver_names_resolve_attendance_custom_stats_overrides_and_csv_export() -> (
+    None
+):
+    """Roster drivers with DRIVER_NAME_ALIASES names match attendance, custom stats, overrides, and CSV exports."""
+    alias_drv = _make_driver("Avry", shift_type="Morning")
+    peer_drv = _make_driver("Bob", shift_type="Morning")
+    metrics = get_proposed_default_metrics()
+
+    snaps = evaluate_driver_rankings(
+        [alias_drv, peer_drv],
+        metrics=metrics,
+        attendance_by_driver={
+            "Avry": DriverAttendanceSummary(
+                "Avry", total_scheduled_shifts=20, unexcused_callouts=4
+            ),  # 80% -> Tier 2
+            "Bob": DriverAttendanceSummary("Bob", total_scheduled_shifts=20),
+        },
+        custom_values={
+            ("Avry", "shifts_finished_early"): 80.0,
+            ("Bob", "shifts_finished_early"): 10.0,
+            ("Avery", "speed_percentage"): 4.0,
+            ("Bob", "speed_percentage"): 1.0,
+        },
+        overrides=[
+            DriverRankOverride("Avry", manual_rank=1, override_reason="Alias pin")
+        ],
+    )
+
+    avry = snaps["Avry"]
+    assert avry.tier == 2
+    assert avry.effective_scheduled_shifts == 20
+    assert avry.attendance_reliability_pct == 80.0
+    assert avry.raw_metric_values["shifts_finished_early"] == 80.0
+    assert avry.raw_metric_values["speed_percentage"] == 4.0
+    assert avry.is_manually_overridden is True
+    assert avry.final_shift_rank == 1
+    assert avry.override_reason == "Alias pin"
+
+    # CSV export also resolves canonical alias custom values
+    csv_out = export_ranking_stats_csv(
+        [alias_drv],
+        metrics,
+        custom_values={("Avery", "shifts_finished_early"): 80.0},
+    )
+    assert "Avry,80," in csv_out

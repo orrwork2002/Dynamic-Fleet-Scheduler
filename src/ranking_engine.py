@@ -49,6 +49,11 @@ _FORMULA_MARKER_CHARS: tuple[str, ...] = ("=", "+", "-", "@")
 _FORMULA_INJECTION_PREFIXES: tuple[str, ...] = ("=", "+", "-", "@", "\t", "\r", "\n")
 
 
+def _canonical_driver_key(name: str) -> str:
+    """Returns the case-insensitive canonical alias key for driver-name lookups."""
+    return normalize_driver_name(name).strip().lower()
+
+
 def _require_finite_float(value: float, field_name: str) -> float:
     try:
         coerced = float(value)
@@ -614,7 +619,9 @@ def resolve_shift_ranks(
     pinned: list[tuple[int, int, str, str]] = []
     unpinned: list[str] = []
     for name in ordered_driver_names:
-        override = overrides_by_lower_name.get(name.lower())
+        override = overrides_by_lower_name.get(
+            _canonical_driver_key(name)
+        ) or overrides_by_lower_name.get(name.strip().lower())
         if override is not None:
             clamped_pin = max(1, min(k, int(override.manual_rank)))
             pinned.append((clamped_pin, computed_rank_map[name], name.lower(), name))
@@ -667,6 +674,8 @@ def evaluate_driver_rankings(
       2. Performance score descending
       3. Attendance reliability descending
       4. Driver name ascending (case-insensitive deterministic tie-breaker)
+    - Inactive drivers (`status != "Active"`) are excluded so deactivated roster rows never
+      skew fleet-wide `fleet_minmax` bounds/medians or occupy Tier 1 Grace shift ranks.
     - Manual rank overrides pin `final_shift_rank` ONLY (`D-013c`) without altering `tier`,
       `eff_min_wkly`, or `eff_max_wkly`.
     """
@@ -676,20 +685,26 @@ def evaluate_driver_rankings(
     )
     metric_list.sort(key=lambda m: (m.display_order, m.metric_key))
 
-    driver_list = list(drivers)
+    driver_list = [
+        drv for drv in drivers if str(drv.status or "").strip().lower() == "active"
+    ]
     if not driver_list:
         return {}
+
+    drv_norm_key_by_name: dict[str, str] = {
+        drv.name: _canonical_driver_key(drv.name) for drv in driver_list
+    }
 
     att_lookup: dict[str, DriverAttendanceSummary] = {}
     if attendance_by_driver:
         for key_name, summary in attendance_by_driver.items():
-            att_lookup[normalize_driver_name(key_name).lower()] = summary
-            att_lookup[normalize_driver_name(summary.driver_name).lower()] = summary
+            att_lookup[_canonical_driver_key(key_name)] = summary
+            att_lookup[_canonical_driver_key(summary.driver_name)] = summary
 
     custom_lookup: dict[tuple[str, str], float] = {}
     if custom_values:
         for (raw_drv, raw_metric), raw_val in custom_values.items():
-            norm_drv = normalize_driver_name(raw_drv).lower()
+            norm_drv = _canonical_driver_key(raw_drv)
             clean_metric = raw_metric.strip()
             custom_lookup[(norm_drv, clean_metric)] = _require_finite_float(
                 raw_val, f"{clean_metric}[{raw_drv}]"
@@ -698,7 +713,7 @@ def evaluate_driver_rankings(
     override_lookup: dict[str, DriverRankOverride] = {}
     if overrides:
         for ov in overrides:
-            override_lookup[ov.driver_name.lower()] = ov
+            override_lookup[_canonical_driver_key(ov.driver_name)] = ov
 
     # 1. Per-driver attendance reliability & Two-Tier weekly bounds
     reliability_by_driver: dict[str, tuple[float, float, int]] = {}
@@ -707,8 +722,9 @@ def evaluate_driver_rankings(
     avail_days_by_driver: dict[str, int] = {}
 
     for drv in driver_list:
+        drv_norm_key = drv_norm_key_by_name[drv.name]
         summary = att_lookup.get(
-            drv.name.lower(), DriverAttendanceSummary(driver_name=drv.name)
+            drv_norm_key, DriverAttendanceSummary(driver_name=drv.name)
         )
         summary_by_driver[drv.name] = summary
         rel_pct, on_time_pct, eff_sched = compute_reliability_metrics(
@@ -753,7 +769,7 @@ def evaluate_driver_rankings(
                 per_driver_raw[drv.name] = float(avail_days_by_driver[drv.name])
             else:
                 per_driver_raw[drv.name] = custom_lookup.get(
-                    (drv.name.lower(), spec.metric_key)
+                    (drv_norm_key_by_name[drv.name], spec.metric_key)
                 )
         raw_observed_by_metric[spec.metric_key] = per_driver_raw
 
@@ -783,9 +799,6 @@ def evaluate_driver_rankings(
         imputed, normalized = normalize_metric_values(spec, per_driver_raw)
         imputed_by_metric[spec.metric_key] = imputed
         norm_by_metric[spec.metric_key] = normalized
-        for drv in driver_list:
-            raw_matrix[drv.name][spec.metric_key] = imputed[drv.name]
-            norm_matrix[drv.name][spec.metric_key] = normalized[drv.name]
 
         if present_count == 0:
             metric_status_by_key[spec.metric_key] = "no_data"
@@ -795,6 +808,10 @@ def evaluate_driver_rankings(
             # Need at least 2 observed drivers to establish a fleet min-max spread.
             metric_status_by_key[spec.metric_key] = "insufficient_samples"
             continue
+
+        for drv in driver_list:
+            raw_matrix[drv.name][spec.metric_key] = imputed[drv.name]
+            norm_matrix[drv.name][spec.metric_key] = normalized[drv.name]
 
         if spec.normalization_mode == NORM_MODE_FLEET_MINMAX and math.isclose(
             max(imputed.values()),
@@ -906,7 +923,7 @@ def evaluate_driver_rankings(
         summary = summary_by_driver[drv.name]
         rel_pct, on_time_pct, eff_sched = reliability_by_driver[drv.name]
         tier, in_grace, eff_min, eff_max = bounds_by_driver[drv.name]
-        drv_override = override_lookup.get(drv.name.lower())
+        drv_override = override_lookup.get(drv_norm_key_by_name[drv.name])
         snapshots[drv.name] = DriverRankingSnapshot(
             driver_name=drv.name,
             shift_type=drv.shift_type,
@@ -1081,7 +1098,7 @@ def export_ranking_stats_csv(
     val_lookup: dict[tuple[str, str], float] = {}
     if custom_values:
         for (raw_drv, raw_metric), raw_val in custom_values.items():
-            val_lookup[(normalize_driver_name(raw_drv).lower(), raw_metric.strip())] = (
+            val_lookup[(_canonical_driver_key(raw_drv), raw_metric.strip())] = (
                 _require_finite_float(raw_val, f"{raw_metric}[{raw_drv}]")
             )
 
@@ -1091,9 +1108,10 @@ def export_ranking_stats_csv(
         ["driver_name", *(sanitize_csv_text_cell(m.metric_key) for m in metric_list)]
     )
     for drv in drivers:
+        drv_norm_key = _canonical_driver_key(drv.name)
         row: list[str] = [sanitize_csv_text_cell(drv.name)]
         for metric in metric_list:
-            val = val_lookup.get((drv.name.lower(), metric.metric_key))
+            val = val_lookup.get((drv_norm_key, metric.metric_key))
             row.append("" if val is None else f"{val:g}")
         writer.writerow(row)
     return buf.getvalue()
