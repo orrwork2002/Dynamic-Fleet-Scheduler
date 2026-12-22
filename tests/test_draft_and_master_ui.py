@@ -2328,3 +2328,146 @@ def test_draft_sandbox_rank_priority_ab_solve_toggle_and_policy_precedence(
     finally:
         loop.run_until_complete(engine.dispose())
         loop.close()
+
+
+def test_draft_sandbox_preview_passes_cycle_dates_for_non_sunday_mid_cycle_freeze(
+    monkeypatch: pytest.MonkeyPatch,
+    isolated_session_state: Any,
+) -> None:
+    """Draft Sandbox scaled target preview must pass `cycle_dates` so non-Sunday mid-cycle freezes match the actual CP-SAT solver."""
+    import pandas as pd
+
+    from src.auth import SESSION_MANAGER_EMAIL_KEY
+    from src.ranking_engine import evaluate_driver_rankings
+    from src.serialization import _serialize_schedule_result
+    from src.ui import draft_sandbox_tab as draft_mod
+
+    cd_wed = CycleDateConfig(week1_start=date(2026, 10, 28), cycle_length_days=14)
+    fleet = [
+        VehicleSpec(vehicle_id="101", status="Active", shifts_per_day=2, crew_size=1)
+    ]
+    drivers = [
+        DriverProfile(
+            name="WkDrv",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=3,
+            min_wkly=2,
+            max_wkly=4,
+            hard_min_wkly=2,
+            target_2wk=6,
+            target_w1=3,
+            target_w2=3,
+            available_weekdays=[3, 4, 5],
+        ),
+        DriverProfile(
+            name="AllDrv",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=7,
+            min_wkly=2,
+            max_wkly=5,
+            hard_min_wkly=2,
+            target_2wk=8,
+            target_w1=4,
+            target_w2=4,
+            available_weekdays=[0, 1, 2, 3, 4, 5, 6],
+        ),
+        DriverProfile(
+            name="PM1",
+            shift_type="Afternoon",
+            status="Active",
+            avail_days_per_wk=7,
+            min_wkly=3,
+            max_wkly=5,
+            hard_min_wkly=2,
+            target_2wk=8,
+            target_w1=4,
+            target_w2=4,
+            available_weekdays=[0, 1, 2, 3, 4, 5, 6],
+        ),
+        DriverProfile(
+            name="PM2",
+            shift_type="Afternoon",
+            status="Active",
+            avail_days_per_wk=7,
+            min_wkly=3,
+            max_wkly=5,
+            hard_min_wkly=2,
+            target_2wk=8,
+            target_w1=4,
+            target_w2=4,
+            available_weekdays=[0, 1, 2, 3, 4, 5, 6],
+        ),
+    ]
+    draft_res = ScheduleResult(
+        status="OPTIMAL",
+        objective_value=0.0,
+        solve_time_seconds=0.1,
+        fleet=fleet,
+        system_params=SystemConstraintParams(),
+        cycle_dates=cd_wed,
+        driver_profiles=drivers,
+        assignments=[],
+        grid_lookup={
+            (0, "101", "Morning"): "AllDrv",
+            (1, "101", "Morning"): "AllDrv",
+            (2, "101", "Morning"): "AllDrv",
+        },
+        driver_lookup={
+            ("AllDrv", 0): ("Morning", "101"),
+            ("AllDrv", 1): ("Morning", "101"),
+            ("AllDrv", 2): ("Morning", "101"),
+        },
+        config=SolverConfig(freeze_before_day_idx=3, use_rank_priority_mode=True),
+    )
+
+    monkeypatch.setenv("DESIGNATED_MANAGER_EMAILS", "mgr@example.com")
+    monkeypatch.setenv("MANAGER_PIN", "654321")
+    isolated_session_state[SESSION_MANAGER_EMAIL_KEY] = "mgr@example.com"
+    isolated_session_state["schedule_result"] = draft_res
+    isolated_session_state["fleet"] = fleet
+    isolated_session_state["drivers"] = drivers
+    isolated_session_state["stacked_blocks_raw"] = []
+    isolated_session_state["draft_payload"] = _serialize_schedule_result(
+        draft_res, block_label="Wed Freeze Draft"
+    )
+    isolated_session_state["db_read_error"] = False
+
+    captured_editors: dict[str, pd.DataFrame] = {}
+    _install_draft_fake_widgets(monkeypatch)
+
+    def _capture_editor(data: Any, **kw: Any) -> pd.DataFrame:
+        df = data if isinstance(data, pd.DataFrame) else pd.DataFrame(data)
+        k = str(kw.get("key") or "")
+        if k:
+            captured_editors[k] = df.copy()
+        return df
+
+    monkeypatch.setattr(st, "data_editor", _capture_editor)
+    monkeypatch.setattr(
+        draft_mod,
+        "_load_ranking_snapshots_safe",
+        lambda drvs, **_kw: evaluate_driver_rankings(drvs),
+    )
+    monkeypatch.setattr(
+        draft_mod, "_render_published_blocks_manager_card", lambda **_kw: None
+    )
+    monkeypatch.setattr(
+        draft_mod, "_render_draft_comparison_section", lambda *_a, **_kw: None
+    )
+    monkeypatch.setattr(
+        draft_mod, "_render_master_schedule_section", lambda *_a, **_kw: None
+    )
+    monkeypatch.setattr(
+        draft_mod, "_render_individual_driver_schedule_view", lambda *_a, **_kw: None
+    )
+    monkeypatch.setattr(
+        draft_mod, "_cached_export_draft_schedule_excel", lambda *_a, **_kw: b"xlsx"
+    )
+
+    _render_draft_sandbox_tab(is_manager=True)
+
+    drv_df = captured_editors["draft_drivers_editor"]
+    wk_row = drv_df.loc[drv_df["Driver Name"] == "WkDrv"].iloc[0]
+    assert int(wk_row["Scaled 2-Wk Target"]) == 2

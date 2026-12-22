@@ -2041,6 +2041,7 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
             veh_crew_sizes=preview_crew_map,
             locked_state=preview_locked_state,
             num_days=preview_cycle_len,
+            cycle_dates=preview_draft_cd,
             ranking_snapshots=(
                 preview_snapshots
                 if (draft_use_rank_priority and preview_snapshots)
@@ -2468,6 +2469,7 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
             and preview_crew_map == crew_map_sc
             and preview_fleet_specs == draft_res.fleet
             and preview_cycle_len == draft_cycle_len
+            and preview_draft_cd.week1_start == draft_cd.week1_start
             and bool(draft_use_rank_priority)
             == bool(draft_res.config.use_rank_priority_mode)
         ):
@@ -2479,6 +2481,7 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
                 veh_crew_sizes=crew_map_sc,
                 locked_state=locked_state,
                 num_days=draft_cycle_len,
+                cycle_dates=draft_cd,
                 ranking_snapshots=(
                     preview_snapshots
                     if (draft_res.config.use_rank_priority_mode and preview_snapshots)
