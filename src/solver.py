@@ -318,7 +318,9 @@ def _compute_shift_rank_positions_and_bonuses(
         if not shift_drivers:
             continue
 
-        def _sort_key(drv_item: DriverProfile) -> tuple[int, int, int, float, str]:
+        def _sort_key(
+            drv_item: DriverProfile,
+        ) -> tuple[int, int, int, float, float, str]:
             snap = snap_lookup.get(
                 normalize_driver_name(drv_item.name).strip().lower()
             ) or snap_lookup.get(drv_item.name.strip().lower())
@@ -327,13 +329,15 @@ def _compute_shift_rank_positions_and_bonuses(
                     0,
                     int(snap.final_shift_rank),
                     int(snap.tier),
-                    -float(snap.composite_score),
+                    -float(snap.performance_score),
+                    -float(snap.attendance_reliability_pct),
                     drv_item.name.lower(),
                 )
             return (
                 1,
                 0 if bool(drv_item.priority_boost) else 1,
                 -int(drv_item.avail_days_per_wk),
+                0.0,
                 0.0,
                 drv_item.name.lower(),
             )

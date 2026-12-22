@@ -76,9 +76,11 @@ from src.ranking_engine import (
     NORM_MODE_PERCENT_0_100,
     RankingMetricSpec,
     RankingPolicyConfig,
+    get_proposed_default_metrics,
 )
 from src.ranking_store import (
     bulk_upsert_driver_ranking_values,
+    bulk_upsert_ranking_metrics,
     compute_live_ranking_snapshots_db,
     get_ranking_policy,
     list_driver_rank_overrides,
@@ -1326,3 +1328,178 @@ async def test_e2e_scenario_5_d003_cross_layer_privacy_and_rbac_denial(
     assert "_iboard_attendance_stacked_notes" not in st.session_state
     assert "_ranking_policy_draft" not in st.session_state
     assert "quick_log_callout_notes" not in st.session_state
+
+
+# ==============================================================================
+# SCENARIO 6: End-to-End Hierarchical Ranking (Tier Gate + 50/30/20 Performance)
+# ==============================================================================
+
+
+@pytest.mark.asyncio
+async def test_e2e_scenario_6_hierarchical_ranking_priority_and_surplus_allocation(
+    e2e_sqlite_db: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    """
+    Scenario 6 (real SQLite + ranking_store + CP-SAT):
+    - Perf95 (95% attendance -> Tier 1, superior productivity & low speeding) strictly
+      outranks Avg100 (100% attendance -> Tier 1, weaker productivity & higher speeding)
+      and receives top-down surplus shifts first in CP-SAT.
+    - Avg100 (Tier 1, weaker performance) STILL strictly outranks Tier2Ace (90% attendance
+      -> Tier 2, 100.0 Performance Score), and Tier2Ace stays capped at eff_max_wkly when
+      Tier 1 covers demand.
+    """
+    _engine, session_factory = e2e_sqlite_db
+    fleet = [_make_van("101"), _make_van("102")]
+    drivers = [
+        _make_driver("Perf95", min_wkly=3, max_wkly=5, hard_min_wkly=2),
+        _make_driver("Avg100", min_wkly=3, max_wkly=5, hard_min_wkly=2),
+        _make_driver("Mid100", min_wkly=3, max_wkly=5, hard_min_wkly=2),
+        _make_driver("Tier2Ace", min_wkly=3, max_wkly=5, hard_min_wkly=2),
+    ]
+    # 20 prior shifts each (14 in active cycle + 6 in archived/extra days via calendar dates)
+    assignments: list[tuple[int, str, str, str]] = []
+    for day_idx in range(10):
+        assignments.append((day_idx, "101", "Morning", "Perf95"))
+        assignments.append((day_idx, "102", "Morning", "Avg100"))
+        assignments.append((day_idx, "101", "Afternoon", "Mid100"))
+        assignments.append((day_idx, "102", "Afternoon", "Tier2Ace"))
+    cd = await _seed_primary_schedule_in_db(
+        session_factory, fleet=fleet, drivers=drivers, assignments_spec=assignments
+    )
+    # Archive a real preceding 10-shift cycle (Oct 11..24, within 60-day lookback) so each driver has 20 shifts
+    from src.history_store import archive_current_schedule
+
+    prev_cd = CycleDateConfig(week1_start=date(2026, 10, 11), cycle_length_days=14)
+    prev_grid: dict[tuple[int, str, str], str] = {}
+    for offset in range(10):
+        prev_grid[(offset, "101", "Morning")] = "Perf95"
+        prev_grid[(offset, "102", "Morning")] = "Avg100"
+        prev_grid[(offset, "101", "Afternoon")] = "Mid100"
+        prev_grid[(offset, "102", "Afternoon")] = "Tier2Ace"
+    prev_res = ScheduleResult(
+        status="OPTIMAL",
+        objective_value=0.0,
+        solve_time_seconds=0.1,
+        assignments=[],
+        grid_lookup=prev_grid,
+        driver_lookup={},
+        cycle_dates=prev_cd,
+        fleet=fleet,
+        driver_profiles=drivers,
+        system_params=SystemConstraintParams(),
+        config=SolverConfig(use_rank_priority_mode=True),
+    )
+    async with session_factory() as db:
+        await archive_current_schedule(
+            prev_res,
+            cycle_label="Cycle: Oct 11, 2026 – Oct 24, 2026",
+            notes="Prior cycle for hierarchical ranking E2E",
+            session=db,
+            auth_context=_MGR_CTX,
+        )
+        await db.commit()
+
+    await update_ranking_policy(
+        RankingPolicyConfig(
+            enabled=True,
+            tier1_reliability_threshold=95.0,
+            tier2_floor_reliability_pct=70.0,
+            tardy_weight=0.5,
+            lookback_days=60,
+            min_scheduled_shifts_for_tier2=5,
+        ),
+        auth_context=_MGR_CTX,
+        session_factory=session_factory,
+    )
+    await bulk_upsert_ranking_metrics(
+        get_proposed_default_metrics(),
+        auth_context=_MGR_CTX,
+        session_factory=session_factory,
+    )
+
+    # Perf95: 1/20 unexcused call-out -> 95.0% (Tier 1)
+    await _execute_mark_slot_called_out(
+        day_idx=0,
+        vehicle_id="101",
+        shift="Morning",
+        driver_name="Perf95",
+        vacate_to_open=False,
+        is_excused=False,
+        incident_category="unexcused_callout",
+        auth_context=_MGR_CTX,
+    )
+    # Tier2Ace: 2/20 unexcused call-outs -> 90.0% (Tier 2)
+    for d_i in (0, 1):
+        await _execute_mark_slot_called_out(
+            day_idx=d_i,
+            vehicle_id="102",
+            shift="Afternoon",
+            driver_name="Tier2Ace",
+            vacate_to_open=False,
+            is_excused=False,
+            incident_category="unexcused_callout",
+            auth_context=_MGR_CTX,
+        )
+
+    await bulk_upsert_driver_ranking_values(
+        {
+            ("Perf95", "shifts_finished_early"): 4.0,
+            ("Perf95", "speed_percentage"): 0.5,
+            ("Mid100", "shifts_finished_early"): 15.0,
+            ("Mid100", "speed_percentage"): 2.0,
+            ("Avg100", "shifts_finished_early"): 40.0,
+            ("Avg100", "speed_percentage"): 5.0,
+            ("Tier2Ace", "shifts_finished_early"): 0.0,
+            ("Tier2Ace", "speed_percentage"): 0.0,
+        },
+        auth_context=_MGR_CTX,
+        session_factory=session_factory,
+    )
+
+    snaps = await compute_live_ranking_snapshots_db(
+        None,
+        drivers,
+        auth_context=_MGR_CTX,
+        as_of_date=_CYCLE_END,
+        session_factory=session_factory,
+    )
+    assert snaps["Perf95"].tier == 1
+    assert snaps["Perf95"].attendance_reliability_pct == 95.0
+    assert snaps["Mid100"].tier == 1
+    assert snaps["Avg100"].tier == 1
+    assert snaps["Avg100"].attendance_reliability_pct == 100.0
+    assert snaps["Tier2Ace"].tier == 2
+    assert snaps["Tier2Ace"].attendance_reliability_pct == 90.0
+    assert snaps["Tier2Ace"].performance_score == 100.0
+
+    # Strict hierarchical order: Perf95 (#1) > Mid100 (#2) > Avg100 (#3) > Tier2Ace (#4)
+    assert [
+        snaps[name].final_shift_rank
+        for name in ("Perf95", "Mid100", "Avg100", "Tier2Ace")
+    ] == [1, 2, 3, 4]
+
+    # End-to-end CP-SAT solve with 14 Morning slots/wk (4 drivers):
+    # Perf95 (#1) gets surplus up to 5/wk ahead of Avg100 (#3); Tier2Ace stays <= eff_max_wkly
+    res = FleetScheduleSolver(
+        fleet=fleet,
+        drivers=drivers,
+        system_params=SystemConstraintParams(),
+        cycle_dates=cd,
+        config=SolverConfig(
+            use_rank_priority_mode=True,
+            num_search_workers=1,
+            time_limit_seconds=10.0,
+        ),
+        ranking_snapshots=snaps,
+    ).solve()
+    assert res.status.startswith(("OPTIMAL", "FEASIBLE"))
+    assert _count_open_morning_slots(res) == 0
+    perf95_w1, perf95_w2 = _driver_weekly_counts(res, "Perf95")
+    avg100_w1, avg100_w2 = _driver_weekly_counts(res, "Avg100")
+    t2_w1, t2_w2 = _driver_weekly_counts(res, "Tier2Ace")
+    assert (perf95_w1, perf95_w2) == (5, 5)
+    assert (perf95_w1 + perf95_w2) > (avg100_w1 + avg100_w2)
+    assert t2_w1 <= snaps["Tier2Ace"].eff_max_wkly
+    assert t2_w2 <= snaps["Tier2Ace"].eff_max_wkly
+    assert t2_w1 >= snaps["Tier2Ace"].hard_min_wkly
+    assert t2_w2 >= snaps["Tier2Ace"].hard_min_wkly

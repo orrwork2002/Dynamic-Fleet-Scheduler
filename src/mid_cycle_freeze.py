@@ -735,7 +735,7 @@ def compute_crew_aware_scaled_targets(
 
             def _driver_rank_sort_key(
                 drv_item: DriverProfile,
-            ) -> tuple[int, int, int, float, str]:
+            ) -> tuple[int, int, int, float, float, str]:
                 s_item = snap_lookup.get(
                     normalize_driver_name(drv_item.name).strip().lower()
                 ) or snap_lookup.get(drv_item.name.strip().lower())
@@ -744,13 +744,15 @@ def compute_crew_aware_scaled_targets(
                         0,
                         int(s_item.final_shift_rank),
                         int(s_item.tier),
-                        -float(s_item.composite_score),
+                        -float(s_item.performance_score),
+                        -float(s_item.attendance_reliability_pct),
                         drv_item.name.lower(),
                     )
                 return (
                     1,
                     0 if bool(drv_item.priority_boost) else 1,
                     -int(drv_item.avail_days_per_wk),
+                    0.0,
                     0.0,
                     drv_item.name.lower(),
                 )

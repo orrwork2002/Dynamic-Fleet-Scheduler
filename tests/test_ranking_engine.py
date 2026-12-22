@@ -23,11 +23,14 @@ from src.ranking_engine import (
     DriverRankOverride,
     RankingMetricSpec,
     RankingPolicyConfig,
+    build_proposed_preview_metrics,
     compute_effective_weekly_bounds,
     compute_reliability_metrics,
     evaluate_driver_rankings,
     export_ranking_stats_csv,
+    format_metric_contribution_summary,
     get_default_builtin_metrics,
+    get_proposed_default_metrics,
     normalize_metric_values,
     parse_ranking_stats_csv,
     resolve_shift_ranks,
@@ -419,3 +422,413 @@ def test_csv_parse_and_export_bom_nan_rejection_and_formula_escaping() -> None:
     lines = csv_out.strip().splitlines()
     assert lines[0] == "driver_name,delta_metric"
     assert lines[1] == "'=EvilDriver,-2.5"
+
+
+def test_proposed_default_config_and_no_hardcoded_custom_keys_in_ranking_logic() -> (
+    None
+):
+    """Verifies proposed 50/30/20 defaults, disabled availability, and zero hardcoded custom keys in scoring logic."""
+    proposed = get_proposed_default_metrics()
+    by_key = {m.metric_key: m for m in proposed}
+
+    assert set(by_key.keys()) == {
+        "shifts_finished_early",
+        BUILTIN_METRIC_ON_TIME,
+        "speed_percentage",
+        BUILTIN_METRIC_AVAIL_DAYS,
+        BUILTIN_METRIC_ATTENDANCE_RELIABILITY,
+    }
+    assert by_key["shifts_finished_early"].weight == 50.0
+    assert by_key["shifts_finished_early"].direction == DIRECTION_LOWER_IS_BETTER
+    assert by_key["shifts_finished_early"].normalization_mode == NORM_MODE_PERCENT_0_100
+    assert by_key["shifts_finished_early"].is_active is True
+    assert by_key["shifts_finished_early"].is_builtin is False
+
+    assert by_key[BUILTIN_METRIC_ON_TIME].weight == 30.0
+    assert by_key[BUILTIN_METRIC_ON_TIME].direction == DIRECTION_HIGHER_IS_BETTER
+    assert by_key[BUILTIN_METRIC_ON_TIME].normalization_mode == NORM_MODE_PERCENT_0_100
+    assert by_key[BUILTIN_METRIC_ON_TIME].is_active is True
+    assert by_key[BUILTIN_METRIC_ON_TIME].is_builtin is True
+
+    assert by_key["speed_percentage"].weight == 20.0
+    assert by_key["speed_percentage"].direction == DIRECTION_LOWER_IS_BETTER
+    assert by_key["speed_percentage"].normalization_mode == NORM_MODE_FLEET_MINMAX
+    assert by_key["speed_percentage"].is_active is True
+    assert by_key["speed_percentage"].is_builtin is False
+
+    assert by_key[BUILTIN_METRIC_AVAIL_DAYS].is_active is False
+    assert by_key[BUILTIN_METRIC_AVAIL_DAYS].weight == 0.0
+    assert by_key[BUILTIN_METRIC_ATTENDANCE_RELIABILITY].is_active is False
+    assert by_key[BUILTIN_METRIC_ATTENDANCE_RELIABILITY].weight == 0.0
+
+    # Ranking evaluation & normalization functions must never hardcode custom metric keys
+    source = (REPO_ROOT / "src" / "ranking_engine.py").read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name in (
+            "evaluate_driver_rankings",
+            "normalize_metric_values",
+            "compute_reliability_metrics",
+            "compute_effective_weekly_bounds",
+        ):
+            literals = {
+                child.value
+                for child in ast.walk(node)
+                if isinstance(child, ast.Constant) and isinstance(child.value, str)
+            }
+            assert "shifts_finished_early" not in literals
+            assert "speed_percentage" not in literals
+
+    # Preview helper preserves extra existing custom metrics as disabled without losing them
+    extra = RankingMetricSpec(
+        metric_key="safety_score",
+        display_name="Safety Score",
+        weight=40.0,
+        is_builtin=False,
+        is_active=True,
+    )
+    preview = build_proposed_preview_metrics([*get_default_builtin_metrics(), extra])
+    preview_by_key = {m.metric_key: m for m in preview}
+    assert preview_by_key["safety_score"].is_active is False
+    assert preview_by_key["safety_score"].weight == 0.0
+    assert preview_by_key["shifts_finished_early"].weight == 50.0
+
+
+def test_hierarchical_tier1_always_outranks_tier2_under_automated_ranking() -> None:
+    """Tier 1 (including grace period) strictly outranks Tier 2 even when Tier 2 has a 100.0 Performance Score."""
+    drivers = [
+        _make_driver("Tier1Weak", avail_days=4),
+        _make_driver("Tier1GraceWeak", avail_days=4),
+        _make_driver("Tier2Star", avail_days=7),
+    ]
+    attendance = {
+        "Tier1Weak": DriverAttendanceSummary(
+            "Tier1Weak", total_scheduled_shifts=20, unexcused_callouts=1
+        ),  # 95% -> Tier 1
+        "Tier1GraceWeak": DriverAttendanceSummary(
+            "Tier1GraceWeak", total_scheduled_shifts=4, unexcused_callouts=2
+        ),  # 50% but <5 shifts -> Tier 1 (Grace)
+        "Tier2Star": DriverAttendanceSummary(
+            "Tier2Star", total_scheduled_shifts=20, unexcused_callouts=2
+        ),  # 90% -> Tier 2
+    }
+    custom_values = {
+        ("Tier1Weak", "shifts_finished_early"): 90.0,  # poor productivity -> norm 10
+        ("Tier1Weak", "speed_percentage"): 10.0,  # worst speeding -> norm 0
+        ("Tier1GraceWeak", "shifts_finished_early"): 95.0,  # norm 5
+        ("Tier1GraceWeak", "speed_percentage"): 10.0,  # norm 0
+        ("Tier2Star", "shifts_finished_early"): 0.0,  # perfect -> norm 100
+        ("Tier2Star", "speed_percentage"): 0.0,  # perfect -> norm 100
+    }
+    snaps = evaluate_driver_rankings(
+        drivers,
+        metrics=get_proposed_default_metrics(),
+        attendance_by_driver=attendance,
+        custom_values=custom_values,
+    )
+
+    assert snaps["Tier1Weak"].tier == 1
+    assert snaps["Tier1GraceWeak"].tier == 1
+    assert snaps["Tier1GraceWeak"].in_grace_period is True
+    assert snaps["Tier2Star"].tier == 2
+    assert snaps["Tier2Star"].performance_score == 100.0
+    assert snaps["Tier1Weak"].performance_score < snaps["Tier2Star"].performance_score
+    assert (
+        snaps["Tier1GraceWeak"].performance_score < snaps["Tier2Star"].performance_score
+    )
+
+    # Automated ranking strictly places BOTH Tier 1 drivers above Tier 2
+    assert snaps["Tier1Weak"].final_shift_rank == 1
+    assert snaps["Tier1GraceWeak"].final_shift_rank == 2
+    assert snaps["Tier2Star"].final_shift_rank == 3
+
+    # Manual override can still override automated tier ordering without changing Tier 2 bounds
+    overridden = evaluate_driver_rankings(
+        drivers,
+        metrics=get_proposed_default_metrics(),
+        attendance_by_driver=attendance,
+        custom_values=custom_values,
+        overrides=[
+            DriverRankOverride("Tier2Star", manual_rank=1, override_reason="Route lead")
+        ],
+    )
+    assert overridden["Tier2Star"].final_shift_rank == 1
+    assert overridden["Tier2Star"].computed_shift_rank == 3
+    assert overridden["Tier2Star"].tier == 2
+    assert overridden["Tier2Star"].eff_max_wkly < overridden["Tier2Star"].base_max_wkly
+
+
+def test_95pct_superior_performer_outranks_100pct_inferior_performer_within_tier1() -> (
+    None
+):
+    """Within Tier 1, a 95% attendance driver with higher Performance Score strictly outranks a 100% attendance driver."""
+    drivers = [
+        _make_driver("HighPerf95", avail_days=4),
+        _make_driver("LowPerf100", avail_days=7),
+    ]
+    attendance = {
+        "HighPerf95": DriverAttendanceSummary(
+            "HighPerf95", total_scheduled_shifts=20, unexcused_callouts=1
+        ),  # 95.0% -> Tier 1
+        "LowPerf100": DriverAttendanceSummary(
+            "LowPerf100", total_scheduled_shifts=20, unexcused_callouts=0
+        ),  # 100.0% -> Tier 1
+    }
+    custom_values = {
+        ("HighPerf95", "shifts_finished_early"): 5.0,  # norm 95
+        ("HighPerf95", "speed_percentage"): 0.5,  # norm 100
+        ("LowPerf100", "shifts_finished_early"): 35.0,  # norm 65
+        ("LowPerf100", "speed_percentage"): 4.5,  # norm 0
+    }
+    snaps = evaluate_driver_rankings(
+        drivers,
+        metrics=get_proposed_default_metrics(),
+        attendance_by_driver=attendance,
+        custom_values=custom_values,
+    )
+
+    assert snaps["HighPerf95"].tier == 1
+    assert snaps["LowPerf100"].tier == 1
+    assert snaps["HighPerf95"].attendance_reliability_pct == 95.0
+    assert snaps["LowPerf100"].attendance_reliability_pct == 100.0
+    # HighPerf95: 0.5*95 + 0.3*100 + 0.2*100 = 97.5
+    # LowPerf100: 0.5*65 + 0.3*100 + 0.2*0   = 62.5
+    assert snaps["HighPerf95"].performance_score == 97.5
+    assert snaps["LowPerf100"].performance_score == 62.5
+    assert snaps["HighPerf95"].final_shift_rank == 1
+    assert snaps["LowPerf100"].final_shift_rank == 2
+    # Weighted contribution points sum cleanly to Performance Score
+    for snap in snaps.values():
+        assert round(
+            sum(c.weighted_points for c in snap.metric_contributions), 2
+        ) == round(snap.performance_score, 2)
+        assert format_metric_contribution_summary(snap) != "—"
+
+
+def test_within_tier_attendance_changes_do_not_affect_performance_score_and_break_ties() -> (
+    None
+):
+    """Attendance changes within a tier leave Performance Score invariant (even with legacy attendance weight), while breaking exact ties."""
+    drivers = [
+        _make_driver("Alpha", avail_days=5),
+        _make_driver("Beta", avail_days=7),
+    ]
+    custom_values = {
+        ("Alpha", "shifts_finished_early"): 10.0,
+        ("Beta", "shifts_finished_early"): 10.0,
+        ("Alpha", "speed_percentage"): 2.0,
+        ("Beta", "speed_percentage"): 2.0,
+    }
+    # Even if an existing legacy DB still has attendance_reliability_pct active with weight=50,
+    # it MUST be excluded from Performance Score!
+    legacy_weighted_metrics = [
+        RankingMetricSpec(
+            metric_key=BUILTIN_METRIC_ATTENDANCE_RELIABILITY,
+            display_name="Attendance Reliability %",
+            weight=50.0,
+            direction=DIRECTION_HIGHER_IS_BETTER,
+            normalization_mode=NORM_MODE_PERCENT_0_100,
+            is_builtin=True,
+            is_active=True,
+            display_order=1,
+        ),
+        *get_proposed_default_metrics()[:-1],
+    ]
+
+    att_run1 = {
+        "Alpha": DriverAttendanceSummary("Alpha", total_scheduled_shifts=20),  # 100%
+        "Beta": DriverAttendanceSummary(
+            "Beta", total_scheduled_shifts=20, unexcused_callouts=1
+        ),  # 95%
+    }
+    att_run2 = {
+        "Alpha": DriverAttendanceSummary(
+            "Alpha", total_scheduled_shifts=20, unexcused_callouts=1
+        ),  # 95%
+        "Beta": DriverAttendanceSummary("Beta", total_scheduled_shifts=20),  # 100%
+    }
+
+    for metric_set in (get_proposed_default_metrics(), legacy_weighted_metrics):
+        snaps1 = evaluate_driver_rankings(
+            drivers,
+            metrics=metric_set,
+            attendance_by_driver=att_run1,
+            custom_values=custom_values,
+        )
+        snaps2 = evaluate_driver_rankings(
+            drivers,
+            metrics=metric_set,
+            attendance_by_driver=att_run2,
+            custom_values=custom_values,
+        )
+
+        # Performance Score is invariant to within-tier attendance changes
+        assert snaps1["Alpha"].performance_score == snaps2["Alpha"].performance_score
+        assert snaps1["Beta"].performance_score == snaps2["Beta"].performance_score
+        assert snaps1["Alpha"].performance_score == snaps1["Beta"].performance_score
+
+        # Attendance reliability acts strictly as tie-breaker #3 on identical Performance Score
+        assert snaps1["Alpha"].final_shift_rank == 1
+        assert snaps1["Beta"].final_shift_rank == 2
+        assert snaps2["Beta"].final_shift_rank == 1
+        assert snaps2["Alpha"].final_shift_rank == 2
+
+        # Attendance metric contribution is tagged excluded_tier_gate with 0 weighted points
+        att_contrib = next(
+            c
+            for c in snaps1["Alpha"].metric_contributions
+            if c.metric_key == BUILTIN_METRIC_ATTENDANCE_RELIABILITY
+        )
+        assert att_contrib.status == "excluded_tier_gate"
+        assert att_contrib.weighted_points == 0.0
+        assert att_contrib.effective_weight_share == 0.0
+
+
+def test_speeding_normalization_rewards_lower_percentages_and_edge_cases() -> None:
+    """Verifies lower speeding percentages score higher and edge cases (missing, single sample, identical, disabled, custom) behave safely."""
+    drivers = [
+        _make_driver("Smooth", avail_days=4),
+        _make_driver("Moderate", avail_days=5),
+        _make_driver("Fast", avail_days=7),
+        _make_driver("Unmeasured", avail_days=6),
+    ]
+    metrics = get_proposed_default_metrics()
+    # Tie shifts_finished_early and on_time_pct across all drivers so speeding decides order
+    custom_values = {
+        ("Smooth", "shifts_finished_early"): 10.0,
+        ("Moderate", "shifts_finished_early"): 10.0,
+        ("Fast", "shifts_finished_early"): 10.0,
+        ("Unmeasured", "shifts_finished_early"): 10.0,
+        ("Smooth", "speed_percentage"): 0.5,
+        ("Moderate", "speed_percentage"): 2.5,
+        ("Fast", "speed_percentage"): 4.5,
+        # Unmeasured omitted -> imputed to median 2.5 -> norm 50.0
+    }
+    snaps = evaluate_driver_rankings(
+        drivers, metrics=metrics, custom_values=custom_values
+    )
+    assert snaps["Smooth"].normalized_metric_scores["speed_percentage"] == 100.0
+    assert snaps["Moderate"].normalized_metric_scores["speed_percentage"] == 50.0
+    assert snaps["Unmeasured"].normalized_metric_scores["speed_percentage"] == 50.0
+    assert snaps["Fast"].normalized_metric_scores["speed_percentage"] == 0.0
+    assert (
+        snaps["Smooth"].performance_score
+        > snaps["Moderate"].performance_score
+        == snaps["Unmeasured"].performance_score
+        > snaps["Fast"].performance_score
+    )
+    assert snaps["Smooth"].final_shift_rank == 1
+    assert snaps["Fast"].final_shift_rank == 4
+    unm_spd = next(
+        c
+        for c in snaps["Unmeasured"].metric_contributions
+        if c.metric_key == "speed_percentage"
+    )
+    assert unm_spd.was_imputed is True
+    assert unm_spd.status == "imputed"
+
+    # Insufficient samples (<2 observed values for fleet_minmax) -> skipped cleanly, no distortion
+    single_sample = evaluate_driver_rankings(
+        drivers,
+        metrics=metrics,
+        custom_values={("Smooth", "speed_percentage"): 1.0},
+    )
+    spd_single = next(
+        c
+        for c in single_sample["Smooth"].metric_contributions
+        if c.metric_key == "speed_percentage"
+    )
+    sfe_nodata = next(
+        c
+        for c in single_sample["Smooth"].metric_contributions
+        if c.metric_key == "shifts_finished_early"
+    )
+    assert spd_single.status == "insufficient_samples"
+    assert spd_single.effective_weight_share == 0.0
+    assert sfe_nodata.status == "no_data"
+    assert sfe_nodata.effective_weight_share == 0.0
+    # Only on_time_pct (100% for all) has usable data -> re-normalized to 100.0
+    assert single_sample["Smooth"].performance_score == 100.0
+
+    # Arbitrary custom metric works identically without hardcoding
+    custom_only = [
+        RankingMetricSpec(
+            metric_key="idle_minutes_avg",
+            display_name="Avg Idle Minutes",
+            weight=100.0,
+            direction=DIRECTION_LOWER_IS_BETTER,
+            normalization_mode=NORM_MODE_FLEET_MINMAX,
+            is_builtin=False,
+            is_active=True,
+        )
+    ]
+    custom_snaps = evaluate_driver_rankings(
+        drivers[:3],
+        metrics=custom_only,
+        custom_values={
+            ("Smooth", "idle_minutes_avg"): 5.0,
+            ("Moderate", "idle_minutes_avg"): 15.0,
+            ("Fast", "idle_minutes_avg"): 25.0,
+        },
+    )
+    assert custom_snaps["Smooth"].performance_score == 100.0
+    assert custom_snaps["Moderate"].performance_score == 50.0
+    assert custom_snaps["Fast"].performance_score == 0.0
+
+
+def test_hierarchical_ranking_is_deterministic_across_input_permutations() -> None:
+    """Shuffling drivers, metrics, custom values, attendance, and overrides produces identical snapshots."""
+    base_drivers = [
+        _make_driver("Zoe", shift_type="Morning"),
+        _make_driver("Aaron", shift_type="Morning"),
+        _make_driver("Maya", shift_type="Morning"),
+        _make_driver("Liam", shift_type="Morning"),
+        _make_driver("Noah", shift_type="Afternoon"),
+        _make_driver("Emma", shift_type="Afternoon"),
+    ]
+    base_attendance = {
+        "Zoe": DriverAttendanceSummary("Zoe", total_scheduled_shifts=20),
+        "Aaron": DriverAttendanceSummary(
+            "Aaron", total_scheduled_shifts=20, unexcused_callouts=1
+        ),
+        "Maya": DriverAttendanceSummary(
+            "Maya", total_scheduled_shifts=20, unexcused_callouts=2
+        ),
+        "Liam": DriverAttendanceSummary(
+            "Liam", total_scheduled_shifts=20, unexcused_callouts=1
+        ),
+        "Noah": DriverAttendanceSummary("Noah", total_scheduled_shifts=10),
+        "Emma": DriverAttendanceSummary(
+            "Emma", total_scheduled_shifts=10, unexcused_callouts=2
+        ),
+    }
+    base_values = {
+        ("Zoe", "shifts_finished_early"): 15.0,
+        ("Aaron", "shifts_finished_early"): 10.0,
+        ("Maya", "shifts_finished_early"): 0.0,
+        ("Liam", "shifts_finished_early"): 10.0,
+        ("Zoe", "speed_percentage"): 2.0,
+        ("Aaron", "speed_percentage"): 1.0,
+        ("Maya", "speed_percentage"): 0.5,
+        ("Liam", "speed_percentage"): 1.0,
+    }
+    base_overrides = [
+        DriverRankOverride("Maya", manual_rank=2, override_reason="Trainer"),
+    ]
+    base_metrics = get_proposed_default_metrics()
+
+    ref = evaluate_driver_rankings(
+        base_drivers,
+        metrics=base_metrics,
+        attendance_by_driver=base_attendance,
+        custom_values=base_values,
+        overrides=base_overrides,
+    )
+    rev = evaluate_driver_rankings(
+        list(reversed(base_drivers)),
+        metrics=list(reversed(base_metrics)),
+        attendance_by_driver=dict(reversed(list(base_attendance.items()))),
+        custom_values=dict(reversed(list(base_values.items()))),
+        overrides=list(reversed(base_overrides)),
+    )
+    assert ref == rev

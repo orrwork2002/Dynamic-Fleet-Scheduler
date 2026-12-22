@@ -57,6 +57,7 @@ from src.ranking_engine import (
     RankingPolicyConfig,
     evaluate_driver_rankings,
     get_default_builtin_metrics,
+    get_proposed_default_metrics,
 )
 from src.serialization import _parse_start_date_from_cycle_label
 
@@ -405,21 +406,32 @@ async def _execute_seed_default_ranking_metrics(
     *,
     auth_context: AuthContext | None = None,
 ) -> list[RankingMetricSpec]:
-    """Idempotently seeds the 3 default built-in metrics without overwriting existing rows."""
+    """Idempotently seeds default ranking metrics without overwriting existing rows.
+
+    - Fresh/empty table: seeds the proposed hierarchical default configuration (3 built-ins
+      plus editable custom defaults `shifts_finished_early` and `speed_percentage`).
+    - Existing table: ensures only missing protected built-in keys exist, never overwriting
+      configured weights or resurrecting deleted custom metrics.
+    """
     _require_explicit_manager(auth_context)
     existing_keys = set(
         (await session.execute(select(RankingMetricDefinitionORM.metric_key)))
         .scalars()
         .all()
     )
+    seed_specs = (
+        get_proposed_default_metrics()
+        if not existing_keys
+        else get_default_builtin_metrics()
+    )
     now_utc = datetime.now(UTC)
-    for spec in get_default_builtin_metrics():
+    for spec in seed_specs:
         if spec.metric_key in existing_keys:
             continue
         row = RankingMetricDefinitionORM(
             metric_key=spec.metric_key,
             display_name=spec.display_name,
-            is_builtin=True,
+            is_builtin=bool(spec.is_builtin),
             is_active=spec.is_active,
             weight=spec.weight,
             direction=spec.direction,
@@ -433,7 +445,7 @@ async def _execute_seed_default_ranking_metrics(
                 session.add(row)
                 await session.flush()
         except IntegrityError:
-            # Another concurrent caller inserted the same built-in key first
+            # Another concurrent caller inserted the same key first
             continue
 
     stmt = select(RankingMetricDefinitionORM).order_by(
@@ -1499,7 +1511,7 @@ async def compute_live_ranking_snapshots_db(
             db, auth_context=ctx, seed_defaults=False
         )
         if not metrics:
-            metrics = get_default_builtin_metrics()
+            metrics = get_proposed_default_metrics()
         custom_values = await _execute_list_driver_ranking_values(db, auth_context=ctx)
         overrides = await _execute_list_driver_rank_overrides(db, auth_context=ctx)
         attendance = (
@@ -1588,7 +1600,7 @@ async def load_rankings_bundle_db(
             db, auth_context=ctx, seed_defaults=seed_defaults
         )
         if not metrics:
-            metrics = get_default_builtin_metrics()
+            metrics = get_proposed_default_metrics()
         custom_values = await _execute_list_driver_ranking_values(db, auth_context=ctx)
         overrides = await _execute_list_driver_rank_overrides(db, auth_context=ctx)
         attendance = await _load_db_attendance_summaries(
