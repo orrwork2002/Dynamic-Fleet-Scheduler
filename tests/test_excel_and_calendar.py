@@ -6,10 +6,17 @@ import io
 import zipfile
 from datetime import date
 from pathlib import Path
+from typing import Any
+from unittest.mock import patch
 
 import openpyxl  # type: ignore[import-untyped]
 import pytest
+import streamlit as st
+from sqlalchemy import event, select
+from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+from sqlalchemy.pool import StaticPool
 
+import src.database as db_mod
 from src.auth import (
     ROLE_DRIVER,
     ROLE_MANAGER,
@@ -21,6 +28,7 @@ from src.calendar_export import (
     _build_google_calendar_event_Links,
     _generate_driver_ics_calendar,
 )
+from src.database import Base, DriverProfileORM, run_async
 from src.excel_exporter import (
     _export_schedule_to_excel_crew_aware,
     export_schedule_to_excel,
@@ -29,6 +37,7 @@ from src.excel_importer import (
     import_control_panel_csv,
     import_schedule_from_excel,
 )
+from src.history_store import save_persistent_app_state
 from src.models import (
     SEAT_2_SUFFIX,
     SHIFT_TIME_WINDOWS,
@@ -40,7 +49,9 @@ from src.models import (
     SystemConstraintParams,
     VehicleSpec,
 )
+from src.schedule_manager import _apply_imported_excel_schedule
 from src.serialization import _deserialize_schedule_result, _serialize_schedule_result
+from tests.conftest import AttrDict
 
 _MANAGER_CTX = AuthContext(role=ROLE_MANAGER, manager_email="mgr@example.com")
 
@@ -959,3 +970,203 @@ def test_excel_and_csv_import_preserve_parse_and_clamp_hard_min_wkly() -> None:
         "Jordan": 1,
         "Casey": 0,
     }
+
+
+@pytest.mark.asyncio
+async def test_apply_imported_excel_schedule_clamps_and_persists_hard_min_wkly(
+    fake_session_state: AttrDict,
+) -> None:
+    """
+    Live Excel import (`_apply_imported_excel_schedule`) persists clamped `hard_min_wkly`
+    on existing and new `DriverProfileORM` rows so lowering `Min Wkly` never violates
+    `ck_driver_profiles_hard_min_wkly` and edited `Hard Floor` values survive DB refresh.
+    """
+
+    async def _create_fk_sqlite_engine() -> AsyncEngine:
+        eng = create_async_engine("sqlite+aiosqlite:///:memory:", poolclass=StaticPool)
+
+        @event.listens_for(eng.sync_engine, "connect")
+        def _set_sqlite_fk_pragma(dbapi_conn: Any, _connection_record: Any) -> None:
+            cursor = dbapi_conn.cursor()
+            cursor.execute("PRAGMA foreign_keys=ON")
+            cursor.close()
+
+        async with eng.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        return eng
+
+    bg_engine = run_async(_create_fk_sqlite_engine())
+    fleet = [
+        VehicleSpec(vehicle_id="101", status="Active", shifts_per_day=2, crew_size=1)
+    ]
+    d_alex = DriverProfile(
+        name="Alex",
+        shift_type="Morning",
+        status="Active",
+        avail_days_per_wk=7,
+        min_wkly=3,
+        max_wkly=5,
+        target_2wk=8,
+        target_w1=4,
+        target_w2=4,
+        hard_min_wkly=3,
+    )
+    d_jordan = DriverProfile(
+        name="Jordan",
+        shift_type="Afternoon",
+        status="Active",
+        avail_days_per_wk=7,
+        min_wkly=3,
+        max_wkly=5,
+        target_2wk=8,
+        target_w1=4,
+        target_w2=4,
+        hard_min_wkly=1,
+    )
+    d_casey = DriverProfile(
+        name="Casey",
+        shift_type="Morning",
+        status="Active",
+        avail_days_per_wk=7,
+        min_wkly=2,
+        max_wkly=5,
+        target_2wk=6,
+        target_w1=3,
+        target_w2=3,
+        hard_min_wkly=2,
+    )
+    initial_drivers = [d_alex, d_jordan, d_casey]
+    initial_sched = _make_schedule(
+        week1_start=date(2026, 10, 25),
+        fleet=fleet,
+        drivers=initial_drivers,
+        grid_lookup={
+            (0, "101", "Morning"): "Alex",
+            (0, "101", "Afternoon"): "Jordan",
+        },
+        driver_lookup={
+            ("Alex", 0): ("Morning", "101"),
+            ("Jordan", 0): ("Afternoon", "101"),
+        },
+    )
+
+    try:
+        db_mod.reset_engine_cache()
+        db_mod.engine = bg_engine
+        run_async(db_mod.init_db())
+
+        with patch.object(st, "session_state", fake_session_state):
+            run_async(
+                save_persistent_app_state(
+                    fleet=fleet,
+                    drivers=initial_drivers,
+                    system_params=initial_sched.system_params,
+                    cycle_dates=initial_sched.cycle_dates,
+                    config=initial_sched.config,
+                    schedule_result=initial_sched,
+                    auth_context=_MANAGER_CTX,
+                )
+            )
+
+            # Export workbook and edit Control_Panel:
+            # - Lower Alex Min Wkly 3 -> 1 (below prior DB hard_min_wkly=3)
+            # - Lower Casey Min Wkly 2 -> 0 (below prior DB hard_min_wkly=2)
+            # - Edit Jordan Hard Floor 1 -> 3
+            xlsx_bytes = _export_schedule_to_excel_crew_aware(
+                initial_sched, auth_context=_MANAGER_CTX
+            )
+            wb = openpyxl.load_workbook(io.BytesIO(xlsx_bytes))
+            ws_cp = wb["Control_Panel"]
+            header_row = None
+            for r in range(10, ws_cp.max_row + 1):
+                if (
+                    str(ws_cp.cell(row=r, column=1).value or "").strip().lower()
+                    == "driver name"
+                ):
+                    header_row = r
+                    break
+            assert header_row is not None
+            hard_col = (ws_cp.max_column or 10) + 1
+            ws_cp.cell(row=header_row, column=hard_col, value="Hard Floor")
+            for r in range(header_row + 1, ws_cp.max_row + 1):
+                name_val = str(ws_cp.cell(row=r, column=1).value or "").strip().lower()
+                if name_val == "alex":
+                    ws_cp.cell(row=r, column=5, value=1)
+                elif name_val == "casey":
+                    ws_cp.cell(row=r, column=5, value=0)
+                elif name_val == "jordan":
+                    ws_cp.cell(row=r, column=hard_col, value=3)
+            buf = io.BytesIO()
+            wb.save(buf)
+
+            imported = import_schedule_from_excel(
+                buf.getvalue(),
+                base_fleet=fleet,
+                base_drivers=initial_drivers,
+            )
+            # Exercise new-row creation clamping as well (including post-init mutated hard_min_wkly > min_wkly)
+            new_valid = DriverProfile(
+                name="Morgan",
+                shift_type="Morning",
+                status="Active",
+                avail_days_per_wk=7,
+                min_wkly=2,
+                max_wkly=5,
+                target_2wk=6,
+                target_w1=3,
+                target_w2=3,
+                hard_min_wkly=1,
+            )
+            new_unclamped = DriverProfile(
+                name="Taylor",
+                shift_type="Afternoon",
+                status="Active",
+                avail_days_per_wk=7,
+                min_wkly=3,
+                max_wkly=5,
+                target_2wk=6,
+                target_w1=3,
+                target_w2=3,
+                hard_min_wkly=3,
+            )
+            new_unclamped.min_wkly = 1
+            imported.driver_profiles.extend([new_valid, new_unclamped])
+
+            _apply_imported_excel_schedule(
+                imported,
+                also_archive_and_sync_history=False,
+                archive_label="",
+                archive_notes="",
+                auth_context=_MANAGER_CTX,
+            )
+
+            async def _fetch_db_floors() -> dict[str, tuple[int, int]]:
+                async with db_mod.get_db_session() as session:
+                    rows = (
+                        (await session.execute(select(DriverProfileORM)))
+                        .scalars()
+                        .all()
+                    )
+                    return {
+                        r.name: (int(r.min_wkly), int(r.hard_min_wkly)) for r in rows
+                    }
+
+            db_floors = run_async(_fetch_db_floors())
+            assert db_floors["Alex"] == (1, 1)
+            assert db_floors["Casey"] == (0, 0)
+            assert db_floors["Jordan"] == (3, 3)
+            assert db_floors["Morgan"] == (2, 1)
+            assert db_floors["Taylor"] == (1, 1)
+
+            refreshed_drivers = {
+                d.name: (int(d.min_wkly), int(d.hard_min_wkly))
+                for d in fake_session_state["drivers"]
+            }
+            assert refreshed_drivers["Alex"] == (1, 1)
+            assert refreshed_drivers["Casey"] == (0, 0)
+            assert refreshed_drivers["Jordan"] == (3, 3)
+            assert refreshed_drivers["Morgan"] == (2, 1)
+            assert refreshed_drivers["Taylor"] == (1, 1)
+    finally:
+        run_async(bg_engine.dispose())
+        db_mod.reset_engine_cache()

@@ -1277,9 +1277,14 @@ def _apply_imported_excel_schedule(
             existing_d_by_name = {d.name: d for d in existing_d_rows}
             next_order = len(existing_d_by_name)
             for d_prof in drivers_to_persist:
+                clamped_min_wkly = max(0, int(d_prof.min_wkly))
+                clamped_hard_min = max(
+                    0, min(int(d_prof.hard_min_wkly), clamped_min_wkly)
+                )
                 if d_prof.name in existing_d_by_name:
                     d_orm = existing_d_by_name[d_prof.name]
-                    d_orm.min_wkly = int(d_prof.min_wkly)
+                    d_orm.min_wkly = clamped_min_wkly
+                    d_orm.hard_min_wkly = clamped_hard_min
                     d_orm.max_wkly = int(d_prof.max_wkly)
                     d_orm.target_2wk = int(d_prof.target_2wk)
                     d_orm.target_w1 = int(d_prof.target_w1)
@@ -1293,6 +1298,8 @@ def _apply_imported_excel_schedule(
                         roster_order=next_order,
                         valid_vehicle_ids=all_persisted_vehicle_ids,
                     )
+                    new_d_orm.min_wkly = clamped_min_wkly
+                    new_d_orm.hard_min_wkly = clamped_hard_min
                     next_order += 1
                     session.add(new_d_orm)
                     existing_d_by_name[d_prof.name] = new_d_orm
