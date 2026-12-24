@@ -39,6 +39,8 @@ from src.models import (
     get_hub_today,
     normalize_driver_name,
 )
+from src.performance_models import ScorecardMetricInputsDTO
+from src.performance_store import load_scorecard_ranking_inputs_in_session
 from src.ranking_engine import (
     BUILTIN_METRIC_ATTENDANCE_RELIABILITY,
     BUILTIN_METRIC_AVAIL_DAYS,
@@ -1381,6 +1383,81 @@ async def load_db_attendance_summaries(
     return await _run_read(_op, session=session, session_factory=session_factory)
 
 
+async def _load_and_evaluate_rankings_in_session(
+    db: AsyncSession,
+    drivers: Sequence[DriverProfile],
+    *,
+    auth_context: AuthContext,
+    as_of_date: date | None = None,
+    seed_defaults: bool = False,
+    attendance_by_driver: Mapping[str, DriverAttendanceSummary] | None = None,
+    policy_override: RankingPolicyConfig | None = None,
+) -> tuple[
+    RankingPolicyConfig,
+    list[RankingMetricSpec],
+    dict[tuple[str, str], float],
+    list[DriverRankOverride],
+    dict[str, DriverAttendanceSummary],
+    dict[str, DriverRankingSnapshot],
+]:
+    """Loads persisted ranking inputs and evaluates snapshots in one DB session.
+
+    Resolves `effective_as_of` once per session so Stage 1 attendance and Stage 2
+    scorecard inputs share the exact same cutoff date. Queries Samsara scorecard
+    tables via `load_scorecard_ranking_inputs_in_session` ONLY when
+    `policy.use_scorecard_ranking_inputs` is True.
+    """
+    ctx = _require_explicit_manager(auth_context)
+    driver_list = list(drivers)
+    effective_as_of = as_of_date if as_of_date is not None else get_hub_today()
+
+    policy = (
+        policy_override
+        if policy_override is not None
+        else await _execute_get_ranking_policy(
+            db, auth_context=ctx, seed_if_missing=seed_defaults
+        )
+    )
+    metrics = _resolve_read_only_metrics(
+        await _execute_list_ranking_metrics(
+            db, auth_context=ctx, seed_defaults=seed_defaults
+        )
+    )
+    custom_values = await _execute_list_driver_ranking_values(db, auth_context=ctx)
+    overrides = await _execute_list_driver_rank_overrides(db, auth_context=ctx)
+    attendance: dict[str, DriverAttendanceSummary] = (
+        dict(attendance_by_driver)
+        if attendance_by_driver is not None
+        else await _load_db_attendance_summaries(
+            db,
+            lookback_days=policy.lookback_days,
+            as_of_date=effective_as_of,
+            auth_context=ctx,
+        )
+    )
+    scorecard_inputs: dict[str, ScorecardMetricInputsDTO] | None = None
+    if policy.use_scorecard_ranking_inputs:
+        _, scorecard_inputs = await load_scorecard_ranking_inputs_in_session(
+            db,
+            drivers=driver_list,
+            auth_context=ctx,
+            as_of_date=effective_as_of,
+            lookback_days=policy.lookback_days,
+            policy_override=policy.to_performance_policy(),
+            tardy_weight_override=policy.tardy_weight,
+        )
+    snapshots = evaluate_driver_rankings(
+        driver_list,
+        policy=policy,
+        metrics=metrics,
+        attendance_by_driver=attendance,
+        custom_values=custom_values,
+        overrides=overrides,
+        scorecard_inputs=scorecard_inputs,
+    )
+    return policy, metrics, custom_values, overrides, attendance, snapshots
+
+
 async def compute_live_ranking_snapshots_db(
     session: AsyncSession | None,
     drivers: Sequence[DriverProfile],
@@ -1398,8 +1475,8 @@ async def compute_live_ranking_snapshots_db(
     - Performs read-only DB queries (no uncommitted seed writes, zero `st.session_state`,
       zero nested `run_async()`), falling back to in-memory default policy/built-in metrics
       if ranking tables have not been seeded yet.
-    - Accepts an optional `attendance_by_driver` hook so callers or Wave 3 Track A Task 6
-      can supply pre-aggregated attendance summaries without altering the store contract.
+    - Routes through the same unified same-session evaluation path as
+      `load_rankings_bundle_db` so live solves and rankings views evaluate identical inputs.
     """
     ctx = _require_explicit_manager(auth_context)
     driver_list = list(drivers)
@@ -1407,38 +1484,16 @@ async def compute_live_ranking_snapshots_db(
         return {}
 
     async def _op(db: AsyncSession) -> dict[str, DriverRankingSnapshot]:
-        policy = (
-            policy_override
-            if policy_override is not None
-            else await _execute_get_ranking_policy(
-                db, auth_context=ctx, seed_if_missing=False
-            )
-        )
-        metrics = _resolve_read_only_metrics(
-            await _execute_list_ranking_metrics(
-                db, auth_context=ctx, seed_defaults=False
-            )
-        )
-        custom_values = await _execute_list_driver_ranking_values(db, auth_context=ctx)
-        overrides = await _execute_list_driver_rank_overrides(db, auth_context=ctx)
-        attendance = (
-            attendance_by_driver
-            if attendance_by_driver is not None
-            else await _load_db_attendance_summaries(
-                db,
-                lookback_days=policy.lookback_days,
-                as_of_date=as_of_date,
-                auth_context=ctx,
-            )
-        )
-        return evaluate_driver_rankings(
+        _, _, _, _, _, snapshots = await _load_and_evaluate_rankings_in_session(
+            db,
             driver_list,
-            policy=policy,
-            metrics=metrics,
-            attendance_by_driver=attendance,
-            custom_values=custom_values,
-            overrides=overrides,
+            auth_context=ctx,
+            as_of_date=as_of_date,
+            seed_defaults=False,
+            attendance_by_driver=attendance_by_driver,
+            policy_override=policy_override,
         )
+        return snapshots
 
     return await _run_read(_op, session=session, session_factory=session_factory)
 
@@ -1501,31 +1556,13 @@ async def load_rankings_bundle_db(
         dict[str, DriverAttendanceSummary],
         dict[str, DriverRankingSnapshot],
     ]:
-        policy = await _execute_get_ranking_policy(
-            db, auth_context=ctx, seed_if_missing=seed_defaults
-        )
-        metrics = _resolve_read_only_metrics(
-            await _execute_list_ranking_metrics(
-                db, auth_context=ctx, seed_defaults=seed_defaults
-            )
-        )
-        custom_values = await _execute_list_driver_ranking_values(db, auth_context=ctx)
-        overrides = await _execute_list_driver_rank_overrides(db, auth_context=ctx)
-        attendance = await _load_db_attendance_summaries(
+        return await _load_and_evaluate_rankings_in_session(
             db,
-            lookback_days=policy.lookback_days,
-            as_of_date=as_of_date,
-            auth_context=ctx,
-        )
-        snapshots = evaluate_driver_rankings(
             driver_list,
-            policy=policy,
-            metrics=metrics,
-            attendance_by_driver=attendance,
-            custom_values=custom_values,
-            overrides=overrides,
+            auth_context=ctx,
+            as_of_date=as_of_date,
+            seed_defaults=seed_defaults,
         )
-        return policy, metrics, custom_values, overrides, attendance, snapshots
 
     if seed_defaults:
         return await _run_write(_op, session=session, session_factory=session_factory)

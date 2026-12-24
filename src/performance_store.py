@@ -2092,21 +2092,32 @@ async def load_scorecard_ranking_inputs_in_session(
     ctx = require_explicit_manager(auth_context)
     end_dt = as_of_date if as_of_date is not None else get_hub_today()
 
-    policy_orm = await session.get(RankingPolicyConfigORM, 1)
-    db_policy, db_lookback, db_tardy_weight = _policy_from_orm_row(policy_orm)
-    effective_policy = policy_override if policy_override is not None else db_policy
-    effective_lookback = (
-        max(1, int(lookback_days))
-        if lookback_days is not None
-        else max(1, int(db_lookback))
-    )
-    effective_tardy_weight = (
-        float(tardy_weight_override)
-        if tardy_weight_override is not None
-        else float(db_tardy_weight)
-    )
+    if (
+        policy_override is not None
+        and lookback_days is not None
+        and tardy_weight_override is not None
+    ):
+        effective_policy = policy_override
+        effective_lookback = max(1, int(lookback_days))
+        effective_tardy_weight = float(tardy_weight_override)
+    else:
+        policy_orm = await session.get(RankingPolicyConfigORM, 1)
+        db_policy, db_lookback, db_tardy_weight = _policy_from_orm_row(policy_orm)
+        effective_policy = policy_override if policy_override is not None else db_policy
+        effective_lookback = (
+            max(1, int(lookback_days))
+            if lookback_days is not None
+            else max(1, int(db_lookback))
+        )
+        effective_tardy_weight = (
+            float(tardy_weight_override)
+            if tardy_weight_override is not None
+            else float(db_tardy_weight)
+        )
 
-    driver_list = list(drivers)
+    driver_list = [
+        drv for drv in drivers if str(drv.status or "").strip().lower() == "active"
+    ]
     if not driver_list:
         return (effective_policy, {})
 
@@ -2135,7 +2146,7 @@ async def load_scorecard_ranking_inputs_in_session(
 
     result: dict[str, ScorecardMetricInputsDTO] = {}
     for drv in driver_list:
-        ident = CanonicalDriverIdentity.for_scheduler(drv.name)
+        ident = CanonicalDriverIdentity.for_scheduler(normalize_driver_name(drv.name))
         c_key = ident.canonical_key
         d_shifts = shifts_by_key.get(c_key, [])
         d_excs = excs_by_key.get(c_key, [])
