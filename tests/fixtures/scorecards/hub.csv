@@ -1,0 +1,16 @@
+Metric,Value,Basis / note
+Drivers assigned to fixture tag,38,"14 deactivated, including one with shifts"
+Drivers with at least one shift in window,18,Includes archived performance-only D18
+Total shifts (shift began Dec 9-22),104,2026-12-09 to 2026-12-22 inclusive PT
+Total drive time (HH:MM),631:10,n=104
+Avg drive time per shift (HH:MM),06:04,n=104
+Avg on-duty time per shift (HH:MM),07:09,"n=99, five excluded"
+Avg total break time per shift (HH:MM),01:04,n=104
+Shifts with >=6:00 driving,80,76.92%
+Shifts with >=6:30 driving,51,49.04%
+Shifts with >=7:00 driving,10,9.62%
+Shifts with <6:00 driving,24,23.08%
+Shifts with <4:00 driving,9,8.65%
+Total speeding duration (HH:MM),02:28,n=104
+Speed-tracked driving duration (HH:MM),612:41,n=104
+Avg speeding percentage (pooled),0.40%,Ratio of totals

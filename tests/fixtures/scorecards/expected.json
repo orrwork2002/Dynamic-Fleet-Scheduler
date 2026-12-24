@@ -1,0 +1,31 @@
+{
+  "scope": "Synthetic only. Filter by shift start, inclusive PT. Import D18 as archived, D01-D17 as mapped. Ignore zero-shift rows for activity.",
+  "start": "2026-12-09",
+  "end": "2026-12-22",
+  "tagged": 38,
+  "deactivated": 14,
+  "with_activity": 18,
+  "raw_shift_rows": 106,
+  "excluded_ids": [
+    "S105",
+    "S106"
+  ],
+  "shift_count": 104,
+  "drive_seconds": 2272200,
+  "drive_mean_hm": "06:04",
+  "duty_n": 99,
+  "duty_mean_hm": "07:09",
+  "duty_missing": 5,
+  "break_n": 104,
+  "break_mean_hm": "01:04",
+  "ge360": 80,
+  "ge390": 51,
+  "ge420": 10,
+  "lt360": 24,
+  "lt240": 9,
+  "speed_seconds": 8880,
+  "tracked_seconds": 2205660,
+  "pooled_display": "0.40%",
+  "target_minutes": 390,
+  "display_for_fixture": "Round to nearest minute or 0.01 percentage point, half up. Use unrounded values for scoring."
+}
