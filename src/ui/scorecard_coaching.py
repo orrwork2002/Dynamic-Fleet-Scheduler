@@ -18,6 +18,7 @@ from typing import Any
 
 import pandas as pd
 import streamlit as st
+import streamlit.components.v1 as st_components
 
 from src.auth import AuthContext, AuthorizationError, require_explicit_manager
 from src.history_store import run_async
@@ -29,6 +30,7 @@ from src.performance_engine import (
 )
 from src.performance_models import (
     CoachingStatus,
+    DateWindow,
     DriverCoachingRecordDTO,
     DriverScorecardProjection,
     PerformanceReviewSnapshotDTO,
@@ -38,13 +40,26 @@ from src.performance_service import (
     PerformanceNotFoundError,
     SessionFactory,
     create_coaching_record,
+    export_employee_print_document,
     save_performance_review_snapshot,
     update_coaching_record,
 )
+from src.scorecard_export import EmployeePrintDocument
 
 logger = logging.getLogger(__name__)
 
 _COACHING_ACTIVE_DRIVER_KEY = "coaching_active_driver_key"
+_COACHING_PRINT_ACTIVE_DRIVER_KEY = "coaching_print_active_driver_key"
+_COACHING_PRINT_ACTIVE_WINDOW_START_KEY = "coaching_print_active_window_start"
+_COACHING_PRINT_ACTIVE_WINDOW_END_KEY = "coaching_print_active_window_end"
+_COACHING_PRINT_PREVIEW_OPEN_KEY = "coaching_print_preview_open"
+_COACHING_PRINT_TRACKING_KEYS: frozenset[str] = frozenset(
+    {
+        _COACHING_PRINT_ACTIVE_DRIVER_KEY,
+        _COACHING_PRINT_ACTIVE_WINDOW_START_KEY,
+        _COACHING_PRINT_ACTIVE_WINDOW_END_KEY,
+    }
+)
 _KEEP: Any = object()
 
 _COACHING_FORM_INPUT_KEYS: tuple[str, ...] = (
@@ -113,6 +128,18 @@ class ScorecardCoachingResult:
     error_message: str | None = None
 
 
+@dataclass(frozen=True)
+class ScorecardPrintResult:
+    """Result returned by `render_employee_print_section` (Row 31b)."""
+
+    driver_key: str
+    window: DateWindow
+    document: EmployeePrintDocument | None = None
+    preview_open: bool = False
+    preview_state_was_reset: bool = False
+    error_message: str | None = None
+
+
 def _format_optional_hm(seconds: Any) -> str:
     if isinstance(seconds, bool) or not isinstance(seconds, (int, float)):
         return "Unavailable"
@@ -157,10 +184,36 @@ def reset_transient_coaching_state(
             for key in list(session_state.keys())
             if str(key).startswith("coaching_")
             and str(key) != _COACHING_ACTIVE_DRIVER_KEY
+            and str(key) not in _COACHING_PRINT_TRACKING_KEYS
         ]
         for key in stale_keys:
             session_state.pop(key, None)
     session_state[_COACHING_ACTIVE_DRIVER_KEY] = driver_key
+    return changed
+
+
+def reset_print_preview_state(
+    session_state: MutableMapping[Any, Any],
+    *,
+    driver_key: str,
+    window: DateWindow,
+) -> bool:
+    """Clears active print preview state whenever selected driver OR reporting window changes."""
+    prev_driver = session_state.get(_COACHING_PRINT_ACTIVE_DRIVER_KEY)
+    prev_start = session_state.get(_COACHING_PRINT_ACTIVE_WINDOW_START_KEY)
+    prev_end = session_state.get(_COACHING_PRINT_ACTIVE_WINDOW_END_KEY)
+    next_start = window.start_date.isoformat()
+    next_end = window.end_date.isoformat()
+
+    changed = prev_driver is not None and (
+        prev_driver != driver_key or prev_start != next_start or prev_end != next_end
+    )
+    if changed:
+        session_state.pop(_COACHING_PRINT_PREVIEW_OPEN_KEY, None)
+
+    session_state[_COACHING_PRINT_ACTIVE_DRIVER_KEY] = driver_key
+    session_state[_COACHING_PRINT_ACTIVE_WINDOW_START_KEY] = next_start
+    session_state[_COACHING_PRINT_ACTIVE_WINDOW_END_KEY] = next_end
     return changed
 
 
@@ -964,16 +1017,166 @@ def render_scorecard_coaching_section(
     )
 
 
+def load_employee_print_document(
+    *,
+    driver_key: str,
+    projection: DriverScorecardProjection,
+    as_of_date: date | None = None,
+    review_date: date | None = None,
+    db_degraded: bool = False,
+    auth_context: AuthContext | None = None,
+    session_factory: SessionFactory | None = None,
+    async_runner: Callable[[Awaitable[Any]], Any] | None = None,
+) -> EmployeePrintDocument:
+    """Enforces manager auth, degraded-DB guard, and driver binding before generating Task 19 bytes."""
+    ctx = require_explicit_manager(auth_context)
+    if db_degraded:
+        raise RuntimeError(
+            "Database connection is degraded; generating employee printouts is disabled."
+        )
+
+    active_key = projection.driver_identity.canonical_key
+    if driver_key.strip() != active_key:
+        raise ValueError(
+            "Employee print target is stale and does not match the currently selected driver."
+        )
+
+    ref_today = as_of_date if as_of_date is not None else get_hub_today()
+    effective_review_date = review_date if review_date is not None else ref_today
+    runner = async_runner if async_runner is not None else run_async
+    return runner(
+        export_employee_print_document(
+            projection.driver_identity,
+            window=projection.window,
+            as_of_date=ref_today,
+            review_date=effective_review_date,
+            auth_context=ctx,
+            session_factory=session_factory,
+        )
+    )
+
+
+def render_employee_print_section(
+    *,
+    projection: DriverScorecardProjection,
+    db_degraded: bool = False,
+    auth_context: AuthContext | None = None,
+    session_factory: SessionFactory | None = None,
+    as_of_date: date | None = None,
+    async_runner: Callable[[Awaitable[Any]], Any] | None = None,
+) -> ScorecardPrintResult | None:
+    """Renders Section 6: Employee 1-on-1 Print Preview & One-Click HTML Download (Row 31b)."""
+    try:
+        ctx = require_explicit_manager(auth_context)
+    except AuthorizationError:
+        st.error(
+            "Dispatch Manager authorization is required to preview or download employee 1-on-1 scorecards."
+        )
+        return None
+
+    is_degraded = bool(db_degraded or st.session_state.get("db_read_error", False))
+    driver_key = projection.driver_identity.canonical_key
+    preview_state_was_reset = reset_print_preview_state(
+        st.session_state,
+        driver_key=driver_key,
+        window=projection.window,
+    )
+    ref_today = as_of_date if as_of_date is not None else get_hub_today()
+
+    st.subheader("6. Employee 1-on-1 Print Preview & Download")
+    st.caption(
+        "Generates a self-contained, employee-safe HTML handout (confidential manager notes, "
+        "internal ranks/tiers/floors, raw exception reasons, and other employees' names are excluded). "
+        "Open the downloaded HTML file in your browser and choose Print -> Save as PDF to share."
+    )
+
+    document: EmployeePrintDocument | None = None
+    error_message: str | None = None
+
+    if is_degraded:
+        st.warning(
+            "Database connection is degraded. Employee 1-on-1 print preview and download are disabled."
+        )
+    else:
+        try:
+            document = load_employee_print_document(
+                driver_key=driver_key,
+                projection=projection,
+                as_of_date=ref_today,
+                review_date=ref_today,
+                db_degraded=False,
+                auth_context=ctx,
+                session_factory=session_factory,
+                async_runner=async_runner,
+            )
+        except AuthorizationError:
+            error_message = "Dispatch Manager authorization is required to generate employee printouts."
+            st.error(error_message)
+        except ValueError as exc:
+            error_message = str(exc)
+            st.error(error_message)
+        except Exception:
+            logger.exception("Failed to generate employee 1-on-1 print document.")
+            error_message = "Unable to generate employee 1-on-1 printout right now. Please try again shortly."
+            st.warning(error_message)
+
+    controls_disabled = is_degraded or document is None
+    p_col1, p_col2 = st.columns(2)
+    with p_col1:
+        st.download_button(
+            "Download 1-on-1 Scorecard (HTML)",
+            data=document.html_bytes if document is not None else b"",
+            file_name=(
+                document.filename
+                if document is not None
+                else "scorecard_unavailable.html"
+            ),
+            mime="text/html",
+            key="coaching_print_download_btn",
+            disabled=controls_disabled,
+        )
+    with p_col2:
+        raw_preview_toggle = bool(
+            st.checkbox(
+                "Show Inline 1-on-1 Print Preview",
+                value=False,
+                key=_COACHING_PRINT_PREVIEW_OPEN_KEY,
+                disabled=controls_disabled,
+            )
+        )
+
+    preview_open = raw_preview_toggle and not controls_disabled and document is not None
+    if preview_open and document is not None:
+        st.caption(
+            "Inline preview uses the exact same HTML bytes as the download button. "
+            "Use browser Print (Ctrl/Cmd+P) -> Save as PDF after downloading."
+        )
+        st_components.html(document.html_text, height=700, scrolling=True)
+
+    return ScorecardPrintResult(
+        driver_key=driver_key,
+        window=projection.window,
+        document=document,
+        preview_open=preview_open,
+        preview_state_was_reset=preview_state_was_reset,
+        error_message=error_message,
+    )
+
+
 __all__ = [
     "FrozenReviewSummaryDTO",
     "ScorecardCoachingResult",
+    "ScorecardPrintResult",
     "build_coaching_history_df",
     "build_frozen_review_comparison_df",
     "build_frozen_review_summary",
     "build_frozen_reviews_df",
     "clear_coaching_edit_state",
     "clear_coaching_form_inputs",
+    "load_employee_print_document",
+    "render_employee_print_section",
     "render_scorecard_coaching_section",
+    "reset_print_preview_state",
     "reset_transient_coaching_state",
     "run_async",
     "submit_create_coaching_record",

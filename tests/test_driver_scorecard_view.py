@@ -19,6 +19,7 @@ import pandas as pd
 import pytest
 import pytest_asyncio
 import streamlit as st
+import streamlit.components.v1 as st_components
 from sqlalchemy import event, select, text
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
@@ -66,7 +67,12 @@ from src.performance_models import (
     SamsaraShiftRecordDTO,
     SpeedingProvenance,
 )
-from src.performance_service import PerformanceConflictError, load_driver_scorecard
+from src.performance_service import (
+    PerformanceConflictError,
+    create_coaching_record,
+    export_employee_print_document,
+    load_driver_scorecard,
+)
 from src.ui import driver_scorecard_view as sc_mod
 from src.ui import scorecard_coaching as coach_mod
 
@@ -160,6 +166,8 @@ def _install_fake_widgets(
         "dataframes": [],
         "metrics": [],
         "buttons": [],
+        "download_buttons": [],
+        "html_previews": [],
         "selectboxes": {},
         "session_keys_written": [],
     }
@@ -270,12 +278,34 @@ def _install_fake_widgets(
         recorded["buttons"].append({"label": label, "key": key, "disabled": disabled})
         return bool(clicks.get(key, False)) and not disabled
 
+    def _fake_download_button(label: str, data: Any = b"", **kw: Any) -> bool:
+        key = str(kw.get("key") or label)
+        disabled = bool(kw.get("disabled", False))
+        recorded["download_buttons"].append(
+            {
+                "label": label,
+                "key": key,
+                "data": data,
+                "file_name": kw.get("file_name"),
+                "mime": kw.get("mime"),
+                "disabled": disabled,
+            }
+        )
+        return bool(clicks.get(key, False)) and not disabled
+
+    def _fake_components_html(html: str, **kw: Any) -> None:
+        recorded["html_previews"].append(
+            {"html": html, "height": kw.get("height"), "scrolling": kw.get("scrolling")}
+        )
+
     monkeypatch.setattr(st, "selectbox", _fake_selectbox)
     monkeypatch.setattr(st, "date_input", _fake_date_input)
     monkeypatch.setattr(st, "checkbox", _fake_checkbox)
     monkeypatch.setattr(st, "text_input", _fake_text_input)
     monkeypatch.setattr(st, "text_area", _fake_text_area)
     monkeypatch.setattr(st, "button", _fake_button)
+    monkeypatch.setattr(st, "download_button", _fake_download_button)
+    monkeypatch.setattr(st_components, "html", _fake_components_html)
     return recorded
 
 
@@ -2565,3 +2595,382 @@ def test_coaching_degraded_db_disables_buttons_and_refuses_writes_with_zero_sql(
         )
 
     assert sql_count == 0
+
+
+# ---------------------------------------------------------------------------
+# 7. Row 31b — Employee 1-on-1 Print Preview & One-Click HTML Download
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("label", "auth_ctx"),
+    [
+        ("none_with_ambient_mgr", None),
+        ("unauthenticated", _UNAUTH),
+        ("driver_no_pin", _DRV_NO_PIN),
+        ("driver_with_pin", _DRV_PIN),
+    ],
+)
+def test_employee_print_section_fails_closed_before_sql(
+    monkeypatch: pytest.MonkeyPatch,
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+    label: str,
+    auth_ctx: AuthContext | None,
+) -> None:
+    engine, sf = sqlite_env
+    asyncio.run(_seed_scorecard_fixture(sf))
+    win = DateWindow(date(2026, 12, 9), _TODAY)
+    proj = sc_mod.load_driver_scorecard_projection(
+        "scheduler:alex",
+        window=win,
+        auth_context=_MGR,
+        session_factory=sf,
+        as_of_date=_TODAY,
+    )
+    recorded = _install_fake_widgets(monkeypatch)
+    st.session_state[SESSION_MANAGER_EMAIL_KEY] = "fleet.manager@example.com"
+
+    sql_count = 0
+
+    @event.listens_for(engine.sync_engine, "before_cursor_execute")
+    def _count_sql(*_args: Any) -> None:
+        nonlocal sql_count
+        sql_count += 1
+
+    res = coach_mod.render_employee_print_section(
+        projection=proj,
+        auth_context=auth_ctx,
+        session_factory=sf,
+        as_of_date=_TODAY,
+    )
+    assert res is None
+    assert recorded["errors"], f"Expected auth error banner for {label}"
+    assert not recorded["html_previews"]
+    assert not recorded["download_buttons"]
+
+    with pytest.raises(AuthorizationError):
+        coach_mod.load_employee_print_document(
+            driver_key="scheduler:alex",
+            projection=proj,
+            as_of_date=_TODAY,
+            auth_context=auth_ctx,
+            session_factory=sf,
+        )
+
+    assert sql_count == 0, f"Unexpected SQL executed for {label}"
+
+
+def test_employee_print_preview_and_download_share_identical_task19_bytes_and_pass_canary_scan(
+    monkeypatch: pytest.MonkeyPatch,
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    _, sf = sqlite_env
+    asyncio.run(_seed_scorecard_fixture(sf))
+
+    # Seed private canaries: other driver in roster, DB coaching with private note & other-driver mention,
+    # raw internal exception note, and ranking metadata
+    async def _seed_canaries() -> None:
+        async with sf() as db:
+            db.add(
+                DriverProfileORM(
+                    name="CANARY_OTHER_DRIVER",
+                    shift_type="Morning",
+                    status="Active",
+                    avail_days_per_wk=5,
+                    min_wkly=3,
+                    max_wkly=5,
+                    target_2wk=8,
+                    target_w1=4,
+                    target_w2=4,
+                    hard_min_wkly=2,
+                )
+            )
+            db.add(
+                PerformanceExceptionORM(
+                    canonical_driver_key="scheduler:alex",
+                    shift_date=date(2026, 12, 17),
+                    logical_shift_key="alex-d4",
+                    category="other",
+                    custom_reason="CANARY_RAW_REASON_INTERNAL",
+                    notes="CANARY_RAW_REASON_NOTES CANARY_RANK_TIER CANARY_HARD_FLOOR",
+                    is_excused=True,
+                    exclude_from_attendance=False,
+                    exclude_from_punctuality=False,
+                    exclude_from_drive_time=False,
+                    exclude_from_target_rate=False,
+                    exclude_from_incomplete_rate=False,
+                    is_active=True,
+                    version=1,
+                    created_by="fleet.manager@example.com",
+                    updated_by="fleet.manager@example.com",
+                )
+            )
+            await db.commit()
+
+    asyncio.run(_seed_canaries())
+    # Safe coaching objective (must appear in employee printout, minus manager_notes)
+    asyncio.run(
+        create_coaching_record(
+            driver_identity="scheduler:alex",
+            coaching_date=_TODAY,
+            agreed_objectives="Keep 06:30 target consistency",
+            manager_notes="CANARY_MGR_NOTE confidential private manager note",
+            follow_up_date=date(2027, 1, 9),
+            status=CoachingStatus.IN_PROGRESS,
+            auth_context=_MGR,
+            session_factory=sf,
+        )
+    )
+    # Second coaching record mentioning another driver (must be redacted by Task 19!)
+    asyncio.run(
+        create_coaching_record(
+            driver_identity="scheduler:alex",
+            coaching_date=date(2026, 12, 18),
+            agreed_objectives="Compare pace with CANARY_OTHER_DRIVER",
+            manager_notes="CANARY_MGR_NOTE_2",
+            status=CoachingStatus.OPEN,
+            auth_context=_MGR,
+            session_factory=sf,
+        )
+    )
+
+    # Also seed an in-memory private draft note in session_state
+    st.session_state["coaching_manager_notes"] = "CANARY_DRAFT_MGR_NOTE"
+
+    rec = _install_fake_widgets(
+        monkeypatch,
+        inputs={
+            "scorecard_date_preset": "Last 14 days",
+            "coaching_print_preview_open": True,
+        },
+    )
+    res = sc_mod.render_driver_scorecard_view(
+        selected_driver_key="scheduler:alex",
+        auth_context=_MGR,
+        session_factory=sf,
+        as_of_date=_TODAY,
+    )
+    assert res is not None
+    assert res.print_result is not None
+    assert res.print_result.document is not None
+    assert res.print_result.preview_open is True
+    assert len(rec["html_previews"]) == 1
+    assert len(rec["download_buttons"]) == 1
+
+    preview_html: str = rec["html_previews"][0]["html"]
+    dl_btn = rec["download_buttons"][0]
+    dl_bytes: bytes = dl_btn["data"]
+    assert dl_btn["disabled"] is False
+    assert dl_btn["mime"] == "text/html"
+    assert str(dl_btn["file_name"]).endswith(".html")
+
+    # Byte-for-byte identity against Task 19 export_employee_print_document!
+    direct_doc = asyncio.run(
+        export_employee_print_document(
+            "scheduler:alex",
+            window=res.window,
+            as_of_date=_TODAY,
+            review_date=_TODAY,
+            auth_context=_MGR,
+            session_factory=sf,
+        )
+    )
+    assert preview_html.encode("utf-8") == dl_bytes
+    assert dl_bytes == direct_doc.html_bytes
+
+    # Positive printable content checks
+    assert "Alex" in preview_html
+    assert res.window.start_date.isoformat() in preview_html
+    assert res.window.end_date.isoformat() in preview_html
+    assert "Attendance" in preview_html
+    assert "Productivity" in preview_html
+    assert "Safety" in preview_html
+    assert "Keep 06:30 target consistency" in preview_html
+    assert "2027-01-09" in preview_html
+    assert "In Progress" in preview_html
+    assert "Hub Average" in preview_html or "Hub" in preview_html
+    assert "@media print" in preview_html
+    assert "Signature" in preview_html
+
+    # Negative canary & security scan on BOTH preview HTML and downloaded bytes
+    decoded_dl = dl_bytes.decode("utf-8")
+    for surface in (preview_html, decoded_dl):
+        for canary in (
+            "CANARY_MGR_NOTE",
+            "CANARY_DRAFT_MGR_NOTE",
+            "CANARY_OTHER_DRIVER",
+            "CANARY_RAW_REASON_INTERNAL",
+            "CANARY_RAW_REASON_NOTES",
+            "CANARY_RANK_TIER",
+            "CANARY_HARD_FLOOR",
+            "<script",
+            "http://",
+            "https://",
+        ):
+            assert canary not in surface, f"Leaked {canary!r} into employee printout"
+
+    # Key namespace check + logout purge
+    assert all(
+        k.startswith(("scorecard_", "coaching_")) for k in rec["session_keys_written"]
+    )
+    st.session_state[SESSION_MANAGER_EMAIL_KEY] = "fleet.manager@example.com"
+    logout_manager(session_state=st.session_state)
+    assert not any(
+        str(k).startswith(("scorecard_", "coaching_")) for k in st.session_state
+    )
+
+
+def test_employee_print_preview_resets_on_driver_and_window_switch(
+    monkeypatch: pytest.MonkeyPatch,
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    _, sf = sqlite_env
+    asyncio.run(_seed_scorecard_fixture(sf))
+
+    # 1. Open preview for Alex in Last 14 days
+    rec_alex = _install_fake_widgets(
+        monkeypatch,
+        inputs={
+            "scorecard_date_preset": "Last 14 days",
+            "coaching_print_preview_open": True,
+        },
+    )
+    res_alex = sc_mod.render_driver_scorecard_view(
+        selected_driver_key="scheduler:alex",
+        auth_context=_MGR,
+        session_factory=sf,
+        as_of_date=_TODAY,
+    )
+    assert res_alex is not None
+    assert res_alex.print_result is not None
+    assert res_alex.print_result.preview_open is True
+    assert len(rec_alex["html_previews"]) == 1
+    alex_bytes = rec_alex["download_buttons"][0]["data"]
+    assert b"Alex" in alex_bytes
+
+    # 2. Switch to Last 60 days (same driver) -> preview toggle resets to False!
+    rec_60 = _install_fake_widgets(
+        monkeypatch,
+        inputs={"scorecard_date_preset": "Last 60 days"},
+    )
+    res_60 = sc_mod.render_driver_scorecard_view(
+        selected_driver_key="scheduler:alex",
+        auth_context=_MGR,
+        session_factory=sf,
+        as_of_date=_TODAY,
+    )
+    assert res_60 is not None
+    assert res_60.print_result is not None
+    assert res_60.print_result.preview_state_was_reset is True
+    assert res_60.print_result.preview_open is False
+    assert not rec_60["html_previews"]
+    assert rec_60["download_buttons"][0]["data"] != alex_bytes
+
+    # 3. Re-open preview for Alex, then switch driver to Blake -> preview resets & Blake gets Blake's bytes!
+    st.session_state["coaching_print_preview_open"] = True
+    rec_blake = _install_fake_widgets(
+        monkeypatch,
+        inputs={
+            "scorecard_date_preset": "Last 60 days",
+            "scorecard_driver_key": "scheduler:blake",
+        },
+    )
+    res_blake = sc_mod.render_driver_scorecard_view(
+        selected_driver_key="scheduler:alex",
+        auth_context=_MGR,
+        session_factory=sf,
+        as_of_date=_TODAY,
+    )
+    assert res_blake is not None
+    assert res_blake.driver_key == "scheduler:blake"
+    assert res_blake.print_result is not None
+    assert res_blake.print_result.preview_open is False
+    assert not rec_blake["html_previews"]
+    blake_bytes = rec_blake["download_buttons"][0]["data"]
+    assert b"Blake" in blake_bytes
+    assert b"Alex" not in blake_bytes
+
+
+def test_employee_print_degraded_db_and_real_db_failure_disable_controls_with_sanitized_error(
+    monkeypatch: pytest.MonkeyPatch,
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    engine, sf = sqlite_env
+    asyncio.run(_seed_scorecard_fixture(sf))
+    win = DateWindow(date(2026, 12, 9), _TODAY)
+    proj = sc_mod.load_driver_scorecard_projection(
+        "scheduler:alex",
+        window=win,
+        auth_context=_MGR,
+        session_factory=sf,
+        as_of_date=_TODAY,
+    )
+
+    # 1. Degraded DB -> disabled controls and 0 SQL
+    st.session_state["db_read_error"] = True
+    rec_deg = _install_fake_widgets(
+        monkeypatch,
+        inputs={"coaching_print_preview_open": True},
+    )
+    sql_count = 0
+
+    @event.listens_for(engine.sync_engine, "before_cursor_execute")
+    def _count_sql(*_args: Any) -> None:
+        nonlocal sql_count
+        sql_count += 1
+
+    res_deg = coach_mod.render_employee_print_section(
+        projection=proj,
+        db_degraded=True,
+        auth_context=_MGR,
+        session_factory=sf,
+        as_of_date=_TODAY,
+    )
+    assert res_deg is not None
+    assert res_deg.document is None
+    assert res_deg.preview_open is False
+    assert not rec_deg["html_previews"]
+    assert len(rec_deg["download_buttons"]) == 1
+    assert rec_deg["download_buttons"][0]["disabled"] is True
+
+    with pytest.raises(RuntimeError, match="degraded"):
+        coach_mod.load_employee_print_document(
+            driver_key="scheduler:alex",
+            projection=proj,
+            db_degraded=True,
+            auth_context=_MGR,
+            session_factory=sf,
+        )
+    assert sql_count == 0
+
+    # 2. Real DB failure during export -> sanitized warning (zero DSN leak) and disabled controls
+    st.session_state["db_read_error"] = False
+    rec_err = _install_fake_widgets(
+        monkeypatch,
+        inputs={"coaching_print_preview_open": True},
+    )
+
+    def _broken_session_factory() -> Any:
+        raise RuntimeError(
+            "postgres://db_admin:top_secret_dsn_pw@neon.internal:5432/fleet_prod connection refused"
+        )
+
+    res_err = coach_mod.render_employee_print_section(
+        projection=proj,
+        db_degraded=False,
+        auth_context=_MGR,
+        session_factory=_broken_session_factory,
+        as_of_date=_TODAY,
+    )
+    assert res_err is not None
+    assert res_err.document is None
+    assert res_err.error_message is not None
+    assert not rec_err["html_previews"]
+    assert len(rec_err["download_buttons"]) == 1
+    assert rec_err["download_buttons"][0]["disabled"] is True
+    combined_msgs = " ".join(
+        rec_err["warnings"] + rec_err["errors"] + [res_err.error_message]
+    )
+    assert "postgres://" not in combined_msgs
+    assert "top_secret_dsn_pw" not in combined_msgs
+    assert "db_admin" not in combined_msgs

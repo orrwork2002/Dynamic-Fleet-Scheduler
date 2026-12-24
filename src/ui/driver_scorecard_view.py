@@ -57,6 +57,8 @@ from src.ui.performance_overview_view import (
 )
 from src.ui.scorecard_coaching import (
     ScorecardCoachingResult,
+    ScorecardPrintResult,
+    render_employee_print_section,
     render_scorecard_coaching_section,
 )
 
@@ -257,6 +259,7 @@ class DriverScorecardViewResult:
     active_shift_target: ScorecardShiftTargetDTO | None = None
     created_exception: PerformanceExceptionDTO | None = None
     coaching_result: ScorecardCoachingResult | None = None
+    print_result: ScorecardPrintResult | None = None
 
 
 def _format_shift_badge(shift_type: str | None) -> str:
@@ -1523,6 +1526,16 @@ def render_driver_scorecard_view(
                 "Failed to refresh Driver Scorecard after coaching/review write."
             )
 
+    st.divider()
+    print_result = render_employee_print_section(
+        projection=projection,
+        db_degraded=bool(st.session_state.get("db_read_error", False)),
+        auth_context=ctx,
+        session_factory=session_factory,
+        as_of_date=ref_today,
+        async_runner=async_runner,
+    )
+
     return DriverScorecardViewResult(
         driver_key=view_model.driver_key,
         window=window,
@@ -1532,6 +1545,7 @@ def render_driver_scorecard_view(
         active_shift_target=active_shift_target,
         created_exception=created_exception,
         coaching_result=coaching_result,
+        print_result=print_result,
     )
 
 
