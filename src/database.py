@@ -12,7 +12,8 @@ import threading
 import weakref
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
-from datetime import date, datetime
+from datetime import date, datetime, time
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -28,8 +29,11 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    Numeric,
+    PrimaryKeyConstraint,
     String,
     Text,
+    Time,
     UniqueConstraint,
     func,
     text,
@@ -1467,6 +1471,10 @@ class CallOutRecordORM(Base):
             "(is_excused = true AND incident_category IN ('excused_sick', 'excused_pto', 'excused_other'))",
             name="ck_call_out_records_excused_category_parity",
         ),
+        CheckConstraint(
+            "notice_minutes IS NULL OR notice_minutes >= 0",
+            name="ck_call_out_records_notice_minutes_non_neg",
+        ),
         Index("ix_call_out_records_date_driver", "calendar_date", "driver"),
         Index("ix_call_out_records_week_of", "week_of"),
     )
@@ -1491,6 +1499,13 @@ class CallOutRecordORM(Base):
         default="unexcused_callout",
         server_default=text("'unexcused_callout'"),
     )
+    scheduled_start_time: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    cancelled_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    notice_minutes: Mapped[int | None] = mapped_column(Integer, nullable=True)
     notes: Mapped[str] = mapped_column(Text, nullable=False, default="")
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
@@ -1542,6 +1557,10 @@ class TardinessRecordORM(Base):
             "(is_excused = true AND incident_category = 'excused_tardy')",
             name="ck_tardiness_records_excused_category_parity",
         ),
+        CheckConstraint(
+            "minutes_late IS NULL OR minutes_late >= 0",
+            name="ck_tardiness_records_minutes_late_non_neg",
+        ),
         Index("ix_tardiness_records_date_driver", "calendar_date", "driver"),
         Index("ix_tardiness_records_week_of", "week_of"),
     )
@@ -1563,6 +1582,13 @@ class TardinessRecordORM(Base):
         default="unexcused_tardy",
         server_default=text("'unexcused_tardy'"),
     )
+    scheduled_start_time: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    actual_arrival_time: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    minutes_late: Mapped[int | None] = mapped_column(Integer, nullable=True)
     notes: Mapped[str] = mapped_column(Text, nullable=False, default="")
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
@@ -1744,6 +1770,43 @@ class RankingPolicyConfigORM(Base):
             "min_scheduled_shifts_for_tier2 >= 0",
             name="ck_ranking_policy_min_shifts_non_neg",
         ),
+        CheckConstraint(
+            "driving_target_minutes > 0",
+            name="ck_ranking_policy_driving_target_pos",
+        ),
+        CheckConstraint(
+            "min_performance_shifts > 0",
+            name="ck_ranking_policy_min_perf_shifts_pos",
+        ),
+        CheckConstraint(
+            "short_shift_display_minutes > 0",
+            name="ck_ranking_policy_short_shift_display_pos",
+        ),
+        CheckConstraint(
+            "morning_shift_start_time < shift_midpoint_cutoff_time "
+            "AND shift_midpoint_cutoff_time < afternoon_shift_start_time",
+            name="ck_ranking_policy_shift_clock_order",
+        ),
+        CheckConstraint(
+            "scorecard_drive_weight >= 0",
+            name="ck_ranking_policy_sc_drive_w_non_neg",
+        ),
+        CheckConstraint(
+            "scorecard_on_time_weight >= 0",
+            name="ck_ranking_policy_sc_on_time_w_non_neg",
+        ),
+        CheckConstraint(
+            "scorecard_speed_weight >= 0",
+            name="ck_ranking_policy_sc_speed_w_non_neg",
+        ),
+        CheckConstraint(
+            "scorecard_target_weight >= 0",
+            name="ck_ranking_policy_sc_target_w_non_neg",
+        ),
+        CheckConstraint(
+            "scorecard_incomplete_weight >= 0",
+            name="ck_ranking_policy_sc_incomp_w_non_neg",
+        ),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
@@ -1767,6 +1830,66 @@ class RankingPolicyConfigORM(Base):
     )
     legacy_review_acknowledged: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    use_scorecard_ranking_inputs: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    driving_target_minutes: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=390, server_default=text("390")
+    )
+    min_performance_shifts: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=5, server_default=text("5")
+    )
+    morning_shift_start_time: Mapped[time] = mapped_column(
+        Time,
+        nullable=False,
+        default=time(6, 0),
+        server_default=text("'06:00:00'"),
+    )
+    afternoon_shift_start_time: Mapped[time] = mapped_column(
+        Time,
+        nullable=False,
+        default=time(14, 30),
+        server_default=text("'14:30:00'"),
+    )
+    shift_midpoint_cutoff_time: Mapped[time] = mapped_column(
+        Time,
+        nullable=False,
+        default=time(12, 0),
+        server_default=text("'12:00:00'"),
+    )
+    short_shift_display_minutes: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=360, server_default=text("360")
+    )
+    scorecard_drive_weight: Mapped[Decimal] = mapped_column(
+        Numeric(7, 4),
+        nullable=False,
+        default=Decimal("50.0000"),
+        server_default=text("50.0000"),
+    )
+    scorecard_on_time_weight: Mapped[Decimal] = mapped_column(
+        Numeric(7, 4),
+        nullable=False,
+        default=Decimal("30.0000"),
+        server_default=text("30.0000"),
+    )
+    scorecard_speed_weight: Mapped[Decimal] = mapped_column(
+        Numeric(7, 4),
+        nullable=False,
+        default=Decimal("20.0000"),
+        server_default=text("20.0000"),
+    )
+    scorecard_target_weight: Mapped[Decimal] = mapped_column(
+        Numeric(7, 4),
+        nullable=False,
+        default=Decimal("0.0000"),
+        server_default=text("0.0000"),
+    )
+    scorecard_incomplete_weight: Mapped[Decimal] = mapped_column(
+        Numeric(7, 4),
+        nullable=False,
+        default=Decimal("0.0000"),
+        server_default=text("0.0000"),
     )
     updated_by: Mapped[str] = mapped_column(
         String(128), nullable=False, default="system", server_default=text("'system'")
@@ -1913,6 +2036,935 @@ class DriverRankOverrideORM(Base):
         server_default=func.now(),
         onupdate=func.now(),
         nullable=False,
+    )
+
+
+# ------------------------------------------------------------------------------
+# 2.18 SamsaraImportBatchORM -> `samsara_import_batches` (`D-014h`)
+# ------------------------------------------------------------------------------
+class SamsaraImportBatchORM(Base):
+    """
+    Tracks Samsara CSV import batch provenance, reconciliation summary, preview digest,
+    yellow-issue acknowledgements, and commit/rollback lifecycle (`D-014h/i`).
+    """
+
+    __tablename__ = "samsara_import_batches"
+    __table_args__ = (
+        PrimaryKeyConstraint("id", name="pk_samsara_import_batches"),
+        CheckConstraint(
+            "status IN ('preview', 'committed', 'rolled_back')",
+            name="ck_samsara_import_batches_status",
+        ),
+        CheckConstraint(
+            "window_start_date <= window_end_date",
+            name="ck_samsara_import_batches_window_order",
+        ),
+        CheckConstraint(
+            "inserted_shift_count >= 0",
+            name="ck_samsara_import_batches_ins_cnt_non_neg",
+        ),
+        CheckConstraint(
+            "updated_shift_count >= 0",
+            name="ck_samsara_import_batches_upd_cnt_non_neg",
+        ),
+        CheckConstraint(
+            "unchanged_shift_count >= 0",
+            name="ck_samsara_import_batches_unch_cnt_non_neg",
+        ),
+        CheckConstraint(
+            "skipped_shift_count >= 0",
+            name="ck_samsara_import_batches_skip_cnt_non_neg",
+        ),
+        CheckConstraint(
+            "version >= 1",
+            name="ck_samsara_import_batches_version_pos",
+        ),
+        Index(
+            "ix_samsara_import_batches_window",
+            "window_start_date",
+            "window_end_date",
+        ),
+        Index("ix_samsara_import_batches_status", "status"),
+        Index(
+            "uq_samsara_import_batches_active_committed",
+            "content_set_digest",
+            "window_start_date",
+            "window_end_date",
+            unique=True,
+            sqlite_where=text("status = 'committed'"),
+            postgresql_where=text("status = 'committed'"),
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, autoincrement=True)
+    status: Mapped[str] = mapped_column(
+        String(24),
+        nullable=False,
+        default="preview",
+        server_default=text("'preview'"),
+    )
+    window_start_date: Mapped[date] = mapped_column(Date, nullable=False)
+    window_end_date: Mapped[date] = mapped_column(Date, nullable=False)
+    source_basenames_json: Mapped[list[str]] = mapped_column(
+        JSONB, nullable=False, default=list, server_default=text("'[]'")
+    )
+    file_sha256_hashes_json: Mapped[dict[str, str]] = mapped_column(
+        JSONB, nullable=False, default=dict, server_default=text("'{}'")
+    )
+    content_set_digest: Mapped[str] = mapped_column(String(128), nullable=False)
+    reconciliation_json: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, default=dict, server_default=text("'{}'")
+    )
+    inserted_shift_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    updated_shift_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    unchanged_shift_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    skipped_shift_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    preview_digest: Mapped[str] = mapped_column(String(128), nullable=False)
+    yellow_acknowledgements_json: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, default=dict, server_default=text("'{}'")
+    )
+    actor: Mapped[str] = mapped_column(String(128), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        nullable=False,
+    )
+    committed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    rolled_back_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    rolled_back_by: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    version: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1, server_default=text("1")
+    )
+
+
+# ------------------------------------------------------------------------------
+# 2.19 PerformanceArchivedDriverORM -> `performance_archived_drivers`
+# ------------------------------------------------------------------------------
+class PerformanceArchivedDriverORM(Base):
+    """
+    Stores archived performance-only drivers decoupled from active scheduling roster.
+    Never creates or references `driver_profiles`.
+    """
+
+    __tablename__ = "performance_archived_drivers"
+    __table_args__ = (
+        PrimaryKeyConstraint("id", name="pk_performance_archived_drivers"),
+        CheckConstraint(
+            "length(trim(display_label)) > 0",
+            name="ck_perf_archived_drivers_label_non_empty",
+        ),
+        CheckConstraint(
+            "length(trim(normalized_label)) > 0",
+            name="ck_perf_archived_drivers_norm_non_empty",
+        ),
+        Index("ix_perf_archived_drivers_normalized_label", "normalized_label"),
+        Index(
+            "uq_perf_archived_drivers_samsara_id",
+            "samsara_driver_id",
+            unique=True,
+            sqlite_where=text("samsara_driver_id IS NOT NULL"),
+            postgresql_where=text("samsara_driver_id IS NOT NULL"),
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, autoincrement=True)
+    display_label: Mapped[str] = mapped_column(String(128), nullable=False)
+    normalized_label: Mapped[str] = mapped_column(String(128), nullable=False)
+    samsara_driver_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    created_by: Mapped[str] = mapped_column(String(128), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        nullable=False,
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        onupdate=func.now(),
+        nullable=False,
+    )
+
+
+# ------------------------------------------------------------------------------
+# 2.20 SamsaraDriverMappingORM -> `samsara_driver_mappings`
+# ------------------------------------------------------------------------------
+class SamsaraDriverMappingORM(Base):
+    """
+    Maps a unique namespaced Samsara source key to EITHER a scheduler driver name
+    (non-FK so roster reloads never wipe mappings) OR an archived driver ID.
+    """
+
+    __tablename__ = "samsara_driver_mappings"
+    __table_args__ = (
+        PrimaryKeyConstraint("id", name="pk_samsara_driver_mappings"),
+        UniqueConstraint("source_key", name="uq_samsara_driver_mappings_source_key"),
+        CheckConstraint(
+            "length(trim(source_key)) > 0",
+            name="ck_samsara_driver_mappings_src_key_non_empty",
+        ),
+        CheckConstraint(
+            "(scheduler_driver_name IS NOT NULL AND length(trim(scheduler_driver_name)) > 0 "
+            "AND archived_driver_id IS NULL) OR "
+            "(scheduler_driver_name IS NULL AND archived_driver_id IS NOT NULL)",
+            name="ck_samsara_driver_mappings_exactly_one_target",
+        ),
+        CheckConstraint(
+            "version >= 1",
+            name="ck_samsara_driver_mappings_version_pos",
+        ),
+        Index("ix_samsara_driver_mappings_scheduler_name", "scheduler_driver_name"),
+        Index("ix_samsara_driver_mappings_archived_id", "archived_driver_id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, autoincrement=True)
+    source_key: Mapped[str] = mapped_column(String(160), nullable=False)
+    source_label: Mapped[str] = mapped_column(String(128), nullable=False)
+    samsara_driver_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    # Intentionally NOT a FK to driver_profiles.name so roster reloads preserve mappings.
+    scheduler_driver_name: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    archived_driver_id: Mapped[int | None] = mapped_column(
+        Integer,
+        ForeignKey(
+            "performance_archived_drivers.id",
+            ondelete="RESTRICT",
+            name="fk_samsara_driver_mappings_archived_driver_id",
+        ),
+        nullable=True,
+    )
+    actor: Mapped[str] = mapped_column(String(128), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        nullable=False,
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        onupdate=func.now(),
+        nullable=False,
+    )
+    version: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1, server_default=text("1")
+    )
+
+
+# ------------------------------------------------------------------------------
+# 2.21 SamsaraShiftRecordORM -> `samsara_shift_records`
+# ------------------------------------------------------------------------------
+class SamsaraShiftRecordORM(Base):
+    """
+    Authoritative per-shift Samsara telemetry record (CSV 2) keyed by canonical
+    driver identity and PT shift start date (`D-014d/h`).
+    """
+
+    __tablename__ = "samsara_shift_records"
+    __table_args__ = (
+        PrimaryKeyConstraint("id", name="pk_samsara_shift_records"),
+        UniqueConstraint(
+            "natural_shift_key", name="uq_samsara_shift_records_natural_key"
+        ),
+        CheckConstraint(
+            "driving_seconds >= 0",
+            name="ck_samsara_shift_records_drive_non_neg",
+        ),
+        CheckConstraint(
+            "break_seconds >= 0",
+            name="ck_samsara_shift_records_break_non_neg",
+        ),
+        CheckConstraint(
+            "speeding_seconds >= 0",
+            name="ck_samsara_shift_records_speed_non_neg",
+        ),
+        CheckConstraint(
+            "on_duty_seconds IS NULL OR on_duty_seconds >= 0",
+            name="ck_samsara_shift_records_duty_non_neg",
+        ),
+        CheckConstraint(
+            "speed_tracked_seconds IS NULL OR speed_tracked_seconds >= 0",
+            name="ck_samsara_shift_records_tracked_non_neg",
+        ),
+        CheckConstraint(
+            "speed_tracked_seconds IS NULL OR speeding_seconds <= speed_tracked_seconds",
+            name="ck_samsara_shift_records_speed_lte_tracked",
+        ),
+        CheckConstraint(
+            "displayed_speeding_pct IS NULL OR "
+            "(displayed_speeding_pct >= 0 AND displayed_speeding_pct <= 100)",
+            name="ck_samsara_shift_records_disp_pct_range",
+        ),
+        CheckConstraint(
+            "version >= 1",
+            name="ck_samsara_shift_records_version_pos",
+        ),
+        Index(
+            "ix_samsara_shift_records_driver_date",
+            "canonical_driver_key",
+            "shift_date",
+        ),
+        Index("ix_samsara_shift_records_shift_date", "shift_date"),
+        Index("ix_samsara_shift_records_source_batch", "source_import_batch_id"),
+        Index("ix_samsara_shift_records_last_batch", "last_updated_batch_id"),
+        Index(
+            "uq_samsara_shift_records_samsara_id",
+            "samsara_shift_id",
+            unique=True,
+            sqlite_where=text("samsara_shift_id IS NOT NULL"),
+            postgresql_where=text("samsara_shift_id IS NOT NULL"),
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, autoincrement=True)
+    canonical_driver_key: Mapped[str] = mapped_column(String(160), nullable=False)
+    shift_date: Mapped[date] = mapped_column(Date, nullable=False)
+    on_duty_start_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    first_drive_departure_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_drive_return_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    off_duty_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    driving_seconds: Mapped[int] = mapped_column(Integer, nullable=False)
+    break_seconds: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    speeding_seconds: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    on_duty_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    speed_tracked_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    displayed_speeding_pct: Mapped[Decimal | None] = mapped_column(
+        Numeric(6, 3), nullable=True
+    )
+    duty_record_incomplete: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    quality_codes_json: Mapped[list[str]] = mapped_column(
+        JSONB, nullable=False, default=list, server_default=text("'[]'")
+    )
+    data_notes_sanitized: Mapped[str | None] = mapped_column(Text, nullable=True)
+    samsara_shift_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    natural_shift_key: Mapped[str] = mapped_column(String(256), nullable=False)
+    source_import_batch_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey(
+            "samsara_import_batches.id",
+            ondelete="RESTRICT",
+            name="fk_samsara_shift_records_source_batch_id",
+        ),
+        nullable=False,
+    )
+    last_updated_batch_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey(
+            "samsara_import_batches.id",
+            ondelete="RESTRICT",
+            name="fk_samsara_shift_records_last_batch_id",
+        ),
+        nullable=False,
+    )
+    version: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1, server_default=text("1")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        nullable=False,
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        onupdate=func.now(),
+        nullable=False,
+    )
+
+
+# ------------------------------------------------------------------------------
+# 2.22 SamsaraShiftRevisionORM -> `samsara_shift_revisions`
+# ------------------------------------------------------------------------------
+class SamsaraShiftRevisionORM(Base):
+    """
+    Immutable per-batch shift insert/update revision log supporting safe batch reversal.
+    Intentionally carries NO FK to `samsara_shift_records` so rollback can delete
+    inserted shift rows while preserving complete revision evidence.
+    """
+
+    __tablename__ = "samsara_shift_revisions"
+    __table_args__ = (
+        PrimaryKeyConstraint("id", name="pk_samsara_shift_revisions"),
+        UniqueConstraint(
+            "batch_id",
+            "logical_shift_key",
+            "sequence_no",
+            name="uq_samsara_shift_revisions_batch_key_seq",
+        ),
+        CheckConstraint(
+            "sequence_no >= 1",
+            name="ck_samsara_shift_revisions_seq_pos",
+        ),
+        CheckConstraint(
+            "operation IN ('insert', 'update')",
+            name="ck_samsara_shift_revisions_operation",
+        ),
+        CheckConstraint(
+            "resulting_version >= 1",
+            name="ck_samsara_shift_revisions_version_pos",
+        ),
+        Index("ix_samsara_shift_revisions_batch_id", "batch_id"),
+        Index("ix_samsara_shift_revisions_logical_key", "logical_shift_key"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, autoincrement=True)
+    batch_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey(
+            "samsara_import_batches.id",
+            ondelete="RESTRICT",
+            name="fk_samsara_shift_revisions_batch_id",
+        ),
+        nullable=False,
+    )
+    logical_shift_key: Mapped[str] = mapped_column(String(256), nullable=False)
+    sequence_no: Mapped[int] = mapped_column(Integer, nullable=False)
+    operation: Mapped[str] = mapped_column(String(16), nullable=False)
+    before_json: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
+    after_json: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    resulting_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        nullable=False,
+    )
+
+
+# ------------------------------------------------------------------------------
+# 2.23 SamsaraDriverSummaryORM -> `samsara_driver_summaries`
+# ------------------------------------------------------------------------------
+class SamsaraDriverSummaryORM(Base):
+    """
+    Persisted CSV 1 per-driver summary row with explicit PT reporting window,
+    reconciliation status, and covered-row fingerprint for validated speed bridging.
+    """
+
+    __tablename__ = "samsara_driver_summaries"
+    __table_args__ = (
+        PrimaryKeyConstraint("id", name="pk_samsara_driver_summaries"),
+        UniqueConstraint(
+            "batch_id",
+            "source_identity_key",
+            name="uq_samsara_driver_summaries_batch_src",
+        ),
+        CheckConstraint(
+            "window_start_date <= window_end_date",
+            name="ck_samsara_driver_summaries_window_order",
+        ),
+        CheckConstraint(
+            "total_shifts_worked >= 0",
+            name="ck_samsara_driver_summaries_shifts_non_neg",
+        ),
+        CheckConstraint(
+            "total_drive_seconds >= 0",
+            name="ck_samsara_driver_summaries_drive_non_neg",
+        ),
+        CheckConstraint(
+            "avg_drive_seconds IS NULL OR avg_drive_seconds >= 0",
+            name="ck_samsara_driver_summaries_avg_drv_non_neg",
+        ),
+        CheckConstraint(
+            "avg_on_duty_seconds IS NULL OR avg_on_duty_seconds >= 0",
+            name="ck_samsara_driver_summaries_avg_duty_non_neg",
+        ),
+        CheckConstraint(
+            "avg_break_seconds IS NULL OR avg_break_seconds >= 0",
+            name="ck_samsara_driver_summaries_avg_brk_non_neg",
+        ),
+        CheckConstraint(
+            "total_speeding_seconds IS NULL OR total_speeding_seconds >= 0",
+            name="ck_samsara_driver_summaries_spd_non_neg",
+        ),
+        CheckConstraint(
+            "pooled_speeding_pct IS NULL OR "
+            "(pooled_speeding_pct >= 0 AND pooled_speeding_pct <= 100)",
+            name="ck_samsara_driver_summaries_spd_pct_range",
+        ),
+        CheckConstraint(
+            "speeding_pct_precision >= 0 AND speeding_pct_precision <= 6",
+            name="ck_samsara_driver_summaries_spd_prec_range",
+        ),
+        CheckConstraint(
+            "shifts_gte_6h IS NULL OR shifts_gte_6h >= 0",
+            name="ck_samsara_driver_summaries_gte6h_non_neg",
+        ),
+        CheckConstraint(
+            "pct_meeting_6h30_target IS NULL OR "
+            "(pct_meeting_6h30_target >= 0 AND pct_meeting_6h30_target <= 100)",
+            name="ck_samsara_driver_summaries_pct630_range",
+        ),
+        CheckConstraint(
+            "shifts_lt_6h IS NULL OR shifts_lt_6h >= 0",
+            name="ck_samsara_driver_summaries_lt6h_non_neg",
+        ),
+        CheckConstraint(
+            "shifts_lt_4h IS NULL OR shifts_lt_4h >= 0",
+            name="ck_samsara_driver_summaries_lt4h_non_neg",
+        ),
+        CheckConstraint(
+            "validation_result IN ('validated', 'mismatched', 'unvalidated', 'skipped')",
+            name="ck_samsara_driver_summaries_val_result",
+        ),
+        Index(
+            "ix_samsara_driver_summaries_driver_window",
+            "resolved_driver_key",
+            "window_start_date",
+            "window_end_date",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, autoincrement=True)
+    batch_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey(
+            "samsara_import_batches.id",
+            ondelete="RESTRICT",
+            name="fk_samsara_driver_summaries_batch_id",
+        ),
+        nullable=False,
+    )
+    source_identity_key: Mapped[str] = mapped_column(String(160), nullable=False)
+    source_driver_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    resolved_driver_key: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    driver_status: Mapped[str] = mapped_column(String(32), nullable=False)
+    window_start_date: Mapped[date] = mapped_column(Date, nullable=False)
+    window_end_date: Mapped[date] = mapped_column(Date, nullable=False)
+    total_shifts_worked: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    total_drive_seconds: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    avg_drive_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    avg_on_duty_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    avg_break_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    total_speeding_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    pooled_speeding_pct: Mapped[Decimal | None] = mapped_column(
+        Numeric(7, 4), nullable=True
+    )
+    speeding_pct_precision: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=2, server_default=text("2")
+    )
+    shifts_gte_6h: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    pct_meeting_6h30_target: Mapped[Decimal | None] = mapped_column(
+        Numeric(6, 3), nullable=True
+    )
+    shifts_lt_6h: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    shifts_lt_4h: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    validation_result: Mapped[str] = mapped_column(
+        String(24),
+        nullable=False,
+        default="unvalidated",
+        server_default=text("'unvalidated'"),
+    )
+    covered_row_fingerprint: Mapped[str | None] = mapped_column(
+        String(128), nullable=True
+    )
+    raw_summary_json: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, default=dict, server_default=text("'{}'")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        nullable=False,
+    )
+
+
+# ------------------------------------------------------------------------------
+# 2.24 SamsaraHubSummaryORM -> `samsara_hub_summaries`
+# ------------------------------------------------------------------------------
+class SamsaraHubSummaryORM(Base):
+    """
+    Persisted CSV 3 hub-level summary metric row kept distinct from accepted shift totals.
+    """
+
+    __tablename__ = "samsara_hub_summaries"
+    __table_args__ = (
+        PrimaryKeyConstraint("id", name="pk_samsara_hub_summaries"),
+        UniqueConstraint(
+            "batch_id",
+            "metric_name",
+            name="uq_samsara_hub_summaries_batch_metric",
+        ),
+        CheckConstraint(
+            "length(trim(metric_name)) > 0",
+            name="ck_samsara_hub_summaries_metric_non_empty",
+        ),
+        Index("ix_samsara_hub_summaries_batch_id", "batch_id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, autoincrement=True)
+    batch_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey(
+            "samsara_import_batches.id",
+            ondelete="RESTRICT",
+            name="fk_samsara_hub_summaries_batch_id",
+        ),
+        nullable=False,
+    )
+    metric_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    value_text: Mapped[str] = mapped_column(String(128), nullable=False)
+    numeric_value: Mapped[Decimal | None] = mapped_column(Numeric(14, 4), nullable=True)
+    unit: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="", server_default=text("''")
+    )
+    basis_note: Mapped[str] = mapped_column(
+        Text, nullable=False, default="", server_default=text("''")
+    )
+    validation_delta_json: Mapped[dict[str, Any] | None] = mapped_column(
+        JSONB, nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        nullable=False,
+    )
+
+
+# ------------------------------------------------------------------------------
+# 2.25 PerformanceExceptionORM -> `performance_exceptions` (`D-014e/g`)
+# ------------------------------------------------------------------------------
+class PerformanceExceptionORM(Base):
+    """
+    Manual performance & operational exception record with five independent metric
+    exclusion flags and soft-delete versioning (`D-014e/g`).
+    Deleting a linked `samsara_shift_records` row nulls `samsara_shift_record_id`
+    while preserving this record and its durable `logical_shift_key`.
+    """
+
+    __tablename__ = "performance_exceptions"
+    __table_args__ = (
+        PrimaryKeyConstraint("id", name="pk_performance_exceptions"),
+        CheckConstraint(
+            "duration_minutes IS NULL OR duration_minutes >= 0",
+            name="ck_perf_exceptions_duration_non_neg",
+        ),
+        CheckConstraint(
+            "category IN ("
+            "'tardiness', 'absence', 'late_cancellation', 'early_departure', "
+            "'incomplete_shift', 'vehicle_failure', 'weather_interruption', "
+            "'mandatory_meeting', 'training', 'management_directed', "
+            "'safety_fatigue_return', 'other')",
+            name="ck_perf_exceptions_category",
+        ),
+        CheckConstraint(
+            "category != 'other' OR "
+            "(custom_reason IS NOT NULL AND length(trim(custom_reason)) > 0)",
+            name="ck_perf_exceptions_other_custom_reason",
+        ),
+        CheckConstraint(
+            "version >= 1",
+            name="ck_perf_exceptions_version_pos",
+        ),
+        Index(
+            "ix_perf_exceptions_driver_date",
+            "canonical_driver_key",
+            "shift_date",
+        ),
+        Index("ix_perf_exceptions_shift_record_id", "samsara_shift_record_id"),
+        Index("ix_perf_exceptions_logical_shift_key", "logical_shift_key"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, autoincrement=True)
+    canonical_driver_key: Mapped[str] = mapped_column(String(160), nullable=False)
+    shift_date: Mapped[date] = mapped_column(Date, nullable=False)
+    schedule_calendar_date: Mapped[str | None] = mapped_column(
+        String(16), nullable=True
+    )
+    schedule_vehicle: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    schedule_shift_key: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    samsara_shift_record_id: Mapped[int | None] = mapped_column(
+        Integer,
+        ForeignKey(
+            "samsara_shift_records.id",
+            ondelete="SET NULL",
+            name="fk_perf_exceptions_samsara_shift_id",
+        ),
+        nullable=True,
+    )
+    logical_shift_key: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    occurred_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    duration_minutes: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    category: Mapped[str] = mapped_column(String(32), nullable=False)
+    custom_reason: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    notes: Mapped[str] = mapped_column(
+        Text, nullable=False, default="", server_default=text("''")
+    )
+    is_excused: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    exclude_from_attendance: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    exclude_from_punctuality: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    exclude_from_drive_time: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    exclude_from_target_rate: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    exclude_from_incomplete_rate: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    is_active: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default=text("true")
+    )
+    version: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1, server_default=text("1")
+    )
+    created_by: Mapped[str] = mapped_column(String(128), nullable=False)
+    updated_by: Mapped[str] = mapped_column(String(128), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        nullable=False,
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        onupdate=func.now(),
+        nullable=False,
+    )
+
+
+# ------------------------------------------------------------------------------
+# 2.26 PerformanceExceptionAuditLogORM -> `performance_exception_audit_logs`
+# ------------------------------------------------------------------------------
+class PerformanceExceptionAuditLogORM(Base):
+    """
+    Append-only audit trail for every `performance_exceptions` lifecycle change.
+    `ON DELETE RESTRICT` prevents hard-deleting an audited exception.
+    """
+
+    __tablename__ = "performance_exception_audit_logs"
+    __table_args__ = (
+        PrimaryKeyConstraint("id", name="pk_performance_exception_audit_logs"),
+        CheckConstraint(
+            "action IN ('create', 'update', 'reclassify', 'soft_delete', 'restore')",
+            name="ck_perf_exc_audit_logs_action",
+        ),
+        Index(
+            "ix_perf_exc_audit_logs_exc_time_id",
+            "exception_id",
+            "created_at",
+            "id",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, autoincrement=True)
+    exception_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey(
+            "performance_exceptions.id",
+            ondelete="RESTRICT",
+            name="fk_perf_exc_audit_logs_exception_id",
+        ),
+        nullable=False,
+    )
+    actor: Mapped[str] = mapped_column(String(128), nullable=False)
+    action: Mapped[str] = mapped_column(String(32), nullable=False)
+    before_json: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
+    after_json: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        nullable=False,
+    )
+
+
+# ------------------------------------------------------------------------------
+# 2.27 DriverCoachingRecordORM -> `driver_coaching_records` (`D-014i`)
+# ------------------------------------------------------------------------------
+class DriverCoachingRecordORM(Base):
+    """
+    Dated 1-on-1 coaching record with separate employee-facing objectives and
+    confidential manager notes (`D-014i`).
+    """
+
+    __tablename__ = "driver_coaching_records"
+    __table_args__ = (
+        PrimaryKeyConstraint("id", name="pk_driver_coaching_records"),
+        CheckConstraint(
+            "length(trim(agreed_objectives)) > 0",
+            name="ck_driver_coaching_objectives_non_empty",
+        ),
+        CheckConstraint(
+            "follow_up_date IS NULL OR follow_up_date >= coaching_date",
+            name="ck_driver_coaching_followup_gte_date",
+        ),
+        CheckConstraint(
+            "completion_status IN ('Open', 'In Progress', 'Completed')",
+            name="ck_driver_coaching_status",
+        ),
+        CheckConstraint(
+            "version >= 1",
+            name="ck_driver_coaching_version_pos",
+        ),
+        Index(
+            "ix_driver_coaching_records_driver_date",
+            "canonical_driver_key",
+            "coaching_date",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, autoincrement=True)
+    canonical_driver_key: Mapped[str] = mapped_column(String(160), nullable=False)
+    coaching_date: Mapped[date] = mapped_column(Date, nullable=False)
+    agreed_objectives: Mapped[str] = mapped_column(Text, nullable=False)
+    manager_notes: Mapped[str] = mapped_column(
+        Text, nullable=False, default="", server_default=text("''")
+    )
+    follow_up_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    completion_status: Mapped[str] = mapped_column(
+        String(24),
+        nullable=False,
+        default="Open",
+        server_default=text("'Open'"),
+    )
+    created_by: Mapped[str] = mapped_column(String(128), nullable=False)
+    updated_by: Mapped[str] = mapped_column(String(128), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        nullable=False,
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        onupdate=func.now(),
+        nullable=False,
+    )
+    version: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1, server_default=text("1")
+    )
+
+
+# ------------------------------------------------------------------------------
+# 2.28 PerformanceReviewSnapshotORM -> `performance_review_snapshots`
+# ------------------------------------------------------------------------------
+class PerformanceReviewSnapshotORM(Base):
+    """
+    Immutable point-in-time driver scorecard review snapshot optionally linked
+    to a coaching record (`ON DELETE SET NULL`).
+    """
+
+    __tablename__ = "performance_review_snapshots"
+    __table_args__ = (
+        PrimaryKeyConstraint("id", name="pk_performance_review_snapshots"),
+        CheckConstraint(
+            "window_start_date <= window_end_date",
+            name="ck_perf_review_snapshots_window_order",
+        ),
+        Index(
+            "ix_perf_review_snapshots_driver_as_of",
+            "canonical_driver_key",
+            "as_of_date",
+        ),
+        Index("ix_perf_review_snapshots_coaching_id", "coaching_record_id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, autoincrement=True)
+    canonical_driver_key: Mapped[str] = mapped_column(String(160), nullable=False)
+    as_of_date: Mapped[date] = mapped_column(Date, nullable=False)
+    window_start_date: Mapped[date] = mapped_column(Date, nullable=False)
+    window_end_date: Mapped[date] = mapped_column(Date, nullable=False)
+    actor: Mapped[str] = mapped_column(String(128), nullable=False)
+    snapshot_payload_json: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    coaching_record_id: Mapped[int | None] = mapped_column(
+        Integer,
+        ForeignKey(
+            "driver_coaching_records.id",
+            ondelete="SET NULL",
+            name="fk_perf_review_snapshots_coaching_id",
+        ),
+        nullable=True,
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        nullable=False,
+    )
+
+
+# ------------------------------------------------------------------------------
+# 2.29 RankingSnapshotORM -> `ranking_snapshots` (`D-014c/i`)
+# ------------------------------------------------------------------------------
+class RankingSnapshotORM(Base):
+    """
+    Immutable fleet ranking history snapshot emitted atomically with every committed
+    Samsara import or effective ranking configuration mutation.
+    """
+
+    __tablename__ = "ranking_snapshots"
+    __table_args__ = (
+        PrimaryKeyConstraint("id", name="pk_ranking_snapshots"),
+        UniqueConstraint("event_id", name="uq_ranking_snapshots_event_id"),
+        CheckConstraint(
+            "window_start_date <= window_end_date",
+            name="ck_ranking_snapshots_window_order",
+        ),
+        CheckConstraint(
+            "ranking_mode IN ('legacy', 'scorecard')",
+            name="ck_ranking_snapshots_mode",
+        ),
+        Index("ix_ranking_snapshots_created_at", "created_at"),
+        Index("ix_ranking_snapshots_import_batch_id", "import_batch_id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, autoincrement=True)
+    event_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    cause: Mapped[str] = mapped_column(String(64), nullable=False)
+    import_batch_id: Mapped[int | None] = mapped_column(
+        Integer,
+        ForeignKey(
+            "samsara_import_batches.id",
+            ondelete="SET NULL",
+            name="fk_ranking_snapshots_import_batch_id",
+        ),
+        nullable=True,
+    )
+    actor: Mapped[str] = mapped_column(String(128), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        nullable=False,
+    )
+    window_start_date: Mapped[date] = mapped_column(Date, nullable=False)
+    window_end_date: Mapped[date] = mapped_column(Date, nullable=False)
+    ranking_mode: Mapped[str] = mapped_column(String(24), nullable=False)
+    policy_json: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    weights_json: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    input_summary_json: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    driver_entries_json: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSONB, nullable=False
     )
 
 

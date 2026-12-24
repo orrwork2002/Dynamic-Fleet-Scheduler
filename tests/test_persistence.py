@@ -1563,3 +1563,256 @@ async def test_record_tardiness_rejects_stale_overwrite_and_date_loader_enforces
             session=async_db_session,
             auth_context=mgr_ctx,
         )
+
+
+@pytest.mark.asyncio
+async def test_save_persistent_app_state_roster_reload_preserves_all_performance_tables(
+    async_db_session: AsyncSession,
+) -> None:
+    """
+    Verifies full roster replacement via `save_persistent_app_state()` leaves ALL 12
+    scorecard/performance tables plus additive policy/attendance columns 100% intact.
+    """
+    from datetime import UTC, date, datetime, time
+    from decimal import Decimal
+
+    from src.database import (
+        DriverCoachingRecordORM,
+        PerformanceArchivedDriverORM,
+        PerformanceExceptionAuditLogORM,
+        PerformanceExceptionORM,
+        PerformanceReviewSnapshotORM,
+        RankingSnapshotORM,
+        SamsaraDriverMappingORM,
+        SamsaraDriverSummaryORM,
+        SamsaraHubSummaryORM,
+        SamsaraImportBatchORM,
+        SamsaraShiftRecordORM,
+        SamsaraShiftRevisionORM,
+    )
+
+    fleet = get_default_fleet()
+    drivers = get_default_drivers()
+    sys_params = SystemConstraintParams()
+    cycle_dates = CycleDateConfig()
+    config = SolverConfig()
+    sched_res = build_control_panel_baseline_result(
+        fleet, drivers, sys_params, cycle_dates, config
+    )
+
+    # 1. Persist initial roster state
+    await save_persistent_app_state(
+        fleet=fleet,
+        drivers=drivers,
+        system_params=sys_params,
+        cycle_dates=cycle_dates,
+        config=config,
+        schedule_result=sched_res,
+        session=async_db_session,
+        auth_context=_MGR_CTX,
+    )
+
+    # 2. Populate policy, attendance ledgers with new fields, and all 12 performance tables
+    policy = RankingPolicyConfigORM(
+        id=1,
+        use_scorecard_ranking_inputs=True,
+        driving_target_minutes=400,
+        morning_shift_start_time=time(5, 45),
+        shift_midpoint_cutoff_time=time(11, 30),
+        afternoon_shift_start_time=time(14, 15),
+        scorecard_drive_weight=Decimal("45.0000"),
+    )
+    callout = CallOutRecordORM(
+        week_of="2026-12-06",
+        day_idx=1,
+        day_label="Mon 7th",
+        calendar_date="2026-12-07",
+        vehicle="102",
+        shift="Morning",
+        driver="Alex",
+        scheduled_start_time=datetime(2026, 12, 7, 14, 0, tzinfo=UTC),
+        cancelled_at=datetime(2026, 12, 7, 13, 0, tzinfo=UTC),
+        notice_minutes=60,
+    )
+    tardy = TardinessRecordORM(
+        week_of="2026-12-06",
+        day_idx=2,
+        day_label="Tue 8th",
+        calendar_date="2026-12-08",
+        vehicle="102",
+        shift="Morning",
+        driver="Alex",
+        scheduled_start_time=datetime(2026, 12, 8, 14, 0, tzinfo=UTC),
+        actual_arrival_time=datetime(2026, 12, 8, 14, 15, tzinfo=UTC),
+        minutes_late=15,
+    )
+    batch = SamsaraImportBatchORM(
+        status="committed",
+        window_start_date=date(2026, 12, 9),
+        window_end_date=date(2026, 12, 22),
+        content_set_digest="sha256:save-state-reload",
+        preview_digest="sha256:prev-save-state",
+        actor="fleet.manager@example.com",
+    )
+    archived = PerformanceArchivedDriverORM(
+        display_label="Archived D18",
+        normalized_label="archived d18",
+        samsara_driver_id="ext-d18-reload",
+        created_by="fleet.manager@example.com",
+    )
+    async_db_session.add_all([policy, callout, tardy, batch, archived])
+    await async_db_session.flush()
+
+    mapping = SamsaraDriverMappingORM(
+        source_key="id:ext-alex-reload",
+        source_label="Alex",
+        samsara_driver_id="ext-alex-reload",
+        scheduler_driver_name="Alex",
+        actor="fleet.manager@example.com",
+    )
+    shift = SamsaraShiftRecordORM(
+        canonical_driver_key="scheduler:alex",
+        shift_date=date(2026, 12, 9),
+        driving_seconds=23400,
+        natural_shift_key="scheduler:alex|2026-12-09|reload-test",
+        source_import_batch_id=batch.id,
+        last_updated_batch_id=batch.id,
+    )
+    async_db_session.add_all([mapping, shift])
+    await async_db_session.flush()
+
+    rev = SamsaraShiftRevisionORM(
+        batch_id=batch.id,
+        logical_shift_key=shift.natural_shift_key,
+        sequence_no=1,
+        operation="insert",
+        after_json={"driving_seconds": 23400},
+        resulting_version=1,
+    )
+    drv_sum = SamsaraDriverSummaryORM(
+        batch_id=batch.id,
+        source_identity_key="id:ext-alex-reload",
+        source_driver_name="Alex",
+        resolved_driver_key="scheduler:alex",
+        driver_status="Active",
+        window_start_date=date(2026, 12, 9),
+        window_end_date=date(2026, 12, 22),
+        total_shifts_worked=1,
+        total_drive_seconds=23400,
+        validation_result="validated",
+    )
+    hub_sum = SamsaraHubSummaryORM(
+        batch_id=batch.id,
+        metric_name="Total Driving Time",
+        value_text="06:30",
+        numeric_value=Decimal("23400.0000"),
+    )
+    exc = PerformanceExceptionORM(
+        canonical_driver_key="scheduler:alex",
+        shift_date=date(2026, 12, 9),
+        samsara_shift_record_id=shift.id,
+        logical_shift_key=shift.natural_shift_key,
+        category="weather_interruption",
+        is_excused=True,
+        exclude_from_drive_time=True,
+        created_by="fleet.manager@example.com",
+        updated_by="fleet.manager@example.com",
+    )
+    coaching = DriverCoachingRecordORM(
+        canonical_driver_key="scheduler:alex",
+        coaching_date=date(2026, 12, 23),
+        agreed_objectives="Consistent on-time departure",
+        created_by="fleet.manager@example.com",
+        updated_by="fleet.manager@example.com",
+    )
+    async_db_session.add_all([rev, drv_sum, hub_sum, exc, coaching])
+    await async_db_session.flush()
+
+    audit = PerformanceExceptionAuditLogORM(
+        exception_id=exc.id,
+        actor="fleet.manager@example.com",
+        action="create",
+        after_json={"category": "weather_interruption"},
+    )
+    review_snap = PerformanceReviewSnapshotORM(
+        canonical_driver_key="scheduler:alex",
+        as_of_date=date(2026, 12, 23),
+        window_start_date=date(2026, 12, 9),
+        window_end_date=date(2026, 12, 22),
+        actor="fleet.manager@example.com",
+        snapshot_payload_json={"avg_drive_seconds": 23400},
+        coaching_record_id=coaching.id,
+    )
+    rank_snap = RankingSnapshotORM(
+        event_id="evt-reload-001",
+        cause="samsara_import_commit",
+        import_batch_id=batch.id,
+        actor="fleet.manager@example.com",
+        window_start_date=date(2026, 12, 9),
+        window_end_date=date(2026, 12, 22),
+        ranking_mode="scorecard",
+        policy_json={},
+        weights_json={},
+        input_summary_json={},
+        driver_entries_json=[],
+    )
+    async_db_session.add_all([audit, review_snap, rank_snap])
+    await async_db_session.commit()
+
+    # 3. Full roster replacement via save_persistent_app_state() removing "Alex"
+    replaced_drivers = [d for d in drivers if d.name != "Alex"]
+    replaced_res = build_control_panel_baseline_result(
+        fleet, replaced_drivers, sys_params, cycle_dates, config
+    )
+    await save_persistent_app_state(
+        fleet=fleet,
+        drivers=replaced_drivers,
+        system_params=sys_params,
+        cycle_dates=cycle_dates,
+        config=config,
+        schedule_result=replaced_res,
+        session=async_db_session,
+        auth_context=_MGR_CTX,
+    )
+    await async_db_session.commit()
+
+    # 4. Verify "Alex" is gone from driver_profiles, while ALL 12 performance tables & policy/ledgers survive
+    assert await async_db_session.get(DriverProfileORM, "Alex") is None
+
+    reloaded_policy = await async_db_session.get(RankingPolicyConfigORM, 1)
+    assert reloaded_policy is not None
+    assert reloaded_policy.use_scorecard_ranking_inputs is True
+    assert reloaded_policy.driving_target_minutes == 400
+    assert reloaded_policy.scorecard_drive_weight == Decimal("45.0000")
+
+    reloaded_co = (
+        await async_db_session.execute(
+            select(CallOutRecordORM).where(CallOutRecordORM.driver == "Alex")
+        )
+    ).scalar_one()
+    assert reloaded_co.notice_minutes == 60
+    reloaded_td = (
+        await async_db_session.execute(
+            select(TardinessRecordORM).where(TardinessRecordORM.driver == "Alex")
+        )
+    ).scalar_one()
+    assert reloaded_td.minutes_late == 15
+
+    for orm_cls in (
+        SamsaraImportBatchORM,
+        PerformanceArchivedDriverORM,
+        SamsaraDriverMappingORM,
+        SamsaraShiftRecordORM,
+        SamsaraShiftRevisionORM,
+        SamsaraDriverSummaryORM,
+        SamsaraHubSummaryORM,
+        PerformanceExceptionORM,
+        PerformanceExceptionAuditLogORM,
+        DriverCoachingRecordORM,
+        PerformanceReviewSnapshotORM,
+        RankingSnapshotORM,
+    ):
+        rows = (await async_db_session.execute(select(orm_cls))).scalars().all()
+        assert len(rows) == 1, (
+            f"{orm_cls.__tablename__} lost rows after save_persistent_app_state() roster reload"
+        )
