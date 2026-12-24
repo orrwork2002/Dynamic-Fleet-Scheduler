@@ -1,0 +1,910 @@
+"""Async SQLite integration & RBAC tests for Task 16 (Exceptions & Immutable Audit Logs)."""
+
+from __future__ import annotations
+
+import ast
+from collections.abc import AsyncGenerator
+from datetime import UTC, date, datetime
+from pathlib import Path
+
+import pytest
+import pytest_asyncio
+import streamlit as st
+from sqlalchemy import event, func, select, text
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import (
+    AsyncEngine,
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
+)
+
+from src.auth import SESSION_MANAGER_EMAIL_KEY, AuthContext, AuthorizationError
+from src.database import (
+    Base,
+    CallOutRecordORM,
+    DriverProfileORM,
+    PerformanceExceptionAuditLogORM,
+    PerformanceExceptionORM,
+    SamsaraImportBatchORM,
+    SamsaraShiftRecordORM,
+    SystemConstraintParamsORM,
+    TardinessRecordORM,
+)
+from src.performance_engine import reduce_productivity
+from src.performance_models import (
+    OPERATIONAL_EXCUSED_DEFAULT_CATEGORIES,
+    CanonicalDriverIdentity,
+    DateWindow,
+    ExceptionExclusionFlags,
+    PerformanceExceptionCategory,
+    SamsaraShiftRecordDTO,
+)
+from src.performance_service import (
+    PerformanceConflictError,
+    PerformanceNotFoundError,
+    create_performance_exception,
+    get_performance_exception,
+    get_performance_exception_audit_logs,
+    list_performance_exceptions,
+    reclassify_attendance_incident,
+    reclassify_performance_exception,
+    soft_delete_performance_exception,
+    update_performance_exception,
+)
+from src.performance_store import (
+    append_exception_audit_log_in_session,
+    create_performance_exception_in_session,
+    get_performance_exception_in_session,
+    list_exception_audit_logs_in_session,
+    list_performance_exceptions_in_session,
+    soft_delete_performance_exception_in_session,
+    update_performance_exception_in_session,
+)
+from tests.conftest import REPO_ROOT, AttrDict
+
+_MGR_1 = AuthContext.manager("fleet.manager@example.com")
+_MGR_2 = AuthContext.manager("dispatch.lead@example.com")
+_UNAUTH = AuthContext.unauthenticated()
+_DRV_NO_PIN = AuthContext.driver(passcode_version=1)
+_DRV_WITH_PIN = AuthContext.driver(
+    passcode_version=1,
+    driver_name="Alex",
+    driver_pin_verified=True,
+    driver_pin_version=1,
+)
+_ALEX = CanonicalDriverIdentity.for_scheduler("Alex")
+
+
+def _enable_sqlite_fks(engine: AsyncEngine) -> None:
+    @event.listens_for(engine.sync_engine, "connect")
+    def _on_connect(dbapi_connection: object, _conn_record: object) -> None:
+        cursor = dbapi_connection.cursor()  # type: ignore[attr-defined]
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.close()
+
+
+@pytest_asyncio.fixture
+async def file_sqlite_db(
+    tmp_path: Path,
+) -> AsyncGenerator[
+    tuple[
+        AsyncEngine,
+        async_sessionmaker[AsyncSession],
+        AsyncEngine,
+        async_sessionmaker[AsyncSession],
+    ],
+    None,
+]:
+    """Provides TWO independent async engines/sessionmakers over the same SQLite file."""
+    db_file = tmp_path / "perf_exceptions_test.db"
+    url = f"sqlite+aiosqlite:///{db_file.as_posix()}"
+
+    engine_a = create_async_engine(url)
+    engine_b = create_async_engine(url)
+    _enable_sqlite_fks(engine_a)
+    _enable_sqlite_fks(engine_b)
+
+    async with engine_a.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+
+    factory_a = async_sessionmaker(
+        bind=engine_a, class_=AsyncSession, expire_on_commit=False, autoflush=False
+    )
+    factory_b = async_sessionmaker(
+        bind=engine_b, class_=AsyncSession, expire_on_commit=False, autoflush=False
+    )
+
+    async with factory_a() as seed_session:
+        seed_session.add(SystemConstraintParamsORM(id=1))
+        seed_session.add(
+            DriverProfileORM(
+                name="Alex",
+                shift_type="Morning",
+                min_wkly=3,
+                max_wkly=5,
+                hard_min_wkly=2,
+            )
+        )
+        await seed_session.commit()
+
+    try:
+        yield engine_a, factory_a, engine_b, factory_b
+    finally:
+        await engine_a.dispose()
+        await engine_b.dispose()
+
+
+def test_store_and_service_import_boundaries() -> None:
+    """Enforces zero `streamlit` imports and strict downward call direction."""
+    store_src = (REPO_ROOT / "src" / "performance_store.py").read_text(encoding="utf-8")
+    service_src = (REPO_ROOT / "src" / "performance_service.py").read_text(
+        encoding="utf-8"
+    )
+
+    def _imported_modules(source: str) -> set[str]:
+        tree = ast.parse(source)
+        mods: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    mods.add(alias.name)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                mods.add(node.module)
+        return mods
+
+    store_imports = _imported_modules(store_src)
+    service_imports = _imported_modules(service_src)
+
+    assert "streamlit" not in store_imports
+    assert "streamlit" not in service_imports
+    for forbidden in (
+        "src.ranking_store",
+        "src.ranking_engine",
+        "src.performance_service",
+        "src.history_store",
+        "src.swap_routes",
+        "src.attendance_service",
+    ):
+        assert forbidden not in store_imports, (
+            f"performance_store.py must not import {forbidden}"
+        )
+    assert "src.history_store" not in service_imports
+
+
+@pytest.mark.asyncio
+async def test_all_12_categories_defaults_custom_reason_and_five_independent_flags(
+    file_sqlite_db: tuple[
+        AsyncEngine,
+        async_sessionmaker[AsyncSession],
+        AsyncEngine,
+        async_sessionmaker[AsyncSession],
+    ],
+) -> None:
+    """Verifies all 12 categories, 6 operational excused defaults, OTHER custom_reason, and 5 flags."""
+    _, factory_a, _, factory_b = file_sqlite_db
+
+    # 1. All 12 categories obey operational excused defaults and round-trip from a second connection.
+    created_ids: dict[PerformanceExceptionCategory, int] = {}
+    for idx, cat in enumerate(PerformanceExceptionCategory):
+        custom_reason = (
+            "Detour per municipal closure"
+            if cat is PerformanceExceptionCategory.OTHER
+            else None
+        )
+        dto = await create_performance_exception(
+            driver_identity=_ALEX,
+            shift_date=date(2026, 12, 1 + idx),
+            category=cat,
+            custom_reason=custom_reason,
+            notes=f"Category test {cat.value}",
+            auth_context=_MGR_1,
+            session_factory=factory_a,
+        )
+        assert dto.exception_id is not None
+        created_ids[cat] = dto.exception_id
+
+        expected_excused = cat in OPERATIONAL_EXCUSED_DEFAULT_CATEGORIES
+        expected_flags = ExceptionExclusionFlags.default_for_category(cat)
+        assert dto.is_excused is expected_excused
+        assert dto.exclusion_flags == expected_flags
+        assert dto.version == 1
+        assert dto.is_active is True
+
+        # Reopen from a SECOND independent DB connection.
+        reopened = await get_performance_exception(
+            dto.exception_id, auth_context=_MGR_2, session_factory=factory_b
+        )
+        assert reopened is not None
+        assert reopened.category is cat
+        assert reopened.is_excused is expected_excused
+        assert reopened.exclusion_flags == expected_flags
+        assert reopened.custom_reason == custom_reason
+
+    # 2. OTHER without custom_reason (or whitespace-only) is rejected before write.
+    for bad_reason in (None, "", "   "):
+        with pytest.raises(ValueError, match="custom_reason"):
+            await create_performance_exception(
+                driver_identity=_ALEX,
+                shift_date=date(2026, 12, 20),
+                category=PerformanceExceptionCategory.OTHER,
+                custom_reason=bad_reason,
+                auth_context=_MGR_1,
+                session_factory=factory_a,
+            )
+
+    # 3. Each of the 5 exclusion flags persists independently without cross-coupling.
+    flag_fields = (
+        "exclude_from_attendance",
+        "exclude_from_punctuality",
+        "exclude_from_drive_time",
+        "exclude_from_target_rate",
+        "exclude_from_incomplete_rate",
+    )
+    for offset, active_flag in enumerate(flag_fields):
+        kwargs = {f: (f == active_flag) for f in flag_fields}
+        flags = ExceptionExclusionFlags(**kwargs)
+        created = await create_performance_exception(
+            driver_identity=_ALEX,
+            shift_date=date(2026, 12, 21),
+            category=PerformanceExceptionCategory.INCOMPLETE_SHIFT,
+            is_excused=True,
+            exclusion_flags=flags,
+            duration_minutes=15 * offset,
+            auth_context=_MGR_1,
+            session_factory=factory_a,
+        )
+        assert created.exception_id is not None
+        reopened = await get_performance_exception(
+            created.exception_id, auth_context=_MGR_1, session_factory=factory_b
+        )
+        assert reopened is not None
+        assert reopened.exclusion_flags == flags
+        for f in flag_fields:
+            assert getattr(reopened.exclusion_flags, f) is (f == active_flag)
+
+
+@pytest.mark.asyncio
+async def test_double_exclusion_safety_and_durable_shift_link_survival(
+    file_sqlite_db: tuple[
+        AsyncEngine,
+        async_sessionmaker[AsyncSession],
+        AsyncEngine,
+        async_sessionmaker[AsyncSession],
+    ],
+) -> None:
+    """Two active exceptions on the same shift exclude it once, keep both reasons, and survive shift deletion."""
+    _, factory_a, _, factory_b = file_sqlite_db
+
+    # Seed an import batch and two shifts for Alex.
+    async with factory_a() as db:
+        batch = SamsaraImportBatchORM(
+            status="committed",
+            window_start_date=date(2026, 12, 9),
+            window_end_date=date(2026, 12, 10),
+            source_basenames_json=["shifts.csv"],
+            file_sha256_hashes_json={"shifts.csv": "abc"},
+            content_set_digest="digest-task16-1",
+            preview_digest="preview-task16-1",
+            actor="fleet.manager@example.com",
+            committed_at=datetime(2026, 12, 11, 12, 0, tzinfo=UTC),
+        )
+        db.add(batch)
+        await db.flush()
+
+        s1 = SamsaraShiftRecordORM(
+            canonical_driver_key=_ALEX.canonical_key,
+            shift_date=date(2026, 12, 9),
+            driving_seconds=435 * 60,
+            break_seconds=3600,
+            speeding_seconds=0,
+            on_duty_seconds=499 * 60,
+            speed_tracked_seconds=435 * 60,
+            natural_shift_key="alex|2026-12-09|1",
+            source_import_batch_id=batch.id,
+            last_updated_batch_id=batch.id,
+        )
+        s2 = SamsaraShiftRecordORM(
+            canonical_driver_key=_ALEX.canonical_key,
+            shift_date=date(2026, 12, 10),
+            driving_seconds=315 * 60,
+            break_seconds=3600,
+            speeding_seconds=0,
+            on_duty_seconds=379 * 60,
+            speed_tracked_seconds=315 * 60,
+            natural_shift_key="alex|2026-12-10|1",
+            source_import_batch_id=batch.id,
+            last_updated_batch_id=batch.id,
+        )
+        db.add_all([s1, s2])
+        await db.commit()
+        s2_id = int(s2.id)
+
+    # Create TWO overlapping exceptions linked to the short shift (s2).
+    exc_a = await create_performance_exception(
+        driver_identity=_ALEX,
+        shift_date=date(2026, 12, 10),
+        category=PerformanceExceptionCategory.VEHICLE_FAILURE,
+        linked_shift_record_id=s2_id,
+        notes="Flat tire on route",
+        auth_context=_MGR_1,
+        session_factory=factory_a,
+    )
+    exc_b = await create_performance_exception(
+        driver_identity=_ALEX,
+        shift_date=date(2026, 12, 10),
+        category=PerformanceExceptionCategory.WEATHER_INTERRUPTION,
+        linked_shift_record_id=s2_id,
+        notes="Severe ice closure",
+        auth_context=_MGR_2,
+        session_factory=factory_a,
+    )
+    assert exc_a.linked_logical_shift_key == "alex|2026-12-10|1"
+    assert exc_b.linked_logical_shift_key == "alex|2026-12-10|1"
+
+    # Reopen from second connection and feed directly into pure engine reducer.
+    persisted_excs = await list_performance_exceptions(
+        driver_key=_ALEX.canonical_key,
+        window=DateWindow(date(2026, 12, 9), date(2026, 12, 10)),
+        auth_context=_MGR_1,
+        session_factory=factory_b,
+    )
+    assert len(persisted_excs) == 2
+
+    shift_dtos = (
+        SamsaraShiftRecordDTO(
+            driver_identity=_ALEX,
+            shift_date=date(2026, 12, 9),
+            driving_seconds=435 * 60,
+            break_seconds=3600,
+            speeding_seconds=0,
+            on_duty_seconds=499 * 60,
+            speed_tracked_seconds=435 * 60,
+            natural_shift_key="alex|2026-12-09|1",
+        ),
+        SamsaraShiftRecordDTO(
+            driver_identity=_ALEX,
+            shift_date=date(2026, 12, 10),
+            driving_seconds=315 * 60,
+            break_seconds=3600,
+            speeding_seconds=0,
+            on_duty_seconds=379 * 60,
+            speed_tracked_seconds=315 * 60,
+            natural_shift_key="alex|2026-12-10|1",
+            shift_record_id=s2_id,
+        ),
+    )
+    prod = reduce_productivity(shift_dtos, persisted_excs)
+    # s2 is excluded ONCE (not twice): eligible n == 1, adjusted avg == 435 min, credited == 390 min.
+    assert prod.total_shifts == 2
+    assert prod.adjusted_eligible_drive_n == 1
+    assert prod.adjusted_avg_driving_seconds == pytest.approx(435 * 60)
+    assert prod.credited_avg_driving_seconds == pytest.approx(390 * 60)
+    assert len(prod.applied_exception_reasons) == 2
+    assert any("vehicle_failure" in r for r in prod.applied_exception_reasons)
+    assert any("weather_interruption" in r for r in prod.applied_exception_reasons)
+
+    # Deleting the shift row (e.g., batch rollback) preserves the exceptions via logical_shift_key.
+    async with factory_a() as db:
+        s2_orm = await db.get(SamsaraShiftRecordORM, s2_id)
+        assert s2_orm is not None
+        await db.delete(s2_orm)
+        await db.commit()
+
+    assert exc_a.exception_id is not None
+    after_del = await get_performance_exception(
+        exc_a.exception_id, auth_context=_MGR_1, session_factory=factory_b
+    )
+    assert after_del is not None
+    assert after_del.linked_shift_record_id is None
+    assert after_del.linked_logical_shift_key == "alex|2026-12-10|1"
+
+
+@pytest.mark.asyncio
+async def test_optimistic_locking_stale_reclassification_soft_delete_and_audit_trail(
+    file_sqlite_db: tuple[
+        AsyncEngine,
+        async_sessionmaker[AsyncSession],
+        AsyncEngine,
+        async_sessionmaker[AsyncSession],
+    ],
+) -> None:
+    """Tests version increments, stale conflict rejection, disabled-parent rejection, and audit log."""
+    _, factory_a, _, factory_b = file_sqlite_db
+
+    created = await create_performance_exception(
+        driver_identity=_ALEX,
+        shift_date=date(2026, 12, 12),
+        category=PerformanceExceptionCategory.EARLY_DEPARTURE,
+        notes="Left early",
+        auth_context=_MGR_1,
+        session_factory=factory_a,
+    )
+    assert created.exception_id is not None
+    assert created.version == 1
+    assert created.is_excused is False
+
+    # Manager 1 updates notes (v1 -> v2).
+    v2 = await update_performance_exception(
+        created.exception_id,
+        expected_version=1,
+        notes="Left early — awaiting verification",
+        duration_minutes=45,
+        auth_context=_MGR_1,
+        session_factory=factory_a,
+    )
+    assert v2.version == 2
+    assert v2.duration_minutes == 45
+
+    # Manager 2 holds stale v1 and attempts reclassification -> MUST raise PerformanceConflictError.
+    with pytest.raises(PerformanceConflictError, match="Stale version"):
+        await reclassify_performance_exception(
+            created.exception_id,
+            expected_version=1,
+            category=PerformanceExceptionCategory.VEHICLE_FAILURE,
+            apply_category_defaults=True,
+            auth_context=_MGR_2,
+            session_factory=factory_b,
+        )
+
+    # Manager 2 refreshes to v2 and reclassifies to VEHICLE_FAILURE with operational defaults (v2 -> v3).
+    v3 = await reclassify_performance_exception(
+        created.exception_id,
+        expected_version=2,
+        category=PerformanceExceptionCategory.VEHICLE_FAILURE,
+        apply_category_defaults=True,
+        notes="Confirmed alternator fault",
+        auth_context=_MGR_2,
+        session_factory=factory_b,
+    )
+    assert v3.version == 3
+    assert v3.category is PerformanceExceptionCategory.VEHICLE_FAILURE
+    assert v3.is_excused is True
+    assert v3.exclusion_flags == ExceptionExclusionFlags.default_for_category(
+        PerformanceExceptionCategory.VEHICLE_FAILURE
+    )
+    assert v3.updated_by == "dispatch.lead@example.com"
+
+    # Stale soft-delete with v2 rejected.
+    with pytest.raises(PerformanceConflictError, match="Stale version"):
+        await soft_delete_performance_exception(
+            created.exception_id,
+            expected_version=2,
+            auth_context=_MGR_1,
+            session_factory=factory_a,
+        )
+
+    # Valid soft-delete with v3 -> v4, is_active=False.
+    v4 = await soft_delete_performance_exception(
+        created.exception_id,
+        expected_version=3,
+        notes="Logged in error",
+        auth_context=_MGR_1,
+        session_factory=factory_a,
+    )
+    assert v4.version == 4
+    assert v4.is_active is False
+
+    # Soft-deleted parent rejects update, reclassify, and second soft-delete.
+    with pytest.raises(PerformanceConflictError, match="soft-deleted"):
+        await update_performance_exception(
+            created.exception_id,
+            expected_version=4,
+            notes="Should fail",
+            auth_context=_MGR_1,
+            session_factory=factory_b,
+        )
+    with pytest.raises(PerformanceConflictError, match="soft-deleted"):
+        await reclassify_performance_exception(
+            created.exception_id,
+            expected_version=4,
+            category=PerformanceExceptionCategory.TRAINING,
+            auth_context=_MGR_2,
+            session_factory=factory_b,
+        )
+    with pytest.raises(PerformanceConflictError, match="soft-deleted"):
+        await soft_delete_performance_exception(
+            created.exception_id,
+            expected_version=4,
+            auth_context=_MGR_1,
+            session_factory=factory_b,
+        )
+
+    # Active listing excludes soft-deleted exception; include_inactive=True returns it.
+    active_list = await list_performance_exceptions(
+        driver_key=_ALEX.canonical_key,
+        auth_context=_MGR_1,
+        session_factory=factory_b,
+    )
+    assert active_list == ()
+    all_list = await list_performance_exceptions(
+        driver_key=_ALEX.canonical_key,
+        include_inactive=True,
+        auth_context=_MGR_1,
+        session_factory=factory_b,
+    )
+    assert len(all_list) == 1
+    assert all_list[0].is_active is False
+
+    # Verify full append-only audit trail from the second independent DB connection.
+    audits = await get_performance_exception_audit_logs(
+        created.exception_id, auth_context=_MGR_2, session_factory=factory_b
+    )
+    assert [a.action for a in audits] == [
+        "create",
+        "update",
+        "reclassify",
+        "soft_delete",
+    ]
+    assert audits[0].before_payload is None
+    assert audits[0].after_payload is not None
+    assert audits[0].after_payload["version"] == 1
+    assert audits[0].actor == "fleet.manager@example.com"
+
+    assert audits[1].before_payload is not None
+    assert audits[1].after_payload is not None
+    assert audits[1].before_payload["version"] == 1
+    assert audits[1].after_payload["version"] == 2
+
+    assert audits[2].before_payload is not None
+    assert audits[2].after_payload is not None
+    assert audits[2].before_payload["category"] == "early_departure"
+    assert audits[2].after_payload["category"] == "vehicle_failure"
+    assert audits[2].after_payload["is_excused"] is True
+    assert audits[2].actor == "dispatch.lead@example.com"
+
+    assert audits[3].before_payload is not None
+    assert audits[3].after_payload is not None
+    assert audits[3].before_payload["is_active"] is True
+    assert audits[3].after_payload["is_active"] is False
+
+    # Unknown exception ID raises PerformanceNotFoundError.
+    with pytest.raises(PerformanceNotFoundError):
+        await update_performance_exception(
+            999999,
+            expected_version=1,
+            notes="missing",
+            auth_context=_MGR_1,
+            session_factory=factory_a,
+        )
+
+
+@pytest.mark.asyncio
+async def test_audit_log_write_failure_rolls_back_entire_transaction(
+    file_sqlite_db: tuple[
+        AsyncEngine,
+        async_sessionmaker[AsyncSession],
+        AsyncEngine,
+        async_sessionmaker[AsyncSession],
+    ],
+) -> None:
+    """Real SQLite trigger failure on audit insert rolls back parent create and update atomically."""
+    engine_a, factory_a, _, factory_b = file_sqlite_db
+
+    # First create one valid exception so we can also test rollback of an update.
+    seed_exc = await create_performance_exception(
+        driver_identity=_ALEX,
+        shift_date=date(2026, 12, 15),
+        category=PerformanceExceptionCategory.TRAINING,
+        notes="Initial valid exception",
+        auth_context=_MGR_1,
+        session_factory=factory_a,
+    )
+    assert seed_exc.exception_id is not None
+
+    # Install a real DB trigger that aborts any subsequent insert into audit logs.
+    async with engine_a.begin() as conn:
+        await conn.execute(
+            text(
+                "CREATE TRIGGER trg_fail_perf_exc_audit "
+                "BEFORE INSERT ON performance_exception_audit_logs "
+                "BEGIN "
+                "  SELECT RAISE(ABORT, 'simulated audit log write failure'); "
+                "END;"
+            )
+        )
+
+    try:
+        # 1. Create fails on audit insert -> ZERO orphan row committed in performance_exceptions!
+        with pytest.raises(IntegrityError, match="simulated audit log write failure"):
+            await create_performance_exception(
+                driver_identity=_ALEX,
+                shift_date=date(2026, 12, 16),
+                category=PerformanceExceptionCategory.VEHICLE_FAILURE,
+                notes="Must roll back",
+                auth_context=_MGR_1,
+                session_factory=factory_a,
+            )
+
+        # 2. Update fails on audit insert -> version & notes remain unchanged on second connection!
+        with pytest.raises(IntegrityError, match="simulated audit log write failure"):
+            await update_performance_exception(
+                seed_exc.exception_id,
+                expected_version=1,
+                notes="Must not persist",
+                auth_context=_MGR_2,
+                session_factory=factory_a,
+            )
+    finally:
+        async with engine_a.begin() as conn:
+            await conn.execute(text("DROP TRIGGER IF EXISTS trg_fail_perf_exc_audit"))
+
+    # Inspect from the SECOND independent DB connection.
+    all_excs = await list_performance_exceptions(
+        include_inactive=True, auth_context=_MGR_1, session_factory=factory_b
+    )
+    assert len(all_excs) == 1
+    assert all_excs[0].exception_id == seed_exc.exception_id
+    assert all_excs[0].version == 1
+    assert all_excs[0].notes == "Initial valid exception"
+
+    audits = await get_performance_exception_audit_logs(
+        seed_exc.exception_id, auth_context=_MGR_1, session_factory=factory_b
+    )
+    assert len(audits) == 1
+    assert audits[0].action == "create"
+
+
+@pytest.mark.asyncio
+async def test_reclassify_attendance_incident_delegates_without_duplicating_ledgers(
+    file_sqlite_db: tuple[
+        AsyncEngine,
+        async_sessionmaker[AsyncSession],
+        AsyncEngine,
+        async_sessionmaker[AsyncSession],
+    ],
+) -> None:
+    """Reclassifying call-out/tardiness mutates the single owning ledger row with zero duplicates."""
+    _, factory_a, _, factory_b = file_sqlite_db
+
+    # Seed one CallOutRecordORM and one TardinessRecordORM.
+    async with factory_a() as db:
+        co = CallOutRecordORM(
+            week_of="2026-12-07",
+            day_idx=2,
+            day_label="Wed 9th",
+            calendar_date="2026-12-09",
+            vehicle="V1",
+            shift="Morning",
+            driver="Alex",
+            vacated_to_open=False,
+            is_excused=False,
+            incident_category="unexcused_callout",
+            notes="Original callout",
+        )
+        td = TardinessRecordORM(
+            week_of="2026-12-07",
+            day_idx=3,
+            day_label="Thu 10th",
+            calendar_date="2026-12-10",
+            vehicle="V1",
+            shift="Morning",
+            driver="Alex",
+            is_excused=False,
+            incident_category="unexcused_tardy",
+            minutes_late=12,
+            notes="Original tardy",
+        )
+        db.add_all([co, td])
+        await db.commit()
+        co_id = int(co.id)
+        td_id = int(td.id)
+
+    # Reclassify call-out -> excused_sick via unified service.
+    updated_co = await reclassify_attendance_incident(
+        incident_kind="callout",
+        record_id=co_id,
+        is_excused=True,
+        incident_category="excused_sick",
+        notice_minutes=90,
+        notes="Doctor note verified",
+        expected_is_excused=False,
+        auth_context=_MGR_1,
+        session_factory=factory_a,
+    )
+    assert updated_co.event_kind == "callout"
+    assert updated_co.record_id == co_id
+    assert updated_co.is_excused is True
+    assert updated_co.incident_category == "excused_sick"
+    assert updated_co.notice_minutes == 90
+
+    # Stale expected_is_excused=False from another session is rejected with PerformanceConflictError.
+    with pytest.raises(PerformanceConflictError):
+        await reclassify_attendance_incident(
+            incident_kind="callout",
+            record_id=co_id,
+            is_excused=True,
+            incident_category="excused_pto",
+            expected_is_excused=False,
+            auth_context=_MGR_2,
+            session_factory=factory_b,
+        )
+
+    # Reclassify tardiness -> excused_tardy via unified service.
+    updated_td = await reclassify_attendance_incident(
+        incident_kind="tardiness",
+        record_id=td_id,
+        is_excused=True,
+        incident_category="excused_tardy",
+        minutes_late=12,
+        notes="Traffic incident verified",
+        expected_is_excused=False,
+        auth_context=_MGR_2,
+        session_factory=factory_a,
+    )
+    assert updated_td.event_kind == "tardiness"
+    assert updated_td.record_id == td_id
+    assert updated_td.is_excused is True
+    assert updated_td.incident_category == "excused_tardy"
+    assert updated_td.minutes_late == 12
+
+    # Stale tardiness reclassification rejected.
+    with pytest.raises(PerformanceConflictError):
+        await reclassify_attendance_incident(
+            incident_kind="tardiness",
+            record_id=td_id,
+            is_excused=True,
+            expected_is_excused=False,
+            auth_context=_MGR_1,
+            session_factory=factory_b,
+        )
+
+    # Verify on the second independent DB connection: ONE call-out row, ONE tardiness row, ZERO exception rows!
+    async with factory_b() as db:
+        co_count = (
+            await db.execute(select(func.count(CallOutRecordORM.id)))
+        ).scalar_one()
+        td_count = (
+            await db.execute(select(func.count(TardinessRecordORM.id)))
+        ).scalar_one()
+        exc_count = (
+            await db.execute(select(func.count(PerformanceExceptionORM.id)))
+        ).scalar_one()
+        assert co_count == 1
+        assert td_count == 1
+        assert exc_count == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad_ctx",
+    [None, _UNAUTH, _DRV_NO_PIN, _DRV_WITH_PIN],
+    ids=[
+        "none_with_ambient_manager",
+        "unauthenticated",
+        "driver_no_pin",
+        "driver_with_pin",
+    ],
+)
+async def test_rbac_denies_all_non_managers_even_with_ambient_manager_session(
+    bad_ctx: AuthContext | None,
+    file_sqlite_db: tuple[
+        AsyncEngine,
+        async_sessionmaker[AsyncSession],
+        AsyncEngine,
+        async_sessionmaker[AsyncSession],
+    ],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Every store and service exception entry point fails closed on None/Unauth/Driver."""
+    _, factory_a, _, _ = file_sqlite_db
+
+    # Seed ambient manager in st.session_state to prove None STILL fails closed.
+    monkeypatch.setattr(
+        st,
+        "session_state",
+        AttrDict({SESSION_MANAGER_EMAIL_KEY: "fleet.manager@example.com"}),
+    )
+
+    seeded = await create_performance_exception(
+        driver_identity=_ALEX,
+        shift_date=date(2026, 12, 18),
+        category=PerformanceExceptionCategory.MANDATORY_MEETING,
+        auth_context=_MGR_1,
+        session_factory=factory_a,
+    )
+    assert seeded.exception_id is not None
+
+    # Service-layer denials
+    with pytest.raises(AuthorizationError):
+        await create_performance_exception(
+            driver_identity=_ALEX,
+            shift_date=date(2026, 12, 19),
+            category=PerformanceExceptionCategory.TRAINING,
+            auth_context=bad_ctx,
+            session_factory=factory_a,
+        )
+    with pytest.raises(AuthorizationError):
+        await get_performance_exception(
+            seeded.exception_id, auth_context=bad_ctx, session_factory=factory_a
+        )
+    with pytest.raises(AuthorizationError):
+        await list_performance_exceptions(
+            auth_context=bad_ctx, session_factory=factory_a
+        )
+    with pytest.raises(AuthorizationError):
+        await update_performance_exception(
+            seeded.exception_id,
+            expected_version=1,
+            notes="Denied",
+            auth_context=bad_ctx,
+            session_factory=factory_a,
+        )
+    with pytest.raises(AuthorizationError):
+        await reclassify_performance_exception(
+            seeded.exception_id,
+            expected_version=1,
+            category=PerformanceExceptionCategory.TRAINING,
+            auth_context=bad_ctx,
+            session_factory=factory_a,
+        )
+    with pytest.raises(AuthorizationError):
+        await soft_delete_performance_exception(
+            seeded.exception_id,
+            expected_version=1,
+            auth_context=bad_ctx,
+            session_factory=factory_a,
+        )
+    with pytest.raises(AuthorizationError):
+        await get_performance_exception_audit_logs(
+            seeded.exception_id, auth_context=bad_ctx, session_factory=factory_a
+        )
+    with pytest.raises(AuthorizationError):
+        await reclassify_attendance_incident(
+            incident_kind="callout",
+            record_id=1,
+            is_excused=True,
+            auth_context=bad_ctx,
+            session_factory=factory_a,
+        )
+
+    # Store-layer direct denials
+    async with factory_a() as db:
+        with pytest.raises(AuthorizationError):
+            await create_performance_exception_in_session(
+                db,
+                driver_identity=_ALEX,
+                shift_date=date(2026, 12, 19),
+                category=PerformanceExceptionCategory.TRAINING,
+                auth_context=bad_ctx,
+            )
+        with pytest.raises(AuthorizationError):
+            await get_performance_exception_in_session(
+                db, seeded.exception_id, auth_context=bad_ctx
+            )
+        with pytest.raises(AuthorizationError):
+            await list_performance_exceptions_in_session(db, auth_context=bad_ctx)
+        with pytest.raises(AuthorizationError):
+            await list_exception_audit_logs_in_session(
+                db, seeded.exception_id, auth_context=bad_ctx
+            )
+        with pytest.raises(AuthorizationError):
+            await update_performance_exception_in_session(
+                db, seeded.exception_id, expected_version=1, auth_context=bad_ctx
+            )
+        with pytest.raises(AuthorizationError):
+            await soft_delete_performance_exception_in_session(
+                db, seeded.exception_id, expected_version=1, auth_context=bad_ctx
+            )
+        with pytest.raises(AuthorizationError):
+            await append_exception_audit_log_in_session(
+                db,
+                exception_id=seeded.exception_id,
+                action="update",
+                before_payload=None,
+                after_payload={"v": 2},
+                auth_context=bad_ctx,
+            )
+
+    # Verify zero mutations occurred
+    still_intact = await get_performance_exception(
+        seeded.exception_id, auth_context=_MGR_1, session_factory=factory_a
+    )
+    assert still_intact is not None
+    assert still_intact.version == 1
+    assert still_intact.is_active is True
+    async with factory_a() as db:
+        audit_cnt = (
+            await db.execute(select(func.count(PerformanceExceptionAuditLogORM.id)))
+        ).scalar_one()
+        assert audit_cnt == 1
