@@ -15,7 +15,7 @@ import io
 import os
 import re
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import PurePosixPath, PureWindowsPath
@@ -23,12 +23,21 @@ from zoneinfo import ZoneInfo
 
 from src.models import normalize_driver_name
 from src.performance_models import (
+    CanonicalDriverIdentity,
     CsvFileKind,
     DateWindow,
+    DriverIdentityKind,
+    IdentityCandidate,
+    IdentityDecision,
+    IdentityResolutionAction,
     PreviewIssue,
     PreviewSeverity,
     SamsaraDriverSummaryDTO,
     SamsaraHubSummaryDTO,
+    SamsaraShiftInput,
+    SamsaraShiftRecordDTO,
+    ShiftDiffOperation,
+    ShiftDiffRecord,
     ShiftQualityCode,
     SummaryValidationResult,
 )
@@ -2432,6 +2441,1347 @@ def parse_samsara_uploads(
 
 
 # ==============================================================================
+# TASK 9: PURE IDENTITY CLASSIFICATION & SHIFT CORRECTION MATCHING
+# ==============================================================================
+
+_DEACTIVATED_STATUS_TOKENS: frozenset[str] = frozenset(
+    {"deactivated", "inactive", "terminated", "archived", "disabled"}
+)
+
+_DIFF_COMPARE_FIELDS: tuple[str, ...] = (
+    "driving_seconds",
+    "break_seconds",
+    "speeding_seconds",
+    "on_duty_seconds",
+    "speed_tracked_seconds",
+    "on_duty_start_utc",
+    "first_drive_departure_utc",
+    "last_drive_return_utc",
+    "off_duty_utc",
+    "duty_record_incomplete",
+    "samsara_shift_id",
+    "displayed_speeding_pct",
+    "data_notes_sanitized",
+)
+
+
+@dataclass(frozen=True)
+class SavedDriverMappingRef:
+    """Immutable reference to an existing persisted `samsara_driver_mappings` row."""
+
+    source_identity_key: str
+    source_driver_name: str
+    target_identity: CanonicalDriverIdentity
+    external_samsara_id: str | None = None
+
+
+@dataclass(frozen=True)
+class ArchivedDriverRef:
+    """Immutable reference to an existing persisted `performance_archived_drivers` row."""
+
+    archived_driver_id: int
+    display_label: str
+    external_samsara_id: str | None = None
+
+    def to_identity(self) -> CanonicalDriverIdentity:
+        return CanonicalDriverIdentity.for_archived(
+            self.archived_driver_id,
+            self.display_label,
+            external_samsara_id=self.external_samsara_id,
+        )
+
+
+@dataclass(frozen=True)
+class IdentityReferenceData:
+    """Pure immutable reference snapshot passed into `classify_driver_identities` (NO DB)."""
+
+    active_scheduler_names: tuple[str, ...] = ()
+    saved_mappings: tuple[SavedDriverMappingRef, ...] = ()
+    archived_drivers: tuple[ArchivedDriverRef, ...] = ()
+    extra_aliases: Mapping[str, str] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class IdentityClassificationResult:
+    """Deterministic identity classification output across CSV 1 & CSV 2 uploads."""
+
+    candidates: tuple[IdentityCandidate, ...]
+    resolved_by_source_key: Mapping[str, CanonicalDriverIdentity]
+    skipped_source_keys: frozenset[str]
+    pending_archive_by_source_key: Mapping[str, tuple[str, str | None]]
+    issues: tuple[PreviewIssue, ...]
+
+    @property
+    def has_red_issues(self) -> bool:
+        return any(i.severity is PreviewSeverity.RED for i in self.issues)
+
+
+@dataclass(frozen=True)
+class ShiftMatchDecision:
+    """Explicit manager decision resolving an ambiguous shift match / changed anchor / new ID."""
+
+    incoming_row_key: str
+    action: str  # "match_existing" or "insert_new"
+    target_logical_shift_key: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.action not in ("match_existing", "insert_new"):
+            raise ValueError(
+                f"action must be 'match_existing' or 'insert_new', got {self.action!r}"
+            )
+        if self.action == "match_existing" and not (
+            self.target_logical_shift_key and self.target_logical_shift_key.strip()
+        ):
+            raise ValueError(
+                "target_logical_shift_key is required when action is 'match_existing'"
+            )
+
+
+@dataclass(frozen=True)
+class ShiftMatchResult:
+    """Deterministic shift matching and correction diff output (0-tolerance on CSV 2 changes)."""
+
+    diffs: tuple[ShiftDiffRecord, ...]
+    issues: tuple[PreviewIssue, ...]
+    insert_count: int
+    update_count: int
+    unchanged_count: int
+    skipped_count: int
+
+    @property
+    def has_red_issues(self) -> bool:
+        return any(i.severity is PreviewSeverity.RED for i in self.issues)
+
+
+def _is_deactivated_status(status: str | None) -> bool:
+    if not status:
+        return False
+    return status.strip().lower() in _DEACTIVATED_STATUS_TOKENS
+
+
+def _norm_name_key(name: str) -> str:
+    return _WS_RE.sub(" ", name.strip()).lower()
+
+
+def classify_driver_identities(
+    *,
+    shift_rows: Sequence[ParsedShiftRow],
+    driver_summaries: Sequence[ParsedDriverSummaryRow] = (),
+    reference_data: IdentityReferenceData,
+    decisions: Sequence[IdentityDecision] = (),
+) -> IdentityClassificationResult:
+    """Classifies all Samsara driver identities using pure immutable reference data.
+
+    Resolution priority:
+    1. Stable `external_samsara_id` (saved mapping or archived driver)
+    2. Saved mapping by `source_identity_key` or normalized name
+    3. Exact canonical name in `active_scheduler_names`
+    4. `normalize_driver_name` / `extra_aliases` match in `active_scheduler_names`
+
+    Never auto-creates active scheduler drivers, never silently guesses ambiguous or
+    conflicting matches (`RED`), requires explicit `MAP`/`ARCHIVE`/`SKIP` for unmatched
+    shift-bearing drivers (`RED`), and defaults zero-shift deactivated CSV 1 rows to
+    `SKIP` (`GREEN_BLUE`).
+    """
+    # Index active scheduler roster (case-insensitive & normalized alias key).
+    active_by_lower: dict[str, list[str]] = {}
+    active_by_norm: dict[str, list[str]] = {}
+    for active_name in reference_data.active_scheduler_names:
+        clean = active_name.strip()
+        if not clean:
+            continue
+        active_by_lower.setdefault(_norm_name_key(clean), []).append(clean)
+        norm_clean = normalize_driver_name(clean).strip().lower()
+        active_by_norm.setdefault(norm_clean, []).append(clean)
+
+    # Index saved mappings by external_samsara_id, source_identity_key, and normalized name.
+    saved_by_ext_id: dict[str, list[CanonicalDriverIdentity]] = {}
+    saved_by_source_key: dict[str, list[CanonicalDriverIdentity]] = {}
+    saved_by_norm_name: dict[str, list[CanonicalDriverIdentity]] = {}
+    for m in reference_data.saved_mappings:
+        if m.external_samsara_id:
+            saved_by_ext_id.setdefault(m.external_samsara_id.strip(), []).append(
+                m.target_identity
+            )
+        saved_by_source_key.setdefault(m.source_identity_key.strip(), []).append(
+            m.target_identity
+        )
+        saved_by_norm_name.setdefault(_norm_name_key(m.source_driver_name), []).append(
+            m.target_identity
+        )
+
+    # Index archived drivers by external_samsara_id and id.
+    archived_by_ext_id: dict[str, list[ArchivedDriverRef]] = {}
+    archived_by_id: dict[int, ArchivedDriverRef] = {}
+    for arch in reference_data.archived_drivers:
+        archived_by_id[arch.archived_driver_id] = arch
+        if arch.external_samsara_id:
+            archived_by_ext_id.setdefault(arch.external_samsara_id.strip(), []).append(
+                arch
+            )
+
+    extra_alias_map = {
+        _norm_name_key(k): v.strip() for k, v in reference_data.extra_aliases.items()
+    }
+    decision_by_key: dict[str, IdentityDecision] = {
+        d.source_identity_key: d for d in decisions
+    }
+
+    # Aggregate unique source identities across CSV 2 shifts and CSV 1 summaries.
+    @dataclass
+    class _SourceAgg:
+        source_identity_key: str
+        source_driver_name: str
+        external_samsara_id: str | None
+        source_driver_status: str | None
+        shift_count: int
+        first_filename: str
+        first_row: int
+        seen_names: set[str]
+
+    aggs: dict[str, _SourceAgg] = {}
+    for sh in shift_rows:
+        skey = sh.source_identity_key
+        if skey not in aggs:
+            aggs[skey] = _SourceAgg(
+                source_identity_key=skey,
+                source_driver_name=sh.source_driver_name,
+                external_samsara_id=sh.external_samsara_id,
+                source_driver_status=None,
+                shift_count=1,
+                first_filename=sh.source_filename,
+                first_row=sh.physical_row,
+                seen_names={sh.source_driver_name},
+            )
+        else:
+            aggs[skey].shift_count += 1
+            aggs[skey].seen_names.add(sh.source_driver_name)
+
+    for summ in driver_summaries:
+        skey = summ.source_identity_key
+        if skey not in aggs:
+            aggs[skey] = _SourceAgg(
+                source_identity_key=skey,
+                source_driver_name=summ.source_driver_name,
+                external_samsara_id=summ.external_samsara_id,
+                source_driver_status=summ.driver_status,
+                shift_count=0,
+                first_filename=summ.source_filename,
+                first_row=summ.physical_row,
+                seen_names={summ.source_driver_name},
+            )
+        else:
+            if aggs[skey].source_driver_status is None:
+                aggs[skey].source_driver_status = summ.driver_status
+            aggs[skey].seen_names.add(summ.source_driver_name)
+
+    def _dedup_identities(
+        items: Sequence[CanonicalDriverIdentity],
+    ) -> list[CanonicalDriverIdentity]:
+        seen: dict[str, CanonicalDriverIdentity] = {}
+        for item in items:
+            seen[item.canonical_key] = item
+        return list(seen.values())
+
+    def _is_valid_target(ident: CanonicalDriverIdentity) -> bool:
+        if ident.kind is DriverIdentityKind.SCHEDULER:
+            return (
+                ident.scheduler_driver_name is not None
+                and _norm_name_key(ident.scheduler_driver_name) in active_by_lower
+            )
+        return (
+            ident.archived_driver_id is not None
+            and ident.archived_driver_id in archived_by_id
+        )
+
+    candidates: list[IdentityCandidate] = []
+    resolved: dict[str, CanonicalDriverIdentity] = {}
+    skipped: set[str] = set()
+    pending_archive: dict[str, tuple[str, str | None]] = {}
+    issues: list[PreviewIssue] = []
+
+    # Track auto-resolved target -> source keys to detect cross-source collisions.
+    auto_target_to_sources: dict[str, list[str]] = {}
+
+    for skey in sorted(aggs.keys()):
+        agg = aggs[skey]
+        ext_id = agg.external_samsara_id
+        norm_src = _norm_name_key(agg.source_driver_name)
+        explicit = decision_by_key.get(skey)
+
+        # 1. Explicit manager decision overrides automatic matching (validated strictly).
+        if explicit is not None:
+            if explicit.action is IdentityResolutionAction.SKIP:
+                skipped.add(skey)
+                candidates.append(
+                    IdentityCandidate(
+                        source_identity_key=skey,
+                        source_driver_name=agg.source_driver_name,
+                        external_samsara_id=ext_id,
+                        source_driver_status=agg.source_driver_status,
+                        shift_count=agg.shift_count,
+                        default_action=IdentityResolutionAction.SKIP,
+                        reason="Explicitly skipped by manager.",
+                    )
+                )
+                issues.append(
+                    PreviewIssue(
+                        issue_id=_make_issue_id(
+                            PreviewSeverity.GREEN_BLUE,
+                            "DRIVER_SKIPPED",
+                            agg.first_filename,
+                            agg.first_row,
+                            skey,
+                        ),
+                        severity=PreviewSeverity.GREEN_BLUE,
+                        code="DRIVER_SKIPPED",
+                        filename=agg.first_filename,
+                        physical_row=agg.first_row,
+                        driver_or_shift_alias=agg.source_driver_name,
+                        reason=(
+                            f"Driver '{agg.source_driver_name}' skipped "
+                            f"({agg.shift_count} shift(s) excluded from accepted totals)."
+                        ),
+                    )
+                )
+                continue
+
+            if explicit.action is IdentityResolutionAction.MAP:
+                target_name = explicit.target_scheduler_driver_name or ""
+                matches = active_by_lower.get(_norm_name_key(target_name), [])
+                if len(matches) != 1:
+                    issues.append(
+                        PreviewIssue(
+                            issue_id=_make_issue_id(
+                                PreviewSeverity.RED,
+                                "INVALID_MAPPING_TARGET",
+                                agg.first_filename,
+                                agg.first_row,
+                                skey,
+                            ),
+                            severity=PreviewSeverity.RED,
+                            code="INVALID_MAPPING_TARGET",
+                            filename=agg.first_filename,
+                            physical_row=agg.first_row,
+                            field_name="Driver name",
+                            driver_or_shift_alias=agg.source_driver_name,
+                            reason=(
+                                f"Mapping target '{target_name}' does not match an active "
+                                "scheduler driver (imports never auto-create active drivers)."
+                            ),
+                            remedy="Select an existing active scheduler driver, Archive, or Skip.",
+                        )
+                    )
+                    candidates.append(
+                        IdentityCandidate(
+                            source_identity_key=skey,
+                            source_driver_name=agg.source_driver_name,
+                            external_samsara_id=ext_id,
+                            source_driver_status=agg.source_driver_status,
+                            shift_count=agg.shift_count,
+                            reason="Invalid MAP target (not on active roster).",
+                        )
+                    )
+                    continue
+                ident = CanonicalDriverIdentity.for_scheduler(
+                    matches[0], external_samsara_id=ext_id
+                )
+                resolved[skey] = ident
+                candidates.append(
+                    IdentityCandidate(
+                        source_identity_key=skey,
+                        source_driver_name=agg.source_driver_name,
+                        external_samsara_id=ext_id,
+                        source_driver_status=agg.source_driver_status,
+                        shift_count=agg.shift_count,
+                        suggested_identity=ident,
+                        candidate_identities=(ident,),
+                        default_action=IdentityResolutionAction.MAP,
+                        reason=f"Explicitly mapped to active driver '{matches[0]}'.",
+                    )
+                )
+                continue
+
+            # explicit.action is ARCHIVE
+            if explicit.archived_driver_id is not None:
+                arch_ref = archived_by_id.get(explicit.archived_driver_id)
+                label = (
+                    arch_ref.display_label
+                    if arch_ref is not None
+                    else (explicit.archived_display_label or agg.source_driver_name)
+                )
+                ident = CanonicalDriverIdentity.for_archived(
+                    explicit.archived_driver_id,
+                    label,
+                    external_samsara_id=ext_id or explicit.external_samsara_id,
+                )
+                resolved[skey] = ident
+                candidates.append(
+                    IdentityCandidate(
+                        source_identity_key=skey,
+                        source_driver_name=agg.source_driver_name,
+                        external_samsara_id=ext_id,
+                        source_driver_status=agg.source_driver_status,
+                        shift_count=agg.shift_count,
+                        suggested_identity=ident,
+                        candidate_identities=(ident,),
+                        default_action=IdentityResolutionAction.ARCHIVE,
+                        reason=f"Explicitly linked to archived driver '{label}'.",
+                    )
+                )
+            else:
+                label = explicit.archived_display_label or agg.source_driver_name
+                pending_archive[skey] = (
+                    label,
+                    ext_id or explicit.external_samsara_id,
+                )
+                candidates.append(
+                    IdentityCandidate(
+                        source_identity_key=skey,
+                        source_driver_name=agg.source_driver_name,
+                        external_samsara_id=ext_id,
+                        source_driver_status=agg.source_driver_status,
+                        shift_count=agg.shift_count,
+                        default_action=IdentityResolutionAction.ARCHIVE,
+                        reason=f"Pending new archived driver creation for '{label}'.",
+                    )
+                )
+            continue
+
+        # 2. Automatic resolution hierarchy (strictly non-guessing).
+        id_matches: list[CanonicalDriverIdentity] = []
+        if ext_id:
+            id_matches.extend(saved_by_ext_id.get(ext_id, ()))
+            id_matches.extend(
+                a.to_identity() for a in archived_by_ext_id.get(ext_id, ())
+            )
+            id_matches = _dedup_identities(
+                [i for i in id_matches if _is_valid_target(i)]
+            )
+
+        saved_matches = _dedup_identities(
+            [
+                i
+                for i in (
+                    *saved_by_source_key.get(skey, ()),
+                    *saved_by_norm_name.get(norm_src, ()),
+                )
+                if _is_valid_target(i)
+            ]
+        )
+
+        # Check conflict between stable ID match and saved name mapping!
+        if id_matches and saved_matches:
+            combined_keys = {i.canonical_key for i in id_matches} | {
+                i.canonical_key for i in saved_matches
+            }
+            if len(combined_keys) > 1:
+                all_cands = tuple(_dedup_identities([*id_matches, *saved_matches]))
+                candidates.append(
+                    IdentityCandidate(
+                        source_identity_key=skey,
+                        source_driver_name=agg.source_driver_name,
+                        external_samsara_id=ext_id,
+                        source_driver_status=agg.source_driver_status,
+                        shift_count=agg.shift_count,
+                        candidate_identities=all_cands,
+                        is_ambiguous=True,
+                        reason=(
+                            "Conflicting saved mappings between Samsara driver ID "
+                            "and driver name."
+                        ),
+                    )
+                )
+                issues.append(
+                    PreviewIssue(
+                        issue_id=_make_issue_id(
+                            PreviewSeverity.RED,
+                            "AMBIGUOUS_DRIVER_IDENTITY",
+                            agg.first_filename,
+                            agg.first_row,
+                            skey,
+                        ),
+                        severity=PreviewSeverity.RED,
+                        code="AMBIGUOUS_DRIVER_IDENTITY",
+                        filename=agg.first_filename,
+                        physical_row=agg.first_row,
+                        field_name="Driver name",
+                        driver_or_shift_alias=agg.source_driver_name,
+                        reason=(
+                            f"Conflicting matches for '{agg.source_driver_name}' "
+                            f"(ID={ext_id!r}); manager must resolve explicitly."
+                        ),
+                        remedy="Choose Map, Archived, or Skip explicitly in import preview.",
+                    )
+                )
+                continue
+
+        # Tier 1: stable ID match
+        if len(id_matches) > 1:
+            candidates.append(
+                IdentityCandidate(
+                    source_identity_key=skey,
+                    source_driver_name=agg.source_driver_name,
+                    external_samsara_id=ext_id,
+                    source_driver_status=agg.source_driver_status,
+                    shift_count=agg.shift_count,
+                    candidate_identities=tuple(id_matches),
+                    is_ambiguous=True,
+                    reason=f"Multiple targets matched Samsara driver ID {ext_id!r}.",
+                )
+            )
+            issues.append(
+                PreviewIssue(
+                    issue_id=_make_issue_id(
+                        PreviewSeverity.RED,
+                        "AMBIGUOUS_DRIVER_IDENTITY",
+                        agg.first_filename,
+                        agg.first_row,
+                        skey,
+                    ),
+                    severity=PreviewSeverity.RED,
+                    code="AMBIGUOUS_DRIVER_IDENTITY",
+                    filename=agg.first_filename,
+                    physical_row=agg.first_row,
+                    field_name="Samsara driver ID",
+                    driver_or_shift_alias=agg.source_driver_name,
+                    reason=f"Ambiguous Samsara driver ID {ext_id!r} matches multiple drivers.",
+                    remedy="Select the intended driver explicitly in import preview.",
+                )
+            )
+            continue
+
+        if len(id_matches) == 1:
+            ident = id_matches[0]
+            resolved[skey] = ident
+            auto_target_to_sources.setdefault(ident.canonical_key, []).append(skey)
+            candidates.append(
+                IdentityCandidate(
+                    source_identity_key=skey,
+                    source_driver_name=agg.source_driver_name,
+                    external_samsara_id=ext_id,
+                    source_driver_status=agg.source_driver_status,
+                    shift_count=agg.shift_count,
+                    suggested_identity=ident,
+                    candidate_identities=(ident,),
+                    reason="Matched by stable Samsara driver ID.",
+                )
+            )
+            continue
+
+        # Tier 2: saved mapping match
+        if len(saved_matches) > 1:
+            candidates.append(
+                IdentityCandidate(
+                    source_identity_key=skey,
+                    source_driver_name=agg.source_driver_name,
+                    external_samsara_id=ext_id,
+                    source_driver_status=agg.source_driver_status,
+                    shift_count=agg.shift_count,
+                    candidate_identities=tuple(saved_matches),
+                    is_ambiguous=True,
+                    reason="Multiple saved mappings matched this driver.",
+                )
+            )
+            issues.append(
+                PreviewIssue(
+                    issue_id=_make_issue_id(
+                        PreviewSeverity.RED,
+                        "AMBIGUOUS_DRIVER_IDENTITY",
+                        agg.first_filename,
+                        agg.first_row,
+                        skey,
+                    ),
+                    severity=PreviewSeverity.RED,
+                    code="AMBIGUOUS_DRIVER_IDENTITY",
+                    filename=agg.first_filename,
+                    physical_row=agg.first_row,
+                    field_name="Driver name",
+                    driver_or_shift_alias=agg.source_driver_name,
+                    reason=f"Multiple saved mappings conflict for '{agg.source_driver_name}'.",
+                    remedy="Select the intended driver explicitly in import preview.",
+                )
+            )
+            continue
+
+        if len(saved_matches) == 1:
+            ident = saved_matches[0]
+            resolved[skey] = ident
+            auto_target_to_sources.setdefault(ident.canonical_key, []).append(skey)
+            candidates.append(
+                IdentityCandidate(
+                    source_identity_key=skey,
+                    source_driver_name=agg.source_driver_name,
+                    external_samsara_id=ext_id,
+                    source_driver_status=agg.source_driver_status,
+                    shift_count=agg.shift_count,
+                    suggested_identity=ident,
+                    candidate_identities=(ident,),
+                    reason="Matched by saved driver mapping.",
+                )
+            )
+            continue
+
+        # Tier 3: exact canonical name in active roster (case-insensitive)
+        exact_names = active_by_lower.get(norm_src, [])
+        if len(exact_names) == 1:
+            ident = CanonicalDriverIdentity.for_scheduler(
+                exact_names[0], external_samsara_id=ext_id
+            )
+            resolved[skey] = ident
+            auto_target_to_sources.setdefault(ident.canonical_key, []).append(skey)
+            candidates.append(
+                IdentityCandidate(
+                    source_identity_key=skey,
+                    source_driver_name=agg.source_driver_name,
+                    external_samsara_id=ext_id,
+                    source_driver_status=agg.source_driver_status,
+                    shift_count=agg.shift_count,
+                    suggested_identity=ident,
+                    candidate_identities=(ident,),
+                    reason="Matched by exact active roster name.",
+                )
+            )
+            continue
+
+        # Tier 4: `normalize_driver_name` alias or `extra_aliases`
+        alias_target = extra_alias_map.get(norm_src)
+        norm_alias = (
+            _norm_name_key(alias_target)
+            if alias_target
+            else normalize_driver_name(agg.source_driver_name).strip().lower()
+        )
+        alias_matches = active_by_norm.get(norm_alias, [])
+        if len(alias_matches) > 1:
+            cands = tuple(
+                CanonicalDriverIdentity.for_scheduler(n, external_samsara_id=ext_id)
+                for n in alias_matches
+            )
+            candidates.append(
+                IdentityCandidate(
+                    source_identity_key=skey,
+                    source_driver_name=agg.source_driver_name,
+                    external_samsara_id=ext_id,
+                    source_driver_status=agg.source_driver_status,
+                    shift_count=agg.shift_count,
+                    candidate_identities=cands,
+                    is_ambiguous=True,
+                    reason="Normalized alias matched multiple active drivers.",
+                )
+            )
+            issues.append(
+                PreviewIssue(
+                    issue_id=_make_issue_id(
+                        PreviewSeverity.RED,
+                        "AMBIGUOUS_DRIVER_IDENTITY",
+                        agg.first_filename,
+                        agg.first_row,
+                        skey,
+                    ),
+                    severity=PreviewSeverity.RED,
+                    code="AMBIGUOUS_DRIVER_IDENTITY",
+                    filename=agg.first_filename,
+                    physical_row=agg.first_row,
+                    field_name="Driver name",
+                    driver_or_shift_alias=agg.source_driver_name,
+                    reason=(
+                        f"Normalized alias for '{agg.source_driver_name}' matches "
+                        f"multiple active drivers ({', '.join(alias_matches)})."
+                    ),
+                    remedy="Choose the exact target driver explicitly in import preview.",
+                )
+            )
+            continue
+
+        if len(alias_matches) == 1:
+            ident = CanonicalDriverIdentity.for_scheduler(
+                alias_matches[0], external_samsara_id=ext_id
+            )
+            resolved[skey] = ident
+            auto_target_to_sources.setdefault(ident.canonical_key, []).append(skey)
+            candidates.append(
+                IdentityCandidate(
+                    source_identity_key=skey,
+                    source_driver_name=agg.source_driver_name,
+                    external_samsara_id=ext_id,
+                    source_driver_status=agg.source_driver_status,
+                    shift_count=agg.shift_count,
+                    suggested_identity=ident,
+                    candidate_identities=(ident,),
+                    reason=f"Matched via canonical alias to '{alias_matches[0]}'.",
+                )
+            )
+            continue
+
+        # 3. Unmatched driver: shift-bearing -> RED; zero-shift -> auto-SKIP (GREEN_BLUE).
+        if agg.shift_count > 0:
+            candidates.append(
+                IdentityCandidate(
+                    source_identity_key=skey,
+                    source_driver_name=agg.source_driver_name,
+                    external_samsara_id=ext_id,
+                    source_driver_status=agg.source_driver_status,
+                    shift_count=agg.shift_count,
+                    default_action=None,
+                    reason=(
+                        f"Unmatched shift-bearing driver ({agg.shift_count} shift(s)); "
+                        "requires explicit Map, Archive, or Skip."
+                    ),
+                )
+            )
+            issues.append(
+                PreviewIssue(
+                    issue_id=_make_issue_id(
+                        PreviewSeverity.RED,
+                        "UNMAPPED_SHIFT_BEARING_DRIVER",
+                        agg.first_filename,
+                        agg.first_row,
+                        skey,
+                    ),
+                    severity=PreviewSeverity.RED,
+                    code="UNMAPPED_SHIFT_BEARING_DRIVER",
+                    filename=agg.first_filename,
+                    physical_row=agg.first_row,
+                    field_name="Driver name",
+                    driver_or_shift_alias=agg.source_driver_name,
+                    reason=(
+                        f"Unmatched driver '{agg.source_driver_name}' has "
+                        f"{agg.shift_count} shift(s) and no mapping."
+                    ),
+                    remedy="Choose Map to existing driver, Import as Archived, or Skip.",
+                )
+            )
+        else:
+            skipped.add(skey)
+            is_deact = _is_deactivated_status(agg.source_driver_status)
+            code = (
+                "ZERO_SHIFT_DEACTIVATED_AUTO_SKIP"
+                if is_deact
+                else "ZERO_SHIFT_UNMATCHED_AUTO_SKIP"
+            )
+            reason = (
+                f"Zero-shift deactivated CSV 1 row '{agg.source_driver_name}' defaulted to Skip."
+                if is_deact
+                else f"Zero-shift unmatched CSV 1 row '{agg.source_driver_name}' defaulted to Skip."
+            )
+            candidates.append(
+                IdentityCandidate(
+                    source_identity_key=skey,
+                    source_driver_name=agg.source_driver_name,
+                    external_samsara_id=ext_id,
+                    source_driver_status=agg.source_driver_status,
+                    shift_count=0,
+                    default_action=IdentityResolutionAction.SKIP,
+                    reason=reason,
+                )
+            )
+            issues.append(
+                PreviewIssue(
+                    issue_id=_make_issue_id(
+                        PreviewSeverity.GREEN_BLUE,
+                        code,
+                        agg.first_filename,
+                        agg.first_row,
+                        skey,
+                    ),
+                    severity=PreviewSeverity.GREEN_BLUE,
+                    code=code,
+                    filename=agg.first_filename,
+                    physical_row=agg.first_row,
+                    driver_or_shift_alias=agg.source_driver_name,
+                    reason=reason,
+                    source=CsvFileKind.DRIVER_SUMMARY,
+                )
+            )
+
+    # Detect normalized collisions where two distinct source keys auto-resolved to the same driver!
+    for target_key, src_keys in sorted(auto_target_to_sources.items()):
+        if len(src_keys) > 1:
+            for skey in src_keys:
+                resolved.pop(skey, None)
+                agg = aggs[skey]
+                issues.append(
+                    PreviewIssue(
+                        issue_id=_make_issue_id(
+                            PreviewSeverity.RED,
+                            "DRIVER_IDENTITY_COLLISION",
+                            agg.first_filename,
+                            agg.first_row,
+                            skey,
+                        ),
+                        severity=PreviewSeverity.RED,
+                        code="DRIVER_IDENTITY_COLLISION",
+                        filename=agg.first_filename,
+                        physical_row=agg.first_row,
+                        field_name="Driver name",
+                        driver_or_shift_alias=agg.source_driver_name,
+                        reason=(
+                            f"Multiple source identities ({', '.join(sorted(src_keys))}) "
+                            f"collided on '{target_key}'."
+                        ),
+                        remedy="Provide explicit Map / Archive / Skip decisions for each colliding source.",
+                    )
+                )
+
+    return IdentityClassificationResult(
+        candidates=tuple(candidates),
+        resolved_by_source_key=resolved,
+        skipped_source_keys=frozenset(skipped),
+        pending_archive_by_source_key=pending_archive,
+        issues=tuple(issues),
+    )
+
+
+def compute_natural_shift_key(
+    *,
+    driver_identity: CanonicalDriverIdentity,
+    shift_date: date,
+    on_duty_start_utc: datetime | None,
+    first_drive_departure_utc: datetime | None,
+    last_drive_return_utc: datetime | None,
+    off_duty_utc: datetime | None,
+    samsara_shift_id: str | None = None,
+) -> str:
+    """Computes a stable, deterministic logical shift key supporting multiple same-day shifts."""
+    if samsara_shift_id:
+        return f"{driver_identity.canonical_key}|sid:{samsara_shift_id.strip()}"
+    anchor = on_duty_start_utc or first_drive_departure_utc
+    distinguisher = first_drive_departure_utc or last_drive_return_utc or off_duty_utc
+    anchor_str = anchor.astimezone(UTC).strftime("%Y%m%dT%H%M%SZ") if anchor else "none"
+    dist_str = (
+        distinguisher.astimezone(UTC).strftime("%Y%m%dT%H%M%SZ")
+        if distinguisher
+        else "none"
+    )
+    return (
+        f"{driver_identity.canonical_key}|pt:{shift_date.isoformat()}"
+        f"|start:{anchor_str}|ev:{dist_str}"
+    )
+
+
+def _fallback_anchor_tuple(
+    *,
+    on_duty_start_utc: datetime | None,
+    first_drive_departure_utc: datetime | None,
+    last_drive_return_utc: datetime | None,
+    off_duty_utc: datetime | None,
+) -> tuple[datetime | None, datetime | None]:
+    anchor = on_duty_start_utc or first_drive_departure_utc
+    distinguisher = first_drive_departure_utc or last_drive_return_utc or off_duty_utc
+    return (anchor, distinguisher)
+
+
+def _shift_time_bounds(
+    *,
+    on_duty_start_utc: datetime | None,
+    first_drive_departure_utc: datetime | None,
+    last_drive_return_utc: datetime | None,
+    off_duty_utc: datetime | None,
+) -> tuple[datetime | None, datetime | None]:
+    starts = [
+        d for d in (on_duty_start_utc, first_drive_departure_utc) if d is not None
+    ]
+    ends = [d for d in (off_duty_utc, last_drive_return_utc) if d is not None]
+    start_dt = min(starts) if starts else None
+    end_dt = max(ends) if ends else start_dt
+    return start_dt, end_dt
+
+
+def _intervals_overlap(
+    a_start: datetime | None,
+    a_end: datetime | None,
+    b_start: datetime | None,
+    b_end: datetime | None,
+) -> bool:
+    if a_start is None or b_start is None:
+        return True  # Missing anchor on same day -> treat as potentially overlapping (ambiguous)
+    eff_a_end = a_end if a_end is not None else a_start
+    eff_b_end = b_end if b_end is not None else b_start
+    return a_start <= eff_b_end and b_start <= eff_a_end
+
+
+def _diff_shift_fields(
+    existing: SamsaraShiftRecordDTO,
+    incoming: SamsaraShiftInput,
+) -> tuple[str, ...]:
+    """Returns exact list of modified fields between existing and incoming shifts (0 tolerance)."""
+    changed: list[str] = []
+    for attr in _DIFF_COMPARE_FIELDS:
+        if getattr(existing, attr) != getattr(incoming, attr):
+            changed.append(attr)
+    return tuple(changed)
+
+
+def match_and_diff_shifts(
+    *,
+    shift_rows: Sequence[ParsedShiftRow],
+    resolved_identities: Mapping[str, CanonicalDriverIdentity],
+    skipped_source_keys: frozenset[str] = frozenset(),
+    existing_shifts: Sequence[SamsaraShiftRecordDTO] = (),
+    match_decisions: Sequence[ShiftMatchDecision] = (),
+) -> ShiftMatchResult:
+    """Matches incoming CSV 2 shifts against existing accepted shifts and emits diffs/issues.
+
+    - Operates strictly on CSV 2 shift rows (CSV 1/CSV 3 alone never fabricate shifts).
+    - Never deletes existing shifts merely absent from a partial incoming file.
+    - Matches by `samsara_shift_id` when present; otherwise by resolved identity + PT
+      `shift_date` + trustworthy start instant + distinguishing event (so multiple
+      disjoint same-day shifts coexist cleanly).
+    - Routes changed anchors, newly supplied IDs on ID-less rows, or collisions to RED
+      explicit decision unless resolved via `match_decisions`.
+    - Exact repeats / unchanged overlaps -> `UNCHANGED` (`GREEN_BLUE`, no-op).
+    - ANY real historical modification (even 1 minute) -> `UPDATE` (`YELLOW` + `ShiftDiffRecord`).
+    """
+    existing_by_sid: dict[str, list[SamsaraShiftRecordDTO]] = {}
+    existing_by_driver_date: dict[tuple[str, date], list[SamsaraShiftRecordDTO]] = {}
+    existing_by_logical_key: dict[str, SamsaraShiftRecordDTO] = {}
+
+    for ex in existing_shifts:
+        existing_by_logical_key[ex.natural_shift_key] = ex
+        existing_by_driver_date.setdefault(
+            (ex.driver_identity.canonical_key, ex.shift_date), []
+        ).append(ex)
+        if ex.samsara_shift_id:
+            existing_by_sid.setdefault(ex.samsara_shift_id, []).append(ex)
+
+    decision_by_row: dict[str, ShiftMatchDecision] = {
+        d.incoming_row_key: d for d in match_decisions
+    }
+
+    diffs: list[ShiftDiffRecord] = []
+    issues: list[PreviewIssue] = []
+    insert_count = 0
+    update_count = 0
+    unchanged_count = 0
+    skipped_count = 0
+
+    # Track incoming batch keys to detect exact duplicates or conflicting duplicates within upload.
+    seen_incoming: dict[str, SamsaraShiftInput] = {}
+
+    for sh in shift_rows:
+        skey = sh.source_identity_key
+        row_key = f"{sh.source_filename}:{sh.physical_row}"
+
+        if skey in skipped_source_keys:
+            skipped_count += 1
+            diffs.append(
+                ShiftDiffRecord(
+                    logical_shift_key=f"skipped:{skey}:{sh.shift_date.isoformat()}:{sh.physical_row}",
+                    operation=ShiftDiffOperation.SKIPPED,
+                    shift_date=sh.shift_date,
+                    driver_identity=None,
+                    before=None,
+                    after=None,
+                )
+            )
+            continue
+
+        ident = resolved_identities.get(skey)
+        if ident is None:
+            # Unresolved identity already emitted a RED issue in classify_driver_identities.
+            continue
+
+        nat_key = compute_natural_shift_key(
+            driver_identity=ident,
+            shift_date=sh.shift_date,
+            on_duty_start_utc=sh.on_duty_start_utc,
+            first_drive_departure_utc=sh.first_drive_departure_utc,
+            last_drive_return_utc=sh.last_drive_return_utc,
+            off_duty_utc=sh.off_duty_utc,
+            samsara_shift_id=sh.samsara_shift_id,
+        )
+        incoming = SamsaraShiftInput(
+            driver_identity=ident,
+            shift_date=sh.shift_date,
+            driving_seconds=sh.driving_seconds,
+            break_seconds=sh.break_seconds,
+            speeding_seconds=sh.speeding_seconds,
+            on_duty_seconds=sh.on_duty_seconds,
+            speed_tracked_seconds=sh.speed_tracked_seconds,
+            on_duty_start_utc=sh.on_duty_start_utc,
+            first_drive_departure_utc=sh.first_drive_departure_utc,
+            last_drive_return_utc=sh.last_drive_return_utc,
+            off_duty_utc=sh.off_duty_utc,
+            duty_record_incomplete=sh.duty_record_incomplete,
+            quality_codes=sh.quality_codes,
+            samsara_shift_id=sh.samsara_shift_id,
+            natural_shift_key=nat_key,
+            displayed_speeding_pct=sh.displayed_speeding_pct,
+            data_notes_sanitized=sh.data_notes_sanitized,
+        )
+
+        # Check intra-batch duplicate / collision.
+        if nat_key in seen_incoming:
+            prior_in = seen_incoming[nat_key]
+            if all(
+                getattr(prior_in, attr) == getattr(incoming, attr)
+                for attr in _DIFF_COMPARE_FIELDS
+            ):
+                unchanged_count += 1
+                diffs.append(
+                    ShiftDiffRecord(
+                        logical_shift_key=nat_key,
+                        operation=ShiftDiffOperation.UNCHANGED,
+                        shift_date=sh.shift_date,
+                        driver_identity=ident,
+                        before=None,
+                        after=incoming,
+                    )
+                )
+                issues.append(
+                    PreviewIssue(
+                        issue_id=_make_issue_id(
+                            PreviewSeverity.GREEN_BLUE,
+                            "DUPLICATE_SHIFT_ROW_SKIPPED",
+                            sh.source_filename,
+                            sh.physical_row,
+                            nat_key,
+                        ),
+                        severity=PreviewSeverity.GREEN_BLUE,
+                        code="DUPLICATE_SHIFT_ROW_SKIPPED",
+                        filename=sh.source_filename,
+                        physical_row=sh.physical_row,
+                        driver_or_shift_alias=ident.display_label,
+                        reason="Exact duplicate shift row within upload skipped automatically.",
+                        source=CsvFileKind.SHIFT_RECORDS,
+                    )
+                )
+            else:
+                issues.append(
+                    PreviewIssue(
+                        issue_id=_make_issue_id(
+                            PreviewSeverity.RED,
+                            "DUPLICATE_CONFLICTING_SHIFT_IN_BATCH",
+                            sh.source_filename,
+                            sh.physical_row,
+                            nat_key,
+                        ),
+                        severity=PreviewSeverity.RED,
+                        code="DUPLICATE_CONFLICTING_SHIFT_IN_BATCH",
+                        filename=sh.source_filename,
+                        physical_row=sh.physical_row,
+                        driver_or_shift_alias=ident.display_label,
+                        reason=(
+                            f"Conflicting duplicate shift key '{nat_key}' appears "
+                            "multiple times in the same upload with different values."
+                        ),
+                        remedy="Remove duplicate conflicting rows from the CSV and re-upload.",
+                        source=CsvFileKind.SHIFT_RECORDS,
+                    )
+                )
+            continue
+        seen_incoming[nat_key] = incoming
+
+        # Check explicit ShiftMatchDecision first.
+        explicit_match = decision_by_row.get(row_key)
+        matched_existing: SamsaraShiftRecordDTO | None = None
+        force_insert = False
+
+        if explicit_match is not None:
+            if explicit_match.action == "insert_new":
+                force_insert = True
+            else:
+                target_key = explicit_match.target_logical_shift_key or ""
+                matched_existing = existing_by_logical_key.get(target_key)
+                if matched_existing is None:
+                    issues.append(
+                        PreviewIssue(
+                            issue_id=_make_issue_id(
+                                PreviewSeverity.RED,
+                                "INVALID_SHIFT_MATCH_TARGET",
+                                sh.source_filename,
+                                sh.physical_row,
+                                target_key,
+                            ),
+                            severity=PreviewSeverity.RED,
+                            code="INVALID_SHIFT_MATCH_TARGET",
+                            filename=sh.source_filename,
+                            physical_row=sh.physical_row,
+                            driver_or_shift_alias=ident.display_label,
+                            reason=f"Explicit match target '{target_key}' does not exist.",
+                            remedy="Re-preview and select a valid existing shift or Insert New.",
+                            source=CsvFileKind.SHIFT_RECORDS,
+                        )
+                    )
+                    continue
+
+        if not force_insert and matched_existing is None:
+            same_day_existing = existing_by_driver_date.get(
+                (ident.canonical_key, sh.shift_date), []
+            )
+            in_anchor = _fallback_anchor_tuple(
+                on_duty_start_utc=incoming.on_duty_start_utc,
+                first_drive_departure_utc=incoming.first_drive_departure_utc,
+                last_drive_return_utc=incoming.last_drive_return_utc,
+                off_duty_utc=incoming.off_duty_utc,
+            )
+            in_start, in_end = _shift_time_bounds(
+                on_duty_start_utc=incoming.on_duty_start_utc,
+                first_drive_departure_utc=incoming.first_drive_departure_utc,
+                last_drive_return_utc=incoming.last_drive_return_utc,
+                off_duty_utc=incoming.off_duty_utc,
+            )
+
+            if incoming.samsara_shift_id:
+                sid_matches = existing_by_sid.get(incoming.samsara_shift_id, [])
+                if sid_matches:
+                    wrong_driver = [
+                        e
+                        for e in sid_matches
+                        if e.driver_identity.canonical_key != ident.canonical_key
+                    ]
+                    if wrong_driver or len(sid_matches) > 1:
+                        issues.append(
+                            PreviewIssue(
+                                issue_id=_make_issue_id(
+                                    PreviewSeverity.RED,
+                                    "SHIFT_ID_COLLISION",
+                                    sh.source_filename,
+                                    sh.physical_row,
+                                    incoming.samsara_shift_id,
+                                ),
+                                severity=PreviewSeverity.RED,
+                                code="SHIFT_ID_COLLISION",
+                                filename=sh.source_filename,
+                                physical_row=sh.physical_row,
+                                field_name="Shift ID",
+                                driver_or_shift_alias=ident.display_label,
+                                reason=(
+                                    f"Shift ID '{incoming.samsara_shift_id}' collides with "
+                                    "an existing shift belonging to another driver."
+                                ),
+                                remedy="Verify the Shift ID and driver mapping in the CSV.",
+                                source=CsvFileKind.SHIFT_RECORDS,
+                            )
+                        )
+                        continue
+                    matched_existing = sid_matches[0]
+                else:
+                    # Check for newly supplied ID on an existing ID-less shift on the same day.
+                    idless_candidates = [
+                        ex
+                        for ex in same_day_existing
+                        if ex.samsara_shift_id is None
+                        and (
+                            _fallback_anchor_tuple(
+                                on_duty_start_utc=ex.on_duty_start_utc,
+                                first_drive_departure_utc=ex.first_drive_departure_utc,
+                                last_drive_return_utc=ex.last_drive_return_utc,
+                                off_duty_utc=ex.off_duty_utc,
+                            )
+                            == in_anchor
+                            or _intervals_overlap(
+                                in_start,
+                                in_end,
+                                *_shift_time_bounds(
+                                    on_duty_start_utc=ex.on_duty_start_utc,
+                                    first_drive_departure_utc=ex.first_drive_departure_utc,
+                                    last_drive_return_utc=ex.last_drive_return_utc,
+                                    off_duty_utc=ex.off_duty_utc,
+                                ),
+                            )
+                        )
+                    ]
+                    if idless_candidates:
+                        issues.append(
+                            PreviewIssue(
+                                issue_id=_make_issue_id(
+                                    PreviewSeverity.RED,
+                                    "NEWLY_SUPPLIED_SHIFT_ID_REQUIRES_DECISION",
+                                    sh.source_filename,
+                                    sh.physical_row,
+                                    incoming.samsara_shift_id,
+                                ),
+                                severity=PreviewSeverity.RED,
+                                code="NEWLY_SUPPLIED_SHIFT_ID_REQUIRES_DECISION",
+                                filename=sh.source_filename,
+                                physical_row=sh.physical_row,
+                                field_name="Shift ID",
+                                driver_or_shift_alias=ident.display_label,
+                                reason=(
+                                    f"Incoming shift has new Shift ID '{incoming.samsara_shift_id}' "
+                                    f"overlapping an existing ID-less shift on {sh.shift_date.isoformat()}."
+                                ),
+                                remedy="Explicitly choose whether to match the existing shift or insert as new.",
+                                source=CsvFileKind.SHIFT_RECORDS,
+                            )
+                        )
+                        continue
+            else:
+                # Match by exact fallback anchor tuple (start instant + distinguishing event).
+                exact_anchor_matches = [
+                    ex
+                    for ex in same_day_existing
+                    if _fallback_anchor_tuple(
+                        on_duty_start_utc=ex.on_duty_start_utc,
+                        first_drive_departure_utc=ex.first_drive_departure_utc,
+                        last_drive_return_utc=ex.last_drive_return_utc,
+                        off_duty_utc=ex.off_duty_utc,
+                    )
+                    == in_anchor
+                ]
+                if len(exact_anchor_matches) > 1:
+                    issues.append(
+                        PreviewIssue(
+                            issue_id=_make_issue_id(
+                                PreviewSeverity.RED,
+                                "AMBIGUOUS_SHIFT_MATCH",
+                                sh.source_filename,
+                                sh.physical_row,
+                                nat_key,
+                            ),
+                            severity=PreviewSeverity.RED,
+                            code="AMBIGUOUS_SHIFT_MATCH",
+                            filename=sh.source_filename,
+                            physical_row=sh.physical_row,
+                            driver_or_shift_alias=ident.display_label,
+                            reason=(
+                                f"Multiple existing shifts match '{ident.display_label}' "
+                                f"on {sh.shift_date.isoformat()}."
+                            ),
+                            remedy="Include Shift ID or explicitly choose target shift in preview.",
+                            source=CsvFileKind.SHIFT_RECORDS,
+                        )
+                    )
+                    continue
+                if len(exact_anchor_matches) == 1:
+                    matched_existing = exact_anchor_matches[0]
+                else:
+                    # Check if incoming overlaps an existing same-day shift (changed start anchor!).
+                    overlapping = [
+                        ex
+                        for ex in same_day_existing
+                        if _intervals_overlap(
+                            in_start,
+                            in_end,
+                            *_shift_time_bounds(
+                                on_duty_start_utc=ex.on_duty_start_utc,
+                                first_drive_departure_utc=ex.first_drive_departure_utc,
+                                last_drive_return_utc=ex.last_drive_return_utc,
+                                off_duty_utc=ex.off_duty_utc,
+                            ),
+                        )
+                    ]
+                    if overlapping:
+                        issues.append(
+                            PreviewIssue(
+                                issue_id=_make_issue_id(
+                                    PreviewSeverity.RED,
+                                    "CHANGED_SHIFT_ANCHOR_REQUIRES_DECISION",
+                                    sh.source_filename,
+                                    sh.physical_row,
+                                    nat_key,
+                                ),
+                                severity=PreviewSeverity.RED,
+                                code="CHANGED_SHIFT_ANCHOR_REQUIRES_DECISION",
+                                filename=sh.source_filename,
+                                physical_row=sh.physical_row,
+                                field_name="On-duty start time",
+                                driver_or_shift_alias=ident.display_label,
+                                reason=(
+                                    f"Shift for '{ident.display_label}' on {sh.shift_date.isoformat()} "
+                                    "overlaps an existing shift with a changed start anchor."
+                                ),
+                                remedy="Explicitly choose whether to update the existing shift or insert as new.",
+                                source=CsvFileKind.SHIFT_RECORDS,
+                            )
+                        )
+                        continue
+
+        # Emit INSERT, UNCHANGED, or UPDATE (0-tolerance on historical changes!).
+        if matched_existing is None:
+            insert_count += 1
+            diffs.append(
+                ShiftDiffRecord(
+                    logical_shift_key=nat_key,
+                    operation=ShiftDiffOperation.INSERT,
+                    shift_date=sh.shift_date,
+                    driver_identity=ident,
+                    before=None,
+                    after=incoming,
+                )
+            )
+            continue
+
+        changed_fields = _diff_shift_fields(matched_existing, incoming)
+        if not changed_fields:
+            unchanged_count += 1
+            diffs.append(
+                ShiftDiffRecord(
+                    logical_shift_key=matched_existing.natural_shift_key,
+                    operation=ShiftDiffOperation.UNCHANGED,
+                    shift_date=sh.shift_date,
+                    driver_identity=ident,
+                    before=matched_existing,
+                    after=incoming,
+                )
+            )
+            issues.append(
+                PreviewIssue(
+                    issue_id=_make_issue_id(
+                        PreviewSeverity.GREEN_BLUE,
+                        "SHIFT_UNCHANGED_NOOP",
+                        sh.source_filename,
+                        sh.physical_row,
+                        matched_existing.natural_shift_key,
+                    ),
+                    severity=PreviewSeverity.GREEN_BLUE,
+                    code="SHIFT_UNCHANGED_NOOP",
+                    filename=sh.source_filename,
+                    physical_row=sh.physical_row,
+                    driver_or_shift_alias=ident.display_label,
+                    reason="Unchanged shift row skipped idempotently (no-op).",
+                    source=CsvFileKind.SHIFT_RECORDS,
+                )
+            )
+        else:
+            update_count += 1
+            diffs.append(
+                ShiftDiffRecord(
+                    logical_shift_key=matched_existing.natural_shift_key,
+                    operation=ShiftDiffOperation.UPDATE,
+                    shift_date=sh.shift_date,
+                    driver_identity=ident,
+                    before=matched_existing,
+                    after=incoming,
+                    changed_fields=changed_fields,
+                )
+            )
+            issues.append(
+                PreviewIssue(
+                    issue_id=_make_issue_id(
+                        PreviewSeverity.YELLOW,
+                        "HISTORICAL_SHIFT_MODIFIED",
+                        sh.source_filename,
+                        sh.physical_row,
+                        matched_existing.natural_shift_key,
+                    ),
+                    severity=PreviewSeverity.YELLOW,
+                    code="HISTORICAL_SHIFT_MODIFIED",
+                    filename=sh.source_filename,
+                    physical_row=sh.physical_row,
+                    field_name=", ".join(changed_fields),
+                    driver_or_shift_alias=ident.display_label,
+                    reason=(
+                        f"Historical shift on {sh.shift_date.isoformat()} modified "
+                        f"({', '.join(changed_fields)})."
+                    ),
+                    remedy="Review Before -> After diff and explicitly acknowledge before commit.",
+                    source=CsvFileKind.SHIFT_RECORDS,
+                )
+            )
+
+    return ShiftMatchResult(
+        diffs=tuple(diffs),
+        issues=tuple(issues),
+        insert_count=insert_count,
+        update_count=update_count,
+        unchanged_count=unchanged_count,
+        skipped_count=skipped_count,
+    )
+
+
+# ==============================================================================
 # SAFE CSV EXPORT HELPER (FORMULA INJECTION NEUTRALIZATION)
 # ==============================================================================
 
@@ -2476,17 +3826,26 @@ __all__ = [
     "DROPPED_ADDRESS_HEADERS",
     "HUB_TIMEZONE_NAME",
     "HUB_TZ",
+    "ArchivedDriverRef",
     "CsvImportLimits",
+    "IdentityClassificationResult",
+    "IdentityReferenceData",
     "ParsedCsvFileResult",
     "ParsedDriverSummaryRow",
     "ParsedShiftRow",
     "ParsedUploadBundle",
     "RawCsvUpload",
+    "SavedDriverMappingRef",
+    "ShiftMatchDecision",
+    "ShiftMatchResult",
+    "classify_driver_identities",
     "compute_batch_source_digest",
     "compute_file_sha256",
+    "compute_natural_shift_key",
     "detect_csv_kind_from_headers",
     "export_safe_csv",
     "filter_shifts_by_window",
+    "match_and_diff_shifts",
     "normalize_header_name",
     "parse_duration_to_seconds",
     "parse_pacific_shift_timestamp",

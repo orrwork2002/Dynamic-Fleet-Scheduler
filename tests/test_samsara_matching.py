@@ -1,0 +1,487 @@
+"""Unit tests for Task 9: Pure Samsara identity classification and shift correction matching."""
+
+from __future__ import annotations
+
+from datetime import UTC, date, datetime
+from decimal import Decimal
+from pathlib import Path
+
+from src.performance_models import (
+    CanonicalDriverIdentity,
+    DateWindow,
+    DriverIdentityKind,
+    IdentityDecision,
+    IdentityResolutionAction,
+    PreviewSeverity,
+    SamsaraShiftRecordDTO,
+    ShiftDiffOperation,
+)
+from src.samsara_csv import (
+    ArchivedDriverRef,
+    IdentityReferenceData,
+    ParsedDriverSummaryRow,
+    ParsedShiftRow,
+    RawCsvUpload,
+    SavedDriverMappingRef,
+    ShiftMatchDecision,
+    classify_driver_identities,
+    compute_natural_shift_key,
+    match_and_diff_shifts,
+    parse_samsara_uploads,
+)
+
+FIXTURE_DIR = Path(__file__).resolve().parent / "fixtures" / "scorecards"
+DRIVERS_CSV = FIXTURE_DIR / "drivers.csv"
+SHIFTS_CSV = FIXTURE_DIR / "shifts.csv"
+HUB_CSV = FIXTURE_DIR / "hub.csv"
+
+
+def _shift_row(
+    *,
+    physical_row: int = 2,
+    filename: str = "shifts.csv",
+    driver_name: str = "Avery",
+    ext_id: str | None = None,
+    shift_id: str | None = None,
+    shift_date: date = date(2026, 12, 10),
+    start_h: int = 14,
+    dep_h: int = 14,
+    dep_m: int = 5,
+    ret_h: int = 21,
+    off_h: int = 21,
+    off_m: int = 10,
+    driving_seconds: int = 22_500,
+    break_seconds: int = 3_840,
+    speeding_seconds: int = 60,
+    on_duty_seconds: int | None = 26_340,
+    speed_tracked_seconds: int | None = 21_900,
+) -> ParsedShiftRow:
+    return ParsedShiftRow(
+        physical_row=physical_row,
+        source_filename=filename,
+        source_driver_name=driver_name,
+        shift_date=shift_date,
+        driving_seconds=driving_seconds,
+        break_seconds=break_seconds,
+        speeding_seconds=speeding_seconds,
+        on_duty_seconds=on_duty_seconds,
+        speed_tracked_seconds=speed_tracked_seconds,
+        on_duty_start_utc=datetime(
+            shift_date.year, shift_date.month, shift_date.day, start_h, 0, tzinfo=UTC
+        ),
+        first_drive_departure_utc=datetime(
+            shift_date.year, shift_date.month, shift_date.day, dep_h, dep_m, tzinfo=UTC
+        ),
+        last_drive_return_utc=datetime(
+            shift_date.year, shift_date.month, shift_date.day, ret_h, 0, tzinfo=UTC
+        ),
+        off_duty_utc=datetime(
+            shift_date.year, shift_date.month, shift_date.day, off_h, off_m, tzinfo=UTC
+        ),
+        external_samsara_id=ext_id,
+        samsara_shift_id=shift_id,
+        displayed_speeding_pct=Decimal("0.27"),
+        displayed_speeding_precision=2,
+    )
+
+
+def _existing_shift_from_parsed(
+    sh: ParsedShiftRow,
+    ident: CanonicalDriverIdentity,
+    *,
+    record_id: int = 1,
+) -> SamsaraShiftRecordDTO:
+    nat_key = compute_natural_shift_key(
+        driver_identity=ident,
+        shift_date=sh.shift_date,
+        on_duty_start_utc=sh.on_duty_start_utc,
+        first_drive_departure_utc=sh.first_drive_departure_utc,
+        last_drive_return_utc=sh.last_drive_return_utc,
+        off_duty_utc=sh.off_duty_utc,
+        samsara_shift_id=sh.samsara_shift_id,
+    )
+    return SamsaraShiftRecordDTO(
+        driver_identity=ident,
+        shift_date=sh.shift_date,
+        driving_seconds=sh.driving_seconds,
+        break_seconds=sh.break_seconds,
+        speeding_seconds=sh.speeding_seconds,
+        natural_shift_key=nat_key,
+        on_duty_seconds=sh.on_duty_seconds,
+        speed_tracked_seconds=sh.speed_tracked_seconds,
+        on_duty_start_utc=sh.on_duty_start_utc,
+        first_drive_departure_utc=sh.first_drive_departure_utc,
+        last_drive_return_utc=sh.last_drive_return_utc,
+        off_duty_utc=sh.off_duty_utc,
+        duty_record_incomplete=sh.duty_record_incomplete,
+        quality_codes=sh.quality_codes,
+        samsara_shift_id=sh.samsara_shift_id,
+        shift_record_id=record_id,
+        source_import_batch_id=1,
+        last_updated_batch_id=1,
+        version=1,
+        displayed_speeding_pct=sh.displayed_speeding_pct,
+        data_notes_sanitized=sh.data_notes_sanitized,
+    )
+
+
+def test_identity_resolution_hierarchy_id_saved_exact_and_alias() -> None:
+    """Resolves by stable ID -> saved mapping -> exact canonical name -> normalize_driver_name alias."""
+    avery = CanonicalDriverIdentity.for_scheduler("Avery", external_samsara_id="ID-1")
+    dana = CanonicalDriverIdentity.for_scheduler("Dana")
+    ref = IdentityReferenceData(
+        active_scheduler_names=("Avery", "Dana", "Jamie", "Logan"),
+        saved_mappings=(
+            SavedDriverMappingRef(
+                source_identity_key="id:ID-1",
+                source_driver_name="Avery Old",
+                target_identity=avery,
+                external_samsara_id="ID-1",
+            ),
+            SavedDriverMappingRef(
+                source_identity_key="name:dana samsara",
+                source_driver_name="Dana Samsara",
+                target_identity=dana,
+            ),
+        ),
+    )
+    rows = [
+        _shift_row(physical_row=2, driver_name="Completely Renamed", ext_id="ID-1"),
+        _shift_row(physical_row=3, driver_name="Dana Samsara"),
+        _shift_row(physical_row=4, driver_name="jamie"),
+        _shift_row(physical_row=5, driver_name="Logon"),  # DRIVER_NAME_ALIASES -> Logan
+    ]
+    res = classify_driver_identities(shift_rows=rows, reference_data=ref)
+    assert not res.has_red_issues
+    assert res.resolved_by_source_key["id:ID-1"].scheduler_driver_name == "Avery"
+    assert (
+        res.resolved_by_source_key["name:dana samsara"].scheduler_driver_name == "Dana"
+    )
+    assert res.resolved_by_source_key["name:jamie"].scheduler_driver_name == "Jamie"
+    assert res.resolved_by_source_key["name:logan"].scheduler_driver_name == "Logan"
+
+
+def test_conflicting_and_colliding_identities_block_as_red_never_guessing() -> None:
+    """Rejects conflicting ID vs name saved mappings and normalized multi-source collisions as RED."""
+    avery = CanonicalDriverIdentity.for_scheduler("Avery")
+    dana = CanonicalDriverIdentity.for_scheduler("Dana")
+    ref = IdentityReferenceData(
+        active_scheduler_names=("Avery", "Dana"),
+        saved_mappings=(
+            SavedDriverMappingRef(
+                source_identity_key="id:ID-CONFLICT",
+                source_driver_name="Avery",
+                target_identity=avery,
+                external_samsara_id="ID-CONFLICT",
+            ),
+            SavedDriverMappingRef(
+                source_identity_key="name:dana alias",
+                source_driver_name="Dana Alias",
+                target_identity=dana,
+            ),
+        ),
+    )
+    # 1. Conflict: ID-CONFLICT maps to Avery, but source name "Dana Alias" has saved mapping to Dana.
+    conflict_res = classify_driver_identities(
+        shift_rows=[
+            _shift_row(physical_row=2, driver_name="Dana Alias", ext_id="ID-CONFLICT")
+        ],
+        reference_data=ref,
+    )
+    assert conflict_res.has_red_issues
+    assert any(i.code == "AMBIGUOUS_DRIVER_IDENTITY" for i in conflict_res.issues)
+    assert "id:ID-CONFLICT" not in conflict_res.resolved_by_source_key
+
+    # 2. Collision: two distinct IDs both normalize to active driver "Avery" without explicit mappings.
+    collision_res = classify_driver_identities(
+        shift_rows=[
+            _shift_row(physical_row=2, driver_name="Avery", ext_id="D-100"),
+            _shift_row(physical_row=3, driver_name="Avry", ext_id="D-200"),
+        ],
+        reference_data=IdentityReferenceData(active_scheduler_names=("Avery",)),
+    )
+    assert collision_res.has_red_issues
+    assert any(i.code == "DRIVER_IDENTITY_COLLISION" for i in collision_res.issues)
+    assert "id:D-100" not in collision_res.resolved_by_source_key
+    assert "id:D-200" not in collision_res.resolved_by_source_key
+
+
+def test_unmatched_shift_bearing_driver_red_and_explicit_map_archive_skip_plus_zero_shift_deactivated() -> (
+    None
+):
+    """Shift-bearing unmatched -> RED; explicit MAP/ARCHIVE/SKIP resolves; never auto-creates active driver; 0-shift deactivated -> auto SKIP."""
+    ref = IdentityReferenceData(
+        active_scheduler_names=("Avery",),
+        archived_drivers=(
+            ArchivedDriverRef(
+                archived_driver_id=18,
+                display_label="Fixture Driver 18",
+                external_samsara_id="D18",
+            ),
+        ),
+    )
+    rows = [
+        _shift_row(physical_row=2, driver_name="Mystery Active", ext_id="M1"),
+        _shift_row(physical_row=3, driver_name="Former Driver", ext_id="F1"),
+        _shift_row(physical_row=4, driver_name="Skip Me", ext_id="SK1"),
+    ]
+    zero_shift_deactivated = ParsedDriverSummaryRow(
+        physical_row=20,
+        source_filename="drivers.csv",
+        source_driver_name="Fixture Driver 26",
+        driver_status="Deactivated",
+        total_shifts_worked=0,
+        total_drive_seconds=0,
+        external_samsara_id="D26",
+    )
+
+    # Without decisions: all 3 shift-bearing drivers are RED, zero-shift deactivated is GREEN_BLUE auto-SKIP.
+    res_raw = classify_driver_identities(
+        shift_rows=rows,
+        driver_summaries=[zero_shift_deactivated],
+        reference_data=ref,
+    )
+    assert res_raw.has_red_issues
+    red_keys = {
+        i.driver_or_shift_alias
+        for i in res_raw.issues
+        if i.severity is PreviewSeverity.RED
+    }
+    assert red_keys == {"Mystery Active", "Former Driver", "Skip Me"}
+    assert "id:D26" in res_raw.skipped_source_keys
+    assert any(
+        i.code == "ZERO_SHIFT_DEACTIVATED_AUTO_SKIP"
+        and i.severity is PreviewSeverity.GREEN_BLUE
+        for i in res_raw.issues
+    )
+
+    # Attempting to MAP to a non-existent active driver must fail RED (never auto-creates active drivers).
+    bad_map = classify_driver_identities(
+        shift_rows=[rows[0]],
+        reference_data=ref,
+        decisions=[
+            IdentityDecision(
+                source_identity_key="id:M1",
+                action=IdentityResolutionAction.MAP,
+                target_scheduler_driver_name="NonExistentDriver",
+            )
+        ],
+    )
+    assert bad_map.has_red_issues
+    assert any(i.code == "INVALID_MAPPING_TARGET" for i in bad_map.issues)
+
+    # Valid explicit MAP / ARCHIVE / SKIP resolves cleanly with zero RED issues.
+    res_resolved = classify_driver_identities(
+        shift_rows=rows,
+        driver_summaries=[zero_shift_deactivated],
+        reference_data=ref,
+        decisions=[
+            IdentityDecision(
+                source_identity_key="id:M1",
+                action=IdentityResolutionAction.MAP,
+                target_scheduler_driver_name="Avery",
+            ),
+            IdentityDecision(
+                source_identity_key="id:F1",
+                action=IdentityResolutionAction.ARCHIVE,
+                archived_display_label="Former Driver",
+                external_samsara_id="F1",
+            ),
+            IdentityDecision(
+                source_identity_key="id:SK1",
+                action=IdentityResolutionAction.SKIP,
+            ),
+        ],
+    )
+    assert not res_resolved.has_red_issues
+    assert (
+        res_resolved.resolved_by_source_key["id:M1"].kind
+        is DriverIdentityKind.SCHEDULER
+    )
+    assert "id:F1" in res_resolved.pending_archive_by_source_key
+    assert "id:SK1" in res_resolved.skipped_source_keys
+
+
+def test_two_same_day_shifts_coexist_and_changed_anchor_or_new_id_blocks_red() -> None:
+    """Disjoint same-day shifts coexist as INSERT; changed start anchor or newly supplied ID blocks RED until decided."""
+    avery = CanonicalDriverIdentity.for_scheduler("Avery")
+    resolved = {"name:avery": avery}
+
+    morning = _shift_row(
+        physical_row=2,
+        driver_name="Avery",
+        start_h=14,
+        dep_h=14,
+        dep_m=5,
+        ret_h=19,
+        off_h=19,
+        off_m=10,
+    )
+    afternoon = _shift_row(
+        physical_row=3,
+        driver_name="Avery",
+        start_h=20,
+        dep_h=20,
+        dep_m=5,
+        ret_h=23,
+        off_h=23,
+        off_m=10,
+    )
+    existing_morning = _existing_shift_from_parsed(morning, avery, record_id=1)
+
+    # 1. Disjoint second shift on same day coexists cleanly as INSERT while morning is UNCHANGED.
+    res_coexist = match_and_diff_shifts(
+        shift_rows=[morning, afternoon],
+        resolved_identities=resolved,
+        existing_shifts=[existing_morning],
+    )
+    assert not res_coexist.has_red_issues
+    assert res_coexist.unchanged_count == 1
+    assert res_coexist.insert_count == 1
+    assert res_coexist.update_count == 0
+
+    # 2. Changed anchor overlapping existing morning shift -> RED requiring explicit decision.
+    shifted_morning = _shift_row(
+        physical_row=2,
+        driver_name="Avery",
+        start_h=15,
+        dep_h=15,
+        dep_m=5,
+        ret_h=20,
+        off_h=20,
+        off_m=10,
+    )
+    res_anchor = match_and_diff_shifts(
+        shift_rows=[shifted_morning],
+        resolved_identities=resolved,
+        existing_shifts=[existing_morning],
+    )
+    assert res_anchor.has_red_issues
+    assert res_anchor.issues[0].code == "CHANGED_SHIFT_ANCHOR_REQUIRES_DECISION"
+
+    # Explicit decision resolves changed anchor to UPDATE (YELLOW).
+    res_anchor_decided = match_and_diff_shifts(
+        shift_rows=[shifted_morning],
+        resolved_identities=resolved,
+        existing_shifts=[existing_morning],
+        match_decisions=[
+            ShiftMatchDecision(
+                incoming_row_key="shifts.csv:2",
+                action="match_existing",
+                target_logical_shift_key=existing_morning.natural_shift_key,
+            )
+        ],
+    )
+    assert not res_anchor_decided.has_red_issues
+    assert res_anchor_decided.update_count == 1
+    assert any(
+        i.severity is PreviewSeverity.YELLOW and i.code == "HISTORICAL_SHIFT_MODIFIED"
+        for i in res_anchor_decided.issues
+    )
+
+    # 3. Newly supplied Shift ID on previously ID-less existing shift -> RED until decided.
+    with_new_id = _shift_row(
+        physical_row=2,
+        driver_name="Avery",
+        shift_id="SH-NEW-1",
+        start_h=14,
+        dep_h=14,
+        dep_m=5,
+        ret_h=19,
+        off_h=19,
+        off_m=10,
+    )
+    res_new_id = match_and_diff_shifts(
+        shift_rows=[with_new_id],
+        resolved_identities=resolved,
+        existing_shifts=[existing_morning],
+    )
+    assert res_new_id.has_red_issues
+    assert res_new_id.issues[0].code == "NEWLY_SUPPLIED_SHIFT_ID_REQUIRES_DECISION"
+
+
+def test_exact_repeat_1min_correction_partial_file_no_delete_and_summary_only_no_fabrication() -> (
+    None
+):
+    """Tests UNCHANGED no-op, 1-minute 0-tolerance UPDATE (YELLOW), partial file never deleting, and CSV1/3 never fabricating shifts."""
+    avery = CanonicalDriverIdentity.for_scheduler("Avery")
+    resolved = {"name:avery": avery}
+
+    s1 = _shift_row(
+        physical_row=2,
+        shift_id="S01",
+        shift_date=date(2026, 12, 10),
+        driving_seconds=22_500,
+    )
+    s2 = _shift_row(
+        physical_row=3,
+        shift_id="S02",
+        shift_date=date(2026, 12, 11),
+        driving_seconds=23_400,
+    )
+    ex1 = _existing_shift_from_parsed(s1, avery, record_id=1)
+    ex2 = _existing_shift_from_parsed(s2, avery, record_id=2)
+
+    # 1. Exact repeat (renamed file) -> UNCHANGED GREEN_BLUE no-op.
+    s1_renamed = _shift_row(
+        physical_row=2,
+        filename="renamed_export.csv",
+        shift_id="S01",
+        shift_date=date(2026, 12, 10),
+        driving_seconds=22_500,
+    )
+    res_repeat = match_and_diff_shifts(
+        shift_rows=[s1_renamed],
+        resolved_identities=resolved,
+        existing_shifts=[ex1, ex2],
+    )
+    assert not res_repeat.has_red_issues
+    assert res_repeat.unchanged_count == 1
+    assert res_repeat.insert_count == 0
+    assert res_repeat.update_count == 0
+    # Partial file absent s2 never produces a delete!
+    assert len(res_repeat.diffs) == 1
+    assert res_repeat.diffs[0].operation is ShiftDiffOperation.UNCHANGED
+
+    # 2. 1-minute (60s) historical modification -> UPDATE + YELLOW (0 tolerance!).
+    s1_plus_1min = _shift_row(
+        physical_row=2,
+        shift_id="S01",
+        shift_date=date(2026, 12, 10),
+        driving_seconds=22_560,
+    )
+    res_mod = match_and_diff_shifts(
+        shift_rows=[s1_plus_1min],
+        resolved_identities=resolved,
+        existing_shifts=[ex1, ex2],
+    )
+    assert not res_mod.has_red_issues
+    assert res_mod.update_count == 1
+    assert res_mod.diffs[0].operation is ShiftDiffOperation.UPDATE
+    assert res_mod.diffs[0].before == ex1
+    assert res_mod.diffs[0].after is not None
+    assert res_mod.diffs[0].after.driving_seconds == 22_560
+    assert res_mod.diffs[0].changed_fields == ("driving_seconds",)
+    assert any(
+        i.severity is PreviewSeverity.YELLOW and i.code == "HISTORICAL_SHIFT_MODIFIED"
+        for i in res_mod.issues
+    )
+
+    # 3. CSV 1 + CSV 3 alone (zero CSV 2 rows) never fabricates shifts!
+    win = DateWindow(date(2026, 12, 9), date(2026, 12, 22))
+    bundle_summaries_only = parse_samsara_uploads(
+        [
+            RawCsvUpload("drivers.csv", DRIVERS_CSV.read_bytes()),
+            RawCsvUpload("hub.csv", HUB_CSV.read_bytes()),
+        ],
+        reporting_window=win,
+    )
+    assert len(bundle_summaries_only.shift_rows) == 0
+    res_empty = match_and_diff_shifts(
+        shift_rows=bundle_summaries_only.shift_rows,
+        resolved_identities=resolved,
+        existing_shifts=[ex1],
+    )
+    assert res_empty.diffs == ()
+    assert res_empty.insert_count == 0
+    assert res_empty.update_count == 0
