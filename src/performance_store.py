@@ -23,6 +23,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from src.attendance_time import coerce_db_utc_datetime, normalize_aware_utc_datetime
 from src.auth import AuthContext, format_manager_actor, require_explicit_manager
 from src.database import (
     ARCHIVE_SNAPSHOTS_META_ID,
@@ -116,33 +117,6 @@ class PerformanceImmutableError(PermissionError):
 # ==============================================================================
 # 2. INTERNAL COERCION & SERIALIZATION HELPERS
 # ==============================================================================
-
-
-def _coerce_db_utc_datetime(value: datetime | None) -> datetime | None:
-    """Coerces a DB-returned `datetime` (naive UTC on SQLite or aware on PG) to UTC."""
-    if value is None:
-        return None
-    if value.tzinfo is None or value.utcoffset() is None:
-        return value.replace(tzinfo=UTC)
-    return value.astimezone(UTC)
-
-
-def _normalize_aware_utc_datetime(
-    value: datetime | None, field_name: str
-) -> datetime | None:
-    """Validates an optional timezone-aware `datetime` and normalizes it to UTC."""
-    if value is None:
-        return None
-    if not isinstance(value, datetime):
-        raise TypeError(
-            f"{field_name} must be a timezone-aware datetime or None, "
-            f"got {type(value).__name__}."
-        )
-    if value.tzinfo is None or value.utcoffset() is None:
-        raise ValueError(
-            f"{field_name} must be timezone-aware (naive datetime rejected)."
-        )
-    return value.astimezone(UTC)
 
 
 def _clean_optional_str(value: str | None, field_name: str) -> str | None:
@@ -285,7 +259,7 @@ async def _load_identity_display_lookups(
 
 def _exception_snapshot_payload(row: PerformanceExceptionORM) -> dict[str, Any]:
     """Builds a deterministic, sanitized JSON snapshot for `performance_exception_audit_logs`."""
-    occ_utc = _coerce_db_utc_datetime(row.occurred_at)
+    occ_utc = coerce_db_utc_datetime(row.occurred_at)
     return {
         "id": int(row.id) if row.id is not None else None,
         "canonical_driver_key": str(row.canonical_driver_key),
@@ -350,7 +324,7 @@ def _exception_orm_to_dto(
             else None
         ),
         linked_logical_shift_key=row.logical_shift_key,
-        occurred_at_utc=_coerce_db_utc_datetime(row.occurred_at),
+        occurred_at_utc=coerce_db_utc_datetime(row.occurred_at),
         duration_minutes=(
             int(row.duration_minutes) if row.duration_minutes is not None else None
         ),
@@ -360,15 +334,15 @@ def _exception_orm_to_dto(
         version=int(row.version),
         created_by=row.created_by,
         updated_by=row.updated_by,
-        created_at_utc=_coerce_db_utc_datetime(row.created_at),
-        updated_at_utc=_coerce_db_utc_datetime(row.updated_at),
+        created_at_utc=coerce_db_utc_datetime(row.created_at),
+        updated_at_utc=coerce_db_utc_datetime(row.updated_at),
     )
 
 
 def _audit_orm_to_dto(
     row: PerformanceExceptionAuditLogORM,
 ) -> PerformanceExceptionAuditDTO:
-    created_utc = _coerce_db_utc_datetime(row.created_at) or datetime.now(UTC)
+    created_utc = coerce_db_utc_datetime(row.created_at) or datetime.now(UTC)
     return PerformanceExceptionAuditDTO(
         audit_id=int(row.id),
         exception_id=int(row.exception_id),
@@ -413,7 +387,7 @@ async def append_exception_audit_log_in_session(
         raise TypeError("after_payload must be a Mapping.")
 
     now_utc = (
-        _normalize_aware_utc_datetime(created_at_utc, "created_at_utc")
+        normalize_aware_utc_datetime(created_at_utc, "created_at_utc")
         if created_at_utc is not None
         else datetime.now(UTC)
     )
@@ -553,7 +527,7 @@ async def create_performance_exception_in_session(
     ):
         clean_sched_cal = shift_date.isoformat()
 
-    norm_occ = _normalize_aware_utc_datetime(occurred_at_utc, "occurred_at_utc")
+    norm_occ = normalize_aware_utc_datetime(occurred_at_utc, "occurred_at_utc")
     norm_dur = _validate_duration_minutes(duration_minutes)
     clean_notes = _clean_optional_str(notes, "notes") or ""
 
@@ -870,7 +844,7 @@ async def update_performance_exception_in_session(
     row.logical_shift_key = new_logical_shift_key
 
     if occurred_at_utc is not _UNSET:
-        row.occurred_at = _normalize_aware_utc_datetime(
+        row.occurred_at = normalize_aware_utc_datetime(
             occurred_at_utc, "occurred_at_utc"
         )
     if duration_minutes is not _UNSET:
@@ -1189,10 +1163,10 @@ def _shift_orm_to_dto(
             if row.speed_tracked_seconds is not None
             else None
         ),
-        on_duty_start_utc=_coerce_db_utc_datetime(row.on_duty_start_at),
-        first_drive_departure_utc=_coerce_db_utc_datetime(row.first_drive_departure_at),
-        last_drive_return_utc=_coerce_db_utc_datetime(row.last_drive_return_at),
-        off_duty_utc=_coerce_db_utc_datetime(row.off_duty_at),
+        on_duty_start_utc=coerce_db_utc_datetime(row.on_duty_start_at),
+        first_drive_departure_utc=coerce_db_utc_datetime(row.first_drive_departure_at),
+        last_drive_return_utc=coerce_db_utc_datetime(row.last_drive_return_at),
+        off_duty_utc=coerce_db_utc_datetime(row.off_duty_at),
         duty_record_incomplete=bool(row.duty_record_incomplete),
         quality_codes=tuple(quality_codes),
         samsara_shift_id=row.samsara_shift_id,
@@ -1336,8 +1310,8 @@ def _coaching_orm_to_dto(
         version=int(row.version),
         created_by=row.created_by,
         updated_by=row.updated_by,
-        created_at_utc=_coerce_db_utc_datetime(row.created_at),
-        updated_at_utc=_coerce_db_utc_datetime(row.updated_at),
+        created_at_utc=coerce_db_utc_datetime(row.created_at),
+        updated_at_utc=coerce_db_utc_datetime(row.updated_at),
     )
 
 
@@ -1374,11 +1348,11 @@ def _review_snapshot_orm_to_dto(
     if isinstance(raw_as_of_utc, str) and raw_as_of_utc.strip():
         try:
             parsed = datetime.fromisoformat(raw_as_of_utc.strip())
-            as_of_utc = _coerce_db_utc_datetime(parsed)
+            as_of_utc = coerce_db_utc_datetime(parsed)
         except ValueError:
             as_of_utc = None
     if as_of_utc is None:
-        as_of_utc = _coerce_db_utc_datetime(row.created_at) or datetime(
+        as_of_utc = coerce_db_utc_datetime(row.created_at) or datetime(
             row.as_of_date.year,
             row.as_of_date.month,
             row.as_of_date.day,
@@ -1562,7 +1536,7 @@ def _extract_swap_cancellations_for_window(
         display_drv = scheduler_display_names.get(target_drv.lower(), target_drv)
         driver_ident = CanonicalDriverIdentity.for_scheduler(display_drv)
         status_label = str(row.status or "Pending").strip() or "Pending"
-        updated_utc = _coerce_db_utc_datetime(row.updatedAt)
+        updated_utc = coerce_db_utc_datetime(row.updatedAt)
 
         if is_time_off:
             day_indices: list[int] = []
@@ -2031,8 +2005,8 @@ async def load_performance_data_bundle_in_session(
             record_id=int(co.id),
             scheduled_vehicle_id=co.vehicle or None,
             scheduled_shift_key=co.shift or None,
-            scheduled_start_utc=_coerce_db_utc_datetime(co.scheduled_start_time),
-            cancelled_at_utc=_coerce_db_utc_datetime(co.cancelled_at),
+            scheduled_start_utc=coerce_db_utc_datetime(co.scheduled_start_time),
+            cancelled_at_utc=coerce_db_utc_datetime(co.cancelled_at),
             notice_minutes=(
                 int(co.notice_minutes) if co.notice_minutes is not None else None
             ),
@@ -2084,8 +2058,8 @@ async def load_performance_data_bundle_in_session(
             record_id=int(td.id),
             scheduled_vehicle_id=td.vehicle or None,
             scheduled_shift_key=td.shift or None,
-            scheduled_start_utc=_coerce_db_utc_datetime(td.scheduled_start_time),
-            actual_arrival_utc=_coerce_db_utc_datetime(td.actual_arrival_time),
+            scheduled_start_utc=coerce_db_utc_datetime(td.scheduled_start_time),
+            actual_arrival_utc=coerce_db_utc_datetime(td.actual_arrival_time),
             minutes_late=(
                 int(td.minutes_late) if td.minutes_late is not None else None
             ),
@@ -2373,9 +2347,9 @@ async def list_import_batches_in_session(
             unchanged_shift_count=int(b.unchanged_shift_count),
             skipped_shift_count=int(b.skipped_shift_count),
             actor=b.actor,
-            created_at_utc=_coerce_db_utc_datetime(b.created_at),
-            committed_at_utc=_coerce_db_utc_datetime(b.committed_at),
-            rolled_back_at_utc=_coerce_db_utc_datetime(b.rolled_back_at),
+            created_at_utc=coerce_db_utc_datetime(b.created_at),
+            committed_at_utc=coerce_db_utc_datetime(b.committed_at),
+            rolled_back_at_utc=coerce_db_utc_datetime(b.rolled_back_at),
             rolled_back_by=b.rolled_back_by,
             version=int(b.version),
         )
@@ -2493,8 +2467,8 @@ async def list_unified_incidents_in_session(
                         if co.notice_minutes is not None
                         else None
                     ),
-                    created_at_utc=_coerce_db_utc_datetime(co.created_at),
-                    updated_at_utc=_coerce_db_utc_datetime(co.created_at),
+                    created_at_utc=coerce_db_utc_datetime(co.created_at),
+                    updated_at_utc=coerce_db_utc_datetime(co.created_at),
                 )
             )
 
@@ -2526,8 +2500,8 @@ async def list_unified_incidents_in_session(
                     minutes_late=(
                         int(td.minutes_late) if td.minutes_late is not None else None
                     ),
-                    created_at_utc=_coerce_db_utc_datetime(td.created_at),
-                    updated_at_utc=_coerce_db_utc_datetime(td.created_at),
+                    created_at_utc=coerce_db_utc_datetime(td.created_at),
+                    updated_at_utc=coerce_db_utc_datetime(td.created_at),
                 )
             )
 
@@ -2920,7 +2894,7 @@ async def create_review_snapshot_in_session(
         resolved_coaching_id = int(coaching_record_id)
 
     now_utc = (
-        _normalize_aware_utc_datetime(as_of_utc, "as_of_utc")
+        normalize_aware_utc_datetime(as_of_utc, "as_of_utc")
         if as_of_utc is not None
         else datetime.now(UTC)
     )

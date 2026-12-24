@@ -12,6 +12,7 @@ import streamlit as st
 from sqlalchemy import and_, delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.attendance_time import coerce_db_utc_datetime, normalize_aware_utc_datetime
 from src.auth import AuthContext, AuthorizationError, require_manager
 from src.database import (
     CallOutRecordORM,
@@ -97,33 +98,6 @@ def _validate_tardy_excused_category(
     return (True, EXCUSED_TARDY_CATEGORY)
 
 
-def _normalize_aware_utc_datetime(
-    value: datetime | None, field_name: str
-) -> datetime | None:
-    """Validates an optional timezone-aware `datetime` and normalizes it to UTC."""
-    if value is None:
-        return None
-    if not isinstance(value, datetime):
-        raise TypeError(
-            f"{field_name} must be a timezone-aware datetime or None, "
-            f"got {type(value).__name__}."
-        )
-    if value.tzinfo is None or value.utcoffset() is None:
-        raise ValueError(
-            f"{field_name} must be timezone-aware (naive datetime rejected)."
-        )
-    return value.astimezone(UTC)
-
-
-def _coerce_db_utc_datetime(value: datetime | None) -> datetime | None:
-    """Coerces a DB-returned `datetime` (naive UTC on SQLite or aware on PG) to UTC."""
-    if value is None:
-        return None
-    if value.tzinfo is None or value.utcoffset() is None:
-        return value.replace(tzinfo=UTC)
-    return value.astimezone(UTC)
-
-
 def _validate_tardiness_timing_details(
     scheduled_start_time: datetime | None = None,
     actual_arrival_time: datetime | None = None,
@@ -137,10 +111,10 @@ def _validate_tardiness_timing_details(
       `actual_arrival_time >= scheduled_start_time`.
     - Validates consistency when all three fields are provided.
     """
-    norm_sched = _normalize_aware_utc_datetime(
+    norm_sched = normalize_aware_utc_datetime(
         scheduled_start_time, "scheduled_start_time"
     )
-    norm_arr = _normalize_aware_utc_datetime(actual_arrival_time, "actual_arrival_time")
+    norm_arr = normalize_aware_utc_datetime(actual_arrival_time, "actual_arrival_time")
     if minutes_late is not None:
         if isinstance(minutes_late, bool) or not isinstance(minutes_late, int):
             raise TypeError(
@@ -174,8 +148,8 @@ def _validate_tardiness_timing_details(
 def _tardiness_orm_to_dict(t_orm: TardinessRecordORM) -> dict[str, Any]:
     """Serializes `TardinessRecordORM` including optional verified arrival/minutes fields."""
     payload = t_orm.to_dict()
-    payload["scheduledStartTime"] = _coerce_db_utc_datetime(t_orm.scheduled_start_time)
-    payload["actualArrivalTime"] = _coerce_db_utc_datetime(t_orm.actual_arrival_time)
+    payload["scheduledStartTime"] = coerce_db_utc_datetime(t_orm.scheduled_start_time)
+    payload["actualArrivalTime"] = coerce_db_utc_datetime(t_orm.actual_arrival_time)
     payload["minutesLate"] = (
         int(t_orm.minutes_late) if t_orm.minutes_late is not None else None
     )
@@ -421,8 +395,8 @@ async def _db_list_incidents_for_date(
                 "is_excused": bool(r.is_excused),
                 "incident_category": r.incident_category
                 or ("excused_other" if r.is_excused else "unexcused_callout"),
-                "scheduled_start_time": _coerce_db_utc_datetime(r.scheduled_start_time),
-                "cancelled_at": _coerce_db_utc_datetime(r.cancelled_at),
+                "scheduled_start_time": coerce_db_utc_datetime(r.scheduled_start_time),
+                "cancelled_at": coerce_db_utc_datetime(r.cancelled_at),
                 "notice_minutes": (
                     int(r.notice_minutes) if r.notice_minutes is not None else None
                 ),
@@ -453,8 +427,8 @@ async def _db_list_incidents_for_date(
                 or (
                     EXCUSED_TARDY_CATEGORY if r.is_excused else UNEXCUSED_TARDY_CATEGORY
                 ),
-                "scheduled_start_time": _coerce_db_utc_datetime(r.scheduled_start_time),
-                "actual_arrival_time": _coerce_db_utc_datetime(r.actual_arrival_time),
+                "scheduled_start_time": coerce_db_utc_datetime(r.scheduled_start_time),
+                "actual_arrival_time": coerce_db_utc_datetime(r.actual_arrival_time),
                 "minutes_late": (
                     int(r.minutes_late) if r.minutes_late is not None else None
                 ),

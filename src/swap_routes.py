@@ -18,6 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 from sqlalchemy.orm.attributes import flag_modified
 
+from src.attendance_time import coerce_db_utc_datetime, normalize_aware_utc_datetime
 from src.auth import (
     AuthContext,
     AuthorizationError,
@@ -3278,43 +3279,16 @@ class AttendanceConflictError(ValueError):
     """Raised when an attendance write conflicts with an existing or concurrently updated record."""
 
 
-def _normalize_aware_utc_datetime(
-    value: datetime | None, field_name: str
-) -> datetime | None:
-    """Validates an optional timezone-aware `datetime` and normalizes it to UTC."""
-    if value is None:
-        return None
-    if not isinstance(value, datetime):
-        raise TypeError(
-            f"{field_name} must be a timezone-aware datetime or None, "
-            f"got {type(value).__name__}."
-        )
-    if value.tzinfo is None or value.utcoffset() is None:
-        raise ValueError(
-            f"{field_name} must be timezone-aware (naive datetime rejected)."
-        )
-    return value.astimezone(UTC)
-
-
-def _coerce_db_utc_datetime(value: datetime | None) -> datetime | None:
-    """Coerces a DB-returned `datetime` (naive UTC on SQLite or aware on PG) to UTC."""
-    if value is None:
-        return None
-    if value.tzinfo is None or value.utcoffset() is None:
-        return value.replace(tzinfo=UTC)
-    return value.astimezone(UTC)
-
-
 def _validate_callout_cancellation_details(
     scheduled_start_time: datetime | None = None,
     cancelled_at: datetime | None = None,
     notice_minutes: int | None = None,
 ) -> tuple[datetime | None, datetime | None, int | None]:
     """Validates optional call-out timing fields (`notice_minutes >= 0`, tz-aware instants)."""
-    norm_sched = _normalize_aware_utc_datetime(
+    norm_sched = normalize_aware_utc_datetime(
         scheduled_start_time, "scheduled_start_time"
     )
-    norm_canc = _normalize_aware_utc_datetime(cancelled_at, "cancelled_at")
+    norm_canc = normalize_aware_utc_datetime(cancelled_at, "cancelled_at")
     if notice_minutes is not None:
         if isinstance(notice_minutes, bool) or not isinstance(notice_minutes, int):
             raise TypeError(
@@ -3364,10 +3338,10 @@ def _callout_orm_to_response(
         payload["cancelledAt"] = None
         payload["noticeMinutes"] = None
     else:
-        payload["scheduledStartTime"] = _coerce_db_utc_datetime(
+        payload["scheduledStartTime"] = coerce_db_utc_datetime(
             co_orm.scheduled_start_time
         )
-        payload["cancelledAt"] = _coerce_db_utc_datetime(co_orm.cancelled_at)
+        payload["cancelledAt"] = coerce_db_utc_datetime(co_orm.cancelled_at)
         payload["noticeMinutes"] = (
             int(co_orm.notice_minutes) if co_orm.notice_minutes is not None else None
         )

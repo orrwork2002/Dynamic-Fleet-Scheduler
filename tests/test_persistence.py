@@ -2277,3 +2277,197 @@ def test_rolling_callout_metrics_known_tardy_minutes_vs_unknown_and_legacy_keys(
         "On-Time %",
     ):
         assert legacy_key in rows_by_drv["Alex"]
+
+
+@pytest.mark.asyncio
+async def test_attendance_time_canonical_utc_helpers_and_consumer_deduplication(
+    async_db_engine: AsyncEngine,
+) -> None:
+    """R05: `src/attendance_time.py` is the single UTC conversion owner across all three consumers."""
+    import ast
+    from datetime import UTC, date, datetime, timedelta, timezone, tzinfo
+    from zoneinfo import ZoneInfo
+
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    import src.attendance_service as att_mod
+    import src.swap_routes as sr_mod
+    from src.attendance_time import (
+        coerce_db_utc_datetime,
+        normalize_aware_utc_datetime,
+    )
+
+    class _NullOffsetTZ(tzinfo):
+        def utcoffset(self, dt: datetime | None) -> timedelta | None:
+            return None
+
+        def dst(self, dt: datetime | None) -> timedelta | None:
+            return None
+
+        def tzname(self, dt: datetime | None) -> str | None:
+            return "NULL"
+
+    # 1. Layer & zero-duplication AST checks
+    time_source = (REPO_ROOT / "src" / "attendance_time.py").read_text(encoding="utf-8")
+    time_tree = ast.parse(time_source)
+    time_imports: set[str] = set()
+    for node in ast.walk(time_tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                time_imports.add(alias.name.split(".")[0])
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            time_imports.add(node.module.split(".")[0])
+    assert "streamlit" not in time_imports
+    assert "sqlalchemy" not in time_imports
+    assert "src" not in time_imports
+
+    for consumer_rel in (
+        "src/attendance_service.py",
+        "src/swap_routes.py",
+        "src/performance_store.py",
+    ):
+        consumer_src = (REPO_ROOT / consumer_rel).read_text(encoding="utf-8")
+        consumer_tree = ast.parse(consumer_src)
+        defined_funcs = {
+            node.name
+            for node in ast.walk(consumer_tree)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        }
+        imported_from_time = {
+            alias.name
+            for node in ast.walk(consumer_tree)
+            if isinstance(node, ast.ImportFrom) and node.module == "src.attendance_time"
+            for alias in node.names
+        }
+        assert "_coerce_db_utc_datetime" not in defined_funcs, consumer_rel
+        assert "_normalize_aware_utc_datetime" not in defined_funcs, consumer_rel
+        assert {
+            "coerce_db_utc_datetime",
+            "normalize_aware_utc_datetime",
+        }.issubset(imported_from_time), consumer_rel
+
+    # 2. Direct unit proofs: nulls, aware offsets, naive DB reads, rejected naive & bad types
+    assert normalize_aware_utc_datetime(None, "ts") is None
+    assert coerce_db_utc_datetime(None) is None
+
+    utc_dt = datetime(2026, 11, 2, 14, 30, tzinfo=UTC)
+    assert normalize_aware_utc_datetime(utc_dt, "ts") == utc_dt
+    assert coerce_db_utc_datetime(utc_dt) == utc_dt
+
+    pacific_pst = datetime(
+        2026, 11, 2, 6, 30, tzinfo=ZoneInfo("America/Los_Angeles")
+    )  # UTC-8
+    ist_plus = datetime(
+        2026, 11, 2, 20, 0, tzinfo=timezone(timedelta(hours=5, minutes=30))
+    )
+    assert normalize_aware_utc_datetime(pacific_pst, "scheduled_start_time") == utc_dt
+    assert normalize_aware_utc_datetime(ist_plus, "cancelled_at") == utc_dt
+    assert coerce_db_utc_datetime(pacific_pst) == utc_dt
+    assert coerce_db_utc_datetime(ist_plus) == utc_dt
+
+    # Naive DB read coerced to UTC without shifting wall-clock time
+    naive_dt = datetime(2026, 11, 2, 14, 30)
+    coerced_naive = coerce_db_utc_datetime(naive_dt)
+    assert coerced_naive == utc_dt
+    assert coerced_naive is not None and coerced_naive.tzinfo is UTC
+
+    null_offset_dt = datetime(2026, 11, 2, 14, 30, tzinfo=_NullOffsetTZ())
+    assert coerce_db_utc_datetime(null_offset_dt) == utc_dt
+
+    # Naive input & null-offset tzinfo rejected by normalize_aware_utc_datetime
+    with pytest.raises(ValueError, match="scheduled_start_time.*timezone-aware"):
+        normalize_aware_utc_datetime(naive_dt, "scheduled_start_time")
+    with pytest.raises(ValueError, match="cancelled_at.*timezone-aware"):
+        normalize_aware_utc_datetime(null_offset_dt, "cancelled_at")
+
+    # Non-datetime inputs rejected with TypeError
+    for bad_val in (date(2026, 11, 2), "2026-11-02T14:30:00Z", 12345):
+        with pytest.raises(TypeError, match="occurred_at_utc"):
+            normalize_aware_utc_datetime(bad_val, "occurred_at_utc")  # type: ignore[arg-type]
+
+    # 3. End-to-end SQLite round-trip through attendance_service and swap_routes
+    session_factory = async_sessionmaker(
+        bind=async_db_engine, class_=AsyncSession, expire_on_commit=False
+    )
+    sched_pacific = datetime(
+        2026, 11, 2, 6, 0, tzinfo=ZoneInfo("America/Los_Angeles")
+    )  # 14:00Z
+    arrival_pacific = datetime(
+        2026, 11, 2, 6, 15, tzinfo=ZoneInfo("America/Los_Angeles")
+    )  # 14:15Z
+    cancelled_pacific = datetime(
+        2026, 11, 2, 5, 0, tzinfo=ZoneInfo("America/Los_Angeles")
+    )  # 13:00Z
+
+    async with session_factory() as db:
+        with pytest.raises(ValueError, match="timezone-aware"):
+            await att_mod._db_record_tardiness(
+                "2026-11-02",
+                "Alex",
+                "101",
+                "Morning",
+                scheduled_start_time=datetime(2026, 11, 2, 14, 0),
+                session=db,
+                auth_context=_MGR_CTX,
+            )
+
+        tardy_resp = await att_mod._db_record_tardiness(
+            "2026-11-02",
+            "Alex",
+            "101",
+            "Morning",
+            day_idx=1,
+            week_of="2026-11-01",
+            scheduled_start_time=sched_pacific,
+            actual_arrival_time=arrival_pacific,
+            session=db,
+            auth_context=_MGR_CTX,
+        )
+        assert tardy_resp["scheduledStartTime"] == datetime(
+            2026, 11, 2, 14, 0, tzinfo=UTC
+        )
+        assert tardy_resp["actualArrivalTime"] == datetime(
+            2026, 11, 2, 14, 15, tzinfo=UTC
+        )
+        assert tardy_resp["minutesLate"] == 15
+
+        co_row = CallOutRecordORM(
+            week_of="2026-11-01",
+            day_idx=1,
+            day_label="Mon 2nd",
+            calendar_date="2026-11-02",
+            vehicle="101",
+            shift="Morning",
+            driver="Alex",
+            vacated_to_open=False,
+            is_excused=False,
+            incident_category="unexcused_callout",
+            notes="R05 callout",
+        )
+        db.add(co_row)
+        await db.flush()
+        co_id = int(co_row.id)
+
+        with pytest.raises(ValueError, match="timezone-aware"):
+            await sr_mod.update_call_out_excused(
+                record_id=co_id,
+                is_excused=True,
+                incident_category="excused_sick",
+                cancelled_at=datetime(2026, 11, 2, 13, 0),
+                session=db,
+                auth_context=_MGR_CTX,
+            )
+
+        co_resp = await sr_mod.update_call_out_excused(
+            record_id=co_id,
+            is_excused=True,
+            incident_category="excused_sick",
+            scheduled_start_time=sched_pacific,
+            cancelled_at=cancelled_pacific,
+            session=db,
+            auth_context=_MGR_CTX,
+        )
+        assert co_resp.scheduledStartTime == datetime(2026, 11, 2, 14, 0, tzinfo=UTC)
+        assert co_resp.cancelledAt == datetime(2026, 11, 2, 13, 0, tzinfo=UTC)
+        assert co_resp.noticeMinutes == 60
+        await db.commit()

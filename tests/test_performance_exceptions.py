@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import ast
 from collections.abc import AsyncGenerator
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -19,6 +19,7 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 
+from src.attendance_time import coerce_db_utc_datetime, normalize_aware_utc_datetime
 from src.auth import (
     SESSION_MANAGER_EMAIL_KEY,
     AuthContext,
@@ -1611,3 +1612,106 @@ async def test_performance_store_uses_canonical_format_manager_actor_and_preserv
         policy_row = await db.get(RankingPolicyConfigORM, 1)
         assert policy_row is not None
         assert policy_row.updated_by == expected_long
+
+
+@pytest.mark.asyncio
+async def test_performance_store_reuses_attendance_time_for_utc_normalization_and_reads(
+    file_sqlite_db: tuple[
+        AsyncEngine,
+        async_sessionmaker[AsyncSession],
+        AsyncEngine,
+        async_sessionmaker[AsyncSession],
+    ],
+) -> None:
+    """R05: `performance_store` delegates UTC normalization & SQLite read coercion to `src.attendance_time`."""
+    source = (REPO_ROOT / "src" / "performance_store.py").read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    defined_funcs = {
+        node.name
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    imported_from_time = {
+        alias.name
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ImportFrom) and node.module == "src.attendance_time"
+        for alias in node.names
+    }
+    assert "_coerce_db_utc_datetime" not in defined_funcs
+    assert "_normalize_aware_utc_datetime" not in defined_funcs
+    assert {"coerce_db_utc_datetime", "normalize_aware_utc_datetime"}.issubset(
+        imported_from_time
+    )
+
+    _, writer, _, reader = file_sqlite_db
+    pacific_offset = timezone(timedelta(hours=-8))
+    cet_offset = timezone(timedelta(hours=2))
+
+    # Naive occurred_at_utc rejected before write
+    with pytest.raises(ValueError, match="occurred_at_utc.*timezone-aware"):
+        await create_performance_exception(
+            driver_identity=_ALEX,
+            shift_date=date(2026, 12, 19),
+            category=PerformanceExceptionCategory.VEHICLE_FAILURE,
+            occurred_at_utc=datetime(2026, 12, 19, 15, 45),
+            auth_context=_MGR_1,
+            session_factory=writer,
+        )
+
+    # Aware negative offset normalized to UTC and coerced back as UTC from SQLite
+    aware_create = datetime(2026, 12, 19, 7, 45, tzinfo=pacific_offset)
+    expected_create_utc = normalize_aware_utc_datetime(aware_create, "occurred_at_utc")
+    assert expected_create_utc == datetime(2026, 12, 19, 15, 45, tzinfo=UTC)
+
+    created = await create_performance_exception(
+        driver_identity=_ALEX,
+        shift_date=date(2026, 12, 19),
+        category=PerformanceExceptionCategory.VEHICLE_FAILURE,
+        occurred_at_utc=aware_create,
+        auth_context=_MGR_1,
+        session_factory=writer,
+    )
+    assert created.exception_id is not None
+    assert created.occurred_at_utc == expected_create_utc
+
+    reopened = await get_performance_exception(
+        created.exception_id, auth_context=_MGR_1, session_factory=reader
+    )
+    assert reopened is not None
+    assert reopened.occurred_at_utc == expected_create_utc
+    assert (
+        reopened.occurred_at_utc is not None and reopened.occurred_at_utc.tzinfo is UTC
+    )
+    assert reopened.created_at_utc is not None and reopened.created_at_utc.tzinfo is UTC
+
+    # Update rejects naive datetime and normalizes aware positive offset -> UTC; null clears cleanly
+    with pytest.raises(ValueError, match="occurred_at_utc.*timezone-aware"):
+        await update_performance_exception(
+            created.exception_id,
+            expected_version=1,
+            occurred_at_utc=datetime(2026, 12, 19, 18, 0),
+            auth_context=_MGR_1,
+            session_factory=writer,
+        )
+
+    aware_update = datetime(2026, 12, 19, 20, 15, tzinfo=cet_offset)
+    expected_update_utc = coerce_db_utc_datetime(aware_update)
+    assert expected_update_utc == datetime(2026, 12, 19, 18, 15, tzinfo=UTC)
+
+    updated = await update_performance_exception(
+        created.exception_id,
+        expected_version=1,
+        occurred_at_utc=aware_update,
+        auth_context=_MGR_1,
+        session_factory=writer,
+    )
+    assert updated.occurred_at_utc == expected_update_utc
+
+    cleared = await update_performance_exception(
+        created.exception_id,
+        expected_version=2,
+        occurred_at_utc=None,
+        auth_context=_MGR_1,
+        session_factory=writer,
+    )
+    assert cleared.occurred_at_utc is None
