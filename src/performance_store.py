@@ -18,7 +18,7 @@ from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from typing import Any, Literal
 
-from sqlalchemy import select
+from sqlalchemy import and_, case, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.attendance_time import coerce_db_utc_datetime, normalize_aware_utc_datetime
@@ -41,6 +41,7 @@ from src.database import (
     TardinessRecordORM,
 )
 from src.models import (
+    DRIVER_NAME_ALIASES,
     DriverProfile,
     get_hub_today,
     normalize_driver_name,
@@ -88,6 +89,22 @@ _UNSET: Any = object()
 VALID_EXCEPTION_UPDATE_ACTIONS: frozenset[str] = frozenset({"update", "reclassify"})
 EVENT_INVALID_HUB_SUMMARY_VALIDATION: str = "invalid_hub_summary_validation_result"
 EVENT_INVALID_REVIEW_SNAPSHOT_TIMESTAMP: str = "invalid_review_snapshot_timestamp"
+EVENT_INVALID_SWAP_REQUEST_DATE: str = "invalid_swap_request_date"
+
+_SWAP_REQUEST_MAX_DAY_OFFSET: int = 14
+_LEGACY_TIME_OFF_DRIVER2_LABELS: tuple[str, ...] = (
+    "PTO",
+    "DAY OFF",
+    "DAYS OFF",
+    "DROP SHIFT",
+    "UNAVAILABLE",
+)
+_NON_HUMAN_GIVEAWAY_PARTNERS: tuple[str, ...] = (
+    "",
+    "OPEN SHIFTS",
+    "CALL OUT",
+    *_LEGACY_TIME_OFF_DRIVER2_LABELS,
+)
 
 
 # ==============================================================================
@@ -1417,11 +1434,111 @@ def _review_snapshot_orm_to_dto(
     )
 
 
+def _swap_driver_match_candidates(canonical_driver_key: str) -> tuple[str, ...]:
+    """Expands a `scheduler:<name>` key into lowercase raw/alias names for SQL pre-filtering."""
+    if not canonical_driver_key.startswith("scheduler:"):
+        return ()
+    raw_lower = canonical_driver_key[len("scheduler:") :].strip().lower()
+    if not raw_lower:
+        return ()
+    canonical_lower = normalize_driver_name(raw_lower).strip().lower()
+    candidates = {raw_lower, canonical_lower}
+    for alias_key, alias_target in DRIVER_NAME_ALIASES.items():
+        if alias_target.strip().lower() == canonical_lower:
+            cleaned_alias = alias_key.strip().lower()
+            if cleaned_alias:
+                candidates.add(cleaned_alias)
+    return tuple(sorted(c for c in candidates if c))
+
+
+def _build_swap_cancellation_query(
+    *,
+    window: DateWindow,
+    driver_key: str | None = None,
+) -> Any:
+    """Builds a bounded `select(SwapRequest)` query filtered in SQL before materialization.
+
+    Preserves:
+    - `time_off`, `giveaway`, and legacy `request_kind IS NULL` fallback rows.
+    - Giveaway direction (giving driver in `driver1`, never receiving `driver2`), plus
+      reversed `time_off` rows where `driver1` holds the PTO token and `driver2` holds the driver.
+    - 14-day cycle `weekOf` offsets (`day_idx` 0..13), overlapping multi-day PTO, empty-`weekOf`
+      `submittedAt` fallback, and malformed in-range/relevant week strings so Python can log
+      safe diagnostics without materializing unrelated rows.
+    """
+    d2_upper = func.upper(func.trim(SwapRequest.driver2))
+    relevant_kind_clause = or_(
+        SwapRequest.request_kind.in_(("time_off", "giveaway")),
+        SwapRequest.openShiftRequestMode == "giveaway",
+        and_(
+            SwapRequest.request_kind.is_(None),
+            or_(
+                d2_upper.like("TIME OFF%"),
+                d2_upper.in_(_LEGACY_TIME_OFF_DRIVER2_LABELS),
+                and_(
+                    SwapRequest.openShiftRequestMode == "swap",
+                    SwapRequest.driver1DayIdx.is_not(None),
+                    SwapRequest.driver2DayIdx.is_(None),
+                    ~d2_upper.like("TIME OFF%"),
+                    ~d2_upper.in_(_NON_HUMAN_GIVEAWAY_PARTNERS),
+                ),
+            ),
+        ),
+    )
+
+    trimmed_week_of = func.trim(SwapRequest.weekOf)
+    trimmed_submitted_at = func.trim(SwapRequest.submittedAt)
+    effective_date_prefix = func.substr(
+        case(
+            (trimmed_week_of != "", trimmed_week_of),
+            else_=trimmed_submitted_at,
+        ),
+        1,
+        10,
+    )
+    submitted_prefix = func.substr(trimmed_submitted_at, 1, 10)
+    min_week_iso = (
+        window.start_date - timedelta(days=_SWAP_REQUEST_MAX_DAY_OFFSET)
+    ).isoformat()
+    max_week_iso = window.end_date.isoformat()
+    date_clause = or_(
+        and_(
+            effective_date_prefix >= min_week_iso,
+            effective_date_prefix <= max_week_iso,
+        ),
+        and_(
+            trimmed_week_of != "",
+            ~trimmed_week_of.like("____-__-__%"),
+            submitted_prefix >= min_week_iso,
+            submitted_prefix <= max_week_iso,
+        ),
+    )
+
+    stmt = select(SwapRequest).where(relevant_kind_clause, date_clause)
+    if driver_key is not None:
+        candidates = _swap_driver_match_candidates(driver_key)
+        d1_lower = func.lower(func.trim(SwapRequest.driver1))
+        d2_lower = func.lower(func.trim(SwapRequest.driver2))
+        d1_upper = func.upper(func.trim(SwapRequest.driver1))
+        driver_clause = or_(
+            d1_lower.in_(candidates),
+            and_(
+                SwapRequest.request_kind == "time_off",
+                or_(d1_upper.like("TIME OFF%"), d1_upper == "PTO"),
+                d2_lower.in_(candidates),
+            ),
+        )
+        stmt = stmt.where(driver_clause)
+
+    return stmt.order_by(SwapRequest.submittedAt.asc(), SwapRequest.id.asc())
+
+
 def _extract_swap_cancellations_for_window(
     swap_rows: Sequence[SwapRequest],
     *,
     window: DateWindow,
     scheduler_display_names: Mapping[str, str],
+    driver_key: str | None = None,
 ) -> tuple[CancellationEventDTO, ...]:
     """Projects `time_off` and `giveaway` `SwapRequest` rows into `CancellationEventDTO`s.
 
@@ -1436,8 +1553,7 @@ def _extract_swap_cancellations_for_window(
         is_time_off = row.request_kind == "time_off" or (
             row.request_kind is None
             and (
-                d2_up.startswith("TIME OFF")
-                or d2_up in ("PTO", "DAY OFF", "DAYS OFF", "DROP SHIFT", "UNAVAILABLE")
+                d2_up.startswith("TIME OFF") or d2_up in _LEGACY_TIME_OFF_DRIVER2_LABELS
             )
         )
         is_non_human_partner = (
@@ -1458,15 +1574,7 @@ def _extract_swap_cancellations_for_window(
         if not (is_time_off or is_giveaway):
             continue
 
-        base_start_str = str(row.weekOf or "").strip()[:10]
-        if not base_start_str:
-            base_start_str = str(row.submittedAt or "").strip()[:10]
-        try:
-            wk_start = date.fromisoformat(base_start_str)
-        except ValueError:
-            continue
-
-        # Target driver for time_off / giveaway
+        # Target driver for time_off / giveaway (giveaway belongs to driver1 only)
         d1_up = d1_clean.upper()
         if is_time_off and (d1_up.startswith("TIME OFF") or d1_up == "PTO"):
             target_drv = normalize_driver_name(d2_raw).strip()
@@ -1476,6 +1584,19 @@ def _extract_swap_cancellations_for_window(
             continue
         display_drv = scheduler_display_names.get(target_drv.lower(), target_drv)
         driver_ident = CanonicalDriverIdentity.for_scheduler(display_drv)
+        if driver_key is not None and driver_ident.canonical_key != driver_key:
+            continue
+
+        raw_week = str(row.weekOf or "").strip()
+        raw_date = raw_week if raw_week else str(row.submittedAt or "").strip()
+        wk_start = parse_iso_ledger_date(
+            raw_date,
+            event=EVENT_INVALID_SWAP_REQUEST_DATE,
+            source_table="swap_requests",
+            record_id=row.id,
+        )
+        if wk_start is None:
+            continue
         status_label = str(row.status or "Pending").strip() or "Pending"
         updated_utc = coerce_db_utc_datetime(row.updatedAt)
 
@@ -1566,6 +1687,7 @@ async def load_performance_data_bundle_in_session(
     include_previous_window: bool = True,
     include_coaching_and_reviews: bool = True,
     include_swap_cancellations: bool = True,
+    swap_cancellation_driver_key: CanonicalDriverIdentity | str | None = None,
     seed_defaults: bool = False,
 ) -> PerformanceDataBundle:
     """Batch-loads all scorecard inputs in a constant, bounded number of SQL queries.
@@ -1580,6 +1702,11 @@ async def load_performance_data_bundle_in_session(
     ctx = require_explicit_manager(auth_context)
     if not isinstance(window, DateWindow):
         raise TypeError(f"window must be DateWindow, got {type(window).__name__}")
+    canonical_swap_driver_key = (
+        coerce_driver_identity(swap_cancellation_driver_key).canonical_key
+        if swap_cancellation_driver_key is not None
+        else None
+    )
 
     effective_as_of = as_of_date if as_of_date is not None else get_hub_today()
     prev_window = previous_period_window(window)
@@ -1811,24 +1938,23 @@ async def load_performance_data_bundle_in_session(
     )
 
     # 11. Swap / PTO / giveaway requests (NEVER counted as proven absences).
-    # Optional so views that do not display cancellation history skip the table entirely.
+    # Optional and SQL-bounded so overview/trend/ranking skip the table and single-driver
+    # scorecards/reviews materialize only that scheduler driver's relevant in-range rows.
     swap_cancellations: tuple[CancellationEventDTO, ...] = ()
-    if include_swap_cancellations:
-        swap_rows = (
-            (
-                await session.execute(
-                    select(SwapRequest).order_by(
-                        SwapRequest.submittedAt.asc(), SwapRequest.id.asc()
-                    )
-                )
-            )
-            .scalars()
-            .all()
+    if include_swap_cancellations and (
+        canonical_swap_driver_key is None
+        or canonical_swap_driver_key.startswith("scheduler:")
+    ):
+        swap_stmt = _build_swap_cancellation_query(
+            window=window,
+            driver_key=canonical_swap_driver_key,
         )
+        swap_rows = (await session.execute(swap_stmt)).scalars().all()
         swap_cancellations = _extract_swap_cancellations_for_window(
             swap_rows,
             window=window,
             scheduler_display_names=scheduler_display_names,
+            driver_key=canonical_swap_driver_key,
         )
 
     # 12. Active performance exceptions across [fetch_start, window.end_date].
@@ -2732,6 +2858,7 @@ async def list_review_snapshots_in_session(
 __all__ = [
     "EVENT_INVALID_HUB_SUMMARY_VALIDATION",
     "EVENT_INVALID_REVIEW_SNAPSHOT_TIMESTAMP",
+    "EVENT_INVALID_SWAP_REQUEST_DATE",
     "VALID_EXCEPTION_UPDATE_ACTIONS",
     "PerformanceArchivedDriverDTO",
     "PerformanceConflictError",

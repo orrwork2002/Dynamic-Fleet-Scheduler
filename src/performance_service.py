@@ -583,6 +583,7 @@ async def load_driver_scorecard(
 ) -> DriverScorecardProjection:
     """Loads one driver's full Manager-only scorecard projection in bounded SQL queries."""
     ctx = require_explicit_manager(auth_context)
+    target_driver_key = coerce_driver_identity(driver_identity_or_key).canonical_key
 
     async def _op(db: AsyncSession) -> DriverScorecardProjection:
         bundle = await load_performance_data_bundle_in_session(
@@ -593,6 +594,7 @@ async def load_driver_scorecard(
             include_previous_window=True,
             include_coaching_and_reviews=True,
             include_swap_cancellations=True,
+            swap_cancellation_driver_key=target_driver_key,
             seed_defaults=False,
         )
         return _project_driver_scorecard_from_bundle(bundle, driver_identity_or_key)
@@ -892,6 +894,7 @@ async def create_coaching_record(
             include_previous_window=True,
             include_coaching_and_reviews=False,
             include_swap_cancellations=True,
+            swap_cancellation_driver_key=coaching_dto.driver_identity.canonical_key,
             seed_defaults=False,
         )
         scorecard = _project_driver_scorecard_from_bundle(
@@ -997,6 +1000,7 @@ async def save_performance_review_snapshot(
     Persisted review snapshots are strictly immutable: no update/overwrite endpoint exists.
     """
     ctx = require_explicit_manager(auth_context)
+    target_driver_key = coerce_driver_identity(driver_identity_or_key).canonical_key
 
     async def _op(db: AsyncSession) -> PerformanceReviewSnapshotDTO:
         effective_as_of = as_of_date if as_of_date is not None else get_hub_today()
@@ -1008,6 +1012,7 @@ async def save_performance_review_snapshot(
             include_previous_window=True,
             include_coaching_and_reviews=False,
             include_swap_cancellations=True,
+            swap_cancellation_driver_key=target_driver_key,
             seed_defaults=False,
         )
         scorecard = _project_driver_scorecard_from_bundle(

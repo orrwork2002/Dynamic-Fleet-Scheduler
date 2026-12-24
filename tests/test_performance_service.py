@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import sqlite3
 from collections.abc import AsyncGenerator
 from dataclasses import replace
 from datetime import UTC, date, datetime
@@ -2070,3 +2071,581 @@ async def test_r13_equivalence_with_and_without_swap_cancellations(
         )
         assert actual_policy == bundle_with.policy
         assert actual_ranking == expected_ranking
+
+
+def _trace_sql_with_params(
+    engine: AsyncEngine,
+) -> tuple[list[tuple[str, Any]], Any]:
+    """Captures `(statement, parameters)` for every executed SQL statement on `engine`."""
+    captured: list[tuple[str, Any]] = []
+
+    def _before_cursor_execute(
+        _conn: Any,
+        _cursor: Any,
+        statement: str,
+        parameters: Any,
+        _context: Any,
+        _executemany: bool,
+    ) -> None:
+        captured.append((statement, parameters))
+
+    event.listen(engine.sync_engine, "before_cursor_execute", _before_cursor_execute)
+    return captured, _before_cursor_execute
+
+
+def _fetch_executed_row_ids(
+    db_file: Path,
+    captured: list[tuple[str, Any]],
+    table_name: str,
+) -> tuple[int, set[str]]:
+    """Replays captured SQL for `table_name` against `db_file` to inspect actual materialized row IDs."""
+    needle = table_name.lower()
+    matching = [(stmt, params) for stmt, params in captured if needle in stmt.lower()]
+    fetched_ids: set[str] = set()
+    with sqlite3.connect(db_file) as conn:
+        for stmt, params in matching:
+            cur = conn.execute(stmt, params if params is not None else ())
+            col_names = [desc[0].lower() for desc in (cur.description or ())]
+            id_col_idx = col_names.index("id")
+            for row in cur.fetchall():
+                fetched_ids.add(str(row[id_col_idx]))
+    return len(matching), fetched_ids
+
+
+@pytest.mark.asyncio
+async def test_r14_limits_swap_requests_before_materialization_and_warns_safely(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """R14: Single-driver scorecard/review queries filter `swap_requests` in SQL and warn safely on malformed dates."""
+    db_file = tmp_path / "r14_swap_filter.db"
+    engine = create_async_engine(f"sqlite+aiosqlite:///{db_file.as_posix()}")
+    _enable_sqlite_fks(engine)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    factory = async_sessionmaker(
+        bind=engine, class_=AsyncSession, expire_on_commit=False, autoflush=False
+    )
+
+    canaries = (
+        "2026-12-1X",
+        "2026-12-1Y",
+        "CORRUPT_WEEK",
+        "CanarySwapNoteAlex",
+        "CanarySwapNoteBlair",
+        "CanaryCorruptNote",
+        "Alex",
+        "Blair",
+        "Avery",
+        "Avry",
+    )
+
+    try:
+        async with factory() as db:
+            db.add_all(
+                [
+                    DriverProfileORM(
+                        name="Alex",
+                        shift_type="Morning",
+                        min_wkly=3,
+                        max_wkly=5,
+                        hard_min_wkly=2,
+                    ),
+                    DriverProfileORM(
+                        name="Blair",
+                        shift_type="Afternoon",
+                        min_wkly=3,
+                        max_wkly=5,
+                        hard_min_wkly=2,
+                    ),
+                    DriverProfileORM(
+                        name="Avery",
+                        shift_type="Morning",
+                        min_wkly=3,
+                        max_wkly=5,
+                        hard_min_wkly=2,
+                    ),
+                ]
+            )
+            arch = PerformanceArchivedDriverORM(
+                display_label="Dana Former",
+                normalized_label="dana former",
+                samsara_driver_id="SAM-ARCH-R14",
+                created_by="fleet.manager@example.com",
+            )
+            db.add(arch)
+            await db.flush()
+            arch_id = int(arch.id)
+
+            # Seed rich SwapRequest rows covering every R14 edge & exclusion case:
+            db.add_all(
+                [
+                    # --- Relevant rows for Alex (window = 2026-12-09 .. 2026-12-22) ---
+                    # 1. Exact start_date edge via 14-day weekOf offset (2026-11-26 + 13 = 2026-12-09)
+                    SwapRequest(
+                        id="sw-alex-edge-start",
+                        submittedAt="2026-11-25",
+                        weekOf="2026-11-26",
+                        driver1="Alex",
+                        driver2="Blair",
+                        driver1DayIdx=13,
+                        driver1Shift="Morning",
+                        openShiftRequestMode="giveaway",
+                        request_kind="giveaway",
+                        status="Approved",
+                    ),
+                    # 2. Exact end_date edge (2026-12-22 + 0 = 2026-12-22)
+                    SwapRequest(
+                        id="sw-alex-edge-end",
+                        submittedAt="2026-12-20",
+                        weekOf="2026-12-22",
+                        driver1="Alex",
+                        driver2="TIME OFF (PTO)",
+                        driver1DayIdx=0,
+                        driver1Shift="Morning",
+                        openShiftRequestMode="swap",
+                        request_kind="time_off",
+                        pto_day_indices=[0],
+                        status="Pending",
+                    ),
+                    # 3. Just outside start_date - 1 (2026-11-25 + 13 = 2026-12-08) -> must NOT appear in cancellations
+                    SwapRequest(
+                        id="sw-alex-before-start",
+                        submittedAt="2026-11-24",
+                        weekOf="2026-11-25",
+                        driver1="Alex",
+                        driver2="Blair",
+                        driver1DayIdx=13,
+                        driver1Shift="Morning",
+                        openShiftRequestMode="giveaway",
+                        request_kind="giveaway",
+                        status="Approved",
+                    ),
+                    # 4. Overlapping multi-day PTO spanning start boundary (Dec 7, 8, 9, 10 -> keeps Dec 9, 10)
+                    SwapRequest(
+                        id="sw-alex-overlap-pto",
+                        submittedAt="2026-12-01",
+                        weekOf="2026-12-02",
+                        driver1="Alex",
+                        driver2="TIME OFF (PTO)",
+                        driver1DayIdx=5,
+                        driver1Shift="Morning",
+                        openShiftRequestMode="swap",
+                        request_kind="time_off",
+                        pto_day_indices=[5, 6, 7, 8],
+                        status="Approved",
+                    ),
+                    # 5. Legacy request_kind=None PTO with empty weekOf falling back to submittedAt (2026-12-11)
+                    SwapRequest(
+                        id="sw-alex-legacy-pto",
+                        submittedAt="2026-12-11T09:00:00Z",
+                        weekOf="",
+                        driver1="Alex",
+                        driver2="TIME OFF (PTO)",
+                        driver1DayIdx=0,
+                        driver1Shift="Morning",
+                        openShiftRequestMode="swap",
+                        request_kind=None,
+                        status="Pending",
+                    ),
+                    # 6. Legacy request_kind=None giveaway (openShiftRequestMode='swap', d1DayIdx=3, d2DayIdx=None -> Dec 12)
+                    SwapRequest(
+                        id="sw-alex-legacy-giveaway",
+                        submittedAt="2026-12-09",
+                        weekOf="2026-12-09",
+                        driver1="Alex",
+                        driver2="Blair",
+                        driver1DayIdx=3,
+                        driver2DayIdx=None,
+                        driver1Shift="Morning",
+                        openShiftRequestMode="swap",
+                        request_kind=None,
+                        status="Approved",
+                    ),
+                    # 7. Reversed time_off (driver1='TIME OFF (PTO)', driver2='Alex') -> Dec 14
+                    SwapRequest(
+                        id="sw-alex-reversed-pto",
+                        submittedAt="2026-12-09",
+                        weekOf="2026-12-09",
+                        driver1="TIME OFF (PTO)",
+                        driver2="Alex",
+                        driver2DayIdx=5,
+                        openShiftRequestMode="swap",
+                        request_kind="time_off",
+                        status="Pending",
+                    ),
+                    # 8. Malformed in-range weekOf for Alex -> MUST emit safe warning without PII
+                    SwapRequest(
+                        id="sw-alex-bad-week",
+                        submittedAt="2026-12-15",
+                        weekOf="2026-12-1X",
+                        driver1="Alex",
+                        driver2="TIME OFF (PTO)",
+                        driver1DayIdx=1,
+                        openShiftRequestMode="swap",
+                        request_kind="time_off",
+                        notes="CanarySwapNoteAlex",
+                        status="Pending",
+                    ),
+                    # 9. Malformed non-ISO weekOf with in-range submittedAt -> MUST also warn safely
+                    SwapRequest(
+                        id="sw-alex-bad-noniso",
+                        submittedAt="2026-12-15",
+                        weekOf="CORRUPT_WEEK",
+                        driver1="Alex",
+                        driver2="TIME OFF (PTO)",
+                        driver1DayIdx=1,
+                        openShiftRequestMode="swap",
+                        request_kind="time_off",
+                        notes="CanaryCorruptNote",
+                        status="Pending",
+                    ),
+                    # 10. Just outside end_date + 1 via offset (2026-12-22 + 1 = 2026-12-23) -> not in cancellations
+                    SwapRequest(
+                        id="sw-alex-offset-after-end",
+                        submittedAt="2026-12-21",
+                        weekOf="2026-12-22",
+                        driver1="Alex",
+                        driver2="Blair",
+                        driver1DayIdx=1,
+                        driver1Shift="Morning",
+                        openShiftRequestMode="giveaway",
+                        request_kind="giveaway",
+                        status="Approved",
+                    ),
+                    # --- Unrelated rows that MUST NEVER be materialized for Alex ---
+                    # U1. Other driver's valid PTO in window
+                    SwapRequest(
+                        id="sw-blair-pto",
+                        submittedAt="2026-12-09",
+                        weekOf="2026-12-09",
+                        driver1="Blair",
+                        driver2="TIME OFF (PTO)",
+                        driver1DayIdx=2,
+                        openShiftRequestMode="swap",
+                        request_kind="time_off",
+                        pto_day_indices=[2],
+                        status="Approved",
+                    ),
+                    # U2. Other driver's malformed in-range weekOf (must NOT be fetched or logged for Alex)
+                    SwapRequest(
+                        id="sw-blair-bad-week",
+                        submittedAt="2026-12-16",
+                        weekOf="2026-12-1Y",
+                        driver1="Blair",
+                        driver2="TIME OFF (PTO)",
+                        driver1DayIdx=1,
+                        openShiftRequestMode="swap",
+                        request_kind="time_off",
+                        notes="CanarySwapNoteBlair",
+                        status="Pending",
+                    ),
+                    # U3. Giveaway direction: Blair giving away TO Alex -> belongs to Blair, NEVER Alex!
+                    SwapRequest(
+                        id="sw-blair-to-alex-giveaway",
+                        submittedAt="2026-12-09",
+                        weekOf="2026-12-09",
+                        driver1="Blair",
+                        driver2="Alex",
+                        driver1DayIdx=4,
+                        driver2DayIdx=None,
+                        driver1Shift="Afternoon",
+                        openShiftRequestMode="giveaway",
+                        request_kind="giveaway",
+                        status="Approved",
+                    ),
+                    # U4. Alex's 2-way swap (structured) -> not a cancellation
+                    SwapRequest(
+                        id="sw-alex-2way-swap",
+                        submittedAt="2026-12-09",
+                        weekOf="2026-12-09",
+                        driver1="Alex",
+                        driver2="Blair",
+                        driver1DayIdx=2,
+                        driver2DayIdx=3,
+                        openShiftRequestMode="swap",
+                        request_kind="swap",
+                        status="Approved",
+                    ),
+                    # U5. Alex's 2-way swap (legacy request_kind=None with both day indices)
+                    SwapRequest(
+                        id="sw-alex-legacy-2way-swap",
+                        submittedAt="2026-12-09",
+                        weekOf="2026-12-09",
+                        driver1="Alex",
+                        driver2="Blair",
+                        driver1DayIdx=4,
+                        driver2DayIdx=5,
+                        openShiftRequestMode="swap",
+                        request_kind=None,
+                        status="Approved",
+                    ),
+                    # U6. Alex's open-shift pickup -> not a cancellation
+                    SwapRequest(
+                        id="sw-alex-pickup",
+                        submittedAt="2026-12-09",
+                        weekOf="2026-12-09",
+                        driver1="Alex",
+                        driver2="OPEN SHIFTS",
+                        driver2DayIdx=2,
+                        openShiftRequestMode="pickup",
+                        request_kind="pickup",
+                        status="Approved",
+                    ),
+                    # U7. Alex's far-past PTO (outside conservative cycle offset)
+                    SwapRequest(
+                        id="sw-alex-far-past",
+                        submittedAt="2026-09-01",
+                        weekOf="2026-09-01",
+                        driver1="Alex",
+                        driver2="TIME OFF (PTO)",
+                        driver1DayIdx=1,
+                        openShiftRequestMode="swap",
+                        request_kind="time_off",
+                        pto_day_indices=[1],
+                        status="Approved",
+                    ),
+                    # U8. Alex's end_date + 1 PTO (2026-12-23 > end_date)
+                    SwapRequest(
+                        id="sw-alex-after-end",
+                        submittedAt="2026-12-23",
+                        weekOf="2026-12-23",
+                        driver1="Alex",
+                        driver2="TIME OFF (PTO)",
+                        driver1DayIdx=0,
+                        openShiftRequestMode="swap",
+                        request_kind="time_off",
+                        pto_day_indices=[0],
+                        status="Pending",
+                    ),
+                    # U9. Legacy non-human OPEN SHIFTS row (request_kind=None, openShiftRequestMode='swap')
+                    SwapRequest(
+                        id="sw-alex-legacy-open-nonhuman",
+                        submittedAt="2026-12-09",
+                        weekOf="2026-12-09",
+                        driver1="Alex",
+                        driver2="OPEN SHIFTS",
+                        driver1DayIdx=2,
+                        driver2DayIdx=None,
+                        openShiftRequestMode="swap",
+                        request_kind=None,
+                        status="Pending",
+                    ),
+                    # U10. Malformed non-ISO weekOf from far past (submittedAt outside window) -> never fetched
+                    SwapRequest(
+                        id="sw-alex-old-corrupt",
+                        submittedAt="2025-01-01",
+                        weekOf="CORRUPT_OLD",
+                        driver1="Alex",
+                        driver2="TIME OFF (PTO)",
+                        driver1DayIdx=1,
+                        openShiftRequestMode="swap",
+                        request_kind="time_off",
+                        status="Pending",
+                    ),
+                    # --- Alias row for Avery stored under alias "Avry" ---
+                    SwapRequest(
+                        id="sw-avry-alias-pto",
+                        submittedAt="2026-12-09",
+                        weekOf="2026-12-09",
+                        driver1="  Avry  ",
+                        driver2="TIME OFF (PTO)",
+                        driver1DayIdx=6,  # Dec 15
+                        openShiftRequestMode="swap",
+                        request_kind="time_off",
+                        pto_day_indices=[6],
+                        status="Approved",
+                    ),
+                ]
+            )
+            await db.commit()
+
+        unrelated_for_alex = {
+            "sw-blair-pto",
+            "sw-blair-bad-week",
+            "sw-blair-to-alex-giveaway",
+            "sw-alex-2way-swap",
+            "sw-alex-legacy-2way-swap",
+            "sw-alex-pickup",
+            "sw-alex-far-past",
+            "sw-alex-after-end",
+            "sw-alex-legacy-open-nonhuman",
+            "sw-alex-old-corrupt",
+            "sw-avry-alias-pto",
+        }
+
+        captured, listener = _trace_sql_with_params(engine)
+        try:
+            # 1. load_driver_scorecard for Alex: verify SQL materialization, edge cases & safe diagnostic
+            captured.clear()
+            caplog.clear()
+            with caplog.at_level(logging.WARNING):
+                alex_sc = await load_driver_scorecard(
+                    "scheduler:alex",
+                    window=_WINDOW,
+                    as_of_date=date(2026, 12, 22),
+                    auth_context=_MGR,
+                    session_factory=factory,
+                )
+
+            q_cnt, fetched_ids = _fetch_executed_row_ids(
+                db_file, captured, "swap_requests"
+            )
+            assert q_cnt == 1
+            assert fetched_ids.isdisjoint(unrelated_for_alex), (
+                f"Fetched unrelated swap_requests rows for Alex: "
+                f"{fetched_ids & unrelated_for_alex}"
+            )
+            assert {
+                "sw-alex-edge-start",
+                "sw-alex-edge-end",
+                "sw-alex-overlap-pto",
+                "sw-alex-legacy-pto",
+                "sw-alex-legacy-giveaway",
+                "sw-alex-reversed-pto",
+                "sw-alex-bad-week",
+            }.issubset(fetched_ids)
+
+            # Verify exact projected cancellations (7 events: Dec 9 giveaway, Dec 9 & 10 overlap PTO,
+            # Dec 11 legacy PTO via submittedAt, Dec 12 legacy giveaway, Dec 14 reversed PTO, Dec 22 PTO)
+            expected_alex_events = [
+                ("giveaway_request", date(2026, 12, 9)),
+                ("time_off_request", date(2026, 12, 9)),
+                ("time_off_request", date(2026, 12, 10)),
+                ("time_off_request", date(2026, 12, 11)),
+                ("giveaway_request", date(2026, 12, 12)),
+                ("time_off_request", date(2026, 12, 14)),
+                ("time_off_request", date(2026, 12, 22)),
+            ]
+            actual_alex_events = [
+                (c.source_kind, c.shift_date) for c in alex_sc.cancellations
+            ]
+            assert actual_alex_events == expected_alex_events
+            assert alex_sc.attendance.cancellation_count == 7
+            assert all(c.is_proven_absence is False for c in alex_sc.cancellations)
+
+            # Safe diagnostic warnings emitted ONLY for Alex's 2 malformed in-range rows, ZERO PII leaked
+            warns = [r for r in caplog.records if r.levelno == logging.WARNING]
+            assert len(warns) == 2, [r.getMessage() for r in warns]
+            warn_msgs = [r.getMessage() for r in warns]
+            assert any(
+                "event=invalid_swap_request_date" in m
+                and "source_table=swap_requests" in m
+                and "record_id=sw-alex-bad-week" in m
+                for m in warn_msgs
+            ), warn_msgs
+            assert any(
+                "event=invalid_swap_request_date" in m
+                and "source_table=swap_requests" in m
+                and "record_id=sw-alex-bad-noniso" in m
+                for m in warn_msgs
+            ), warn_msgs
+            for m in warn_msgs:
+                assert "sw-blair-bad-week" not in m
+                assert "sw-alex-old-corrupt" not in m
+                for canary in canaries:
+                    assert canary not in m
+
+            # 2. Blair's scorecard gets Blair->Alex giveaway (proving giveaway direction) & Blair's PTO,
+            #    and NEVER fetches Alex's rows!
+            captured.clear()
+            caplog.clear()
+            with caplog.at_level(logging.WARNING):
+                blair_sc = await load_driver_scorecard(
+                    "scheduler:blair",
+                    window=_WINDOW,
+                    as_of_date=date(2026, 12, 22),
+                    auth_context=_MGR,
+                    session_factory=factory,
+                )
+            b_cnt, blair_fetched = _fetch_executed_row_ids(
+                db_file, captured, "swap_requests"
+            )
+            assert b_cnt == 1
+            assert blair_fetched == {
+                "sw-blair-pto",
+                "sw-blair-bad-week",
+                "sw-blair-to-alex-giveaway",
+            }
+            assert [(c.source_kind, c.shift_date) for c in blair_sc.cancellations] == [
+                ("time_off_request", date(2026, 12, 11)),
+                ("giveaway_request", date(2026, 12, 13)),
+            ]
+            blair_warns = [r for r in caplog.records if r.levelno == logging.WARNING]
+            assert len(blair_warns) == 1
+            assert "record_id=sw-blair-bad-week" in blair_warns[0].getMessage()
+            for canary in canaries:
+                assert canary not in blair_warns[0].getMessage()
+
+            # 3. Alias matching: Avery's scorecard fetches row stored under alias "  Avry  " ONLY
+            captured.clear()
+            avery_sc = await load_driver_scorecard(
+                "scheduler:avery",
+                window=_WINDOW,
+                as_of_date=date(2026, 12, 22),
+                auth_context=_MGR,
+                session_factory=factory,
+            )
+            av_cnt, avery_fetched = _fetch_executed_row_ids(
+                db_file, captured, "swap_requests"
+            )
+            assert av_cnt == 1
+            assert avery_fetched == {"sw-avry-alias-pto"}
+            assert [(c.source_kind, c.shift_date) for c in avery_sc.cancellations] == [
+                ("time_off_request", date(2026, 12, 15))
+            ]
+
+            # 4. Archived driver scorecard emits ZERO swap_requests SQL queries
+            captured.clear()
+            arch_sc = await load_driver_scorecard(
+                f"archived:{arch_id}",
+                window=_WINDOW,
+                as_of_date=date(2026, 12, 22),
+                auth_context=_MGR,
+                session_factory=factory,
+            )
+            arch_cnt, arch_fetched = _fetch_executed_row_ids(
+                db_file, captured, "swap_requests"
+            )
+            assert arch_cnt == 0
+            assert arch_fetched == set()
+            assert arch_sc.cancellations == ()
+
+            # 5. Standalone review snapshot & coaching-attached review ALSO filter SQL per driver
+            #    while preserving exact cancellation_count!
+            captured.clear()
+            frozen = await save_performance_review_snapshot(
+                "scheduler:avery",
+                window=_WINDOW,
+                as_of_date=date(2026, 12, 22),
+                auth_context=_MGR,
+                session_factory=factory,
+            )
+            rev_cnt, rev_fetched = _fetch_executed_row_ids(
+                db_file, captured, "swap_requests"
+            )
+            assert rev_cnt == 1
+            assert rev_fetched == {"sw-avry-alias-pto"}
+            assert frozen.kpi_payload["attendance"]["cancellation_count"] == 1
+
+            captured.clear()
+            _, attached = await create_coaching_record(
+                driver_identity="scheduler:avery",
+                coaching_date=date(2026, 12, 23),
+                agreed_objectives="Keep punctual starts",
+                attach_review_window=_WINDOW,
+                as_of_date=date(2026, 12, 22),
+                auth_context=_MGR,
+                session_factory=factory,
+            )
+            assert attached is not None
+            att_cnt, att_fetched = _fetch_executed_row_ids(
+                db_file, captured, "swap_requests"
+            )
+            assert att_cnt == 1
+            assert att_fetched == {"sw-avry-alias-pto"}
+            assert attached.kpi_payload["attendance"]["cancellation_count"] == 1
+        finally:
+            event.remove(engine.sync_engine, "before_cursor_execute", listener)
+    finally:
+        await engine.dispose()
