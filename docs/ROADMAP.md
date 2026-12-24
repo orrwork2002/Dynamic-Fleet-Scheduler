@@ -1,368 +1,840 @@
-# Weighted Driver Ranking, Dynamic Reliability Bounds & Excused Attendance — Micro-Task Roadmap
+# Driver performance scorecards · Execution roadmap
 
-Milestone: **Weighted Driver Ranking, Two-Tier Attendance Reliability Bounds with Per-Driver Hard Floors, Streamlined Excused Attendance (Board Right-Click + Daily Quick-Log) & High-Contrast Draft Comparison Cards** (source of truth: approved `implementation_plan.md`, branch `feat/driver-rankings-excused-attendance`, Draft `D-013` in `docs/DECISIONS.md`).
-
-> Prior completed milestone (**Option 2 — Interactive Schedule Board**, Waves 1–6) is archived in [ROADMAP-interactive-board-waves-1-3.md](archive/ROADMAP-interactive-board-waves-1-3.md) and [ROADMAP-interactive-board-waves-4-6.md](archive/ROADMAP-interactive-board-waves-4-6.md).
+**Branch** `feat/driver-performance-scorecards` from `62eecbbdfd94b42c8f013a79476d1bfe5081b996`. **State** Planned. No implementation or release claim. [Confirmed design](PERFORMANCE_SCORECARDS_HANDOFF.md) · [Prior roadmap](archive/ROADMAP-driver-rankings-9f24a9c.md) · [Prior handoff](archive/HANDOFF-driver-rankings-9f24a9c.md).
 
 ## Acceptance Checks
-- **A1:** Alembic migration `0004` adds the 4 normalized ranking tables (`ranking_policy_configs`, `ranking_metric_definitions`, `driver_ranking_values`, `driver_rank_overrides`) and additive columns/constraints on `driver_profiles`, `solver_configs`, `call_out_records`, and `tardiness_records`, backfills `hard_min_wkly <= min_wkly`, passes `upgrade → downgrade → upgrade` cleanly on SQLite and non-prod PG, and keeps ranking data intact across `delete(DriverProfileORM)` roster reloads — *Try:* run `run_checks.py` on `tests/test_migrations.py` and `tests/test_ranking_store.py`.
-- **A2:** Pure `src/ranking_engine.py` computes hybrid weighted scores from built-in (`attendance_reliability_pct`, `on_time_pct`, `available_days_per_wk`) and custom numeric stats (`percent_0_100` vs `fleet_minmax`, higher/lower direction, zero-spread neutral `50.0`, median imputation), ranks drivers per shift (`Morning` `#1..N`, `Afternoon` `#1..M`), and parses/exports CSV safely (BOM, NaN/Inf, formula-injection escaping) — *Try:* run `run_checks.py` on `src/ranking_engine.py` and `tests/test_ranking_engine.py`.
-- **A3:** Two-Tier reliability gating (`100%`/`95%`/`90%` thresholds + `min_scheduled_shifts_for_tier2` grace) leaves Tier 1 `Min/Max Wkly` untouched, linearly scales Tier 2 bounds down to per-driver `hard_min_wkly`, and applies deterministic manual rank overrides (`manual_rank` + `override_reason`) resolving pin collisions without altering Tier 2 bounds (`D-013c`) — *Try:* inspect Rankings Tab leaderboard while toggling thresholds and pinning two drivers to rank `#1`.
-- **A4:** Excused absences (`excused_sick`, `excused_pto`, `excused_other`) and tardies (`excused_tardy`) persist with `is_excused`↔`incident_category` parity, exclude excused absences from both reliability penalty and `effective_scheduled` denominator, support 1-click Excused reclassification (including grid-only call-out upsert fallback), power the Daily Quick-Log roster sheet, and preserve legacy analytics keys — *Try:* log and reclassify excused vs. unexcused incidents in the Attendance tab and verify Reliability % updates immediately.
-- **A5:** Rank-Prioritized CP-SAT scheduling always maximizes vehicle utilization (`-10_000_000` coverage > `-250_000` weekend rest > `-180_000` Tier 2 soft `eff_max_wkly` cap up to hard `base_max_wkly` per `D-013a`), protects `hard_min_wkly` floors first, awards surplus top-down by rank, cuts lowest ranks first under groundings (`D-013b`), favors higher ranks on contested preferred vehicles/consecutive blocks, keeps 2-crew/6-day/Fill-In intact, and preserves 100% Legacy Fair-Share parity when OFF — *Try:* run `tests/test_mid_cycle_freeze.py` and `tests/test_solver.py`, then compare Draft Sandbox solves ON vs. OFF.
-- **A6:** Right-clicking or tapping `⋮` on assigned Live Master Board cells opens `attendance_quick_log_dialog` (works with Edit Mode OFF or ON, disabled while staged drag edits exist or `db_read_error` is true, supports stacked blocks with single-dialog guard), persists absence/tardy incidents with redacted open-shift broadcast emails, and is strictly absent in Driver View, Draft Sandbox, and Past Schedules — *Try:* right-click a Live Master Board cell as Manager with Edit Mode OFF, then verify zero context menu in Driver View and Past Schedules.
-- **A7:** Manager-only `🏆 Driver Rankings & Priority` tab, Daily Quick-Log & 1-click Excused toggle in Attendance tab, editable `Hard Floor` + read-only `Shift Rank`/`Tier`/`Eff Min–Max` previews in Control Panel, Availability Rules, and Draft Sandbox, and Sidebar Rank-Prioritized toggle persist cleanly across DB saves, Excel imports, and reloads — *Try:* set custom Hard Floors, add a custom stat, run a Draft solve, import an Excel workbook, and confirm values persist after reload.
-- **A8:** Draft vs. Previous individual driver 14-day comparison cards and table clearly distinguish solid-blue `Worked (Same)` from dashed muted-slate `OFF`, strike through `Removed` shifts, and render the compact color legend while preserving `src/schedule_diff.py` diff kinds — *Try:* inspect an individual driver comparison in Draft Sandbox with Worked, OFF, Added, Removed, Changed, and Called Out days.
-- **A9:** Server-side `require_manager()` enforces allowed and denied paths for Unauthenticated, Driver, and Dispatch Manager across all ranking CRUD, excused toggles, tardiness writes, and quick-log board endpoints; Driver `CallOutRecordResponse` redacts `isExcused`/`incidentCategory` to `None`; Manager logout purges ranking session keys; `.ics` exports and open-shift emails never leak rankings or medical/excused reasons (`D-003`) — *Try:* run `tests/test_ranking_store.py`, `tests/test_role_enforcement.py`, `tests/test_auth.py`, and `tests/test_ui_auth_gate.py`.
-- **A10:** Realistic non-mocked end-to-end scenarios, dual-stack Stage 2 gates (`run_checks.py --full-suite --security --format-check`, `run_ts_checks.py --full-suite --security --build --audit`, `npm run format:check`, `git diff --exit-code src/ui/interactive_board/frontend/build/`, `_evidence.py check`), and fresh read-only `adversarial-code-review` pass cleanly with zero regressions before owner sign-off — *Try:* execute `tests/test_ranking_e2e_scenarios.py` and confirm Wave 7 review verdict + `_evidence.py check`.
 
-## Access Control & Roles Matrix
-Every protected surface requires both **allowed** and **denied** automated tests per role (`AGENTS.md` §4 / `D-003`):
+- **A1:** The old and new schema both have a tested recovery path (D-005, D-014c/g/h/i). - *Try:* Upgrade a populated 0004, reload the roster, downgrade and upgrade in isolation. Verify old rows, new defaults, constraints, incompatible precreation rejection and an actual restore.
+- **A2:** A manager can reconcile the three exports and see exactly what will change (D-014d/h). - *Try:* Drop renamed CSVs in any order, map one archived driver, reconcile the fixture below and compare against CSV 2 alone. Verify red blocks, yellow requires current acknowledgement and green/blue adds no steps.
+- **A3:** A batch succeeds once or changes nothing (D-008, D-014h/i). - *Try:* Repeat it, overlap it, correct a row, fail the final write and roll back a correction. Inspect durable data from a different connection, including protected manual edits.
+- **A4:** Each raw and adjusted number explains its observations and exclusions (D-014c–g). - *Try:* Select the fixture, change the range, excuse a short shift, compare periods and trace drive, duty, punctuality and pooled speed to individual inputs.
+- **A5:** Attendance, exceptions and coaching preserve the manager’s intent (D-003, D-010, D-014e/g/i). - *Try:* Use Quick-Log in two sessions, reclassify deliberately, change one eligibility flag and reload a saved review after changing current data.
+- **A6:** The legacy policy remains in force until a manager reviews and activates the current comparison (D-013a–d, D-014c/d/i). - *Try:* Compare, invalidate a preview, activate in an isolated test, reverse it and inspect immutable snapshots. Check the cap, missing metrics, tie order, hard floors and pins.
+- **A7:** The same permitted ranking reaches preview and all six solve paths without changing existing assignments (D-008, D-013, D-014c). - *Try:* Run the same synthetic roster with flags off and on, then induce shortage, a grounding and a failed solve. Diff stored schedules and manual edits.
+- **A8:** Every privileged surface denies unauthorized calls and print is safe to hand to one employee (D-001–003, D-014b/i). - *Try:* Run the matrix below, inspect manager-to-driver transitions and search the downloaded HTML, exports and payloads for seeded secrets and other employees.
+- **A9:** Manager tasks are reachable and usable (D-014a/e–i). - *Try:* Reach the intended scorecard in at most two clicks from each shortcut, complete a repeat weekly update in under two minutes, save a review and print. Check desktop and a measured viewport below 640 CSS px.
+- **A10:** Results can be independently reproduced on the same candidate (handoff §§5–6, D-011). - *Try:* Repeat both verification suites, app walkthrough, migration and blind review at the recorded revision. Inspect the manager guide, export instructions, formulas and unverified items before owner sign-off.
 
-| Role | Ranking Policy / Metrics / Values / Overrides | Excused Attendance Toggle & Tardiness CRUD | Live Board Quick-Log Attendance (`canQuickLogAttendance`) | Call-Out Record List (`_execute_list_call_out_records`) | `🏆 Driver Rankings & Priority` Tab & Solve Ranking Inputs |
+## Execution order
+
+| Wave | Work and dependency | Why this boundary exists | Exit evidence |
+|---|---|---|---|
+| 1 | Characterize 9f24a9c, freeze examples, types and authorization | Tests designed after scoring can repeat its arithmetic mistakes | Baselines, independent expected values, explicit denial |
+| 2 | One ORM owner, then one isolated 0005 migration | Both schema definitions must agree before writers exist | Schema comparison, positive and negative migrations |
+| 3 | **/swarm** for CSV ingestion and metric computation | Both consume the same frozen value types. Neither calls the other | Two clean track diffs followed by Task 13 at the next entry |
+| 4 | Attendance, manual records and manager read services | One incident must have one source and one effective classification | Reload, stale-write and historical-review tests |
+| 5 | Ranking inputs, both consumers, reviewed activation and snapshots | Preview and solve can drift if updated independently | Legacy parity, same-input parity, atomic configuration |
+| 6 | One writer for batch preview, commit and reversal | The transaction spans mappings, shifts, summaries, revisions and rankings | Failed-last-write, concurrent commit and rollback proofs |
+| 7 | **/swarm** for self-contained manager views | Interfaces are stable after W6. Writers own distinct files and widget prefixes | Isolated view tests against real services, then joint import smoke |
+| 8 | One integrator for routing, legacy tabs, shortcuts and session transitions | A selected driver in state alone does not prove visible navigation | Nine tabs, role transitions and complete manager journey |
+| 9 | Operator docs, combined verification, then independent review | A merged application and earlier isolated checks can behave differently | Exact candidate evidence, advisory verdict, separate owner decision |
+
+**Use this plan by pointer.** Find a chat in the execution map at the end, then use its fenced launcher. Each task lists its write scope. Read the applicable decision, proof and guardrail sections on demand. Do not paste the entire roadmap into every worker. Treat the 18 boundaries as context and evidence checkpoints within the approved implementation run.
+
+The next wave depends on the preceding integrated result. Within each chat, tasks run in numeric order. Parallel tracks start from one clean SHA and may read only already-landed shared code. A failed join holds dependent work. Do not publish or deploy an intermediate migration, half-written workflow or alternate scorecard configuration. Keep verified local work moving if an external gate alone is unavailable, record that gate as **unverified** and withhold final Ship. No production DB, employee records, outbound messages, deployment, main merge or default activation. No additional dependencies or external analytics.
+
+## Audit Coverage
+
+Planning inspection at `9f24a9c` covered the four supplied files, three layer guides, migration checklist, current roadmap and handoff, CI and selected implementation seams. The initial handoff was untracked. Planning preflight was refreshed at 62eecbb, which adds only that document including the owner’s three preview tiers. The application code is unchanged. Verify its presence in each worktree. The scheduler has no root `AGENTS.md` at this revision. The inspected planner and runners are in `$HOME/repos/agy-config/dev-kit` at local revision `5bd4121`. Recheck availability at launch.
+
+| Search across app.py and 39 tracked Python files under src | Matching lines / files | Planning implication |
+|---|---:|---|
+| Snapshot type, policy construction and live/bundle evaluation | 60 / 10 | `ranking_store.py:1562,1651` has two loaders. `rankings_tab.py:222,248,808` reconstructs policy. Exercise save, acknowledgement and rerun with nondefaults. |
+| Call-out response, both ledger ORMs and write entry points | 111 / 9 | Inspect both Quick-Logs, direct services and the swap portal. Preserve existing row identities and conflict checks. |
+| Downloads, calendar, export, quick-log flags and session purge | 55 / 13 | Verify serialized content and secondary views including old and draft schedules, emails and workbooks. |
+| Role, auth-context and passcode helpers | 113 / 24 | `auth.py:619` can derive implicit UI context. Follow `ranking_store.py:118` and reject missing context before calling `require_manager`. |
+
+The counts measure search coverage only. No exhaustive frontend, solver, exporter or persistence audit was performed. Recheck all constructors, seed/read fallback, write callers, removals, background jobs and downstream representations when locking each task. Treat solver, mid-cycle allocation, role-masked exports, board bundle, Excel import and unrelated swap internals as regression targets unless a failing case proves an edit necessary. Only `src/ui/individual_schedule.py` failed a read-only format preflight across 31 existing Python files. Recheck actual targets and isolate any formatting debt, including this file, in a mechanical commit with AST parity and Python 3.11 syntax compatibility before behavior.
+
+## Module contracts
+
+| Owner | Owns and returns | Boundary |
+|---|---|---|
+| `src/performance_models.py` | Typed immutable shift, identity, batch, diff, window, policy input, incident, coaching, review, metric, driver/hub and print projections | Dates, integer seconds, optional fields, eligibility by metric, skipped reason, source batch, coverage and version. No ORM, UI or side effects. |
+| `src/samsara_csv.py` | Header detection, parsing, normalized matching candidates and row differences | Receives reference data as values. Never guesses ambiguous identities. No DB. Service compares summaries with engine output. |
+| `src/performance_engine.py` | One deterministic reduction over shifts, verified attendance, exceptions and policy | Raw, adjusted, credited values, counts, reasons, sources, coverage and comparisons for all consumers. Never imports parser or store. |
+| `src/scorecard_export.py` | Pure escaped print renderer over a restricted employee projection | Guarded service builds allowlist server-side. No full record passed to template or browser. |
+| `src/database.py` and `alembic/versions/0005_driver_performance_scorecards.py` | Matching ORM and DDL only | No ingestion or policy logic. Applied migrations remain unchanged. |
+| `src/performance_store.py` | Async, explicit manager context, bounded reads and same-session writes for new tables | Accept an existing session, flush only. No caller-owned commit, UI state, ranking imports or nested event loop. |
+| `src/performance_service.py` | Authenticated use cases, schedule and ledger joins, reconciliation, import transactions, reviews and redaction | Supplies one consistent data cut. Calls lower modules only. One outer transaction per action. |
+| `src/ranking_engine.py` and `src/ranking_store.py` | Pure per-driver scoring and existing bundle/live callers, config mutation and snapshot coordination | Both loaders use the same transaction-scoped input adapter over the lower store and engine. Keep `DriverRankingSnapshot` unchanged. No import back into performance service. |
+| `src/attendance_service.py`, `src/swap_routes.py`, `src/board_actions.py` | Existing incident authorities, optional arrival and notice fields, reclassification and redacted responses | Reuse stored attribution, natural keys, category parity and stale-write checks. |
+| `app.py`, `src/ui/performance_tab.py` and five views | Manager router, selected sub-view, one-shot navigation, namespaced widgets and degraded-state handling | Only UI invokes existing sync bridge. No SQL, sessions, solver policy or arithmetic in views. |
+
+**Call direction.** UI → guarded performance service → ranking store or performance store → database. Ranking store may read typed inputs from performance store and invoke pure engines. No reverse import. Share a single lower-level input assembler for preview, batch overlay and live DB reads. Keep I/O outside the engines. A preview uses read-only loaders with `seed_defaults=False`. A committed snapshot uses a flushed transaction, including its pending changes. Never let an admin tab’s fallback defaults become the live solver’s inputs.
+
+## Alembic 0005 design
+
+**Revision** `0005_driver_performance_scorecards` is the requested 34-character filename stem. Use **`0005_driver_scorecards` as the revision ID** so it fits the 32-character version column verified in the installed `alembic/ddl/impl.py:169`. `down_revision = "0004_driver_rankings_and_excused"`. Verify the actual graph and one head before writing operator commands. All details beyond the handoff are proposed implementation choices, subject to equivalent tested refinements.
+
+| Existing table | Additive columns and checks | Why |
+|---|---|---|
+| `ranking_policy_configs` | Non-null `use_scorecard_ranking_inputs BOOLEAN DEFAULT false`, `driving_target_minutes INT DEFAULT 390`, `min_performance_shifts INT DEFAULT 5`, `morning_shift_start_time TIME DEFAULT '06:00'`, `afternoon_shift_start_time TIME DEFAULT '14:30'`, `shift_midpoint_cutoff_time TIME DEFAULT '12:00'`, `short_shift_display_minutes INT DEFAULT 360`. Positive target, minimum and threshold. Validate ordered clock settings. Keep `lookback_days` and tier controls. | One persisted policy, independent source switch. Validate in ORM, service and DDL. |
+| Same singleton | Proposed five nonnegative finite fixed-point weights `scorecard_drive_weight`, `scorecard_on_time_weight`, `scorecard_speed_weight`, `scorecard_target_weight`, `scorecard_incomplete_weight` default 50/30/20/0/0. | Isolate from legacy custom metric keys and fallback seeding. Never rewrite the old definitions. Use the editable short threshold for the optional rate. Always show fixed 6h/4h counts. |
+| `call_out_records` | Nullable `scheduled_start_time`, `cancelled_at` as timezone-aware instants, `notice_minutes INT CHECK >= 0` when present. | Preserve old quick entries and unknown notice. A missing value is distinct from zero. |
+| `tardiness_records` | Nullable `scheduled_start_time`, `actual_arrival_time` as timezone-aware instants, `minutes_late INT CHECK >= 0` when present. | Show exact events and total/average minutes over known values only. Keep both old excusal/category checks. |
+
+**New tables.** Use named `pk_`, `fk_`, `uq_`, `ck_` and `ix_` objects, integer surrogate IDs, timezone-aware actor timestamps, SQLAlchemy types with SQLite parity and PostgreSQL JSONB for sanitized structured payloads. Use native scalar columns for joins, counters, constraints and indexes. Canonical identity below means a namespaced normalized scheduler name or an immutable archive key. Never reference the replaceable `driver_profiles.name` row by FK. Historical rows retain their identity even if a mapping changes. No cascading deletes into human or audit data.
+
+| Table | Data, constraints and access path |
+|---|---|
+| `samsara_import_batches` | Status preview/committed/rolled_back, inclusive PT dates with start ≤ end, sanitized basenames, per-file SHA-256 hashes, canonical ordered-set digest, reconciliation, counts, preview digest, yellow issue acknowledgements, actor and commit/rollback times. Index window and status. Unique committed digest + window for active batches, recheck under lock. No raw blobs. |
+| `performance_archived_drivers` | Stable ID, display label, optional external ID unique where present, creator and timestamps. Index normalized label without demanding unique names. No roster side effect. |
+| `samsara_driver_mappings` | Unique namespaced source key (stable ID first, otherwise normalized name only if unambiguous), source label, exactly one scheduler name or archived ID, actor, timestamps and version. Preserve mapping decisions through batch rollback. |
+| `samsara_shift_records` | Stable ID, identity, PT start date, start/first-drive/last-drive/off instants, drive/break/speed seconds, nullable duty/tracked seconds, incomplete flag, allowed quality codes, external shift ID, natural key, source and last-update batch FKs, version. Unique source shift ID where present and collision-checked fallback key. Index identity/date and date. Check nonnegative durations and valid denominators. |
+| `samsara_shift_revisions` | Batch FK, stable logical shift key, sequence, operation insert/update, immutable sanitized before/after including prior batch/version, resulting version. Unique batch/key/sequence. No required FK to a row a rollback must remove. |
+| `samsara_driver_summaries` | Batch FK, source identity key, resolved identity if any, status, reporting dates, normalized counts/durations, decimal pooled percentage and precision, validation result and covered-row fingerprint. Unique batch/source key. Index identity/window. |
+| `samsara_hub_summaries` | Batch FK, metric, typed value/unit, safe basis, validation delta. Unique batch/metric. Keep original report totals distinct from accepted activity. |
+| `performance_exceptions` | Identity, shift date, optional schedule tuple (date, vehicle, shift key), nullable shift FK with SET NULL plus durable logical key, occurred_at, duration_minutes ≥ 0, category, custom reason, notes, excusal, five exclusion booleans, active flag, version, creator/updater and times. Index identity/date and linked shift. Preserve links on reversal. |
+| `performance_exception_audit_logs` | Exception FK restricted, actor, action, before_json, after_json, created_at. Index exception/time/id. Append-only. Validate event transition and append in the same transaction. |
+| `driver_coaching_records` | Identity, coaching date, agreed objectives, confidential manager notes, follow-up date, status Open/In Progress/Completed, actor/time pairs, version. Index identity/date. |
+| `performance_review_snapshots` | Identity, as-of, window, actor, immutable KPI/eligibility/source snapshot and optional coaching FK. Index identity/as-of. Historical render never re-evaluates a changed policy. |
+| `ranking_snapshots` | Immutable event ID, cause, optional batch FK, actor/time, window, mode, policy, weights, input summary, per-driver computed/final ranks, tiers, contributions, skipped reasons, bounds and scores. Unique event and index time. Never embed notes or addresses. |
+
+**Migration proof.** Compare a populated 0004 database, a clean install, a matching `create_all` precreation and an incompatible lookalike. Inspect shape, defaults, indexes and constraints before skipping any existing object. Fail safely on incompatible shape. Keep offline SQL deterministic. For populated PG tables use `SET lock_timeout = '5s'`, `SET statement_timeout = '30s'` and phased `NOT VALID` → `VALIDATE CONSTRAINT` for eligible checks/FKs. Use concurrent index creation outside the transaction for new indexes on populated tables. No volatile full rewrite or historical revision edits. Verify SQLite batch-alter parity and offline PG SQL, then round-trip 0004 → 0005 → 0004 → 0005 on a verified direct disposable PG endpoint in an isolated schema. Assert `current_schema()` before operations, never target public or log credentials. Verify constraints, JSON, locks, persistence, swap tests and startup there.
+
+**Recovery.** A manager can disable the input source without deleting history. A batch reversal restores affected values only. A schema downgrade drops feature data. Before any future shared migration require a restorable backup and tested restore. Stop dependent writers, export feature data, use the previous compatible app, remove dependent children and indexes before parent objects and drop only 0005 additions. Compare legacy row counts, checks and values. Never claim downgrade can reconstruct discarded records.
+
+## Calculation and transaction rules
+
+**Calendar and population (D-014d–f).** Use `America/Los_Angeles` and the local date the shift began, inclusive. Store timestamps as instants, preserve local dates and offsets. Resolve overnight times by event order, check elapsed time in UTC and flag ambiguous/nonexistent wall times for resolution. Do not infer missing events from zero. Display departure and return as first and last drive segments. Filter roster by `DriverProfile.shift_type` and archived activity by the configured noon split. Compute delay from the individual shift’s actual PT start class, even on a cross-shift pickup. Within each driver/date/class use only the first qualifying departure in [−90,+180] minutes relative to 06:00/14:30. Show secondary, missing or outlier segments as N/A. No schedule matching for this indicator, attendance inference or ranking effect.
+
+**Raw and adjusted (D-014e/g).** Use total seconds and eligible counts, including the applicable n alongside each mean. Never average driver averages. Missing duty start, finish, duration or a recognized incomplete note removes only the duty observation. Preserve unadjusted drive, eligibility on other metrics and counts ≥360, ≥configured target, ≥420, <360 and <240 minutes. Also keep the fixed 390-minute comparator for export validation if the target changes. Report short shifts with reasons and unresolved short shifts with one action. No forced classification. Combine call-outs, time_off/giveaway requests with status and late-cancellation exceptions as a chronological history. Do not count requests as proven absences. Link one incident once, use explicit scheduled keys for attendance effects and the latest valid classification. Preserve all explanations even when several exclusions affect one observation.
+
+Exceptions support `tardiness`, `absence`, `late_cancellation`, `early_departure`, `incomplete_shift`, `vehicle_failure`, `weather_interruption`, `mandatory_meeting`, `training`, `management_directed`, `safety_fatigue_return` and `other` with custom label. Default the six operational causes from vehicle failure through safety return to excused, excluding attendance, drive, target and incomplete penalties. Persist independent `exclude_from_attendance`, `exclude_from_punctuality`, `exclude_from_drive_time`, `exclude_from_target_rate` and `exclude_from_incomplete_rate`. Never infer speeding forgiveness. A verified excused absence/tardy follows its ledger. Operational exclusions apply once to linked observations, never synthesize a violation. Legacy ranking inputs remain unchanged while off. Reclassify existing attendance through its owning service to avoid creating a second event.
+
+**Tier and order (D-013a–d).** Use current/elapsed PT shifts through `get_hub_today()`, default 60 days, presets 14/30/60/90 and custom. End dates of arbitrary dashboards do not rewrite the ranking period. N = max(0, scheduled − excused absences). Reliability = clamp(100 × [1 − (unexcused absences + 0.5 × unexcused tardies)/N], 0, 100), using policy tardy weight and the existing N=0 fallback 100. Keep current rounding. Fewer than five effective shifts grants grace by default. Tier 1 at ≥95% or in grace retains bounds. Otherwise scale each weekly bound to `round(hard_min + α × (base − hard_min))` using α = clamp((reliability − 70)/(95 − 70), 0, 1) with configured thresholds and existing clamps. Active drivers only, separate AM/PM ordering by tier ascending, score descending, reliability descending, then case-insensitive name. Apply existing pin collision rules to final rank only. Test computed order separately from overrides.
+
+**Within-tier inputs (D-014c/d).** Off keeps `shifts_finished_early` / on-time / `speed_percentage` at the existing 50/30/20 defaults, customizations, median rules, seeding and read-only fallback. On uses the following independently configurable weights. No reliability or availability contribution to scorecard scoring. Preserve the legacy availability default at zero and never enable it through scorecard configuration.
+
+| Metric | Weight | Denominator and worked check |
+|---|---:|---|
+| Credited drive | 50 | 100 × sum(min(drive_s, target_s)) / (eligible n × target_s). For 435 and 315 minutes, raw 375, credited 352.5, score 90.3846. Test the reducer before sample gating or supply enough repetitions. Excuse just the second shift and check adjusted mean 435 and credited 390. |
+| On time | 30 | 100 × (1 − unexcused late / verified eligible worked opportunities). Exclude excused absences and tardies and specific punctuality exclusions. Use the established verified attendance ledger, including Quick-Log without optional minute fields. Never infer arrival from telemetry. No eligible opportunities means unavailable. Keep legacy calculation and tier separate. |
+| Verified pooled speeding | 20 | 100 × Σ speeding_s / Σ tracked_s. All eligible records need valid tracked values and a positive total. A verified zero numerator is valid. Invert fleet min–max across eligible active drivers, before shift sorting. Fewer than two observations skips comparison, tied spread is neutral 50 per existing convention. |
+| Target attainment | 0 | 100 × eligible shifts meeting the target / eligible shifts. Recompute for current target. |
+| Short/incomplete rate | 0 | Lower is better. Use 100 minus the eligible percentage below the operational threshold. A missing duty record is never a short shift on its own. |
+
+Use full precision until display or existing final rounding. A validated CSV 1 driver percentage can bridge missing tracked duration only on an exact reconciled reporting window with matching identity, shift membership, totals and unchanged provenance. Badge **Validated Summary (CSV 1)** with batch ID. Respect declared rounding precision. When a denominator is missing, require yellow acknowledgement even if this bridge works. No summary averaging to produce a hub value. When eligible coverage changes, invalidate the bridge. Keep exact speeding duration visible with **Exact Pooled % Unavailable (speed-tracked denominator missing)**. CSV 3 and total drive time cannot provide a missing ranking denominator. Invalid contradictory data cannot be repaired with a convenient summary.
+
+Apply minimum n per driver per metric, default five, then normalize surviving positive weights per driver. Scores 90 and 80 with speed unavailable give (50 × 90 + 30 × 80)/80 = **86.25**. Display normalized shares, contributions, n, provenance and skipped reasons. No eligible weights gives **50.0 · Insufficient Performance Data**. Never impute in the scorecard path. Keep the public snapshot and contribution shape compatible with every existing consumer. Test n=4/5, zero weights, one comparative driver, equal spread, both extremes and an inactive outlier. The source switch is independent of `config.use_rank_priority_mode AND policy.enabled AND bool(snapshots)`.
+
+**Ingestion and conflicts (D-014h/i).**
+
+1. Enforce bounded files, bytes, rows and field sizes before expensive processing. Select explicit limits using observed weekly file sizes and a bounded safety margin. Test each at and just above its limit. Parse strict UTF-8/BOM CSV with exact Section 4.1 header sets, aliases, arbitrary order, correctly quoted commas and optional additions. Reject conflicting normalized headers, malformed rows, invalid units, nonfinite percentages and invalid times. No filename routing, raw files, street-address fields, unrestricted source notes or raw error rows in storage, logs, HTML or exports. Reuse `sanitize_csv_text_cell` at export and escape HTML. Preview-only diagnostics may identify row/field and safe reason.
+2. Require CSV 2 for activity writes. Treat CSV 1 and 3 as optional checks. Bind each summary to an explicit PT report window from trusted report metadata or the manager’s selected export period. Never infer full coverage from the first and last active rows. If the period cannot be established, withhold the bridge. Resolve stable IDs, saved mappings, exact names and canonical aliases. Conflicts or normalized collisions require manager resolution. Offer map, archive or skip. Default zero-shift deactivated rows to skip. Report skipped impact explicitly. A skipped shift stays out of accepted totals. Preserve original source counts. Never promote a driver into the roster.
+3. Use source shift ID when available. Otherwise compare resolved identity, local date, trustworthy start instant and a stable distinguishing event. A date alone collapses segments. Duration and row position cannot identify a correction. Route changed anchors, newly supplied IDs or collisions to an explicit match/new decision. Exact repeats are no-ops. Compare both per-file hashes and normalized row identity across overlapping windows. Never delete a row merely absent from a partial file.
+4. Show differences, warnings, covered dates, reconciliation and potential rank movement before commit. A discrepancy disables the affected validation claim. Apply the three-tier preview contract below at preview and commit. Compute a server-side preview identity over actor, source, mapped rows, current row versions, policy, effective attendance, roster, exceptions, window, preview issue IDs and rule version. Recheck it under the same transaction/locks before commit or activation. Reject stale previews with a fresh diff. Do not accept a client-provided acknowledgement boolean alone. Compare the submitted reviewed fingerprint to the server-recomputed value and the prior preview bound to the current manager. A generic policy setter cannot turn the switch on.
+5. Serialize initially through the existing system lock, then metadata IDs 1→5 as needed, then feature rows by stable key. Respect D-008 in every path, including concurrent configuration and undo. Re-read after locking. One transaction owns batch status, mappings, rows, revisions, summaries and a ranking snapshot. One config transaction owns change plus snapshot. A writer must either share the relevant locks or use a verified version check so a concurrent mutation cannot invalidate an already checked preview. Every committed import and effective ranking config change/activation produces one immutable snapshot. No preview, duplicate, rejected or failed action creates one. Invalidate cached views only after commit.
+6. Reverse only the batch’s changed set. Verify current versions still match its after-images. On later dependent edits, refuse the whole conflicting reversal with affected keys and a safe order. Restore prior source and update references, remove newly inserted rows from active storage, keep audit/review history, mappings, notes, exceptions and manual classifications including links via the logical key. Mark the batch rolled back, exclude its summaries, recompute current views and retain evidence of the reversal. An empty repeated undo has no effect. Do not touch a published schedule.
+
+## Independent 104-shift fixture
+
+Task 2 copies the unchanged fixture from the planning kit. Task 28 later installs its export prompt. The supplied synthetic files under `tests/fixtures/scorecards/` are test inputs, never live data. They pin an independently computed result before production code exists. Header strings come from handoff §4.1. Use `drivers.csv`, `shifts.csv`, `hub.csv` and `expected.json`. Test the exported bytes through the actual importer, persistence, reload, dashboard and driver drill-downs. Do not compute expected values using application functions.
+
+| Check | Expected | How to falsify a faulty implementation |
+|---|---|---|
+| Population | 38 tagged, 14 deactivated, 18 with activity | D01–17 mapped, D18 archived with activity, 20 zero-shift drivers. D18 belongs in source totals and stays out of both active rankings. |
+| Window | 106 shift rows → 104 starts Dec 9–22, 2026 PT | Exclude S105 on Dec 8 and S106 on Dec 23. Shift the window by one day independently. |
+| Driving | 37,870 min = 2,272,200 s = 631:10. Mean 06:04, n=104 | Minutes are 9×210 + 15×314 + 370 + 27×375 + 380 + 41×395 + 10×420. Threshold boundaries are tested separately at ±1 second. |
+| Duty and break | Duty 2,548,260 s / 99 = 07:09. Break 399,360 s / 104 = 01:04 | Five missing duty rows have drive minutes 210, 375, 375, 380, 395. Each complete duty duration is drive + 64 minutes. Removing their drive data fails the test. |
+| Fixed thresholds | ≥6h 80 (76.92%), ≥6h30 51 (49.04%), ≥7h 10 (9.62%), <6h 24 (23.08%), <4h 9 (8.65%) | Assert exact counts and denominator before display rounding. Test a changed target without rewriting historical fields. |
+| Speed | 02:28 / 612:41 = 8,880 / 2,205,660 = 0.40260058…% → 0.40% | Mean of the displayed shift percentages is 0.41%. Dividing by all drive time gives 0.39%. Both must fail. |
+| Source checks | CSV 2 alone still produces exact totals with denominators | Remove tracked column, use reconciled CSV 1 for the exact driver period, then change dates, remove one row, alter a total or roll back. Each invalid bridge must disappear. |
+
+Seed `DROP_ORIGIN_CANARY` and `DROP_DESTINATION_CANARY` in the two discarded fields. Scan all persistent objects including audit/revisions, snapshots, exceptions, logs, preview and downloads. Add a separate tiny adversarial case for exact thresholds, DST, invalid/missing values, second segments, ID collisions, correlations with manual records and stale summaries. Do not deform the fixed 104-shift case to make those tests fit.
+
+## RBAC matrix
+
+Parameterize each public service, store read/write, export, cached result and background entry independently. **Deny** means `AuthorizationError` before privileged reads or writes, no protected payload or changed data. UI must also hide unavailable controls. Test omitted and explicit None even with a manager ambient session. A driver PIN never unlocks performance. Use separate sessions and direct calls.
+
+| Surface or action | None / public | Driver without PIN | Driver with own PIN | Valid manager | Failure control |
 |---|---|---|---|---|---|
-| **Unauthenticated** | Denied (`AuthorizationError`) | Denied (`AuthorizationError`) | Denied (`AuthorizationError`) | Denied (`AuthorizationError`) | Denied (entry passcode gate only) |
-| **Driver** *(passcode + PIN)* | Denied (`AuthorizationError`) | Denied (`AuthorizationError`) | Denied (`canQuickLogAttendance=False`; events rejected) | Allowed for own PIN-verified records only (`isExcused=None`, `incidentCategory=None`) | Hidden + server-denied; zero ranking keys in session state or exports |
-| **Dispatch Manager** | Allowed (`require_manager`, explicit `auth_context`) | Allowed (`require_manager`, row-locked) | Allowed on Live boards only (`not db_read_error`; `False` on Draft/Past) | Allowed for all records with full `isExcused` & `incidentCategory` | Allowed across Rankings tab, Control Panel, Draft Sandbox & live/stacked solves |
+| Entry and normal published views | Passcode prompt only | Published masked | Published masked + authorized self | Manager views | Rotated passcode or reset PIN revokes stale access next interaction |
+| Own call-outs and ordinary requests | Deny | No private record or submission | Own only, existing request scope | Full ledger | Other identity denied. For non-managers null excusal, category, notice, cancellation, schedule and internal metadata. |
+| Overview, detail, history, trends, archived data, deep links | Deny | Deny | Deny | Allow | Tampered target and stale navigation fail closed |
+| Import, mapping, preview, commit, batch list and rollback | Deny | Deny | Deny | Allow valid state | Stale preview, ambiguous key, unauthorized replay or degraded DB denies mutation |
+| Incidents, reclassification, exceptions and audits | Deny | Deny | Deny | Allow valid action | Stale version, soft-deleted parent or duplicate action denied |
+| Coaching, review or ranking snapshots, internal notes | Deny | Deny | Deny | Allow scoped read/create/edit as applicable | Immutable history cannot be edited even by manager |
+| Policy, manual values, overrides, comparison, activation, solve inputs | Deny | Deny | Deny | Allow explicit action | Unreviewed activation and disabled solve denied |
+| Employee print preview, HTML and download | Deny | Deny | Deny | Redacted allowlist only | Inspect markup, attributes, hidden content and rendered text |
+| Live attendance Quick-Log | Deny | Deny | Deny | Healthy Live with no staged drag edits | Draft, Past, DB failure, staged edit or crafted invalid event rejected |
+| Schedule, board JSON, ICS, calendar, swap/PTO, broadcasts | No operational content | Existing masked scope | PIN-gated self where allowed | Existing authorized scope | No performance, reasons, notes or tiers in driver/broadcast payloads. Full XLSX remains manager-only. |
 
-## Upfront Module Boundaries
-- `src/ranking_engine.py` *(create — pure ranking math)*: Zero `streamlit`/DB imports; owns `RankingPolicyConfig`, `RankingMetricSpec`, `DriverAttendanceSummary`, `DriverRankOverride`, `DriverRankingSnapshot`, default metrics, reliability/bounds math, shift ranking + pin collision resolution, and safe CSV parsing/export.
-- `src/ranking_store.py` *(create — async Manager-only ranking persistence & live DB evaluation)*: Zero `streamlit` imports; owns explicit-`auth_context` CRUD for the 4 ranking tables plus `_bg_loop`-safe `compute_live_ranking_snapshots_db()` loading DB schedule blocks and attendance directly.
-- `alembic/versions/0004_driver_rankings_and_excused_attendance.py` *(create — deltas-only reversible schema migration)*: Adds 4 ranking tables (no `driver_profiles` cascade FK) and additive columns/constraints with `hard_min_wkly <= min_wkly` backfill and PG timeouts/`NOT VALID` validation.
-- `src/ui/rankings_tab.py` *(create — Manager-only Rankings UI tab)*: Renders Two-Tier policy bar, weighted stats editor, driver custom-stat + Hard Floor matrix, CSV upload/download, Morning/Afternoon leaderboards, and inline Manual Rank Override editor with `require_manager()` + `db_degraded` guards.
-- `src/models.py`, `src/database.py`, `src/serialization.py`, `src/state_persistence.py`, `src/schedule_manager.py`, `src/excel_importer.py`, `src/auth.py` *(edit — shared domain, persistence, import & logout seams)*: Propagate `hard_min_wkly` and `SolverConfig` rank fields cleanly across all constructors/upserts/imports, wire `_bg_loop`-safe ranking snapshots into solves, and purge ranking session keys on logout.
-- `src/swap_routes.py`, `src/attendance_service.py` *(edit — excused attendance backend & analytics)*: Persist `is_excused`/`incident_category` with parity checks, redact non-Manager `CallOutRecordResponse`, provide 1-click excused updates (including grid-only call-out upsert), Daily Quick-Log listing, and denominator-excluding `attendance_summaries`.
-- `src/mid_cycle_freeze.py`, `src/solver.py` *(edit — rank-prioritized target scaling & CP-SAT objective)*: Implement Phases A–D rank allocation/grounding cuts and CP-SAT hard-floor/rank-bonus/preference scaling while preserving 100% Legacy Fair-Share parity when disabled.
-- `src/board_actions.py`, `src/ui/interactive_board/__init__.py`, `src/ui/board_dialogs.py`, `src/ui/master_board.py`, `src/ui/interactive_board/frontend/src/{types.ts,BoardGrid.tsx,App.tsx,styles.css}` *(edit — live board quick-log popup)*: Wire Manager-Live-only `canQuickLogAttendance`, right-click/touch `⋮` menu, `attendance_quick_log_dialog`, and committed Vite bundle (`D-011`).
-- `app.py`, `src/ui/{callout_stats_tab,control_panel_tab,availability_rules_tab,draft_sandbox_tab,sidebar,components}.py` *(edit — Manager UI integration & Draft comparison clarity)*: Wire new tab, Daily Quick-Log, Hard Floor/Rank previews across all 6 solver triggers, and blue Worked vs. slate OFF comparison visuals.
+Guard protected loads before render and revalidate existing passcode/PIN versions at entry. Exercise logout, lock, demotion, revoked sessions and a healthy rerun after failure. Scrub uploader contents, cached bytes, previews, IDs, selections, form values and all `perf_`, `_perf_`, `samsara_`, `scorecard_`, `coaching_`, `perf_exc_` and legacy keys through both purge paths. No plaintext secrets. A transient `db_read_error` disables writes and solves with a sanitized banner until recovery.
 
-## Audit Coverage & Seam Grep Summary
-- **Overlooked dependencies caught before planning:**
-  1. `src/state_persistence.py:1176,1274` builds manual column dicts (`cfg_vals`, `d_vals`) for `ON CONFLICT DO UPDATE` instead of `.from_domain()` — included in Task 9 so `hard_min_wkly` and `SolverConfig` rank fields are never silently dropped.
-  2. `src/history_store.py:189` runs `delete(DriverProfileORM)` during full roster saves — `driver_ranking_values` and `driver_rank_overrides` MUST omit cascading FKs to `driver_profiles.name` (matching `DriverPinORM` in `D-005`) and test survival in Task 4.
-  3. `src/state_persistence.py:1113` executes on `_bg_loop` where `st.session_state` is empty and `run_async()` is forbidden — `src/ranking_store.py:compute_live_ranking_snapshots_db()` reads PostgreSQL directly (no Streamlit, no nested `run_async`).
-  4. `src/excel_importer.py:213,564`, `src/ui/components.py:203`, and `src/ui/draft_sandbox_tab.py:2040` construct `DriverProfile(...)` explicitly — all included (Tasks 9, 14, 17) so `hard_min_wkly` never resets to `2`.
-  5. All 6 `FleetScheduleSolver` call sites (`state_persistence.py:1113`, `schedule_manager.py:640`, `control_panel_tab.py:393,418`, `sidebar.py:480`, `draft_sandbox_tab.py:2081`) wired to pass live `ranking_snapshots` when Manager solves in Rank-Prioritized mode.
-  6. `src/ui/master_board.py:922` previously rendered static HTML (`component_mode=None`) when Edit Mode was OFF, and `src/ui/interactive_board/__init__.py:340` returned `None` for all `read_only` events, while `src/board_actions.py:530` set `editTarget=None` in `read_only` — resolved cleanly via explicit `allow_quick_log_attendance` / `canQuickLogAttendance` in Tasks 11–12.
-  7. `src/email_service.py:898` embeds `reason_context` in broadcast emails to other drivers — quick-log and Daily Quick-Log open-shift broadcasts MUST pass redacted `"Open Shift Coverage Needed"` (zero medical/excused/driver attribution leak).
-  8. `src/auth.py:605` and `src/schedule_manager.py:177` both purge manager session state on logout — both updated in Task 4.
-  9. `tests/test_schedule_diff.py:452` asserts `cara_df["Change"].iloc[0] == "Unchanged"` and `tests/test_availability_and_callout_ui.py:546` mocks legacy `_compute_rolling_callout_metrics` dict keys — handled cleanly in Tasks 15 and 18.
-  10. `alembic/versions/0004` adds `hard_min_wkly DEFAULT 2` to populated `driver_profiles` where Fill-In drivers have `min_wkly=0` — backfill `hard_min_wkly = MIN(hard_min_wkly, MAX(0, min_wkly))` in Task 2 avoids impossible floor > min states.
-- **Policy decisions locked or active (`docs/DECISIONS.md` `D-013`):**
-  - `D-013a` *(confirmed 2026-12-21)*: maximize vehicle utilization first — hard ceiling `max(base_max_wkly, locked_w)` with Tier 2 `eff_max_wkly` enforced as a `-180_000` soft cap strictly below coverage (`-10_000_000`) and weekend rest (`-250_000`) and strictly above Hard Floor (`-80_000`).
-  - `D-013b` (strict waterfall surplus/cut), `D-013c` (manual override pins rank only; `policy.enabled and config.use_rank_priority_mode` precedence; `policy.enabled=True` with reclassification banner), `D-013d` (`include_future_cycle_days=False` for rankings through `get_hub_today()`).
-  - Unsaved drag-and-drop edits conflict with Live Board right-click quick-log → disable context menu while `staging.edits.length > 0` (Task 10).
-  - Grid-only call-outs (`id=None`) when toggling Excused → upsert/materialize DB record cleanly via natural key (Task 5).
-  - Legacy `Attendance Reliability %` key compatibility vs. tardy-weighted ranking reliability → preserve existing `driver_rows` semantics while adding `Excused` columns + `attendance_summaries` (Task 6).
-- **Plan-time toolchain & legacy format debt (`ruff format --check`):**
-  - Already clean: `app.py`, `src/{state_persistence,schedule_manager,board_actions,auth}.py`, `src/ui/{board_dialogs,master_board,draft_sandbox_tab}.py`, `src/ui/interactive_board/__init__.py`, `tests/{test_state_persistence,test_board_actions,test_board_dialogs,test_interactive_board_component,test_interactive_master_board,test_draft_and_master_ui,test_auth}.py`.
-  - Pre-existing format debt (land dedicated `style: format legacy ...` prep commit before behavioral commit in the first chat touching each file, per `AGENTS.md` §5.2): `src/{models,database,swap_routes,attendance_service,mid_cycle_freeze,solver,serialization,excel_importer}.py`, `src/ui/{callout_stats_tab,control_panel_tab,availability_rules_tab,sidebar,components}.py`, `tests/{test_migrations,test_neon_integration,test_solver,test_mid_cycle_freeze,test_swap_routes,test_persistence,test_availability_and_callout_ui,test_role_enforcement,test_serialization,test_excel_and_calendar,test_stacking_and_control_panel,test_ui_auth_gate,test_ui_caching,test_schedule_diff}.py`.
-  - Biome v2 tooling note: `run_ts_checks.py --format-check` passes `--check` rejected by Biome v2; pair `npm run format:check` with `run_ts_checks.py --full-suite --security --build --audit` and `git diff --exit-code src/ui/interactive_board/frontend/build/`.
-- **Unread / out-of-scope production files (audited by grep for seams, no behavioral edits needed):** `src/default_data.py`, `src/guardrails.py`, `src/gemini_swap_assistant.py`, `src/calendar_export.py` (confirmed `mask_callout_names=True`, zero ranking/excused fields), `src/excel_exporter.py` (Manager-only gated), `src/ui/swap_portal_tab.py`, `src/ui/individual_schedule.py` (reads redacted `CallOutRecordResponse` only), `src/ui/past_schedules_tab.py` (calls `_render_master_schedule_section` in default `read_only` mode), `src/ui/styles.py`.
+Printable content is limited to the selected employee, dates, attendance/punctuality, raw and adjusted productivity, safety with provenance, chronological shift facts, agreed objectives, follow-up, anonymized hub averages and sign-off. Never pass manager notes, raw reasons, identifiers for other people, rank, tiers, bounds, floors or internal metadata. Escape all text, including objectives. Test injected markup and other employee references in free text. Withhold unsafe content rather than leaking a name. Inline light CSS with `@media print`, one-click HTML download and browser print-to-PDF. No remote assets or scripts.
 
----
+## Three-tier preview contract · D-014h owner addendum
 
-## Wave 1: Feature Branch, Domain Models, ORM Schema & Alembic Migration `0004` (Sequential — 2 chats)
+**A preview can contain all three classes. Highest severity controls the action.** Show file, physical CSV row or record start (header = 1), field, driver or shift alias, reason and remedy where available. Use text and an icon as well as color. Never echo an address or unsafe raw input. Preview remains read-only for business data. Return a typed list of issues, counts by class, before/after rows, ranking impact, validation status by driver and a server-computed fingerprint. Include the source digest and acceptance status of each summary row. Identical decisions must hold in the service and UI.
 
-### Chat 1A: Branch Setup, Domain Models & Normalized ORM Schema
+| Tier | Classify and display | Server behavior and exit test |
+|---|---|---|
+| **Red · Fix Required** | Unrecognized file signature, missing required header, corrupt or unparseable record with exact row and field, unresolved ambiguous match, or a shift-bearing driver without a selected Map / Archived / Skip action. Show what to fix and retain unaffected choices. | No commit, even with a forged acknowledgement. For file-level header errors report line 1 and the missing or conflicting column. No partial file success. Supply valid input or resolve identity, regenerate and reclassify. Red plus yellow stays blocked. |
+| **Yellow · Review & Acknowledge** | A real historical modification shows **Before → After**. A material CSV 1 or CSV 3 mismatch shows **Expected / Computed / Delta**, unit and source. Missing speed-tracked denominators show affected drivers and coverage, with any usable bridge distinguished. | Require an initially unchecked, explicit acknowledgement of the current yellow set. Reject direct calls, stale or replayed confirmation. Record actor, time, reviewed digest and acknowledged issue IDs in the committed batch. CSV 2 wins. Acknowledgement never validates a mismatched CSV 1 row, grants a denominator or supplies a score. |
+| **Green / Blue · Handled Automatically** | Reordered columns, extra optional columns, exact duplicates and unchanged overlaps skipped, minor display rounding, blank duty timestamps and zero-shift deactivated summary rows defaulted to Skip. Show counts and **Duty log incomplete**. | No extra confirmation, reason or mapping requirement. A normal Commit is sufficient for new work. All-unchanged is a no-op without a new snapshot. Duty gaps remove only duty averages. Missing tracked speed on the same shift still raises yellow. |
+
+**Tolerance interpretation for implementation.** Use an inclusive maximum absolute difference of 2 minutes for display-rounded HH:MM summary durations and 0.02 **percentage points** for displayed summary percentages, symmetrically. Use integer seconds and decimal comparisons against equivalently rounded display values. Keep ±1 and ±2 minutes and ±0.02 points automatic. Test ±3 minutes and ±0.03 points as yellow. Integer counts, identity and window membership must match exactly to validate. No tolerance for a modified historical CSV 2 row, even a one-minute correction. Extra precision must never excuse changed authoritative rows. Treat the limits as presentation tolerances, never adjust stored seconds or the fixture oracle to fit a summary.
+
+**Required transition tests.** Mixed upload starts red → choose Archived → remaining yellow stays blocked → acknowledge → change a mapping or have another manager edit a row → old confirmation fails → re-preview and confirm → commit once. Check both the button and a direct server call. A green-only upload succeeds without a checkbox. Missing tracked duration with a valid bridge still needs acknowledgement. Missing or unreconciled bridge plus acknowledgement still yields unavailable speed. A material CSV 3 mismatch never changes CSV 2 or automatically invalidates an independently reconciled driver row. If a selected Skip creates a material difference, show that difference and require acknowledgement.
+
+## Scenario coverage
+
+The handoff cites §10 without reproducing it. These are the 21 scenario categories recovered from the earlier scorecard prompt, with new test IDs and concrete assertions. The later preview addendum is mandatory across S01–S07, S11, S16–S18 and S21.
+
+| ID | Mandatory proof | Tasks |
+|---|---|---|
+| S01 | All three CSVs, shift-only success, unknown schema red, summary-only cannot fabricate activity | 7, 13, 25 |
+| S02 | Reordered headers, BOM, optional and future columns automatic, missing required fields red with location | 7–8, 28 |
+| S03 | Repeated file, renamed file, unchanged overlap and concurrent duplicate cause no second write | 9, 26 |
+| S04 | Corrected history has before/after, yellow review, stable identity and one revision | 9, 25–27 |
+| S05 | Ambiguous or unresolved active identity blocks, explicit Map / Archived / Skip resolves | 9, 25, 32 |
+| S06 | Deactivated zero-shift row auto-skips, archived activity reconciles but cannot rank or schedule | 2, 9, 22, 32 |
+| S07 | Blank duty inputs and incomplete note yield 99 duty vs 104 drive, no forced manager work | 8, 10, 13 |
+| S08 | PT midnight, overnight, DST transition, ambiguous local time, start-date inclusion | 8, 12 |
+| S09 | Same-day shifts coexist, ambiguous corrections blocked, secondary departure not included twice | 9, 12 |
+| S10 | Durations above 24 hours and exact second inputs survive parse, sum and rendering | 8, 13, 29 |
+| S11 | Ratio of totals, precision, rounding limits, valid and invalid bridges, missing tracked yellow | 11, 13, 25 |
+| S12 | Revert inserts and updates, retain manual edits, reject later conflicting versions, retry safely | 16, 26–27 |
+| S13 | Excused versus unexcused absence, late, cancellation and operational event. One source, independent flags and durable audit | 14–18, 34, 38 |
+| S14 | Tier precedence even if lower tier has a perfect score, grace, bounds, reliability ties and pin scope | 1, 21, 40 |
+| S15 | Minimum n is per metric. Renormalize, zero-spread and no eligible data cases | 10–11, 21 |
+| S16 | Missing duty, missing telemetry and missing eligible metric have different consequences | 8, 10–11, 21, 25 |
+| S17 | Correction changes shadow ranking as predicted. Off stays legacy. Historical snapshots never drift | 22–27, 35 |
+| S18 | Full grant/deny matrix, direct calls, logout, downgrade, exports and red/yellow bypass attempts | 4, 19, 26, 39 |
+| S19 | Six real triggers, unchanged off-mode solves, shortage/rest, freezes, no-write failures, no historical rescheduling | 1, 22, 40 |
+| S20 | Same safe preview/download, readable print layout, positive contents, negative private-data checks | 19, 31, 39, 43 |
+| S21 | Import → review → scorecard → coaching → comparison → isolated activation → draft solve → undo, reload and verify | 33, 35–41, 43 |
+
+## Verification protocol
+
+**Every concern.** Read the decision and required proof for the cited acceptance IDs. Each task pairs the failure it prevents with the check that detects it. Only the listed files are writable. Treat paths relative to the current worktree. Re-grep affected interfaces and test imports before starting. If a contract, shared file or omitted caller needs work, pause the affected track and have the coordinator amend and revalidate the file assignment before resuming. One behavioral concern per commit with its callers and tests. Split mechanical preparation first. Use real local services, database, solver and Streamlit integration. Mock only external SMTP and Gemini. Use isolated fixtures and strict async tests. No fallback to production variables or real APIs. Do not use raw checks as a substitute for the receipt-producing runners.
+
+**Command key.** From the worktree root in PowerShell, set `$kit = "$HOME/repos/agy-config/dev-kit"`. Use Python 3.12 for CI parity and Node 22 LTS satisfying the board manifest. Each task’s **P1** expands to the first scoped Green command below using every listed Python path. Put those paths in `$files` and the relevant test paths in `$tests` as PowerShell arrays. **P2** is the entire branch Python gate. **Full** adds frontend, smoke, integrated evidence and independent review. Check each exit immediately. Stop on nonzero, repair the cause and rerun the affected proof. Never copy another worktree’s receipts.
+
+```powershell
+# Bug or guard proof before repair. An assertion must fail for the intended reason.
+python -B "$kit/skills/verify-python-build/scripts/run_checks.py" --expect-red @tests
+# P1 after each concern, including the modified source and direct tests
+python -B "$kit/skills/verify-python-build/scripts/run_checks.py" @files
+# P2 after the changes are committed on the feature branch
+$base = '62eecbbdfd94b42c8f013a79476d1bfe5081b996'
+$py = @(git diff --name-only --diff-filter=ACMRT $base HEAD -- '*.py')
+python -B "$kit/skills/verify-python-build/scripts/run_checks.py" --full-suite --security --format-check @py
+# Full frontend from its own package root, including CI-equivalent build and audit
+Push-Location src/ui/interactive_board/frontend
+try {
+  python -B "$kit/skills/verify-ts-build/scripts/run_ts_checks.py" --full-suite --format-check --security --build --audit
+  if ($LASTEXITCODE -ne 0) { throw 'Board gate failed' }
+} finally { Pop-Location }
+git diff --exit-code HEAD -- src/ui/interactive_board/frontend/build/
+python -B "$kit/hooks/_evidence.py" check
+python -B "$kit/hooks/_receipt.py" check --scoped
+```
+
+**Scope of command keys.** P1 and P2 are verification stages, separate from ranking Stages 1 and 2. For the two parallel waves each worker runs P1 per change. The coordinator owns P2 at the integrated handoff. No developer task may declare the milestone reviewed. Full verification by the builder ends before the independent reviewer starts.
+
+P1 includes compile/import, lint, type checking and relevant tests. Test files must actually exercise each changed producer. New capabilities start with a failing behavioral assertion once their interface is importable. Characterizations and audit-only work instead prove the check can detect a known wrong result. Red collection errors or missing dependencies do not count. For docs-only edits check links and run `validate_roadmap.py` on roadmap changes. For changed frontend sources use scoped `run_ts_checks.py` from the package, rebuild tracked assets and commit them with the change. With no frontend edits still run the Full frontend gate. Log setup, skipped tests and audit connectivity truthfully. Run `_evidence.py check` and `_receipt.py check --scoped` at P2 handoff after all required stacks. No skipped tools, waived checks, evidence reuse on final verification or diluted assertions.
+
+**Parallel joins.** Use one native coordinator with two authors and a shared read-only verifier at each parallel wave. Keep one repository, separate clean worktrees and branches from the same recorded SHA. Confirm actual models, distinct import paths, dependencies, separate scratch databases and caches before edits. Never copy credentials. Give each worker only the assigned tasks and relevant invariant sections. No cross-track imports, shared mutable state, docs edits or opportunistic cleanup. The coordinator alone integrates.
+
+- W3 freezes `src/performance_models.py`, `src/models.py`, `src/auth.py`, `src/database.py`, `src/ranking_engine.py`, 0005 and the four fixture files. W7 adds both stores, engines, service, ranking and export modules, prompt, app.py and existing UI to the frozen set. Only declared track files are writable.
+- Each author returns base/tip, actual model, changed paths, tests, raw `git diff <base> -- <frozen-paths>` including explicit empty output, and risks. The verifier reruns it, compares `git diff --name-only <base>..HEAD` to ownership, checks untracked files and directly inspects test strength and local collaborators. Allow one targeted return per track. Stop the join on an unresolved defect.
+- Record cleared tips before sequential integration A then B. Recheck scope, conflicts and receipts on the merged tree. Run merged P2 plus evidence. W3 immediately proves the real parser/engine join in Task 13. W7 exercises all view imports and real renderers before wiring. On interruption resume only from a verified checkpoint. If isolation is unavailable before launch, explicitly serialize the same scopes and keep the same gates.
+- At each chat boundary or integrated wave append a concise `docs/HANDOFF.md` delta with base/tip, files, per-commit +/−, public contracts, actual model or unverified, counts, skips, remaining risks and next task. Commit the handoff separately and check scoped receipts before the next launcher. Do not treat handoff prose as proof.
+
+**Final application checks.** Use an isolated local app and synthetic data on the exact candidate. Exercise desktop and a measured width below 640 CSS pixels, actual visible tab changes, Live right-click and touch, staged edits, static fallback, degraded DB then healthy retry, printed layout and all four navigation origins. Measure a repeat weekly update from opening the uploader with available files and saved mappings until durable success after reload. Record time, input count and any exception handling separately. Do not infer a two-minute pass from unit tests. Keep browser evidence separate from in-process AppTest.
+
+Use the 7-vehicle, 18-driver, 14-day synthetic benchmark with the configured 15-second solver budget and 30-second DB command timeout. Check bounded query counts and no per-driver fan-out. Verify coverage before weekend rest before lower objectives, Tier 2 soft cap, floor then soft minimum, rank targets and preferences. Check strict-target on/off, actual cases where coverage must win, weekend rest can be preserved, top-down surplus, bottom-up cuts, base/locked ceilings, six-day and qualification limits, Pass 2 isolation, manual edits and frozen days. Check OPTIMAL for small deterministic fixtures. Never infer strict priority across all weighted lower terms from coefficient size or optimality from FEASIBLE. No mutation of live assignments or metadata 1 on INFEASIBLE, TIMEOUT or MODEL_INVALID.
+
+**Decision and recovery.** The two earlier independent regressions were fixed on this lineage by `65ee2a2` and `fee1491`. Keep the original failure tests and add analogues at every new multi-write and stale-decision boundary. Use the independent D-013a weekend-rest cases where available. Preserve the oracle and report any obsolete harness lookup separately. Pin the final HEAD and tree after the last handoff commit. Store final captures and review outside tracked source to avoid moving that target. Rerun gates and capture walkthroughs on this exact revision. One clean reviewer first uses the blind diff, roadmap and invariants. Freeze findings before reading handoff history. Add follow-up disposition separately. A missing server guard, material data loss, incorrect ranking, failing required check or missing necessary proof blocks readiness. Return only cited defects for one focused repair, rerun affected controls plus full gates and independently review the delta. Leave unresolved defects **Blocked**. Record the owner’s A1–A10 decision only when actually given. No autonomous merge, activation or deploy.
+
+## Wave 1: Freeze behavior and contracts (Sequential - 2 chats)
+
+### Chat 1A: Legacy observations and fixed examples
+
 **Model:** Gemini 4 Neon (Medium) *(Fresh chat)*
-```text
-First run `python -B "$HOME/repos/agy-config/dev-kit/hooks/_receipt.py" check --scoped`; if it exits non-zero, stop and report its output.
-Cut branch `feat/driver-rankings-excused-attendance` from `main` (if not already checked out), then execute Wave 1 / Task 1 from @docs/ROADMAP.md following @docs/INVARIANTS.md and @docs/HANDOFF.md.
-Land a mechanical `ruff format` prep commit on legacy unformatted files in `Files` before the behavioral commit (`AGENTS.md` §5.2). Run Stage 1 and commit each concern. Record results in @docs/HANDOFF.md and commit.
-```
-
-#### Task 1: Add Hard-Floor & Rank Fields to Domain Models and Normalized Ranking / Excused ORM Models
-- **Model:** Gemini 4 Neon (Medium) — shared `DriverProfile`/`SolverConfig` contracts and normalized SQLAlchemy 2.0 ORM constraints without cascading roster FKs
-- **Files:** [src/models.py](../src/models.py) *(edit — add `hard_min_wkly` clamping and `SolverConfig` rank fields)*, [src/database.py](../src/database.py) *(edit — add columns, `CheckConstraint`s, and 4 ranking ORM tables)*, [tests/test_persistence.py](../tests/test_persistence.py) *(edit — add ORM constraint, round-trip, and default tests)*
-- **Serves:** A1, A3, A4
-- **Outcome & Guardrails:** Prep-formats legacy files first, adds clamped `hard_min_wkly` and rank config fields in `src/models.py` plus 4 normalized ranking ORM tables (zero cascading FK to `driver_profiles.name`) and `is_excused`/`incident_category` parity constraints in `src/database.py`; follows `docs/INVARIANTS.md`.
-- **Verification:** Red: `python -B "$HOME/repos/agy-config/dev-kit/skills/verify-python-build/scripts/run_checks.py" --expect-red tests/test_persistence.py`; Green Stage 1: `python -B "$HOME/repos/agy-config/dev-kit/skills/verify-python-build/scripts/run_checks.py" src/models.py src/database.py tests/test_persistence.py`.
-- **Handoff:** Branch `feat/driver-rankings-excused-attendance` created and ORM/domain schema extensions verified under Stage 1.
-
----
-
-### Chat 1B: Alembic Migration `0004` & Reversibility Gate
-**Model:** Gemini 4 Neon (High) *(Fresh chat)*
-```text
-First run `python -B "$HOME/repos/agy-config/dev-kit/hooks/_receipt.py" check --scoped`; if it exits non-zero, stop and report its output.
-Execute Wave 1 / Task 2 from @docs/ROADMAP.md following @docs/INVARIANTS.md, @docs/HANDOFF.md, and `.agents/skills/safe-db-migration/SKILL.md`.
-Land a mechanical `ruff format` prep commit on legacy unformatted test files before the behavioral commit (`AGENTS.md` §5.2). Run Stage 2 (`--full-suite --security --format-check`) and `_evidence.py check` for this database migration, record results in @docs/HANDOFF.md, and commit.
-```
-
-#### Task 2: [isolated] Author Reversible Alembic Migration `0004` With `hard_min_wkly` Backfill & Round-Trip Tests
-- **Model:** Gemini 4 Neon (High) — reversible PostgreSQL/SQLite Alembic migration with online-DDL `NOT VALID` validation and populated-row backfill
-- **Files:** [alembic/versions/0004_driver_rankings_and_excused_attendance.py](../alembic/versions/0004_driver_rankings_and_excused_attendance.py) *(create — deltas-only `0004` migration and clean `downgrade()`)*, [tests/test_migrations.py](../tests/test_migrations.py) *(edit — test `0004` PG offline SQL, SQLite round-trip, and backfill)*, [tests/test_neon_integration.py](../tests/test_neon_integration.py) *(edit — verify ephemeral-schema `0004` round-trip when dev PG set)*
-- **Serves:** A1
-- **Outcome & Guardrails:** Creates deltas-only `0004` (`down_revision="0003_drop_assignment_driver_fk"`) with PG `lock_timeout='5s'`/`statement_timeout='30s'`, `NOT VALID` + `VALIDATE CONSTRAINT`, `hard_min_wkly <= min_wkly` backfill, and reversible `downgrade()`; follows `docs/INVARIANTS.md`.
-- **Verification:** Stage 2 (persisted schema & Alembic migration) — Red: `python -B "$HOME/repos/agy-config/dev-kit/skills/verify-python-build/scripts/run_checks.py" --expect-red tests/test_migrations.py`; Green Stage 2: `python -B "$HOME/repos/agy-config/dev-kit/skills/verify-python-build/scripts/run_checks.py" --full-suite --security --format-check src/models.py src/database.py alembic/versions/0004_driver_rankings_and_excused_attendance.py tests/test_persistence.py tests/test_migrations.py tests/test_neon_integration.py` and `python -B "$HOME/repos/agy-config/dev-kit/hooks/_evidence.py" check`.
-- **Handoff:** Migration `0004` passes offline PG SQL, SQLite `upgrade → downgrade → upgrade`, and Python Stage 2 + `_evidence.py check`.
-
----
-
-## Wave 2: Pure Ranking Engine & Manager-Only Async Ranking Store (Sequential — 1 chat)
-
-### Chat 2A: Pure Ranking Engine, Async Ranking Store & Auth Logout Purge
-**Model:** Gemini 4 Neon (High) *(Fresh chat)*
-```text
-First run `python -B "$HOME/repos/agy-config/dev-kit/hooks/_receipt.py" check --scoped`; if it exits non-zero, stop and report its output.
-Execute Wave 2 / Tasks 3–4 from @docs/ROADMAP.md following @docs/INVARIANTS.md and @docs/HANDOFF.md.
-Run Stage 1 and commit each concern. At handoff, run Stage 2 (`--full-suite --security --format-check`) and `_evidence.py check` for the new persisted tables, `D-003` RBAC, and logout purge seam. Record results in @docs/HANDOFF.md and commit.
-```
-
-#### Task 3: Implement Pure Python Weighted Ranking Engine & Safe CSV Parser
-- **Model:** Gemini 4 Neon (Medium) — pure scoring normalization, Two-Tier linear bound scaling, and deterministic manual-override collision math
-- **Files:** [src/ranking_engine.py](../src/ranking_engine.py) *(create — pure dataclasses, Two-Tier bounds, shift ranking, CSV helpers)*, [tests/test_ranking_engine.py](../tests/test_ranking_engine.py) *(create — unit tests for normalization, tiers, overrides, and CSV errors)*
-- **Serves:** A2, A3
-- **Outcome & Guardrails:** Implements zero-Streamlit `src/ranking_engine.py` with excused-denominator reliability, grace period, anchored Tier 2 scaling to `hard_min_wkly`, hybrid normalization (`50.0` zero-spread, median imputation), collision-safe shift overrides, and safe CSV I/O; follows `docs/INVARIANTS.md`.
-- **Verification:** Green Stage 1: `python -B "$HOME/repos/agy-config/dev-kit/skills/verify-python-build/scripts/run_checks.py" src/ranking_engine.py tests/test_ranking_engine.py`.
-
-#### Task 4: Implement Async Manager-Only Ranking Store & Logout Session Purge
-- **Model:** Gemini 4 Neon (High) — `D-003` server-side RBAC, roster-reload durability, `_bg_loop`-safe DB snapshot query, and auth logout purge
-- **Files:** [src/ranking_store.py](../src/ranking_store.py) *(create — explicit-auth async CRUD and DB-backed snapshot evaluator)*, [src/auth.py](../src/auth.py) *(edit — purge manager ranking keys in `logout_manager`)*, [src/schedule_manager.py](../src/schedule_manager.py) *(edit — purge ranking keys in `_clear_manager_only_session_state`)*, [tests/test_ranking_store.py](../tests/test_ranking_store.py) *(create — RBAC allowed/denied, default seeding, and roster-reload survival tests)*, [tests/test_auth.py](../tests/test_auth.py) *(edit — test logout purge of ranking session keys)*
-- **Serves:** A1, A3, A9
-- **Outcome & Guardrails:** Adds zero-Streamlit `src/ranking_store.py` enforcing fail-closed `require_manager()` across all CRUD and default metric seeding (built-ins undeletable), proves survival across `delete(DriverProfileORM)`, and purges ranking session keys on logout; follows `docs/INVARIANTS.md`.
-- **Verification:** Stage 2 (new persisted ranking tables, `D-003` RBAC & logout purge) — Red: `python -B "$HOME/repos/agy-config/dev-kit/skills/verify-python-build/scripts/run_checks.py" --expect-red tests/test_auth.py`; Green Stage 2: `python -B "$HOME/repos/agy-config/dev-kit/skills/verify-python-build/scripts/run_checks.py" --full-suite --security --format-check src/models.py src/database.py alembic/versions/0004_driver_rankings_and_excused_attendance.py src/ranking_engine.py src/ranking_store.py src/auth.py src/schedule_manager.py tests/test_persistence.py tests/test_migrations.py tests/test_neon_integration.py tests/test_ranking_engine.py tests/test_ranking_store.py tests/test_auth.py` and `python -B "$HOME/repos/agy-config/dev-kit/hooks/_evidence.py" check`.
-- **Handoff:** Pure ranking engine and Manager-only async store (with RBAC allowed/denied, roster-reload survival, and logout purge) pass Python Stage 2 and `_evidence.py check`.
-
----
-
-## Wave 3: Attendance and Solver (Parallel — 2 tracks)
-
-**Model:** Gemini 4 Carbon (Medium) — CP-SAT feasibility, objective scaling and hard-floor guarantees on the solver track *(Fresh chat)*
 
 ```text
-/swarm Execute Wave 3 from @docs/ROADMAP.md following @docs/INVARIANTS.md and @docs/HANDOFF.md.
-First run `python -B "$HOME/repos/agy-config/dev-kit/hooks/_receipt.py" check --scoped`. Stop and report on failure. Confirm the Task 4 gate and handoff, then record the clean base SHA with `git rev-parse HEAD`.
-- Track A (workspace: share, model: Gemini 4 Neon (Medium)): @attendance, Tasks 5 then 6.
-- Track B (workspace: share, model: Gemini 4 Carbon (Medium) — CP-SAT feasibility and objective scaling): @solver, Tasks 7 then 8.
-Dispatch both from that SHA before waiting for either. Follow the Wave 3 verification and integration rules below. One shared read-only @verifier checks both tracks. Only the coordinator integrates and commits the handoff.
+First run `python -B "$HOME/repos/agy-config/dev-kit/hooks/_receipt.py" check --scoped`. Stop and report on failure.
+Execute only Wave 1 / Chat 1A / Tasks 1-2 from @docs/ROADMAP.md with @docs/INVARIANTS.md and @docs/HANDOFF.md.
+Follow the verification protocol. Commit per concern, then record the handoff. Exit gate is P1 · independent baselines.
 ```
 
-**Entry and ownership.** In the full Swarm trial, use this launcher on the existing board. The standalone wave header reflects the highest track requirement. Keep the session coordinator on the selected Neon Extra model. This schedule supersedes the old single-goal launch note in the initial handoff. After Task 4 has passed Stage 2 and evidence checks, create two distinct native working copies of this same repository. Before either writer starts, confirm distinct working directories and branches, the identical base SHA and clean trees. Run DevKit from each track root with the trial’s Python 3.12 interpreter. If native worktrees omit ignored dependencies, invoke the coordinator’s `.venv/Scripts/python.exe` directly. Verify that `src` imports from the current track and never copy receipts. Resolve every task file by its repository-relative label inside its own working copy. Never edit the coordinator checkout through an absolute documentation link. Stop and report a missing dependency, an unavailable isolated workspace or wrong routing. Do not silently serialize the experiment.
+#### Task 1: Freeze legacy behavior before touching inputs
 
-**Concurrent work.** Check the two authors’ requested, roster and transcript models first. Release both together before waiting on either task, and record actual edit or test overlap separately from dispatch. Each edits only its two tasks’ declared files, including tests. Keep `src/models.py`, `src/database.py`, `src/ranking_engine.py` and `alembic/versions/0004_driver_rankings_and_excused_attendance.py` frozen. If either track needs a contract change, stop and flag it to the coordinator. No cross-track imports or shared mutable state. Only the coordinator edits `docs/HANDOFF.md`. Each author lands separate mechanical format prep commits for listed legacy debt, follows Red → Green, runs Stage 1 and commits each concern. Track A also runs the full Task 6 gate below. Keep tests, caches and Git writes isolated per working copy.
+- **Model:** Gemini 4 Neon (Medium) - ranking defaults and snapshot contract
+- **Files:** `tests/test_ranking_engine.py`, `tests/test_ranking_store.py`, `tests/test_ranking_e2e_scenarios.py`
+- **Serves:** A6, A7
+- **Outcome & Guardrails:** Characterize defaults, customized and untouched legacy seeds, median, tier/grace, pins, both loaders, flags and roster membership at the base. Preserve D-013 and existing floor-save and Quick-Log regressions.
+- **Verification:** P1. Record golden inputs and results on the original tree. Perturb one expected rank to demonstrate detection, then restore the oracle.
 
-**Verification before merging.** Each author sends the same read-only @verifier its base and tip SHAs, task results and raw output of `git diff <base-sha> -- src/models.py src/database.py src/ranking_engine.py alembic/versions/0004_driver_rankings_and_excused_attendance.py`, including an explicitly empty result. From each clean track tree, @verifier independently repeats that diff, checks `git diff --name-only <base-sha>..HEAD` against ownership, verifies tests and routing, and rejects changed contracts, overlapping edits or mocks of local collaborators. Allow one correction per track, then report any unresolved blocker. Preserve the Task 20 reviewer’s independence.
+#### Task 2: Lock the independent reconciliation inputs
 
-**Join before Task 9.** After both tracks clear, the coordinator records their tips in a committed handoff checkpoint. Then merge those exact tips one at a time into the feature branch. Never merge into `main`. Stop on ownership conflicts. Re-run the Task 6 Python Stage 2 command on the integrated branch, adding `src/mid_cycle_freeze.py src/solver.py tests/test_mid_cycle_freeze.py tests/test_solver.py` and any other changed Python targets to its file list. Include merge resolutions, regenerate any missing receipts locally and run `_evidence.py check`. Record actual models, worker start and finish times, overlap, both tips, integrated SHA, per-commit stats and gate results in one merged wave handoff. Commit it, confirm `_evidence.py check` and `_receipt.py check --scoped` on the clean integrated head, then retire the two merged workers. Task 9 remains blocked until this join passes.
+- **Model:** Gemini 4 Hydrogen (High) - fixture drift could hide a scoring error
+- **Files:** `tests/fixtures/scorecards/drivers.csv`, `tests/fixtures/scorecards/shifts.csv`, `tests/fixtures/scorecards/hub.csv`, `tests/fixtures/scorecards/expected.json`, `tests/test_scorecard_fixture.py`
+- **Serves:** A2, A4
+- **Outcome & Guardrails:** Install the supplied synthetic files unchanged. Verify the arithmetic above using a test-only reader with no application imports. Treat the baseline oracle as read-only for subsequent authors.
+- **Verification:** P1. Remove one boundary filter, average percentages or drop incomplete-duty rows from drive. Each wrong result must fail.
 
-### Track A — Excused attendance, redaction and Daily Quick-Log
+### Chat 1B: Shared types and security boundary
 
-#### Task 5: Extend Call-Out Service With Excused Categories, 1-Click Reclassification & Non-Manager Redaction
-- **Model:** Gemini 4 Neon (Medium) — transactional row-locked call-out updates, natural-key upsert fallback, and `D-003` non-Manager redaction
-- **Files:** [src/swap_routes.py](../src/swap_routes.py) *(edit — add excused args, `_execute_update_call_out_excused`, Driver redaction)*, [tests/test_swap_routes.py](../tests/test_swap_routes.py) *(edit — test excused call-out logging, parity validation, and 1-click toggle)*, [tests/test_role_enforcement.py](../tests/test_role_enforcement.py) *(edit — test Unauthenticated/Driver/Manager RBAC and redaction)*
-- **Serves:** A4, A9
-- **Outcome & Guardrails:** Extends `CallOutRecordResponse` and `_execute_mark_slot_called_out` with validated `is_excused`/`incident_category`, adds row-locked Manager-only `_execute_update_call_out_excused` (supporting grid-only upsert), and redacts excused fields to `None` for Drivers; follows `docs/INVARIANTS.md`.
-- **Verification:** Red: `python -B "$HOME/repos/agy-config/dev-kit/skills/verify-python-build/scripts/run_checks.py" --expect-red tests/test_swap_routes.py tests/test_role_enforcement.py`; Green Stage 1: `python -B "$HOME/repos/agy-config/dev-kit/skills/verify-python-build/scripts/run_checks.py" src/swap_routes.py tests/test_swap_routes.py tests/test_role_enforcement.py`.
-
-#### Task 6: Extend Tardiness CRUD, Daily Quick-Log Listing & Denominator-Excluding Attendance Summaries
-- **Model:** Gemini 4 Neon (Medium) — attendance denominator math, legacy key parity, and pure DB-backed ranking snapshot wiring
-- **Files:** [src/attendance_service.py](../src/attendance_service.py) *(edit — excused tardy CRUD, `list_scheduled_shifts_for_date`, excused metrics)*, [src/ranking_store.py](../src/ranking_store.py) *(edit — wire pure DB attendance aggregation into `compute_live_ranking_snapshots_db`)*, [tests/test_persistence.py](../tests/test_persistence.py) *(edit — test excused tardies, quick-log roster, and denominator exclusion)*, [tests/test_ranking_store.py](../tests/test_ranking_store.py) *(edit — test `_bg_loop`-safe live ranking snapshot evaluation from DB)*
-- **Serves:** A4, A9
-- **Outcome & Guardrails:** Adds excused tardiness logging/toggle, `list_scheduled_shifts_for_date`, and excused-excluding `attendance_summaries` (keeping legacy dict keys intact), and completes `_bg_loop`-safe `compute_live_ranking_snapshots_db` (`D-013d` cutoff); follows `docs/INVARIANTS.md`.
-- **Verification:** Stage 2 (persisted excused attendance mutations, `D-003` redaction & DB-backed ranking evaluation) — Red: `python -B "$HOME/repos/agy-config/dev-kit/skills/verify-python-build/scripts/run_checks.py" --expect-red tests/test_persistence.py tests/test_ranking_store.py`; Green Stage 2: `python -B "$HOME/repos/agy-config/dev-kit/skills/verify-python-build/scripts/run_checks.py" --full-suite --security --format-check src/models.py src/database.py alembic/versions/0004_driver_rankings_and_excused_attendance.py src/ranking_engine.py src/ranking_store.py src/auth.py src/schedule_manager.py src/swap_routes.py src/attendance_service.py tests/test_persistence.py tests/test_migrations.py tests/test_neon_integration.py tests/test_ranking_engine.py tests/test_ranking_store.py tests/test_auth.py tests/test_swap_routes.py tests/test_role_enforcement.py` and `python -B "$HOME/repos/agy-config/dev-kit/hooks/_evidence.py" check`.
-- **Handoff:** Excused call-outs/tardies, Driver redaction, Daily Quick-Log helper, and DB-backed ranking snapshots pass Python Stage 2 and `_evidence.py check`.
-
-### Track B — Mid-cycle target allocation and CP-SAT integration
-
-#### Task 7: Add Rank-Prioritized Phases A–D Target Allocation to Mid-Cycle Freeze
-- **Model:** Gemini 4 Carbon (Medium) — mathematical target feasibility, hard-floor protection under groundings, and weekend-rest capacity clamping
-- **Files:** [src/mid_cycle_freeze.py](../src/mid_cycle_freeze.py) *(edit — add rank-prioritized Phases A–D and partial-snapshot fallback)*, [tests/test_mid_cycle_freeze.py](../tests/test_mid_cycle_freeze.py) *(edit — test Phases A–D, grounding cuts, locked-over-cap, and Legacy parity)*
-- **Serves:** A5
-- **Outcome & Guardrails:** Extends `compute_crew_aware_scaled_targets` with Phases A–D (Hard Floor first, Effective Min by rank, top-down surplus, descending-rank grounding cuts per `D-013b`), plus `D-013a` utilization spillover above Tier 2 `eff_max_wkly` up to `base_max_wkly` only if fleet demand exceeds Tier 1+2 soft capacity; follows `docs/INVARIANTS.md`.
-- **Verification:** Red: `python -B "$HOME/repos/agy-config/dev-kit/skills/verify-python-build/scripts/run_checks.py" --expect-red tests/test_mid_cycle_freeze.py`; Green Stage 1: `python -B "$HOME/repos/agy-config/dev-kit/skills/verify-python-build/scripts/run_checks.py" src/mid_cycle_freeze.py tests/test_mid_cycle_freeze.py`.
-
-#### Task 8: Integrate Hard Floors, Rank Shift Priority & Preference Scaling into CP-SAT Solver
-- **Model:** Gemini 4 Carbon (Medium) — CP-SAT penalty calibration against coverage, weekend rest, 6-day consecutive cap, 2-crew, and Pass 2 Fill-In constraints
-- **Files:** [src/solver.py](../src/solver.py) *(edit — accept `ranking_snapshots`, soft `eff_max_wkly` cap, hard floor, rank weights)*, [tests/test_solver.py](../tests/test_solver.py) *(edit — test rank shifts, floor, shortage spillover, grounding, 2-crew, Legacy)*
-- **Serves:** A5
-- **Outcome & Guardrails:** Wires `ranking_snapshots` into CP-SAT keeping hard `max(base_max_wkly, locked_w)` and `-180_000` soft `eff_max_wkly` cap (`D-013a` maximizes utilization), `-80_000` Hard Floor, `-35_000` soft `eff_min_wkly`, monotonic rank/preference weights, Pass 2 Fill-In, and Legacy parity; follows `docs/INVARIANTS.md`.
-- **Verification:** Red: `python -B "$HOME/repos/agy-config/dev-kit/skills/verify-python-build/scripts/run_checks.py" --expect-red tests/test_solver.py`; Green Stage 1: `python -B "$HOME/repos/agy-config/dev-kit/skills/verify-python-build/scripts/run_checks.py" src/solver.py tests/test_solver.py`.
-- **Handoff:** Mid-cycle rank allocation and CP-SAT rank-priority solver pass deterministic Stage 1 suites with Legacy Fair-Share parity intact.
-
----
-
-## Wave 4: Persistence and Solve Integration (Sequential — 1 chat)
-
-### Chat 4A: Persistence, Serialization, Excel Import & `_bg_loop`-Safe Solve Seam Wiring
 **Model:** Gemini 4 Neon (Medium) *(Fresh chat)*
+
 ```text
-First run `python -B "$HOME/repos/agy-config/dev-kit/hooks/_receipt.py" check --scoped`; if it exits non-zero, stop and report its output.
-Confirm the Wave 3 handoff names both merged track tips and a passing integrated Stage 2 gate. Stop if either track or the gate is missing.
-Execute Wave 4 / Task 9 from @docs/ROADMAP.md following @docs/INVARIANTS.md and @docs/HANDOFF.md.
-Land a mechanical `ruff format` prep commit on legacy unformatted files in `Files` before the behavioral commit (`AGENTS.md` §5.2). Run Stage 2 (`--full-suite --security --format-check`) and `_evidence.py check` for shared solver/persistence contracts, record results in @docs/HANDOFF.md, and commit.
+First run `python -B "$HOME/repos/agy-config/dev-kit/hooks/_receipt.py" check --scoped`. Stop and report on failure.
+Execute only Wave 1 / Chat 1B / Tasks 3-4 from @docs/ROADMAP.md with @docs/INVARIANTS.md and @docs/HANDOFF.md.
+Follow the verification protocol. Commit per concern, then record the handoff. Exit gate is P2 · shared types and authorization.
 ```
 
-#### Task 9: Propagate `hard_min_wkly`, Rank Config & Live DB Snapshots Across Persistence, Serialization & Excel Import
-- **Model:** Gemini 4 Neon (Medium) — cross-layer persistence upserts, `_bg_loop` thread-safe ranking load, and Excel import preservation seam
-- **Files:** [src/serialization.py](../src/serialization.py) *(edit — serialize/deserialize `hard_min_wkly` and `SolverConfig` rank fields)*, [src/state_persistence.py](../src/state_persistence.py) *(edit — upsert new columns and load DB ranking snapshots off `_bg_loop`)*, [src/schedule_manager.py](../src/schedule_manager.py) *(edit — pass ranking snapshots in `build_next_block_schedule_for_stack`)*, [src/excel_importer.py](../src/excel_importer.py) *(edit — preserve `hard_min_wkly` on workbook import)*, [tests/test_serialization.py](../tests/test_serialization.py) *(edit — test round-trip of `hard_min_wkly` and rank config)*, [tests/test_state_persistence.py](../tests/test_state_persistence.py) *(edit — test thread-isolated DB solve with rankings and RBAC)*, [tests/test_excel_and_calendar.py](../tests/test_excel_and_calendar.py) *(edit — test Excel import preserves `hard_min_wkly`)*
-- **Serves:** A5, A7, A9
-- **Outcome & Guardrails:** Persists and round-trips `hard_min_wkly` and rank config across DB upserts, serialization, and Excel imports, and loads live DB `ranking_snapshots` in `_persist_and_sync_state_async` and stack builds with zero `st.session_state` reads on `_bg_loop`; follows `docs/INVARIANTS.md`.
-- **Verification:** Stage 2 (shared solver/persistence contracts & `_bg_loop` thread isolation) — Red: `python -B "$HOME/repos/agy-config/dev-kit/skills/verify-python-build/scripts/run_checks.py" --expect-red tests/test_serialization.py tests/test_state_persistence.py tests/test_excel_and_calendar.py`; Green Stage 2: `python -B "$HOME/repos/agy-config/dev-kit/skills/verify-python-build/scripts/run_checks.py" --full-suite --security --format-check src/models.py src/database.py alembic/versions/0004_driver_rankings_and_excused_attendance.py src/ranking_engine.py src/ranking_store.py src/auth.py src/schedule_manager.py src/swap_routes.py src/attendance_service.py src/mid_cycle_freeze.py src/solver.py src/serialization.py src/state_persistence.py src/excel_importer.py tests/test_persistence.py tests/test_migrations.py tests/test_neon_integration.py tests/test_ranking_engine.py tests/test_ranking_store.py tests/test_auth.py tests/test_swap_routes.py tests/test_role_enforcement.py tests/test_mid_cycle_freeze.py tests/test_solver.py tests/test_serialization.py tests/test_state_persistence.py tests/test_excel_and_calendar.py` and `python -B "$HOME/repos/agy-config/dev-kit/hooks/_evidence.py" check`.
-- **Handoff:** All solver, mid-cycle freeze, serialization, DB upsert, and Excel import seams pass Python Stage 2 and `_evidence.py check`.
+#### Task 3: Freeze typed cross-track contracts
 
----
+- **Model:** Gemini 4 Neon (Medium) - shared identities, time and privacy semantics
+- **Files:** `src/performance_models.py`, `tests/test_performance_models.py`
+- **Serves:** A2, A4, A5, A6, A8
+- **Outcome & Guardrails:** Specify typed input, rows, summary provenance, per-metric eligibility, snapshots, redacted DTO, preview issue severity and fingerprint. Preserve unknown versus zero and UTC versus PT date.
+- **Verification:** P1, then Stage 2 at handoff (shared types and authorization). Reject malformed units, impossible intervals, negative or nonfinite values and untyped records. Import without UI or DB.
 
-## Wave 5: Interactive Board Right-Click / Touch Attendance Quick-Log (Sequential — 2 chats)
+#### Task 4: Fail closed on implicit authority and role changes
 
-### Chat 5A: React/TypeScript Context Menu, Touch Trigger & Vite Bundle Rebuild
-**Model:** Gemini 4 Hydrogen (High) *(Fresh chat)*
-```text
-First run `python -B "$HOME/repos/agy-config/dev-kit/hooks/_receipt.py" check --scoped`; if it exits non-zero, stop and report its output.
-Execute Wave 5 / Task 10 from @docs/ROADMAP.md following @docs/INVARIANTS.md and @docs/HANDOFF.md.
-Run TypeScript Stage 1 + `npm run format:check` + Vite build parity (`git diff --exit-code src/ui/interactive_board/frontend/build/`), commit cleanly, record results in @docs/HANDOFF.md, and commit.
-```
-
-#### Task 10: Add Manager Live Quick-Log Context Menu & Touch `⋮` Trigger to Interactive Board Frontend
-- **Model:** Gemini 4 Hydrogen (High) — spec-driven TypeScript event contract, floating context menu UI, Vitest tests, and Vite bundle rebuild
-- **Files:** [src/ui/interactive_board/frontend/src/types.ts](../src/ui/interactive_board/frontend/src/types.ts) *(edit — add `canQuickLogAttendance` and `BoardAttendanceActionEvent`)*, [src/ui/interactive_board/frontend/src/BoardGrid.tsx](../src/ui/interactive_board/frontend/src/BoardGrid.tsx) *(edit — add right-click menu and `⋮` touch button on assigned seats)*, [src/ui/interactive_board/frontend/src/App.tsx](../src/ui/interactive_board/frontend/src/App.tsx) *(edit — emit `attendance_action` and lock out while edits staged)*, [src/ui/interactive_board/frontend/src/styles.css](../src/ui/interactive_board/frontend/src/styles.css) *(edit — style floating attendance menu and `⋮` button)*, [src/ui/interactive_board/frontend/src/BoardGrid.test.tsx](../src/ui/interactive_board/frontend/src/BoardGrid.test.tsx) *(edit — test context menu, `⋮` button, Escape close, staged-edit lockout)*
-- **Serves:** A6, A9
-- **Outcome & Guardrails:** Adds `canQuickLogAttendance` and `BoardAttendanceActionEvent` across React board sources with right-click + `⋮` touch menu on assigned seats (disabled when `dbReadError` or `staging.edits.length > 0`) and rebuilds committed `frontend/build/` (`D-011`); follows `docs/INVARIANTS.md`.
-- **Verification:** From `src/ui/interactive_board/frontend/`: `python -B "$HOME/repos/agy-config/dev-kit/skills/verify-ts-build/scripts/run_ts_checks.py" --build src/types.ts src/BoardGrid.tsx src/App.tsx src/BoardGrid.test.tsx` and `npm run format:check`; from repo root (after committing rebuilt bundle): `git diff --exit-code src/ui/interactive_board/frontend/build/`.
-- **Handoff:** Frontend context menu, touch trigger, Vitest tests, and committed `frontend/build/` assets pass TS checks and Biome format parity.
-
----
-
-### Chat 5B: Python Quick-Log Payload Flag, Event Parser, Attendance Dialog & Live Master Board Wiring
-**Model:** Gemini 4 Neon (Medium) *(Fresh chat)*
-```text
-First run `python -B "$HOME/repos/agy-config/dev-kit/hooks/_receipt.py" check --scoped`; if it exits non-zero, stop and report its output.
-Execute Wave 5 / Tasks 11–12 from @docs/ROADMAP.md following @docs/INVARIANTS.md and @docs/HANDOFF.md.
-Run Stage 1 and commit each concern. At handoff, run dual-stack Stage 2 (Python + TypeScript + Vite bundle parity) and `_evidence.py check` for the cross-stack RBAC/dialog contract. Record results in @docs/HANDOFF.md and commit.
-```
-
-#### Task 11: Gate `canQuickLogAttendance` Payload Flag & Parse `InteractiveBoardAttendanceEvent`
-- **Model:** Gemini 4 Neon (Medium) — cross-stack RBAC payload gate (`read_only` Live vs Draft/Past/Driver) and `event_id` deduplication seam
-- **Files:** [src/board_actions.py](../src/board_actions.py) *(edit — add `allow_quick_log_attendance` and emit `canQuickLogAttendance`)*, [src/ui/interactive_board/__init__.py](../src/ui/interactive_board/__init__.py) *(edit — parse `attendance_action` while keeping `read_only` safe)*, [tests/test_board_actions.py](../tests/test_board_actions.py) *(edit — test `canQuickLogAttendance` True only on Manager Live healthy)*, [tests/test_interactive_board_component.py](../tests/test_interactive_board_component.py) *(edit — test `attendance_action` parsing, dedupe, and `read_only` rejection)*
-- **Serves:** A6, A9
-- **Outcome & Guardrails:** Emits `canQuickLogAttendance` strictly when Manager + Live + `not db_read_error` (never Driver, Draft, or Past) and parses/deduplicates `InteractiveBoardAttendanceEvent` while continuing to block `pickup_tap`/`save_edits` in `read_only`; follows `docs/INVARIANTS.md`.
-- **Verification:** Red: `python -B "$HOME/repos/agy-config/dev-kit/skills/verify-python-build/scripts/run_checks.py" --expect-red tests/test_board_actions.py tests/test_interactive_board_component.py`; Green Stage 1: `python -B "$HOME/repos/agy-config/dev-kit/skills/verify-python-build/scripts/run_checks.py" src/board_actions.py src/ui/interactive_board/__init__.py tests/test_board_actions.py tests/test_interactive_board_component.py`.
-
-#### Task 12: Add `attendance_quick_log_dialog` & Wire Live Master Board Right-Click Dispatch
-- **Model:** Gemini 4 Neon (Medium) — `@st.dialog` single-dialog/dismissal lifecycle, stacked-block dispatch, and `D-003` redacted email alerts
-- **Files:** [src/ui/board_dialogs.py](../src/ui/board_dialogs.py) *(edit — add Manager-only `attendance_quick_log_dialog` with redacted email)*, [src/ui/master_board.py](../src/ui/master_board.py) *(edit — render React Live board with Edit OFF and dispatch attendance events)*, [tests/test_board_dialogs.py](../tests/test_board_dialogs.py) *(edit — test quick-log dialog RBAC, excused/tardy writes, redacted email)*, [tests/test_interactive_master_board.py](../tests/test_interactive_master_board.py) *(edit — test Live Edit OFF/ON dispatch, stacked single-dialog, Past read-only)*
-- **Serves:** A6, A9
-- **Outcome & Guardrails:** Adds `attendance_quick_log_dialog` (`require_manager`, excused/unexcused absence & tardy modes, redacted open-shift email, scoped flash banner) and renders interactive Live Master Board with Edit Mode OFF or ON under single-dialog guard; follows `docs/INVARIANTS.md`.
-- **Verification:** Stage 2 (cross-stack Live Board quick-log RBAC, dialog lifecycle & Vite bundle parity) — Python from repo root: `python -B "$HOME/repos/agy-config/dev-kit/skills/verify-python-build/scripts/run_checks.py" --full-suite --security --format-check src/models.py src/database.py alembic/versions/0004_driver_rankings_and_excused_attendance.py src/ranking_engine.py src/ranking_store.py src/auth.py src/schedule_manager.py src/swap_routes.py src/attendance_service.py src/mid_cycle_freeze.py src/solver.py src/serialization.py src/state_persistence.py src/excel_importer.py src/board_actions.py src/ui/interactive_board/__init__.py src/ui/board_dialogs.py src/ui/master_board.py tests/test_persistence.py tests/test_migrations.py tests/test_neon_integration.py tests/test_ranking_engine.py tests/test_ranking_store.py tests/test_auth.py tests/test_swap_routes.py tests/test_role_enforcement.py tests/test_mid_cycle_freeze.py tests/test_solver.py tests/test_serialization.py tests/test_state_persistence.py tests/test_excel_and_calendar.py tests/test_board_actions.py tests/test_interactive_board_component.py tests/test_board_dialogs.py tests/test_interactive_master_board.py`; TS from `src/ui/interactive_board/frontend/`: `python -B "$HOME/repos/agy-config/dev-kit/skills/verify-ts-build/scripts/run_ts_checks.py" --full-suite --security --build --audit src/types.ts src/BoardGrid.tsx src/App.tsx src/BoardGrid.test.tsx` and `npm run format:check`; from repo root: `git diff --exit-code src/ui/interactive_board/frontend/build/` and `python -B "$HOME/repos/agy-config/dev-kit/hooks/_evidence.py" check`.
-- **Handoff:** Right-click and touch `⋮` Live Board attendance quick-log works end-to-end with dual-stack Stage 2 and `_evidence.py check` green.
-
----
-
-## Wave 6: Manager UI Tabs, Draft Comparison Visuals & E2E Scenarios (Sequential — 3 chats)
-
-### Chat 6A: Manager-Only Rankings Tab, App Routing, Sidebar Toggle & Roster Add Seam
-**Model:** Gemini 4 Hydrogen (High) *(Fresh chat)*
-```text
-First run `python -B "$HOME/repos/agy-config/dev-kit/hooks/_receipt.py" check --scoped`; if it exits non-zero, stop and report its output.
-Execute Wave 6 / Tasks 13–14 from @docs/ROADMAP.md following @docs/INVARIANTS.md and @docs/HANDOFF.md.
-Land a mechanical `ruff format` prep commit on legacy unformatted files in `Files` before behavioral commits (`AGENTS.md` §5.2). Run Stage 1 and commit each concern. Record results in @docs/HANDOFF.md and commit.
-```
-
-#### Task 13: Build Manager-Only `🏆 Driver Rankings & Priority` UI Tab
-- **Model:** Gemini 4 Hydrogen (High) — spec-driven Streamlit Manager tab following existing repo tab patterns
-- **Files:** [src/ui/rankings_tab.py](../src/ui/rankings_tab.py) *(create — policy bar, weighted stats, CSV I/O, AM/PM leaderboards, overrides)*, [tests/test_rankings_tab_ui.py](../tests/test_rankings_tab_ui.py) *(create — test Manager gate, degraded lockout, CSV upload, override saves)*
-- **Serves:** A2, A3, A7, A9
-- **Outcome & Guardrails:** Creates `src/ui/rankings_tab.py` gated by `require_manager()` and `db_degraded` with Two-Tier threshold presets (`100%/95%/90%`), custom stat CRUD, `Hard Floor` + stat matrix, CSV upload/download, AM/PM leaderboards, and inline rank overrides; follows `docs/INVARIANTS.md`.
-- **Verification:** Green Stage 1: `python -B "$HOME/repos/agy-config/dev-kit/skills/verify-python-build/scripts/run_checks.py" src/ui/rankings_tab.py tests/test_rankings_tab_ui.py`.
-
-#### Task 14: Wire Rankings Tab in `app.py`, Rank Toggle in `sidebar.py` & Hard Floor in `components.py`
-- **Model:** Gemini 4 Hydrogen (High) — role-gated tab routing, sidebar solver config wiring, and roster add-driver seam
-- **Files:** [app.py](../app.py) *(edit — add Manager-only `🏆 Driver Rankings & Priority` tab)*, [src/ui/sidebar.py](../src/ui/sidebar.py) *(edit — add Rank-Prioritized toggle, `hard_min_wkly` token, draft snapshots)*, [src/ui/components.py](../src/ui/components.py) *(edit — set `hard_min_wkly` when adding new drivers)*, [tests/test_ui_auth_gate.py](../tests/test_ui_auth_gate.py) *(edit — verify Rankings tab never renders for Drivers or unauthenticated)*, [tests/test_ui_caching.py](../tests/test_ui_caching.py) *(edit — verify `hard_min_wkly` changes Excel revision token)*, [tests/test_stacking_and_control_panel.py](../tests/test_stacking_and_control_panel.py) *(edit — verify Add Driver sets valid `hard_min_wkly`)*
-- **Serves:** A7, A9
-- **Outcome & Guardrails:** Registers the Manager-only Rankings tab in `app.py`, wires the Sidebar Rank-Prioritized toggle, `hard_min_wkly` revision token, and Draft solve ranking snapshots, and sets clamped `hard_min_wkly` on Add Driver; follows `docs/INVARIANTS.md`.
-- **Verification:** Red: `python -B "$HOME/repos/agy-config/dev-kit/skills/verify-python-build/scripts/run_checks.py" --expect-red tests/test_ui_auth_gate.py tests/test_ui_caching.py`; Green Stage 1: `python -B "$HOME/repos/agy-config/dev-kit/skills/verify-python-build/scripts/run_checks.py" app.py src/ui/sidebar.py src/ui/components.py tests/test_ui_auth_gate.py tests/test_ui_caching.py tests/test_stacking_and_control_panel.py`.
-- **Handoff:** Rankings tab, Manager-only app routing, Sidebar toggle/token, and Add Driver `hard_min_wkly` seam pass Stage 1.
-
----
-
-### Chat 6B: Attendance Daily Quick-Log, Control Panel & Availability Rules Integration
-**Model:** Gemini 4 Hydrogen (High) *(Fresh chat)*
-```text
-First run `python -B "$HOME/repos/agy-config/dev-kit/hooks/_receipt.py" check --scoped`; if it exits non-zero, stop and report its output.
-Execute Wave 6 / Tasks 15–16 from @docs/ROADMAP.md following @docs/INVARIANTS.md and @docs/HANDOFF.md.
-Land a mechanical `ruff format` prep commit on legacy unformatted files in `Files` before behavioral commits (`AGENTS.md` §5.2). Run Stage 1 and commit each concern. Record results in @docs/HANDOFF.md and commit.
-```
-
-#### Task 15: Upgrade Attendance Tab With Daily Quick-Log Roster & 1-Click Excused Reclassification
-- **Model:** Gemini 4 Hydrogen (High) — Streamlit Attendance tab extension preserving existing legacy test contracts
-- **Files:** [src/ui/callout_stats_tab.py](../src/ui/callout_stats_tab.py) *(edit — add Daily Quick-Log, excused KPIs, 1-click Excused toggle)*, [tests/test_availability_and_callout_ui.py](../tests/test_availability_and_callout_ui.py) *(edit — test Daily Quick-Log, 1-click toggle, redacted email, legacy dict fallback)*
-- **Serves:** A4, A7, A9
-- **Outcome & Guardrails:** Adds Daily Quick-Log roster sheet (redacted open-shift email on vacate), moves ad-hoc driver form into expander with Excused selector, displays Unexcused vs. Excused KPIs safely with `.get()` fallbacks, and adds 1-click Excused toggle on Incident Log; follows `docs/INVARIANTS.md`.
-- **Verification:** Red: `python -B "$HOME/repos/agy-config/dev-kit/skills/verify-python-build/scripts/run_checks.py" --expect-red tests/test_availability_and_callout_ui.py`; Green Stage 1: `python -B "$HOME/repos/agy-config/dev-kit/skills/verify-python-build/scripts/run_checks.py" src/ui/callout_stats_tab.py tests/test_availability_and_callout_ui.py`.
-
-#### Task 16: Add Editable Hard Floor & Rank/Tier Previews to Control Panel & Availability Rules
-- **Model:** Gemini 4 Hydrogen (High) — table editor column additions and Control Panel solver snapshot forwarding
-- **Files:** [src/ui/control_panel_tab.py](../src/ui/control_panel_tab.py) *(edit — add Hard Floor, rank preview columns, stack/draft snapshots)*, [src/ui/availability_rules_tab.py](../src/ui/availability_rules_tab.py) *(edit — add editable Hard Floor and read-only rank preview columns)*, [tests/test_stacking_and_control_panel.py](../tests/test_stacking_and_control_panel.py) *(edit — test Hard Floor save/clamping and stack/draft solver snapshots)*, [tests/test_availability_and_callout_ui.py](../tests/test_availability_and_callout_ui.py) *(edit — test Availability Rules Hard Floor persistence and rank preview)*
-- **Serves:** A5, A7
-- **Outcome & Guardrails:** Adds editable `Hard Floor` (`hard_min_wkly <= min_wkly`) and read-only `Shift Rank`/`Tier`/`Eff Min–Max` preview columns in Control Panel and Availability Rules, and forwards live `ranking_snapshots` into Control Panel stack and draft solves; follows `docs/INVARIANTS.md`.
-- **Verification:** Red: `python -B "$HOME/repos/agy-config/dev-kit/skills/verify-python-build/scripts/run_checks.py" --expect-red tests/test_stacking_and_control_panel.py tests/test_availability_and_callout_ui.py`; Green Stage 1: `python -B "$HOME/repos/agy-config/dev-kit/skills/verify-python-build/scripts/run_checks.py" src/ui/control_panel_tab.py src/ui/availability_rules_tab.py tests/test_stacking_and_control_panel.py tests/test_availability_and_callout_ui.py`.
-- **Handoff:** Attendance Daily Quick-Log, 1-click Excused toggle, and Control Panel / Availability Rules Hard Floor & rank previews pass Stage 1.
-
----
-
-### Chat 6C: Draft Sandbox Ranking Integration, Worked vs. OFF Comparison Visuals & E2E Scenario Suite
-**Model:** Gemini 4 Neon (Medium) *(Fresh chat)*
-```text
-First run `python -B "$HOME/repos/agy-config/dev-kit/hooks/_receipt.py" check --scoped`; if it exits non-zero, stop and report its output.
-Execute Wave 6 / Tasks 17–19 from @docs/ROADMAP.md following @docs/INVARIANTS.md and @docs/HANDOFF.md.
-Land a mechanical `ruff format` prep commit on legacy unformatted files in `Files` (`tests/test_schedule_diff.py`) before behavioral commits (`AGENTS.md` §5.2). Run Stage 1 and commit each concern. At handoff, run full dual-stack Stage 2 (Python + TypeScript + Vite bundle parity) and `_evidence.py check` for milestone completion before Wave 7 review. Record results in @docs/HANDOFF.md and commit.
-```
-
-#### Task 17: Wire Hard Floor, Rank Previews & Rank-Prioritized Solve Toggle into Draft Sandbox
-- **Model:** Gemini 4 Hydrogen (High) — Draft Sandbox driver editor and rank-prioritized A/B solve wiring
-- **Files:** [src/ui/draft_sandbox_tab.py](../src/ui/draft_sandbox_tab.py) *(edit — preserve/edit `hard_min_wkly`, show rank previews, wire solve toggle)*, [tests/test_draft_and_master_ui.py](../tests/test_draft_and_master_ui.py) *(edit — test Draft `hard_min_wkly` save and Rank-Prioritized ON vs OFF solves)*
-- **Serves:** A5, A7
-- **Outcome & Guardrails:** Adds editable `Hard Floor`, read-only `Shift Rank`/`Tier`/`Eff Min–Max` columns, and a Draft Rank-Prioritized toggle passing live `ranking_snapshots` into Draft solves for side-by-side ON vs. OFF comparison without resetting `hard_min_wkly`; follows `docs/INVARIANTS.md`.
-- **Verification:** Red: `python -B "$HOME/repos/agy-config/dev-kit/skills/verify-python-build/scripts/run_checks.py" --expect-red tests/test_draft_and_master_ui.py`; Green Stage 1: `python -B "$HOME/repos/agy-config/dev-kit/skills/verify-python-build/scripts/run_checks.py" src/ui/draft_sandbox_tab.py tests/test_draft_and_master_ui.py`.
-
-#### Task 18: Upgrade Draft vs. Previous Individual Comparison Visual Clarity & Color Legend
-- **Model:** Gemini 4 Hydrogen (High) — HTML card/DataFrame styling and `test_schedule_diff.py` alignment
-- **Files:** [src/ui/draft_sandbox_tab.py](../src/ui/draft_sandbox_tab.py) *(edit — blue Worked vs dashed slate OFF cards/rows, strikethrough, legend)*, [tests/test_schedule_diff.py](../tests/test_schedule_diff.py) *(edit — verify Worked/OFF/Removed/Added/Changed/Called-Out visuals and legend)*
+- **Model:** Gemini 4 Neon (Medium) - privileged session lifecycle
+- **Files:** `src/auth.py`, `src/schedule_manager.py`, `tests/test_auth.py`, `tests/test_ui_auth_gate.py`
 - **Serves:** A8
-- **Outcome & Guardrails:** Distinguishes blue `Worked (Same)` from dashed muted-slate `OFF` in comparison cards and table rows, adds strikethrough on `Removed` shifts and a compact visual legend, and keeps `src/schedule_diff.py` diff kinds backwards-compatible; follows `docs/INVARIANTS.md`.
-- **Verification:** Red: `python -B "$HOME/repos/agy-config/dev-kit/skills/verify-python-build/scripts/run_checks.py" --expect-red tests/test_schedule_diff.py`; Green Stage 1: `python -B "$HOME/repos/agy-config/dev-kit/skills/verify-python-build/scripts/run_checks.py" src/ui/draft_sandbox_tab.py tests/test_schedule_diff.py`.
+- **Outcome & Guardrails:** Expose a reusable explicit-manager check for new services without changing legacy callers. Register every new prefix and both purge paths before widgets exist.
+- **Verification:** P1, then Stage 2 at handoff (shared types and authorization). None with ambient manager, public, PIN driver and expired user fail. Manager passes. Seed private uploader, download and navigation state then demote.
 
-#### Task 19: Add Non-Mocked End-to-End Scenario Suite, Finalize `D-013` Docs & Run Dual-Stack Stage 2 Gate
-- **Model:** Gemini 4 Neon (Medium) — cross-layer non-mocked E2E integration scenarios covering DB → Attendance → Ranking → Freeze → Solver → Board/RBAC
-- **Files:** [tests/test_ranking_e2e_scenarios.py](../tests/test_ranking_e2e_scenarios.py) *(create — realistic multi-layer E2E workflows with zero mocked `src/` collaborators)*, [docs/DECISIONS.md](DECISIONS.md) *(edit — sync `D-013` implementation notes before review)*
-- **Serves:** A1, A2, A3, A4, A5, A6, A7, A8, A9, A10
-- **Outcome & Guardrails:** Adds realistic E2E scenarios (excused PTO reclassification restoring Tier 1, Tier 2 linear scaling + Hard Floor guarantee, mid-cycle van grounding descending-rank cuts, manual pin + preferred van win, Driver/Unauthenticated privacy denial) and passes dual-stack Stage 2; follows `docs/INVARIANTS.md`.
-- **Verification:** Stage 2 (milestone implementation complete; run both stacks before Wave 7 review) — Python from repo root: `python -B "$HOME/repos/agy-config/dev-kit/skills/verify-python-build/scripts/run_checks.py" --full-suite --security --format-check app.py src/models.py src/database.py alembic/versions/0004_driver_rankings_and_excused_attendance.py src/ranking_engine.py src/ranking_store.py src/auth.py src/schedule_manager.py src/swap_routes.py src/attendance_service.py src/mid_cycle_freeze.py src/solver.py src/serialization.py src/state_persistence.py src/excel_importer.py src/board_actions.py src/ui/interactive_board/__init__.py src/ui/board_dialogs.py src/ui/master_board.py src/ui/rankings_tab.py src/ui/callout_stats_tab.py src/ui/control_panel_tab.py src/ui/availability_rules_tab.py src/ui/draft_sandbox_tab.py src/ui/sidebar.py src/ui/components.py tests/test_persistence.py tests/test_migrations.py tests/test_neon_integration.py tests/test_ranking_engine.py tests/test_ranking_store.py tests/test_auth.py tests/test_swap_routes.py tests/test_role_enforcement.py tests/test_mid_cycle_freeze.py tests/test_solver.py tests/test_serialization.py tests/test_state_persistence.py tests/test_excel_and_calendar.py tests/test_board_actions.py tests/test_interactive_board_component.py tests/test_board_dialogs.py tests/test_interactive_master_board.py tests/test_rankings_tab_ui.py tests/test_ui_auth_gate.py tests/test_ui_caching.py tests/test_stacking_and_control_panel.py tests/test_availability_and_callout_ui.py tests/test_draft_and_master_ui.py tests/test_schedule_diff.py tests/test_ranking_e2e_scenarios.py`; TS from `src/ui/interactive_board/frontend/`: `python -B "$HOME/repos/agy-config/dev-kit/skills/verify-ts-build/scripts/run_ts_checks.py" --full-suite --security --build --audit src/types.ts src/BoardGrid.tsx src/App.tsx src/BoardGrid.test.tsx` and `npm run format:check`; from repo root: `git diff --exit-code src/ui/interactive_board/frontend/build/` and `python -B "$HOME/repos/agy-config/dev-kit/hooks/_evidence.py" check`.
-- **Handoff:** All 7 implementation components and E2E scenarios pass dual-stack Stage 2 and `_evidence.py check`; branch ready for isolated Wave 7 review.
 
----
+## Wave 2: Expand storage (Sequential - 2 chats)
 
-## Wave 7: Independent Read-Only Adversarial Code Review & Final Sign-Off Gate (Sequential — 1 chat)
+### Chat 2A: ORM parity
 
-### Chat 7A: Independent Read-Only Adversarial Code Review
-**Model:** Gemini 4 Carbon (Medium) — CP-SAT solver math, Alembic schema migration, and `D-003` Manager-only RBAC security review *(Fresh chat)*
+**Model:** Gemini 4 Neon (High) *(Fresh chat)*
+
 ```text
-First run `python -B "$HOME/repos/agy-config/dev-kit/hooks/_receipt.py" check --scoped`; if it exits non-zero, stop and report its output.
-Run read-only adversarial-code-review on commits main..HEAD using only @docs/ROADMAP.md and @docs/INVARIANTS.md, taking the first-pass diff from `blind_diff.py main`; run Python and TypeScript Stage 2 yourself without `--reuse-stage2`, verify `git diff --exit-code src/ui/interactive_board/frontend/build/`, confirm `_evidence.py check`, and end with Ship/Block.
+First run `python -B "$HOME/repos/agy-config/dev-kit/hooks/_receipt.py" check --scoped`. Stop and report on failure.
+Execute only Wave 2 / Chat 2A / Task 5 from @docs/ROADMAP.md with @docs/INVARIANTS.md and @docs/HANDOFF.md.
+Follow the verification protocol. Commit per concern, then record the handoff. Require Task 5 P1 and independent inspection; run P2 diagnostically in a disposable worktree at the Task 5 commit and record failures. Only the isolated Task 6 migration owner may proceed if the verifier proves every failure is due solely to the pending 0005 against tests/test_migrations.py line 1600; otherwise block on any failure. Hold Task 5 open until Task 6 passes combined P2, receipts and all migration proofs.
 ```
 
-#### Task 20: [isolated] Read-Only Adversarial Code Review & Fresh Dual-Stack Stage 2 Gate
-- **Model:** Gemini 4 Carbon (Medium) — security-critical `D-003` RBAC, Alembic migration reversibility, and CP-SAT solver math audit
-- **Files:** None *(read-only adversarial review of `main..HEAD`)*
-- **Serves:** A1, A2, A3, A4, A5, A6, A7, A8, A9, A10
-- **Outcome & Guardrails:** Audits `main..HEAD` via `blind_diff.py main` without `@docs/HANDOFF.md`, runs fresh dual-stack Stage 2 without `--reuse-stage2` plus `_evidence.py check`, and emits advisory `Ship` or `Block` (any remediation requires fresh re-verification + delta review); follows `docs/INVARIANTS.md`.
-- **Verification:** Full fresh dual-stack Stage 2 without `--reuse-stage2` (all branch-changed Python files via `run_checks.py --full-suite --security --format-check`, all branch-changed TS files via `run_ts_checks.py --full-suite --security --build --audit` + `npm run format:check`, `git diff --exit-code src/ui/interactive_board/frontend/build/`, `python -B "$HOME/repos/agy-config/dev-kit/hooks/_evidence.py" check`) + owner manual walkthrough of `A1`–`A10` logged as `Owner sign-off: <date> — A1–A10 pass` in `docs/HANDOFF.md` before merging to `main`.
+#### Task 5: Define the ORM expansion
 
----
+- **Model:** Gemini 4 Neon (High) - coupled constraints and roster replacement
+- **Files:** `src/database.py`, `tests/test_performance_schema.py`, `tests/test_persistence.py`
+- **Serves:** A1, A5, A6
+- **Outcome & Guardrails:** Define all 12 tables and additive columns in the 0005 design. Keep existing singleton IDs and ledger checks. Match scalar precision and defaults across creation paths.
+- **Verification:** P1 and independent inspection, plus diagnostic P2 in a disposable worktree at the Task 5 commit with recorded failures (tests/test_migrations.py line 1600 compares migrated head to all ORM metadata before 0005 exists; only the isolated Task 6 owner may proceed if the verifier proves every failure is due solely to pending 0005, otherwise block; hold Task 5 open until combined Task 5+6 P2, receipts and migration proofs pass). Insert valid and invalid rows, soft-delete a parent, reload the roster and verify historical data and mappings survive.
+
+### Chat 2B: Reversible migration
+
+**Model:** Gemini 4 Neon (High) *(Fresh chat)*
+
+```text
+First run `python -B "$HOME/repos/agy-config/dev-kit/hooks/_receipt.py" check --scoped`. Stop and report on failure.
+Confirm the verifier proved every Task 5 diagnostic P2 failure is due solely to the pending 0005; otherwise stop and block.
+Execute only Wave 2 / Chat 2B / Task 6 from @docs/ROADMAP.md with @docs/INVARIANTS.md and @docs/HANDOFF.md. Read @.agents/skills/safe-db-migration/SKILL.md first.
+Pin historical 0004 tests to their intended revision and separately require full current ORM parity at head while preserving every assertion and applied migration. Follow the verification protocol. Commit per concern, then record the handoff. Exit gate is combined Task 5 + Task 6 P2, receipts and all migration proofs before closing Wave 2 or starting Wave 3.
+```
+
+#### Task 6: [isolated] Migrate 0004 safely
+
+- **Model:** Gemini 4 Neon (High) - two dialects and online DDL lock hazards
+- **Files:** `alembic/versions/0005_driver_performance_scorecards.py`, `tests/test_migrations.py`, `tests/test_neon_integration.py`
+- **Serves:** A1, A10
+- **Outcome & Guardrails:** Read the migration checklist. Implement the forward delta and dependency-reversed downgrade. Keep revision IDs distinct from filenames. Reject incompatible precreated structures.
+- **Verification:** P1, then combined Task 5 + Task 6 P2, receipts and all migration proofs before closing Tasks 5–6 or starting Wave 3 (isolated DDL and restore). Pin historical 0004 tests to their intended revision and separately require full current ORM parity at head, preserving every assertion and applied migration. Run every migration proof above including a real isolated PG schema, offline SQL and SQLite. Compare ORM and DB, timeouts, head, restore and legacy rows.
+
+
+## Wave 3: Parallel pure modules (Parallel - 2 tracks)
+
+**Model:** Gemini 4 Neon (High) *(Fresh chat)*
+
+```text
+/swarm Run Wave 3 of @docs/ROADMAP.md under @docs/INVARIANTS.md and @docs/HANDOFF.md.
+First run `python -B "$HOME/repos/agy-config/dev-kit/hooks/_receipt.py" check --scoped`. Stop and report on failure. Record the clean base SHA before dispatch.
+- Track A (workspace: share, model: Gemini 4 Neon (Medium)): Tasks 7-9.
+- Track B (workspace: share, model: Gemini 4 Neon (Medium)): Tasks 10-12.
+Use one shared read-only @verifier. Follow Parallel joins, verify raw frozen-file diffs, checkpoint cleared tips and merge sequentially. Run integrated P2 and evidence. Only the coordinator writes the handoff. Stop before Wave 4.
+```
+
+### Track A - CSV ingestion
+
+#### Task 7: Detect, bound and sanitize each CSV
+
+- **Model:** Gemini 4 Neon (Medium) - untrusted uploads and private columns
+- **Files:** `src/samsara_csv.py`, `tests/test_samsara_csv.py`
+- **Serves:** A2, A8
+- **Outcome & Guardrails:** Recognize the three header signatures from §4.1, BOM and future aliases. Enforce limits before expansion. Never store address columns. Emit row and field for red parse errors.
+- **Verification:** P1. Coordinator runs Stage 2 after merge for calculation integrity. Rename files, reorder fields, duplicate headers, add unknown columns, inject malformed UTF-8, quotes, formulas and canaries. Check limit and limit+1.
+
+#### Task 8: Parse Pacific shifts without inventing observations
+
+- **Model:** Gemini 4 Neon (Medium) - DST and incomplete-record distinctions
+- **Files:** `src/samsara_csv.py`, `tests/test_samsara_csv.py`
+- **Serves:** A2, A4
+- **Outcome & Guardrails:** Parse strict seconds, >24h totals, percentages, optional IDs, offset timestamps and overnight legacy times. Missing duty fields generate a blue quality code. Missing tracked duration generates yellow.
+- **Verification:** P1. Coordinator runs Stage 2 after merge for calculation integrity. Exercise both DST folds, gap, blanks, incomplete note, corrupt time, overnight and zero tracked time. Assert exact reported field and row.
+
+#### Task 9: Classify identities and corrections
+
+- **Model:** Gemini 4 Neon (Medium) - ambiguous keys can overwrite a different shift
+- **Files:** `src/samsara_csv.py`, `tests/test_samsara_matching.py`
+- **Serves:** A2, A3
+- **Outcome & Guardrails:** Return deterministic candidate sets, skip reasons, unchanged keys and before/after modifications. Normalize aliases with the existing helper. No automatic active profile creation or summary-driven writes.
+- **Verification:** P1. Coordinator runs Stage 2 after merge for calculation integrity. Test stable ID, collisions, two same-day segments, changed start, later ID adoption, overlapping exports and a deactivated driver with actual shifts.
+
+### Track B - Pure metrics
+
+#### Task 10: Reduce raw and eligible productivity
+
+- **Model:** Gemini 4 Neon (Medium) - denominators differ by metric
+- **Files:** `src/performance_engine.py`, `tests/test_performance_engine.py`
+- **Serves:** A4, A5
+- **Outcome & Guardrails:** Compute raw, adjusted and target-capped drive, duty, break, target and short counts in seconds. Apply independent exception masks once with complete reason lists.
+- **Verification:** P1. Coordinator runs Stage 2 after merge for calculation integrity. Test 104/99, ±1 second thresholds, 435+315 minute cap, any two reasons on one shift, excusal reversal and a changed target.
+
+#### Task 11: Resolve speed provenance and summary differences
+
+- **Model:** Gemini 4 Neon (Medium) - wrong denominator can reverse a ranking
+- **Files:** `src/performance_engine.py`, `tests/test_performance_speed.py`
+- **Serves:** A2, A4, A6
+- **Outcome & Guardrails:** Compute pooled speed, exact-window summary eligibility and unavailable status. Compare per-driver and hub projections with summary values using the explicit tolerance rules.
+- **Verification:** P1. Coordinator runs Stage 2 after merge for calculation integrity. Prove 0.40% versus 0.41%, exact first, invalidated bridge, zero numerator, partial coverage, rounding at both limits and material count changes.
+
+#### Task 12: Compute comparable hub and driver periods
+
+- **Model:** Gemini 4 Neon (Medium) - time windows and roster populations differ
+- **Files:** `src/performance_engine.py`, `tests/test_performance_periods.py`
+- **Serves:** A4, A9
+- **Outcome & Guardrails:** Add attendance and cancellation summaries, driver/shift drill-downs, first qualifying delay, equal preceding PT periods, n, latest data date, stale or incomplete coverage and trends.
+- **Verification:** P1. Coordinator runs Stage 2 after merge for calculation integrity. Check archived and switched drivers, −90/+180 limits and just outside, noon, secondary segments, partial periods, no prior data and zero denominators.
+
+
+## Wave 4: Unify protected records (Sequential - 3 chats)
+
+### Chat 4A: Reconciliation and attendance inputs
+
+**Model:** Gemini 4 Neon (High) *(Fresh chat)*
+
+```text
+First run `python -B "$HOME/repos/agy-config/dev-kit/hooks/_receipt.py" check --scoped`. Stop and report on failure.
+Execute only Wave 4 / Chat 4A / Tasks 13-15 from @docs/ROADMAP.md with @docs/INVARIANTS.md and @docs/HANDOFF.md.
+Follow the verification protocol. Commit per concern, then record the handoff. Exit gate is P2 · historical ledger writes.
+```
+
+#### Task 13: Prove the parser and engine work together
+
+- **Model:** Gemini 4 Neon (Medium) - independent modules can disagree on units
+- **Files:** `tests/test_performance_reconciliation.py`
+- **Serves:** A2, A4, A8
+- **Outcome & Guardrails:** Feed all three supplied CSVs and CSV 2 alone through the merged public pure APIs. Compare IDs, all totals, bridge provenance, validation state and quality codes with independent expectations.
+- **Verification:** P1, then Stage 2 at handoff (historical ledger writes). Run the actual two modules together. Change a summary, recompute without denominators and confirm raw totals stay fixed.
+
+#### Task 14: Capture optional cancellation details
+
+- **Model:** Gemini 4 Neon (High) - existing ledger writes, conflicts and redaction
+- **Files:** `src/swap_routes.py`, `tests/test_swap_routes.py`, `tests/test_role_enforcement.py`
+- **Serves:** A5, A8
+- **Outcome & Guardrails:** Extend call-out commands and CallOutRecordResponse, preserving existing positional callers and manager-only fields. Keep retained and vacated attribution, date lookup and stale conflict guards.
+- **Verification:** P1, then Stage 2 at handoff (historical ledger writes). Log without details and with zero/positive notice. Reject negative values. Verify private fields are None in each non-manager response and no new email fields appear.
+
+#### Task 15: Capture optional verified tardiness
+
+- **Model:** Gemini 4 Neon (High) - two sessions can overwrite classification
+- **Files:** `src/attendance_service.py`, `tests/test_persistence.py`, `tests/test_availability_and_callout_ui.py`
+- **Serves:** A5, A8
+- **Outcome & Guardrails:** Persist arrival and late minutes on the existing row. Preserve latest classification, explicit reclassification and selected-day reads outside the rolling analytics range.
+- **Verification:** P1, then Stage 2 at handoff (historical ledger writes). Use two sessions, past and future dates, both filters and duplicate clicks. Reject stale repeats and negative minutes. Preserve legacy quick entry.
+
+### Chat 4B: Exceptions, reads and coaching
+
+**Model:** Gemini 4 Neon (High) *(Fresh chat)*
+
+```text
+First run `python -B "$HOME/repos/agy-config/dev-kit/hooks/_receipt.py" check --scoped`. Stop and report on failure.
+Execute only Wave 4 / Chat 4B / Tasks 16-18 from @docs/ROADMAP.md with @docs/INVARIANTS.md and @docs/HANDOFF.md.
+Follow the verification protocol. Commit per concern, then record the handoff. Exit gate is P2 · protected reads and manual records.
+```
+
+#### Task 16: Persist exceptions and immutable changes
+
+- **Model:** Gemini 4 Neon (High) - actor history and concurrent reclassification
+- **Files:** `src/performance_store.py`, `src/performance_service.py`, `tests/test_performance_exceptions.py`
+- **Serves:** A3, A5, A8
+- **Outcome & Guardrails:** Enforce manager context, versioned edits and soft-delete. Persist five independent flags and immutable actor/before/after records. Reuse existing attendance ownership. Lock or compare versions before writing.
+- **Verification:** P1, then Stage 2 at handoff (protected reads and manual records). Check every default, custom reason, double exclusion, stale reclassification, disabled parent and audit failure. Reopen in a second connection.
+
+#### Task 17: Assemble a single manager read model
+
+- **Model:** Gemini 4 Neon (Medium) - joined ledgers, archives and background execution
+- **Files:** `src/performance_store.py`, `src/performance_service.py`, `tests/test_performance_service.py`
+- **Serves:** A4, A5, A8
+- **Outcome & Guardrails:** Batch-load accepted shifts, mappings, summaries, schedule blocks, call-outs, tardies, swaps and exceptions into the pure engine. Reuse schedule aggregation. Keep roster and imported history distinct.
+- **Verification:** P1, then Stage 2 at handoff (protected reads and manual records). Test active, stacked and archived blocks, date-level duplicates, linked exceptions, request versus absence, empty windows, query counts and a true background thread.
+
+#### Task 18: Freeze reviews and keep coaching private
+
+- **Model:** Gemini 4 Neon (High) - immutable history with optional linked writes
+- **Files:** `src/performance_store.py`, `src/performance_service.py`, `tests/test_performance_reviews.py`
+- **Serves:** A5, A8
+- **Outcome & Guardrails:** Support dated coaching, three statuses, objectives, confidential notes, follow-up and optional attached review in one transaction. Save standalone review KPIs from the same projection.
+- **Verification:** P1, then Stage 2 at handoff (protected reads and manual records). Read old reviews after corrections, policy and objective edits. Fail the second write, reject stale edits and check no partial attachment or unauthorized read.
+
+### Chat 4C: Employee print boundary
+
+**Model:** Gemini 4 Neon (Medium) *(Fresh chat)*
+
+```text
+First run `python -B "$HOME/repos/agy-config/dev-kit/hooks/_receipt.py" check --scoped`. Stop and report on failure.
+Execute only Wave 4 / Chat 4C / Task 19 from @docs/ROADMAP.md with @docs/INVARIANTS.md and @docs/HANDOFF.md.
+Follow the verification protocol. Commit per concern, then record the handoff. Exit gate is P2 · confidential export.
+```
+
+#### Task 19: Project a safe one-on-one document
+
+- **Model:** Gemini 4 Neon (Medium) - sensitive data crosses the browser boundary
+- **Files:** `src/scorecard_export.py`, `src/performance_service.py`, `tests/test_scorecard_export.py`
+- **Serves:** A5, A8, A9
+- **Outcome & Guardrails:** Guard download and preview, construct the restricted employee DTO and render escaped self-contained print HTML. Pass exactly the same HTML bytes to both paths.
+- **Verification:** P1, then Stage 2 at handoff (confidential export). Assert positive sections, no scripts or remote fetches and no manager-only or other-driver canaries anywhere in the HTML including attributes and user text.
+
+
+## Wave 5: Connect ranking inputs (Sequential - 2 chats)
+
+### Chat 5A: Policy, evaluation and both DB loaders
+
+**Model:** Gemini 4 Neon (High) *(Fresh chat)*
+
+```text
+First run `python -B "$HOME/repos/agy-config/dev-kit/hooks/_receipt.py" check --scoped`. Stop and report on failure.
+Execute only Wave 5 / Chat 5A / Tasks 20-22 from @docs/ROADMAP.md with @docs/INVARIANTS.md and @docs/HANDOFF.md.
+Follow the verification protocol. Commit per concern, then record the handoff. Exit gate is P2 · solver input contract.
+```
+
+#### Task 20: Round-trip policy without silent resets
+
+- **Model:** Gemini 4 Neon (Medium) - field-by-field reconstruction and legacy seeding
+- **Files:** `src/ranking_engine.py`, `src/ranking_store.py`, `src/ui/rankings_tab.py`, `tests/test_ranking_store.py`, `tests/test_rankings_tab_ui.py`
+- **Serves:** A1, A6
+- **Outcome & Guardrails:** Propagate every setting through read-only defaults, ORM conversions, validation, update, acknowledgement and save constructors. Fence activation from generic saves. Keep legacy weights intact.
+- **Verification:** P1, then Stage 2 at handoff (solver input contract). Set nondefaults for every field, save unrelated changes, reload, then inspect empty, historical and customized databases.
+
+#### Task 21: Introduce the scorecard input path
+
+- **Model:** Gemini 4 Neon (High) - ranking math and per-driver denominators
+- **Files:** `src/ranking_engine.py`, `tests/test_ranking_engine.py`, `tests/test_scorecard_ranking.py`
+- **Serves:** A4, A6, A7
+- **Outcome & Guardrails:** Branch only at scorecard input selection. Preserve existing stage 1, comparison order, ties, pins, solver contract and legacy imputation. Expose included/skipped contributions and neutral 50.
+- **Verification:** P1, then Stage 2 at handoff (solver input contract). Prove 86.25, 50.0, cap, exact gate boundaries, reversed performance across tiers, inactive outlier, manual pin scope, no availability or departure effect.
+
+#### Task 22: Unify bundle and live solve inputs
+
+- **Model:** Gemini 4 Neon (High) - two async loaders and six downstream paths
+- **Files:** `src/ranking_store.py`, `src/performance_store.py`, `tests/test_ranking_store.py`, `tests/test_scorecard_solve_inputs.py`
+- **Serves:** A6, A7, A8
+- **Outcome & Guardrails:** Use one explicit-manager same-session adapter in compute_live_ranking_snapshots_db and load_rankings_bundle_db. Never read UI state, mutate on preview or substitute stale values on DB failure.
+- **Verification:** P1, then Stage 2 at handoff (solver input contract). Compare both results with identical as-of, active/archive, enabled/disabled, unseeded and custom policy data. Use a worker thread and real SQLite.
+
+### Chat 5B: Comparison and immutable config history
+
+**Model:** Gemini 4 Neon (High) *(Fresh chat)*
+
+```text
+First run `python -B "$HOME/repos/agy-config/dev-kit/hooks/_receipt.py" check --scoped`. Stop and report on failure.
+Execute only Wave 5 / Chat 5B / Tasks 23-24 from @docs/ROADMAP.md with @docs/INVARIANTS.md and @docs/HANDOFF.md.
+Follow the verification protocol. Commit per concern, then record the handoff. Exit gate is P2 · explicit activation.
+```
+
+#### Task 23: Bind explicit activation to a reviewed comparison
+
+- **Model:** Gemini 4 Neon (High) - stale and bypassed activation writes
+- **Files:** `src/ranking_store.py`, `src/performance_service.py`, `tests/test_scorecard_activation.py`
+- **Serves:** A3, A6, A8
+- **Outcome & Guardrails:** Compute both modes on one data cut, expose per-metric reasons and require a current manager-bound comparison for off→on. Keep activation unreachable from UI until snapshot atomicity passes.
+- **Verification:** P1, then Stage 2 at handoff (explicit activation). Keep activation inaccessible until Task 24. Reject direct flag writes, cross-user confirmation and changed policy, roster, data or exceptions. Compare shadow against a subsequent isolated activation.
+
+#### Task 24: Commit configuration with ranking history
+
+- **Model:** Gemini 4 Neon (High) - snapshot failure must roll back a multi-table edit
+- **Files:** `src/ranking_store.py`, `src/performance_store.py`, `src/performance_service.py`, `tests/test_ranking_snapshot_history.py`, `tests/test_rankings_tab_ui.py`
+- **Serves:** A3, A6, A8
+- **Outcome & Guardrails:** Append one immutable ranking snapshot for every config mutation and activation in the owning transaction. Include metric CRUD, bulk edits and override changes. Reuse the same writer for imports.
+- **Verification:** P1, then Stage 2 at handoff (explicit activation). Fail the final snapshot, prove no partial policy or metric changes from a fresh session. Check successful edit, duplicate/no-op, rollback to legacy and point-in-time replay.
+
+
+## Wave 6: Import and undo (Sequential - 2 chats)
+
+### Chat 6A: Transactional import lifecycle
+
+**Model:** Gemini 4 Neon (High) *(Fresh chat)*
+
+```text
+First run `python -B "$HOME/repos/agy-config/dev-kit/hooks/_receipt.py" check --scoped`. Stop and report on failure.
+Execute only Wave 6 / Chat 6A / Tasks 25-27 from @docs/ROADMAP.md with @docs/INVARIANTS.md and @docs/HANDOFF.md.
+Follow the verification protocol. Commit per concern, then record the handoff. Exit gate is P2 · batch integrity.
+```
+
+#### Task 25: Build a read-only three-tier import preview
+
+- **Model:** Gemini 4 Neon (High) - source and policy races affect manager consent
+- **Files:** `src/performance_service.py`, `src/performance_store.py`, `tests/test_samsara_preview.py`
+- **Serves:** A2, A3, A6, A8
+- **Outcome & Guardrails:** Combine mappings, accepted-row overlay, reconciliation and both-mode ranking changes. Classify red, yellow and green/blue issues, attach evidence and bind the exact reviewed state to the actor.
+- **Verification:** P1, then Stage 2 at handoff (batch integrity). Exercise each issue alone and mixed, ±1/2/3 minutes and ±0.01/0.02/0.03 points, rank delta and summary bridge invalidation. Prove no business, mapping, seeding or snapshot write on preview.
+
+#### Task 26: Commit an acknowledged import exactly once
+
+- **Model:** Gemini 4 Neon (High) - concurrent commits and partial-write recovery
+- **Files:** `src/performance_service.py`, `src/performance_store.py`, `tests/test_samsara_commit.py`, `tests/test_neon_integration.py`
+- **Serves:** A2, A3, A6, A8
+- **Outcome & Guardrails:** Revalidate under canonical locks. Reject any red or stale/unacknowledged yellow. Commit sanitized provenance, mappings, rows, revisions, summaries, acknowledgement and snapshot atomically.
+- **Verification:** P1, then Stage 2 at handoff (batch integrity). Race two submissions. Fail first, middle and final writes separately and reload. Check prior digest, visible data and counts. Then confirm success and no duplicate snapshots.
+
+#### Task 27: Undo a batch without erasing later work
+
+- **Model:** Gemini 4 Neon (High) - reversal can orphan manual classifications
+- **Files:** `src/performance_service.py`, `src/performance_store.py`, `tests/test_samsara_rollback.py`
+- **Serves:** A3, A5, A6
+- **Outcome & Guardrails:** Reverse inserts and modifications only when after-images still agree. Preserve annotations, confirmed mappings, coaching and snapshots. Invalidate stale summaries and caches after success.
+- **Verification:** P1, then Stage 2 at handoff (batch integrity). Exercise A then B then conflicting undo A. Undo B then A. Fail midway, retry, verify manual links, history, ranking recovery and no published edits.
+
+### Chat 6B: Reusable export document
+
+**Model:** Gemini 4 Neon (Medium) *(Fresh chat)*
+
+```text
+First run `python -B "$HOME/repos/agy-config/dev-kit/hooks/_receipt.py" check --scoped`. Stop and report on failure.
+Execute only Wave 6 / Chat 6B / Task 28 from @docs/ROADMAP.md with @docs/INVARIANTS.md and @docs/HANDOFF.md.
+Follow the verification protocol. Commit per concern, then record the handoff. Exit gate is P1 · schema contract.
+```
+
+#### Task 28: Pin the reusable export instructions
+
+- **Model:** Gemini 4 Neon (Medium) - copyable prompt must match importer headers
+- **Files:** `docs/SAMSARA_AI_EXPORT_PROMPT.md`, `tests/test_samsara_export_contract.py`
+- **Serves:** A2, A9, A10
+- **Outcome & Guardrails:** Publish the supplied prompt with precise three schemas and optional IDs, tracked duration, offset times, precision and non-inference rules. Keep one source for UI copy.
+- **Verification:** P1. Compare the three literal header records with the parser. Test omitted optional fields and a reporting period without fabricated denominators.
+
+
+## Wave 7: Parallel manager views (Parallel - 2 tracks)
+
+**Model:** Gemini 4 Neon (High) *(Fresh chat)*
+
+```text
+/swarm Run Wave 7 of @docs/ROADMAP.md under @docs/INVARIANTS.md and @docs/HANDOFF.md.
+First run `python -B "$HOME/repos/agy-config/dev-kit/hooks/_receipt.py" check --scoped`. Stop and report on failure. Record the clean base SHA before dispatch.
+- Track A (workspace: share, model: Gemini 4 Neon (Medium)): Tasks 29-31.
+- Track B (workspace: share, model: Gemini 4 Neon (High)): Tasks 32-34.
+Use one shared read-only @verifier. Follow Parallel joins, verify raw frozen-file diffs, checkpoint cleared tips and merge sequentially. Run integrated P2 and evidence. Only the coordinator writes the handoff. Stop before Wave 8.
+```
+
+### Track A - Overview and scorecard
+
+#### Task 29: Render the hub comparison
+
+- **Model:** Gemini 4 Hydrogen (High) - one read model keeps totals consistent
+- **Files:** `src/ui/performance_overview_view.py`, `tests/test_performance_overview_view.py`
+- **Serves:** A4, A9
+- **Outcome & Guardrails:** Build the Hub Overview with searchable, filterable and sortable comparison, presets, prior-period deltas, coverage and trends. Return a driver selection to the router. Own perf_overview_ keys only.
+- **Verification:** P1. Coordinator runs Stage 2 after merge for access and state isolation. Check AM/PM roster versus archived cutoff, no data, stale dates, exact pooled source and selected driver identity.
+
+#### Task 30: Render a driver drill-down
+
+- **Model:** Gemini 4 Neon (Medium) - links and filtered state can select the wrong shift
+- **Files:** `src/ui/driver_scorecard_view.py`, `tests/test_driver_scorecard_view.py`
+- **Serves:** A4, A5, A9
+- **Outcome & Guardrails:** Show Attendance, Productivity, Safety, History and Coaching with raw, adjusted and credited values, n, badges, all explained shifts and one-click Add Reason / Excuse for short shifts. Own scorecard_ keys.
+- **Verification:** P1. Coordinator runs Stage 2 after merge for access and state isolation. Change dates and driver repeatedly. Verify reason target identity, cancellation history, duty labels, delays and missing speed state. Never infer late arrival.
+
+#### Task 31: Finish a one-on-one from the scorecard
+
+- **Model:** Gemini 4 Neon (Medium) - private notes share a screen with employee output
+- **Files:** `src/ui/driver_scorecard_view.py`, `tests/test_driver_scorecard_view.py`
+- **Serves:** A5, A8, A9
+- **Outcome & Guardrails:** Wire coaching state under coaching_, optional snapshot attachment, one-click frozen review, history, inline preview and print download. Disable unavailable actions on DB error.
+- **Verification:** P1. Coordinator runs Stage 2 after merge for access and state isolation. Save and reload objectives and follow-up, compare a prior review, then inspect downloaded bytes for canaries. Change selected driver mid-form.
+
+### Track B - Imports and exceptions
+
+#### Task 32: Resolve a batch in one upload
+
+- **Model:** Gemini 4 Neon (Medium) - mutable uploads can leak data across reruns
+- **Files:** `src/ui/samsara_import_view.py`, `tests/test_samsara_import_view.py`
+- **Serves:** A2, A8, A9
+- **Outcome & Guardrails:** Add 1..N CSV dropzone, copyable prompt, normalized file types and Map / Archived / Skip resolution. Own samsara_ keys. Clear derived state after an input change.
+- **Verification:** P1. Coordinator runs Stage 2 after merge for access and state isolation. Upload all files shuffled, resolve D18 as archived, switch an ambiguous mapping and confirm no roster creation, leaked raw bytes or forced duty action.
+
+#### Task 33: Explain and apply the reviewed diff
+
+- **Model:** Gemini 4 Neon (High) - operator consent must survive reruns safely
+- **Files:** `src/ui/samsara_import_view.py`, `tests/test_samsara_import_view.py`
+- **Serves:** A2, A3, A6, A9
+- **Outcome & Guardrails:** Render the three-tier contract, rank movement, before/after, expected/computed/delta, acknowledgement, commit, history and reversal. Reset consent on every changed preview. Never auto-submit.
+- **Verification:** P1. Coordinator runs Stage 2 after merge for access and state isolation. Drive red → yellow → stale → fresh confirm and green-only. Check double-click, changed history, snapshot failure, reloaded status and blocked older undo.
+
+#### Task 34: Manage incident eligibility in one place
+
+- **Model:** Gemini 4 Neon (Medium) - duplicate entry and stale edits change attendance
+- **Files:** `src/ui/performance_exceptions_view.py`, `tests/test_performance_exceptions_view.py`
+- **Serves:** A4, A5, A9
+- **Outcome & Guardrails:** Use perf_exc_ keys for unified attendance and operational list, fast entry, category defaults, five independent flags, exact linked shift, reason, reclassification, audit and soft delete.
+- **Verification:** P1. Coordinator runs Stage 2 after merge for access and state isolation. Check intentional reclassification outside the rolling filter, two-session conflicts, independent flags and no second ledger row.
+
+
+## Wave 8: Integrate the manager workflow (Sequential - 3 chats)
+
+### Chat 8A: Ranking config, tab router and navigation
+
+**Model:** Gemini 4 Neon (High) *(Fresh chat)*
+
+```text
+First run `python -B "$HOME/repos/agy-config/dev-kit/hooks/_receipt.py" check --scoped`. Stop and report on failure.
+Execute only Wave 8 / Chat 8A / Tasks 35-37 from @docs/ROADMAP.md with @docs/INVARIANTS.md and @docs/HANDOFF.md.
+Follow the verification protocol. Commit per concern, then record the handoff. Exit gate is P2 · cross-view state.
+```
+
+#### Task 35: Embed ranking controls with a reversible switch
+
+- **Model:** Gemini 4 Neon (High) - legacy saves and preview caching can diverge
+- **Files:** `src/ui/rankings_tab.py`, `tests/test_rankings_tab_ui.py`
+- **Serves:** A6, A8, A9
+- **Outcome & Guardrails:** Retain all tiers, custom stats, weights, imports, hard floors and overrides. Add starts, cutoff, sample, target, short threshold, weights, comparison, activation, deactivation and history. Clear affected memo after successful changes.
+- **Verification:** P1, then Stage 2 at handoff (cross-view state). Test review, acknowledgement, a new import invalidating stale comparison, on/off and DB failure. Save a floor plus custom value and reject each write in turn.
+
+#### Task 36: Replace the ninth tab and route manager views
+
+- **Model:** Gemini 4 Neon (Medium) - visible routing and cache isolation
+- **Files:** `app.py`, `src/ui/performance_tab.py`, `tests/test_performance_tab.py`, `tests/test_ui_auth_gate.py`
+- **Serves:** A8, A9
+- **Outcome & Guardrails:** Rename tab nine Performance & Rankings. Route Hub Overview, Driver Scorecards, Performance Exceptions, Samsara Imports & History and Performance & Ranking Config. Consume the navigation target before widget creation. Recover after DB errors and preserve Driver View.
+- **Verification:** P1, then Stage 2 at handoff (cross-view state). Assert nine manager tabs, three driver tabs, selected driver and sub-view after rerun, role switch, hidden stale deep link and sanitized DB recovery.
+
+#### Task 37: Open the right scorecard from each schedule
+
+- **Model:** Gemini 4 Neon (Medium) - shared manager/driver UI boundary
+- **Files:** `src/ui/individual_schedule.py`, `src/ui/master_board.py`, `src/ui/availability_rules_tab.py`, `src/ui/performance_tab.py`, `tests/test_scorecard_navigation.py`
+- **Serves:** A8, A9
+- **Outcome & Guardrails:** After separate format prep, add manager-only shortcuts from Individual, Master Board/roster and Availability. Wire Hub selection via router. Keep read-only board events, drag state and Driver payloads unchanged.
+- **Verification:** P1, then Stage 2 at handoff (cross-view state). Measure actual clicks to visible selected content from all four sources, including a different prior selection. Test static fallback, PIN driver and stale target.
+
+### Chat 8B: Quick-Log and cross-role privacy
+
+**Model:** Gemini 4 Neon (High) *(Fresh chat)*
+
+```text
+First run `python -B "$HOME/repos/agy-config/dev-kit/hooks/_receipt.py" check --scoped`. Stop and report on failure.
+Execute only Wave 8 / Chat 8B / Tasks 38-39 from @docs/ROADMAP.md with @docs/INVARIANTS.md and @docs/HANDOFF.md.
+Follow the verification protocol. Commit per concern, then record the handoff. Exit gate is P2 · shared UI permissions.
+```
+
+#### Task 38: Keep both Quick-Logs and reciprocal links
+
+- **Model:** Gemini 4 Neon (Medium) - optional data must not slow the existing flow
+- **Files:** `src/ui/callout_stats_tab.py`, `src/ui/board_dialogs.py`, `src/ui/performance_tab.py`, `tests/test_availability_and_callout_ui.py`, `tests/test_board_dialogs.py`
+- **Serves:** A5, A8, A9
+- **Outcome & Guardrails:** Retain the Call-Out & Reliability Stats tab, link both ways and offer optional notice, scheduled start, arrival and minutes in both workflows. Keep existing stale, staged-edit and healthy-Live restrictions.
+- **Verification:** P1, then Stage 2 at handoff (shared UI permissions). Log with and without optional fields, vacate and retain, test staged, Draft and Past rejection, second manager, quick reclassification and redacted broadcast.
+
+#### Task 39: Exercise every protected surface after integration
+
+- **Model:** Gemini 4 Neon (High) - UI hiding cannot certify server authorization
+- **Files:** `tests/test_performance_rbac.py`, `tests/test_role_enforcement.py`, `tests/test_ui_auth_gate.py`, `tests/test_scorecard_privacy.py`
+- **Serves:** A7, A8, A9
+- **Outcome & Guardrails:** Parameterize the matrix against real services, all render/download paths, cached views, logout and role downgrade. Include quick-log payloads, XLSX, calendar, portal and email bodies.
+- **Verification:** P1, then Stage 2 at handoff (shared UI permissions). Inspect actual serialized output and session contents. Revoke credentials and issue direct calls. Require zero private canary leaks and zero unauthorized changes.
+
+### Chat 8C: Solver parity and full manager journey
+
+**Model:** Gemini 4 Neon (High) *(Fresh chat)*
+
+```text
+First run `python -B "$HOME/repos/agy-config/dev-kit/hooks/_receipt.py" check --scoped`. Stop and report on failure.
+Execute only Wave 8 / Chat 8C / Tasks 40-41 from @docs/ROADMAP.md with @docs/INVARIANTS.md and @docs/HANDOFF.md.
+Follow the verification protocol. Commit per concern, then record the handoff. Exit gate is P2 · joined workflows.
+```
+
+#### Task 40: Prove solver parity on all six triggers
+
+- **Model:** Gemini 4 Neon (High) - a green preview can mask a wrong schedule
+- **Files:** `tests/test_scorecard_solver_paths.py`, `tests/test_mid_cycle_freeze.py`, `tests/test_solver.py`, `tests/test_ranking_e2e_scenarios.py`
+- **Serves:** A6, A7, A10
+- **Outcome & Guardrails:** Exercise state persistence, schedule manager, both Control Panel calls, sidebar and Draft Sandbox. Preserve legacy off, tier hierarchy, rank waterfall, weekend rest, frozen assignments and no writes on non-solutions.
+- **Verification:** P1, then Stage 2 at handoff (joined workflows). Run both strict-target settings, counterexamples, pins, crew, six-day, fill-in, invalid/timeout and standard benchmark. Compare equal-input snapshots and persisted assignments.
+
+#### Task 41: Replay the entire manager journey
+
+- **Model:** Gemini 4 Neon (High) - the handoffs between components carry the highest risk
+- **Files:** `tests/test_scorecards_e2e.py`, `tests/test_scorecards_failures.py`
+- **Serves:** A2, A3, A4, A5, A6, A7, A8, A9
+- **Outcome & Guardrails:** Use real CSV bytes, SQL, Streamlit, a second manager and the solver. Preview, acknowledge, commit, classify, coach, save, print, compare, correct, simulate activation, draft and reverse.
+- **Verification:** P1, then Stage 2 at handoff (joined workflows). Exercise S01–S21 and preview transitions. Reload from a new connection after each failed write and control success. No production, real contacts or external calls.
+
+
+## Wave 9: Prove the candidate (Sequential - 2 chats)
+
+### Chat 9A: Operator guidance and exact-build evidence
+
+**Model:** Gemini 4 Neon (High) *(Fresh chat)*
+
+```text
+First run `python -B "$HOME/repos/agy-config/dev-kit/hooks/_receipt.py" check --scoped`. Stop and report on failure.
+Execute only Wave 9 / Chat 9A / Tasks 42-43 from @docs/ROADMAP.md with @docs/INVARIANTS.md and @docs/HANDOFF.md.
+Follow the verification protocol. Commit per concern, then record the handoff. Exit gate is Full · both stacks and real application. Freeze and recheck the final SHA. Stop for an independent review.
+```
+
+#### Task 42: Document operator and recovery procedures
+
+- **Model:** Gemini 4 Hydrogen (Medium) - readers must distinguish mode switch, undo and downgrade
+- **Files:** `README.md`, `docs/SCORECARD_MANAGER_GUIDE.md`, `docs/SCORECARD_ARCHITECTURE.md`, `docs/DECISIONS.md`, `docs/INVARIANTS.md`
+- **Serves:** A1, A6, A9, A10
+- **Outcome & Guardrails:** Link operator workflow, exact formulas, alert tiers, review and reversal, protected data, activation, prior behavior, architecture and migration recovery. Preserve confirmed decisions and previous history.
+- **Verification:** Operator walkthrough. Follow the guide from a fresh synthetic manager session. Verify links, migration revision names, thresholds, preview states and sample calculations against tests.
+
+#### Task 43: Verify the integrated candidate
+
+- **Model:** Gemini 4 Neon (High) - fresh evidence across UI, database and both stacks
+- **Files:** `docs/HANDOFF.md`
+- **Serves:** A1, A2, A3, A4, A5, A6, A7, A8, A9, A10
+- **Outcome & Guardrails:** Pin a clean candidate SHA/tree. Run the complete verification protocol below. Record observed counts, timings, failures, skips, unverified dependencies, browser evidence and open issues separately.
+- **Verification:** Full. No stale receipts or UI captures. If recording a handoff commit changes HEAD, rebind proof to the final SHA as specified. Keep reviewer independent.
+
+### Chat 9B: Blind independent decision
+
+**Model:** Gemini 4 Carbon (Medium) - independent cross-layer privacy and solver review beyond routine integration *(Fresh chat)*
+
+```text
+First run `python -B "$HOME/repos/agy-config/dev-kit/hooks/_receipt.py" check --scoped`. Stop and report on failure.
+Run read-only adversarial-code-review for 62eecbbdfd94b42c8f013a79476d1bfe5081b996..HEAD. Start with @docs/ROADMAP.md, @docs/INVARIANTS.md and `python -B "$HOME/repos/agy-config/dev-kit/skills/adversarial-code-review/scripts/blind_diff.py" 62eecbbdfd94b42c8f013a79476d1bfe5081b996` only. Run fresh Stage 2 for both stacks without reuse, confirm _evidence.py check, persist the independent Ship/Block verdict before reviewing prior records. No edits or release actions.
+```
+
+#### Task 44: [isolated] Read-only adversarial-code-review
+
+- **Model:** Gemini 4 Carbon (Medium) - independent judgment across privacy, data loss and solver behavior over a routine integration review
+- **Files:** Read-only review of the frozen range. No file edits.
+- **Serves:** A10
+- **Outcome & Guardrails:** Blind first pass on the entire base-to-candidate diff, then trace affected callers and failure cases. No builder summaries on entry. No edits. Report reproduced issues, severity, evidence and Ship or Block.
+- **Verification:** Full. Run Stage 2 independently, verify evidence and compare all acceptance checks to candidate behavior. Owner alone decides release.
 
 ## Wave Execution & Fresh-Chat Map
 
-| Wave / Chat | Tasks | Mode | Model | Handoff Boundary |
+| Wave / chat | Tasks | Mode | Model | Exit and reason |
 |---|---|---|---|---|
-| Wave 1 / Chat 1A | Task 1 | sequential chat | Gemini 4 Neon (Medium) | Stage 1 (branch cut, domain models & normalized ORM schema) |
-| Wave 1 / Chat 1B | Task 2 | isolated chat | Gemini 4 Neon (High) | Stage 2 (Alembic migration `0004` upgrade/downgrade/upgrade & PG SQL parity) |
-| Wave 2 / Chat 2A | Tasks 3–4 | batched chat | Gemini 4 Neon (High) | Stage 2 (pure ranking engine, Manager-only async store, roster-reload durability & logout purge) |
-| Wave 3 | Tasks 5–8 | `/swarm` | Gemini 4 Carbon (Medium) | A (Neon Medium) 5 → 6 and B (Carbon Medium) 7 → 8 in parallel. Task 6 Stage 2, then verified merge and integrated Stage 2 before Task 9. |
-| Wave 4 / Chat 4A | Task 9 | sequential chat | Gemini 4 Neon (Medium) | Stage 2 (serialization, DB upserts, Excel import `hard_min_wkly` & `_bg_loop` solves) |
-| Wave 5 / Chat 5A | Task 10 | sequential chat | Gemini 4 Hydrogen (High) | Stage 1 + Vite build parity (frontend context menu, touch `⋮` & committed bundle) |
-| Wave 5 / Chat 5B | Tasks 11–12 | batched chat | Gemini 4 Neon (Medium) | Stage 2 (cross-stack `canQuickLogAttendance` RBAC, dialog lifecycle & dual-stack parity) |
-| Wave 6 / Chat 6A | Tasks 13–14 | batched chat | Gemini 4 Hydrogen (High) | Stage 1 (Rankings tab, Manager-only routing, Sidebar toggle/token & Add Driver seam) |
-| Wave 6 / Chat 6B | Tasks 15–16 | batched chat | Gemini 4 Hydrogen (High) | Stage 1 (Attendance Daily Quick-Log, 1-click Excused & Control Panel/Rules previews) |
-| Wave 6 / Chat 6C | Tasks 17–19 | batched chat | Gemini 4 Neon (Medium) | Stage 2 (Draft Sandbox rankings, Worked vs. OFF visuals, E2E suite & dual-stack gate) |
-| Wave 7 / Chat 7A | Task 20 | isolated chat | Gemini 4 Carbon (Medium) | Stage 2 (read-only adversarial review, fresh dual-stack gate without `--reuse-stage2` & owner `A1`–`A10` sign-off) |
+| Wave 1 / Chat 1A | Tasks 1-2 | batched chat | Gemini 4 Neon (Medium) | P1 · independent baselines |
+| Wave 1 / Chat 1B | Tasks 3-4 | batched chat | Gemini 4 Neon (Medium) | P2 · shared types and authorization |
+| Wave 2 / Chat 2A | Task 5 | sequential chat | Gemini 4 Neon (High) | P1 + diagnostic worktree P2 (held open for Task 6) · persisted schema |
+| Wave 2 / Chat 2B | Task 6 | isolated chat | Gemini 4 Neon (High) | Combined Task 5+6 P2, receipts & migration proofs · isolated DDL and restore |
+| Wave 3 | Tasks 7-12 | `/swarm` | Gemini 4 Neon (High) | P2 · merged math and parsers |
+| Wave 4 / Chat 4A | Tasks 13-15 | batched chat | Gemini 4 Neon (High) | P2 · historical ledger writes |
+| Wave 4 / Chat 4B | Tasks 16-18 | batched chat | Gemini 4 Neon (High) | P2 · protected reads and manual records |
+| Wave 4 / Chat 4C | Task 19 | sequential chat | Gemini 4 Neon (Medium) | P2 · confidential export |
+| Wave 5 / Chat 5A | Tasks 20-22 | batched chat | Gemini 4 Neon (High) | P2 · solver input contract |
+| Wave 5 / Chat 5B | Tasks 23-24 | batched chat | Gemini 4 Neon (High) | P2 · explicit activation |
+| Wave 6 / Chat 6A | Tasks 25-27 | batched chat | Gemini 4 Neon (High) | P2 · batch integrity |
+| Wave 6 / Chat 6B | Task 28 | sequential chat | Gemini 4 Neon (Medium) | P1 · schema contract |
+| Wave 7 | Tasks 29-34 | `/swarm` | Gemini 4 Neon (High) | P2 · integrated view checks |
+| Wave 8 / Chat 8A | Tasks 35-37 | batched chat | Gemini 4 Neon (High) | P2 · cross-view state |
+| Wave 8 / Chat 8B | Tasks 38-39 | batched chat | Gemini 4 Neon (High) | P2 · shared UI permissions |
+| Wave 8 / Chat 8C | Tasks 40-41 | batched chat | Gemini 4 Neon (High) | P2 · joined workflows |
+| Wave 9 / Chat 9A | Tasks 42-43 | batched chat | Gemini 4 Neon (High) | Full · both stacks and real application |
+| Wave 9 / Chat 9B | Task 44 | isolated chat | Gemini 4 Carbon (Medium) | Full · repeat, no reuse |

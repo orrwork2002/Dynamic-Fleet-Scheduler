@@ -66,3 +66,27 @@ Status values: **Accepted**, **Draft**, **Rejected**.
   - **`D-013b` Phase C Surplus & Phase D Grounding Cut Distribution:** Strict waterfall by `final_shift_rank` (Rank `#1` fills to `eff_max_wkly` first; Rank `#N` absorbs grounding cuts down to `hard_min_wkly` first, then under-floor only in emergency).
   - **`D-013c` Manual Override Scope & Dual Enable Flag Precedence:** Manual rank pins `final_shift_rank` only (does not alter `tier` or Tier 2 `effective_min/max`); effective ranking mode is `config.use_rank_priority_mode and policy.enabled and bool(ranking_snapshots)` so Draft Sandbox can A/B compare ON vs. OFF; `policy.enabled` defaults `True` post-migration with a Rankings-tab banner prompting review of legacy `is_excused=False` records.
   - **`D-013d` Ranking Lookback Cutoff (`include_future_cycle_days`):** Rankings evaluate completed/current shifts strictly through `get_hub_today()` in `America/Los_Angeles` (`include_future_cycle_days=False`) so unworked future cycle days never inflate `effective_scheduled` or end new-driver grace early.
+
+## `D-014` Driver performance scorecards, Samsara imports and ranking inputs
+
+**Status** Accepted design by owner, 2026-12-23. Implementation and release acceptance remain pending. [Full decision record](PERFORMANCE_SCORECARDS_HANDOFF.md) §3 and the preview addendum below govern. Preserve D-001 through D-013 and their histories.
+
+| Decision | Policy and reason |
+|---|---|
+| D-014a | Use one manager Performance & Rankings tab with five views, shortcuts within two clicks and reciprocal links to intact attendance workflows. Keep nine tabs. |
+| D-014b | Manager-only server authorization on all new data and actions, including the employee-facing print path. Prevent disclosure through payloads, alternate views, exports and retained sessions. |
+| D-014c | Preserve attendance priority, solver behavior, pins and existing rankings by default. After explicit current comparison and activation, use capped drive, verified punctuality and verified pooled speed at 50/30/20, optional target and incomplete metrics at zero. No availability. |
+| D-014d | Prefer complete tracked denominators. Allow only reconciled matching-period CSV 1 driver percentages as a labeled bridge. Omit unverified/undersampled metrics and renormalize per driver, neutral 50 if none. |
+| D-014e | Incomplete duty excludes duty only. Short shifts retain raw credit, use explicit exceptions for adjusted numbers, and incur no duplicate default penalty. |
+| D-014f | Roster for current filters, actual PT shift start for delay and archived fallback. Only the first in-range departure per half-day qualifies. Garage segments cannot establish tardiness. |
+| D-014g | Extend existing ledgers with optional timing details. Record exceptions once with independent exclusions, excused operational defaults, immutable audit and raw-to-adjusted explanations. |
+| D-014h | Header-based multi-file import. CSV 2 is authoritative. Require deliberate identity resolution, never create active drivers, strip addresses, preserve revisions and reverse only owned changes. |
+| D-014i | Protect confidential coaching notes, freeze review and ranking history, and produce strictly redacted, self-contained one-on-one HTML. |
+
+### D-014h owner addendum · Preview deviations
+
+- **Red · Fix Required.** Block missing or unrecognized required headers, corrupt rows with exact row and field, unresolved ambiguity or shift-bearing drivers without a Map, Archived or Skip decision.
+- **Yellow · Review & Acknowledge.** Require explicit confirmation for historical changes with before/after, material CSV 1/3 mismatches with expected/computed/delta, or missing speed-tracked denominators. CSV 2 wins. Acknowledgement does not validate a mismatched driver summary.
+- **Green / Blue · Handled Automatically.** No extra action for reordered or optional columns, duplicate/unchanged overlap, minor ±1–2 minute or ±0.02% rounding drift, blank on/off-duty fields affecting duty average only, or zero-shift deactivated summaries defaulted to Skip.
+
+Apply the strongest outstanding tier on the server. Bind acknowledgement to the reviewed inputs and changes. See the [roadmap](ROADMAP.md) for executable tolerance boundaries, transaction proofs and the explicit distinction between design approval and release.

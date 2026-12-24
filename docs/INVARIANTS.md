@@ -13,3 +13,13 @@
 ## Math, Solver Feasibility & Verification
 - **Ranking, Attendance & Hard-Floor Guarantees (`D-013a`):** Excused absences exclude from both reliability numerator and `effective_scheduled` denominator; DB/service enforce `is_excused`↔`incident_category` parity; CP-SAT maximizes vehicle utilization first via strict hierarchy: coverage (`-10_000_000`) > weekend rest (`-250_000`) > Tier 2 soft `eff_max_wkly` cap (`-180_000`, hard ceiling `max(base_max_wkly, locked_w)`) > Hard Floor (`-80_000`) > soft `eff_min_wkly` (`-35_000`) > rank/target/preferences, while keeping 6-day consecutive cap, 2-crew qualification, Pass 2 Fill-In isolation, and 100% Legacy Fair-Share parity when disabled.
 - **Frontend Asset Parity & Real-Seam Verification (`D-011`):** Rebuild committed `src/ui/interactive_board/frontend/build/` on any frontend change, run `run_checks.py` and `run_ts_checks.py` (never raw `pytest`/`ruff`/`mypy`/`npm`) with real local collaborators (mock only SMTP/Gemini), and verify dual-stack Stage 2 + `_evidence.py check` before handoff or review.
+
+## Driver scorecards · D-014a–i
+
+- Manager-only. Reject absent auth context before any fallback. Protect every read, mutation, comparison, snapshot, worker and print. Scrub performance state on both exit paths. Prevent private data in alternate surfaces, logs, exports and stale sessions.
+- Use canonical PT start dates, integer seconds, per-metric eligible counts, raw and adjusted values with reasons. Duty gaps affect only duty. Garage delay cannot determine attendance or rank.
+- CSV 2 is authoritative. Never persist addresses or raw files. Red blocks, yellow requires explicit current acknowledgement, green/blue is automatic. Acknowledgement cannot validate a discrepant summary. Reject ambiguous identity and never auto-enroll drivers.
+- One transaction per logical action. Respect D-008, ownership and stale-version checks. Undo preserves manual work and immutable history. Roster reload must preserve imported and manual data.
+- Verified pooled speed only. Omit missing or undersampled inputs per driver, renormalize or use a badged 50. Cap eligible drive per shift before averaging. Maintain Stage 1 priority and the solver snapshot contract.
+- Default source remains legacy. Require manager-reviewed comparison for activation. Preserve custom settings, pins, manual changes and published schedules. Snapshot committed imports and config changes atomically.
+- Print only an escaped allowlist for one employee. No manager notes, other identities, tiers, ranks or bounds. No new dependencies, remote analytics, live personnel data, deployment or automatic activation.
