@@ -485,3 +485,171 @@ def test_exact_repeat_1min_correction_partial_file_no_delete_and_summary_only_no
     assert res_empty.diffs == ()
     assert res_empty.insert_count == 0
     assert res_empty.update_count == 0
+
+
+def test_deactivated_driver_with_actual_shifts_blocks_red_and_resolves_via_archive() -> (
+    None
+):
+    """Deactivated CSV 1 driver WITH actual CSV 2 shifts (D18) blocks RED (not auto-skipped) and resolves via ARCHIVE."""
+    win = DateWindow(date(2026, 12, 9), date(2026, 12, 22))
+    bundle = parse_samsara_uploads(
+        [
+            RawCsvUpload("drivers.csv", DRIVERS_CSV.read_bytes()),
+            RawCsvUpload("shifts.csv", SHIFTS_CSV.read_bytes()),
+        ],
+        reporting_window=win,
+    )
+    assert not bundle.has_red_issues
+
+    # Map D01..D17 as active roster drivers; leave D18 (Deactivated with 5 shifts) unmapped.
+    active_names = tuple(f"Fixture Driver {i:02d}" for i in range(1, 18))
+    ref = IdentityReferenceData(active_scheduler_names=active_names)
+
+    res_blocked = classify_driver_identities(
+        shift_rows=bundle.shift_rows,
+        driver_summaries=bundle.parsed_driver_summaries,
+        reference_data=ref,
+    )
+    assert res_blocked.has_red_issues
+    red_d18 = [
+        i
+        for i in res_blocked.issues
+        if i.severity is PreviewSeverity.RED
+        and i.code == "UNMAPPED_SHIFT_BEARING_DRIVER"
+        and i.driver_or_shift_alias == "Fixture Driver 18"
+    ]
+    assert len(red_d18) == 1
+    assert "id:D18" not in res_blocked.skipped_source_keys
+    # Zero-shift deactivated rows (D26..D38) are auto-skipped GREEN_BLUE.
+    assert "id:D26" in res_blocked.skipped_source_keys
+    assert "id:D38" in res_blocked.skipped_source_keys
+
+    # Resolving D18 explicitly via ARCHIVE clears all RED issues.
+    res_archived = classify_driver_identities(
+        shift_rows=bundle.shift_rows,
+        driver_summaries=bundle.parsed_driver_summaries,
+        reference_data=ref,
+        decisions=[
+            IdentityDecision(
+                source_identity_key="id:D18",
+                action=IdentityResolutionAction.ARCHIVE,
+                archived_driver_id=18,
+                archived_display_label="Fixture Driver 18",
+                external_samsara_id="D18",
+            )
+        ],
+    )
+    assert not res_archived.has_red_issues
+    assert (
+        res_archived.resolved_by_source_key["id:D18"].kind
+        is DriverIdentityKind.ARCHIVED
+    )
+    assert res_archived.resolved_by_source_key["id:D18"].archived_driver_id == 18
+
+
+def test_same_sid_shift_date_change_cross_driver_decision_and_new_id_adoption() -> None:
+    """Verifies shift_date 0-tolerance diff, cross-driver ShiftMatchDecision RED rejection, and new-ID adoption UPDATE."""
+    avery = CanonicalDriverIdentity.for_scheduler("Avery")
+    dana = CanonicalDriverIdentity.for_scheduler("Dana")
+    resolved = {"name:avery": avery, "name:dana": dana}
+
+    # 1. Same-SID shift_date change with blank timestamps -> UPDATE (YELLOW) with "shift_date" in changed_fields.
+    ex_blank_ts = SamsaraShiftRecordDTO(
+        driver_identity=avery,
+        shift_date=date(2026, 12, 10),
+        driving_seconds=22_500,
+        break_seconds=3_840,
+        speeding_seconds=60,
+        natural_shift_key="scheduler:avery|sid:SH-DATE-1",
+        on_duty_seconds=None,
+        speed_tracked_seconds=21_900,
+        on_duty_start_utc=None,
+        first_drive_departure_utc=None,
+        last_drive_return_utc=None,
+        off_duty_utc=None,
+        duty_record_incomplete=True,
+        samsara_shift_id="SH-DATE-1",
+        shift_record_id=10,
+        source_import_batch_id=1,
+        last_updated_batch_id=1,
+        version=1,
+        displayed_speeding_pct=Decimal("0.27"),
+    )
+    incoming_moved_date = ParsedShiftRow(
+        physical_row=2,
+        source_filename="shifts.csv",
+        source_driver_name="Avery",
+        shift_date=date(2026, 12, 11),
+        driving_seconds=22_500,
+        break_seconds=3_840,
+        speeding_seconds=60,
+        on_duty_seconds=None,
+        speed_tracked_seconds=21_900,
+        duty_record_incomplete=True,
+        samsara_shift_id="SH-DATE-1",
+        displayed_speeding_pct=Decimal("0.27"),
+        displayed_speeding_precision=2,
+    )
+    res_date = match_and_diff_shifts(
+        shift_rows=[incoming_moved_date],
+        resolved_identities=resolved,
+        existing_shifts=[ex_blank_ts],
+    )
+    assert not res_date.has_red_issues
+    assert res_date.update_count == 1
+    assert res_date.unchanged_count == 0
+    assert res_date.diffs[0].operation is ShiftDiffOperation.UPDATE
+    assert res_date.diffs[0].changed_fields == ("shift_date",)
+    assert any(
+        i.severity is PreviewSeverity.YELLOW and i.code == "HISTORICAL_SHIFT_MODIFIED"
+        for i in res_date.issues
+    )
+
+    # 2. Cross-driver ShiftMatchDecision -> RED INVALID_SHIFT_MATCH_TARGET.
+    dana_row = _shift_row(
+        physical_row=3, driver_name="Dana", shift_date=date(2026, 12, 10)
+    )
+    res_cross = match_and_diff_shifts(
+        shift_rows=[dana_row],
+        resolved_identities=resolved,
+        existing_shifts=[ex_blank_ts],
+        match_decisions=[
+            ShiftMatchDecision(
+                incoming_row_key="shifts.csv:3",
+                action="match_existing",
+                target_logical_shift_key=ex_blank_ts.natural_shift_key,
+            )
+        ],
+    )
+    assert res_cross.has_red_issues
+    assert res_cross.issues[0].code == "INVALID_SHIFT_MATCH_TARGET"
+    assert res_cross.update_count == 0
+
+    # 3. Resolving NEWLY_SUPPLIED_SHIFT_ID_REQUIRES_DECISION via match_existing -> UPDATE adopting samsara_shift_id.
+    idless_base = _shift_row(physical_row=2, driver_name="Avery", shift_id=None)
+    ex_idless = _existing_shift_from_parsed(idless_base, avery, record_id=20)
+    incoming_adopted = _shift_row(
+        physical_row=2, driver_name="Avery", shift_id="SH-ADOPTED-20"
+    )
+    res_adopt = match_and_diff_shifts(
+        shift_rows=[incoming_adopted],
+        resolved_identities=resolved,
+        existing_shifts=[ex_idless],
+        match_decisions=[
+            ShiftMatchDecision(
+                incoming_row_key="shifts.csv:2",
+                action="match_existing",
+                target_logical_shift_key=ex_idless.natural_shift_key,
+            )
+        ],
+    )
+    assert not res_adopt.has_red_issues
+    assert res_adopt.update_count == 1
+    assert res_adopt.diffs[0].operation is ShiftDiffOperation.UPDATE
+    assert res_adopt.diffs[0].changed_fields == ("samsara_shift_id",)
+    assert res_adopt.diffs[0].after is not None
+    assert res_adopt.diffs[0].after.samsara_shift_id == "SH-ADOPTED-20"
+    assert any(
+        i.severity is PreviewSeverity.YELLOW and i.code == "HISTORICAL_SHIFT_MODIFIED"
+        for i in res_adopt.issues
+    )

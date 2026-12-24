@@ -2449,6 +2449,7 @@ _DEACTIVATED_STATUS_TOKENS: frozenset[str] = frozenset(
 )
 
 _DIFF_COMPARE_FIELDS: tuple[str, ...] = (
+    "shift_date",
     "driving_seconds",
     "break_seconds",
     "speeding_seconds",
@@ -3500,6 +3501,34 @@ def match_and_diff_shifts(
                             driver_or_shift_alias=ident.display_label,
                             reason=f"Explicit match target '{target_key}' does not exist.",
                             remedy="Re-preview and select a valid existing shift or Insert New.",
+                            source=CsvFileKind.SHIFT_RECORDS,
+                        )
+                    )
+                    continue
+                if (
+                    matched_existing.driver_identity.canonical_key
+                    != ident.canonical_key
+                ):
+                    issues.append(
+                        PreviewIssue(
+                            issue_id=_make_issue_id(
+                                PreviewSeverity.RED,
+                                "INVALID_SHIFT_MATCH_TARGET",
+                                sh.source_filename,
+                                sh.physical_row,
+                                target_key,
+                            ),
+                            severity=PreviewSeverity.RED,
+                            code="INVALID_SHIFT_MATCH_TARGET",
+                            filename=sh.source_filename,
+                            physical_row=sh.physical_row,
+                            driver_or_shift_alias=ident.display_label,
+                            reason=(
+                                f"Explicit match target '{target_key}' belongs to "
+                                f"'{matched_existing.driver_identity.display_label}', "
+                                f"not '{ident.display_label}'."
+                            ),
+                            remedy="Select an existing shift belonging to the same driver or Insert New.",
                             source=CsvFileKind.SHIFT_RECORDS,
                         )
                     )
