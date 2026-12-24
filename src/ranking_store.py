@@ -15,7 +15,7 @@ from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
-from typing import TypeVar
+from typing import Any, TypeVar
 
 from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
@@ -36,6 +36,7 @@ from src.database import (
     SamsaraDriverSummaryORM,
     SamsaraImportBatchORM,
     SamsaraShiftRecordORM,
+    SystemConstraintParamsORM,
     get_db_session,
     init_db,
 )
@@ -73,6 +74,7 @@ SessionFactory = Callable[[], AbstractAsyncContextManager[AsyncSession]]
 MAX_DRIVER_NAME_LEN: int = 64
 MAX_METRIC_KEY_LEN: int = 64
 MAX_METRIC_DISPLAY_NAME_LEN: int = 128
+_POLICY_WEIGHT_QUANT: Decimal = Decimal("0.0001")
 
 __all__ = [
     "RankingEvaluationInputs",
@@ -110,6 +112,8 @@ __all__ = [
     "needs_default_ranking_metrics_seed",
     "run_read_session",
     "seed_default_ranking_metrics",
+    "serialize_ranking_policy",
+    "shift_sort_key",
     "update_ranking_policy",
     "upsert_driver_rank_override",
     "upsert_driver_ranking_value",
@@ -193,6 +197,37 @@ async def run_read_session(
     return await _run_read(fn, session=session, session_factory=session_factory)
 
 
+async def _acquire_d008_system_lock(session: AsyncSession) -> None:
+    """Acquires the canonical `D-008` outer lock on `SystemConstraintParamsORM(1)` if present."""
+    await session.execute(
+        select(SystemConstraintParamsORM)
+        .where(SystemConstraintParamsORM.id == 1)
+        .with_for_update()
+    )
+
+
+async def _append_config_snapshot_in_session(
+    session: AsyncSession,
+    *,
+    cause: str,
+    auth_context: AuthContext,
+    drivers: Sequence[DriverProfile] | None = None,
+    as_of_date: date | None = None,
+    event_id: str | None = None,
+) -> None:
+    """Delegates immutable snapshot creation to `src.ranking_history_store` inside `session`."""
+    from src.ranking_history_store import append_ranking_snapshot_in_session
+
+    await append_ranking_snapshot_in_session(
+        session,
+        cause=cause,
+        auth_context=auth_context,
+        drivers=drivers,
+        as_of_date=as_of_date,
+        event_id=event_id,
+    )
+
+
 async def _run_write(
     fn: Callable[[AsyncSession], Awaitable[_T]],
     *,
@@ -205,19 +240,78 @@ async def _run_write(
         return result
     if session_factory is not None:
         async with session_factory() as db:
+            try:
+                result = await fn(db)
+                await db.commit()
+                return result
+            except BaseException:
+                await db.rollback()
+                raise
+    await init_db()
+    async with get_db_session() as db:
+        try:
             result = await fn(db)
             await db.commit()
             return result
-    await init_db()
-    async with get_db_session() as db:
-        result = await fn(db)
-        await db.commit()
-        return result
+        except BaseException:
+            await db.rollback()
+            raise
 
 
 # ==============================================================================
-# 2. ORM <-> DOMAIN CONVERTERS
+# 2. ORM <-> DOMAIN CONVERTERS & CANONICAL SERIALIZATION HELPERS
 # ==============================================================================
+
+
+def shift_sort_key(shift_type: str) -> tuple[int, str]:
+    """Deterministic shift ordering placing Morning before Afternoon."""
+    lower = shift_type.strip().lower()
+    if lower == "morning":
+        return (0, lower)
+    if lower == "afternoon":
+        return (1, lower)
+    return (2, lower)
+
+
+def serialize_ranking_policy(policy: RankingPolicyConfig) -> dict[str, Any]:
+    """Serializes all 19 `RankingPolicyConfig` fields into canonical JSON-safe primitives."""
+    return {
+        "enabled": policy.enabled,
+        "tier1_reliability_threshold": policy.tier1_reliability_threshold,
+        "tier2_floor_reliability_pct": policy.tier2_floor_reliability_pct,
+        "tardy_weight": policy.tardy_weight,
+        "lookback_days": policy.lookback_days,
+        "min_scheduled_shifts_for_tier2": policy.min_scheduled_shifts_for_tier2,
+        "legacy_review_acknowledged": policy.legacy_review_acknowledged,
+        "use_scorecard_ranking_inputs": policy.use_scorecard_ranking_inputs,
+        "driving_target_minutes": policy.driving_target_minutes,
+        "min_performance_shifts": policy.min_performance_shifts,
+        "morning_shift_start_time": policy.morning_shift_start_time.isoformat(
+            timespec="seconds"
+        ),
+        "afternoon_shift_start_time": policy.afternoon_shift_start_time.isoformat(
+            timespec="seconds"
+        ),
+        "shift_midpoint_cutoff_time": policy.shift_midpoint_cutoff_time.isoformat(
+            timespec="seconds"
+        ),
+        "short_shift_display_minutes": policy.short_shift_display_minutes,
+        "scorecard_drive_weight": str(
+            policy.scorecard_drive_weight.quantize(_POLICY_WEIGHT_QUANT)
+        ),
+        "scorecard_on_time_weight": str(
+            policy.scorecard_on_time_weight.quantize(_POLICY_WEIGHT_QUANT)
+        ),
+        "scorecard_speed_weight": str(
+            policy.scorecard_speed_weight.quantize(_POLICY_WEIGHT_QUANT)
+        ),
+        "scorecard_target_weight": str(
+            policy.scorecard_target_weight.quantize(_POLICY_WEIGHT_QUANT)
+        ),
+        "scorecard_incomplete_weight": str(
+            policy.scorecard_incomplete_weight.quantize(_POLICY_WEIGHT_QUANT)
+        ),
+    }
 
 
 def _policy_from_orm(row: RankingPolicyConfigORM) -> RankingPolicyConfig:
@@ -371,11 +465,16 @@ async def _execute_update_ranking_policy(
     policy: RankingPolicyConfig,
     *,
     auth_context: AuthContext | None = None,
+    drivers: Sequence[DriverProfile] | None = None,
+    as_of_date: date | None = None,
+    event_id: str | None = None,
 ) -> RankingPolicyConfig:
-    """Row-locks and upserts singleton `ranking_policy_configs(id=1)`.
+    """Row-locks and upserts singleton `ranking_policy_configs(id=1)` with immutable history.
 
-    Fences direct off->on activation (`use_scorecard_ranking_inputs: False -> True`)
-    so scorecard ranking inputs can only be enabled through the reviewed activation flow.
+    Acquires the `D-008` outer lock on `SystemConstraintParamsORM(1)` first, fences direct
+    off->on activation (`use_scorecard_ranking_inputs: False -> True`), skips snapshot
+    emission on no-op saves, and appends one immutable `ranking_snapshots` row inside the
+    same transaction on every effective change.
     """
     ctx = _require_explicit_manager(auth_context)
     validated = RankingPolicyConfig(
@@ -402,20 +501,28 @@ async def _execute_update_ranking_policy(
     actor = format_manager_actor(ctx)
     now_utc = datetime.now(UTC)
 
+    await _acquire_d008_system_lock(session)
+
     stmt = (
         select(RankingPolicyConfigORM)
         .where(RankingPolicyConfigORM.id == 1)
         .with_for_update()
     )
     existing = (await session.execute(stmt)).scalars().first()
-    existing_use_scorecard = (
-        bool(existing.use_scorecard_ranking_inputs) if existing is not None else False
+    before_policy = (
+        _policy_from_orm(existing) if existing is not None else RankingPolicyConfig()
     )
-    if not existing_use_scorecard and validated.use_scorecard_ranking_inputs:
+    if (
+        not before_policy.use_scorecard_ranking_inputs
+        and validated.use_scorecard_ranking_inputs
+    ):
         raise ValueError(
             "Cannot enable use_scorecard_ranking_inputs via generic policy update; "
             "use the reviewed activation workflow."
         )
+
+    if existing is not None and before_policy == validated:
+        return before_policy
 
     if existing is not None:
         _apply_policy_to_orm(existing, validated, actor=actor, now_utc=now_utc)
@@ -430,25 +537,69 @@ async def _execute_update_ranking_policy(
             raced = (await session.execute(stmt)).scalars().first()
             if raced is None:
                 raise
+            before_policy = _policy_from_orm(raced)
+            if (
+                not before_policy.use_scorecard_ranking_inputs
+                and validated.use_scorecard_ranking_inputs
+            ):
+                raise ValueError(
+                    "Cannot enable use_scorecard_ranking_inputs via generic policy update; "
+                    "use the reviewed activation workflow."
+                ) from None
+            if before_policy == validated:
+                return before_policy
             _apply_policy_to_orm(raced, validated, actor=actor, now_utc=now_utc)
             row = raced
 
     await session.flush()
-    return _policy_from_orm(row)
+    saved_policy = _policy_from_orm(row)
+    if before_policy != saved_policy:
+        from src.ranking_history_store import (
+            CAUSE_MODE_DEACTIVATION,
+            CAUSE_POLICY_UPDATE,
+        )
+
+        snapshot_cause = (
+            CAUSE_MODE_DEACTIVATION
+            if (
+                before_policy.use_scorecard_ranking_inputs
+                and not saved_policy.use_scorecard_ranking_inputs
+            )
+            else CAUSE_POLICY_UPDATE
+        )
+        await _append_config_snapshot_in_session(
+            session,
+            cause=snapshot_cause,
+            auth_context=ctx,
+            drivers=drivers,
+            as_of_date=as_of_date,
+            event_id=event_id,
+        )
+    return saved_policy
 
 
 async def update_ranking_policy(
     policy: RankingPolicyConfig,
     *,
     auth_context: AuthContext | None = None,
+    drivers: Sequence[DriverProfile] | None = None,
+    as_of_date: date | None = None,
+    event_id: str | None = None,
     session: AsyncSession | None = None,
     session_factory: SessionFactory | None = None,
 ) -> RankingPolicyConfig:
-    """Persists an updated Manager-only ranking policy configuration."""
+    """Persists an updated Manager-only ranking policy configuration with atomic snapshot history."""
     ctx = _require_explicit_manager(auth_context)
 
     async def _op(db: AsyncSession) -> RankingPolicyConfig:
-        return await _execute_update_ranking_policy(db, policy, auth_context=ctx)
+        return await _execute_update_ranking_policy(
+            db,
+            policy,
+            auth_context=ctx,
+            drivers=drivers,
+            as_of_date=as_of_date,
+            event_id=event_id,
+        )
 
     return await _run_write(_op, session=session, session_factory=session_factory)
 
@@ -457,11 +608,16 @@ async def _execute_acknowledge_legacy_review(
     session: AsyncSession,
     *,
     auth_context: AuthContext | None = None,
+    drivers: Sequence[DriverProfile] | None = None,
+    as_of_date: date | None = None,
+    event_id: str | None = None,
 ) -> RankingPolicyConfig:
-    """Sets `legacy_review_acknowledged=True` in-place without resetting any other policy fields."""
+    """Sets `legacy_review_acknowledged=True` in-place and appends one immutable snapshot if changed."""
     ctx = _require_explicit_manager(auth_context)
     actor = format_manager_actor(ctx)
     now_utc = datetime.now(UTC)
+
+    await _acquire_d008_system_lock(session)
 
     stmt = (
         select(RankingPolicyConfigORM)
@@ -470,6 +626,8 @@ async def _execute_acknowledge_legacy_review(
     )
     existing = (await session.execute(stmt)).scalars().first()
     if existing is not None:
+        if bool(existing.legacy_review_acknowledged):
+            return _policy_from_orm(existing)
         existing.legacy_review_acknowledged = True
         existing.updated_by = actor
         existing.updated_at = now_utc
@@ -488,18 +646,34 @@ async def _execute_acknowledge_legacy_review(
             raced = (await session.execute(stmt)).scalars().first()
             if raced is None:
                 raise
+            if bool(raced.legacy_review_acknowledged):
+                return _policy_from_orm(raced)
             raced.legacy_review_acknowledged = True
             raced.updated_by = actor
             raced.updated_at = now_utc
             row = raced
 
     await session.flush()
-    return _policy_from_orm(row)
+    saved_policy = _policy_from_orm(row)
+    from src.ranking_history_store import CAUSE_LEGACY_REVIEW_ACK
+
+    await _append_config_snapshot_in_session(
+        session,
+        cause=CAUSE_LEGACY_REVIEW_ACK,
+        auth_context=ctx,
+        drivers=drivers,
+        as_of_date=as_of_date,
+        event_id=event_id,
+    )
+    return saved_policy
 
 
 async def acknowledge_legacy_review(
     *,
     auth_context: AuthContext | None = None,
+    drivers: Sequence[DriverProfile] | None = None,
+    as_of_date: date | None = None,
+    event_id: str | None = None,
     session: AsyncSession | None = None,
     session_factory: SessionFactory | None = None,
 ) -> RankingPolicyConfig:
@@ -507,7 +681,13 @@ async def acknowledge_legacy_review(
     ctx = _require_explicit_manager(auth_context)
 
     async def _op(db: AsyncSession) -> RankingPolicyConfig:
-        return await _execute_acknowledge_legacy_review(db, auth_context=ctx)
+        return await _execute_acknowledge_legacy_review(
+            db,
+            auth_context=ctx,
+            drivers=drivers,
+            as_of_date=as_of_date,
+            event_id=event_id,
+        )
 
     return await _run_write(_op, session=session, session_factory=session_factory)
 
