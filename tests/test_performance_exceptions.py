@@ -19,13 +19,19 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 
-from src.auth import SESSION_MANAGER_EMAIL_KEY, AuthContext, AuthorizationError
+from src.auth import (
+    SESSION_MANAGER_EMAIL_KEY,
+    AuthContext,
+    AuthorizationError,
+    format_manager_actor,
+)
 from src.database import (
     Base,
     CallOutRecordORM,
     DriverProfileORM,
     PerformanceExceptionAuditLogORM,
     PerformanceExceptionORM,
+    RankingPolicyConfigORM,
     SamsaraImportBatchORM,
     SamsaraShiftRecordORM,
     SystemConstraintParamsORM,
@@ -57,6 +63,7 @@ from src.performance_store import (
     append_exception_audit_log_in_session,
     create_performance_exception_in_session,
     get_performance_exception_in_session,
+    get_performance_policy_in_session,
     list_exception_audit_logs_in_session,
     list_performance_exceptions_in_session,
     soft_delete_performance_exception_in_session,
@@ -1508,3 +1515,99 @@ async def test_reclassify_attendance_incident_by_natural_key_both_types_on_secon
     assert td_rows[0].notes == "Highway accident verified"
 
     assert exc_count == 0
+
+
+@pytest.mark.asyncio
+async def test_performance_store_uses_canonical_format_manager_actor_and_preserves_history(
+    file_sqlite_db: tuple[
+        AsyncEngine,
+        async_sessionmaker[AsyncSession],
+        AsyncEngine,
+        async_sessionmaker[AsyncSession],
+    ],
+) -> None:
+    """R04: `performance_store` imports `src.auth.format_manager_actor` directly and matches `ranking_store` actor history."""
+    source = (REPO_ROOT / "src" / "performance_store.py").read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    defined_funcs = {
+        node.name
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    auth_imports = {
+        alias.name
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ImportFrom) and node.module == "src.auth"
+        for alias in node.names
+    }
+    assert "_actor_from_ctx" not in defined_funcs
+    assert "format_manager_actor" in auth_imports
+
+    _, writer, _, reader = file_sqlite_db
+    padded_ctx = AuthContext(role="manager", manager_email="  Lead.One@Example.com  ")
+    blank_ctx = AuthContext(role="manager", manager_email="   \n  ")
+    overlong_email = f"{'p' * 140}@example.com"
+    long_ctx = AuthContext.manager(overlong_email)
+    expected_long = format_manager_actor(long_ctx)
+    assert len(expected_long) == 128
+
+    created = await create_performance_exception(
+        driver_identity=_ALEX,
+        shift_date=date(2026, 12, 18),
+        category=PerformanceExceptionCategory.VEHICLE_FAILURE,
+        notes="Padded actor create",
+        auth_context=padded_ctx,
+        session_factory=writer,
+    )
+    assert created.exception_id is not None
+    assert created.created_by == "Lead.One@Example.com"
+    assert created.updated_by == "Lead.One@Example.com"
+
+    updated = await update_performance_exception(
+        created.exception_id,
+        expected_version=1,
+        notes="Blank actor fallback update",
+        auth_context=blank_ctx,
+        session_factory=writer,
+    )
+    assert updated.created_by == "Lead.One@Example.com"
+    assert updated.updated_by == "manager"
+
+    deleted = await soft_delete_performance_exception(
+        created.exception_id,
+        expected_version=2,
+        notes="Truncated actor soft delete",
+        auth_context=long_ctx,
+        session_factory=writer,
+    )
+    assert deleted.created_by == "Lead.One@Example.com"
+    assert deleted.updated_by == expected_long
+
+    # Policy seed in performance_store records the exact same canonical bounded actor as ranking_store
+    async with writer() as db:
+        await get_performance_policy_in_session(
+            db, auth_context=long_ctx, seed_defaults=True
+        )
+        await db.commit()
+
+    # Reopen on second independent connection and verify full actor history
+    reopened = await get_performance_exception(
+        created.exception_id, auth_context=_MGR_1, session_factory=reader
+    )
+    assert reopened is not None
+    assert reopened.created_by == "Lead.One@Example.com"
+    assert reopened.updated_by == expected_long
+
+    audits = await get_performance_exception_audit_logs(
+        created.exception_id, auth_context=_MGR_1, session_factory=reader
+    )
+    assert [(a.action, a.actor) for a in audits] == [
+        ("create", "Lead.One@Example.com"),
+        ("update", "manager"),
+        ("soft_delete", expected_long),
+    ]
+
+    async with reader() as db:
+        policy_row = await db.get(RankingPolicyConfigORM, 1)
+        assert policy_row is not None
+        assert policy_row.updated_by == expected_long

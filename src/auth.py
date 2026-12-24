@@ -709,6 +709,16 @@ def require_explicit_manager(
     return ctx
 
 
+MAX_MANAGER_ACTOR_LEN: int = 128
+DEFAULT_MANAGER_ACTOR: str = "manager"
+
+
+def format_manager_actor(auth_context: AuthContext) -> str:
+    """Formats a bounded audit-attribution label from an authorized manager `AuthContext`."""
+    actor = (auth_context.manager_email or DEFAULT_MANAGER_ACTOR).strip()
+    return actor[:MAX_MANAGER_ACTOR_LEN] if actor else DEFAULT_MANAGER_ACTOR
+
+
 def authenticate_manager(
     email: str,
     pin: str,
@@ -958,7 +968,7 @@ async def rotate_shared_app_passcode(
     ctx = require_manager(auth_context, session_state=session_state)
     record = await rotate_app_passcode(
         new_passcode,
-        updated_by=ctx.manager_email or "manager",
+        updated_by=format_manager_actor(ctx),
         session=session,
     )
     if auth_context is None:
@@ -1046,7 +1056,7 @@ async def manager_reset_driver_pin(
     ctx = require_manager(auth_context, session_state=session_state)
     return await reset_driver_pin(
         driver_name,
-        reset_by=ctx.manager_email or "manager",
+        reset_by=format_manager_actor(ctx),
         new_pin=new_pin,
         session=session,
     )

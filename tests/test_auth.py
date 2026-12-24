@@ -17,9 +17,11 @@ import src.state_persistence as sp_mod
 from src.auth import (
     AUTH_SESSION_KEYS,
     DEFAULT_DESIGNATED_MANAGER_EMAILS,
+    DEFAULT_MANAGER_ACTOR,
     DEV_DEMO_APP_CODE,
     DEV_DEMO_MANAGER_CODE,
     MAX_FAILED_ATTEMPTS_BEFORE_LOCKOUT,
+    MAX_MANAGER_ACTOR_LEN,
     SESSION_AUTH_THROTTLE_KEY,
     SESSION_DRIVER_NAME_KEY,
     SESSION_DRIVER_PIN_VERSION_KEY,
@@ -37,6 +39,7 @@ from src.auth import (
     authenticate_driver_pin,
     authenticate_manager,
     check_auth_rate_limit,
+    format_manager_actor,
     get_current_auth_context,
     get_initial_app_passcode,
     is_dev_demo_auth_enabled,
@@ -1636,3 +1639,102 @@ def test_logout_and_demotion_purge_all_performance_and_scorecard_session_keys(
         )
     for key, val in driver_safe_keys.items():
         assert demote_state[key] == val
+
+
+@pytest.mark.asyncio
+async def test_format_manager_actor_trims_falls_back_truncates_and_preserves_login(
+    async_db_session: AsyncSession,
+    fake_session_state: AttrDict,
+) -> None:
+    """R04: Canonical `format_manager_actor` trims, falls back, caps length at 128, and preserves login behavior."""
+    assert DEFAULT_MANAGER_ACTOR == "manager"
+    assert MAX_MANAGER_ACTOR_LEN == 128
+
+    # Normal manager email preserved
+    normal_ctx = AuthContext.manager("fleet.manager@example.com")
+    assert format_manager_actor(normal_ctx) == "fleet.manager@example.com"
+
+    # Leading/trailing whitespace trimmed without mutating case
+    padded_ctx = AuthContext(
+        role="manager", manager_email="  Ops.Lead@Example.com \t\n "
+    )
+    assert format_manager_actor(padded_ctx) == "Ops.Lead@Example.com"
+
+    # None, empty, whitespace-only, and non-manager contexts fall back to "manager"
+    for fallback_ctx in (
+        AuthContext(role="manager", manager_email=None),
+        AuthContext(role="manager", manager_email=""),
+        AuthContext(role="manager", manager_email="   \t\n  "),
+        AuthContext.unauthenticated(),
+        AuthContext.driver(passcode_version=1),
+    ):
+        assert format_manager_actor(fallback_ctx) == "manager"
+
+    # Exact 128-character email is preserved; longer emails truncate after trimming
+    exact_128 = f"{'a' * 116}@example.com"
+    assert len(exact_128) == 128
+    assert format_manager_actor(AuthContext.manager(exact_128)) == exact_128
+
+    overlong_email = f"{'m' * 140}@example.com"
+    padded_overlong = f"   {'b' * 130}   "
+    assert (
+        format_manager_actor(AuthContext.manager(overlong_email))
+        == overlong_email[:128]
+    )
+    assert len(format_manager_actor(AuthContext.manager(overlong_email))) == 128
+    assert format_manager_actor(
+        AuthContext(role="manager", manager_email=padded_overlong)
+    ) == ("b" * 128)
+
+    # Manager login behavior is unchanged and feeds directly into format_manager_actor
+    with (
+        patch.object(st, "session_state", fake_session_state),
+        patch.object(st, "secrets", {}),
+        patch.dict(
+            os.environ,
+            {
+                "DESIGNATED_MANAGER_EMAILS": "ops.lead@example.com",
+                "MANAGER_PIN": "424242",
+                "DEV_DEMO_AUTH": "false",
+            },
+            clear=False,
+        ),
+    ):
+        ok_bad, err_bad = authenticate_manager(
+            "ops.lead@example.com", "000000", now=100.0
+        )
+        assert ok_bad is False
+        assert err_bad == UNIFORM_AUTH_ERROR
+
+        ok_good, logged_in = authenticate_manager(
+            "  Ops.Lead@Example.com  ", "424242", now=101.0
+        )
+        assert ok_good is True
+        assert logged_in == "ops.lead@example.com"
+        assert (
+            format_manager_actor(get_current_auth_context()) == "ops.lead@example.com"
+        )
+
+    # Auth manager mutations also use canonical bounded attribution
+    await ensure_app_passcode_seeded("seed-pass-r04", session=async_db_session)
+    async_db_session.add(
+        DriverProfileORM(name="Alex", shift_type="Morning", status="Active")
+    )
+    await async_db_session.flush()
+    await set_driver_pin_if_unset("Alex", "4829", session=async_db_session)
+
+    long_mgr_ctx = AuthContext.manager(overlong_email)
+    rotated = await rotate_shared_app_passcode(
+        "seed-pass-r04-next",
+        auth_context=long_mgr_ctx,
+        session=async_db_session,
+    )
+    assert rotated.updated_by == overlong_email[:128]
+    assert len(rotated.updated_by) == 128
+
+    reset_status = await manager_reset_driver_pin(
+        "Alex",
+        auth_context=AuthContext(role="manager", manager_email="   "),
+        session=async_db_session,
+    )
+    assert reset_status.reset_by == "manager"

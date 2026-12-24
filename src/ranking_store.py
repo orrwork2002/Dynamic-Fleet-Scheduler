@@ -20,7 +20,12 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.auth import AuthContext, AuthorizationError, require_manager
+from src.auth import (
+    AuthContext,
+    AuthorizationError,
+    format_manager_actor,
+    require_manager,
+)
 from src.database import (
     ARCHIVE_SNAPSHOTS_META_ID,
     PAYLOAD_JSON_KEY,
@@ -124,11 +129,6 @@ def _require_explicit_manager(auth_context: AuthContext | None) -> AuthContext:
             "Explicit Dispatch Manager auth_context is required for ranking operations."
         )
     return require_manager(auth_context)
-
-
-def _actor_from_ctx(ctx: AuthContext) -> str:
-    actor = (ctx.manager_email or "manager").strip()
-    return actor[:128] if actor else "manager"
 
 
 def _validate_driver_name(driver_name: str) -> str:
@@ -274,7 +274,7 @@ async def _execute_get_ranking_policy(
         lookback_days=default_policy.lookback_days,
         min_scheduled_shifts_for_tier2=default_policy.min_scheduled_shifts_for_tier2,
         legacy_review_acknowledged=default_policy.legacy_review_acknowledged,
-        updated_by=_actor_from_ctx(ctx),
+        updated_by=format_manager_actor(ctx),
         updated_at=now_utc,
     )
     try:
@@ -326,7 +326,7 @@ async def _execute_update_ranking_policy(
         min_scheduled_shifts_for_tier2=policy.min_scheduled_shifts_for_tier2,
         legacy_review_acknowledged=policy.legacy_review_acknowledged,
     )
-    actor = _actor_from_ctx(ctx)
+    actor = format_manager_actor(ctx)
     now_utc = datetime.now(UTC)
 
     stmt = (
@@ -825,7 +825,7 @@ async def _execute_upsert_driver_ranking_value(
     if metric_row is None:
         raise ValueError(f"Unknown ranking metric_key: {clean_key!r}")
 
-    actor = _actor_from_ctx(ctx)
+    actor = format_manager_actor(ctx)
     now_utc = datetime.now(UTC)
 
     stmt = (
@@ -916,7 +916,7 @@ async def _execute_bulk_upsert_driver_ranking_values(
     if unknown_keys:
         raise ValueError(f"Unknown ranking metric_key(s): {', '.join(unknown_keys)}")
 
-    actor = _actor_from_ctx(ctx)
+    actor = format_manager_actor(ctx)
     now_utc = datetime.now(UTC)
 
     existing_rows = (
@@ -1071,7 +1071,7 @@ async def _execute_upsert_driver_rank_override(
     if isinstance(manual_rank, bool):
         raise TypeError(f"manual_rank must be an integer >= 1, got {manual_rank!r}")
     clean_drv = _validate_driver_name(driver_name)
-    actor = _actor_from_ctx(ctx)
+    actor = format_manager_actor(ctx)
     validated = DriverRankOverride(
         driver_name=clean_drv,
         manual_rank=manual_rank,

@@ -23,7 +23,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from src.auth import AuthContext, require_explicit_manager
+from src.auth import AuthContext, format_manager_actor, require_explicit_manager
 from src.database import (
     ARCHIVE_SNAPSHOTS_META_ID,
     PAYLOAD_JSON_KEY,
@@ -116,11 +116,6 @@ class PerformanceImmutableError(PermissionError):
 # ==============================================================================
 # 2. INTERNAL COERCION & SERIALIZATION HELPERS
 # ==============================================================================
-
-
-def _actor_from_ctx(ctx: AuthContext) -> str:
-    actor = (ctx.manager_email or "manager").strip()
-    return actor[:128] if actor else "manager"
 
 
 def _coerce_db_utc_datetime(value: datetime | None) -> datetime | None:
@@ -425,7 +420,7 @@ async def append_exception_audit_log_in_session(
     assert now_utc is not None
     audit_orm = PerformanceExceptionAuditLogORM(
         exception_id=int(exception_id),
-        actor=_actor_from_ctx(ctx),
+        actor=format_manager_actor(ctx),
         action=clean_action,
         before_json=dict(before_payload) if before_payload is not None else None,
         after_json=dict(after_payload),
@@ -594,7 +589,7 @@ async def create_performance_exception_in_session(
         ),
     )
 
-    actor = _actor_from_ctx(ctx)
+    actor = format_manager_actor(ctx)
     now_utc = datetime.now(UTC)
 
     exc_orm = PerformanceExceptionORM(
@@ -883,7 +878,7 @@ async def update_performance_exception_in_session(
     if notes is not _UNSET:
         row.notes = _clean_optional_str(notes, "notes") or ""
 
-    actor = _actor_from_ctx(ctx)
+    actor = format_manager_actor(ctx)
     now_utc = datetime.now(UTC)
 
     row.category = new_cat.value
@@ -960,7 +955,7 @@ async def soft_delete_performance_exception_in_session(
         )
 
     before_payload = _exception_snapshot_payload(row)
-    actor = _actor_from_ctx(ctx)
+    actor = format_manager_actor(ctx)
     now_utc = datetime.now(UTC)
 
     row.is_active = False
@@ -1148,7 +1143,7 @@ async def get_performance_policy_in_session(
         now_utc = datetime.now(UTC)
         row = RankingPolicyConfigORM(
             id=1,
-            updated_by=_actor_from_ctx(ctx),
+            updated_by=format_manager_actor(ctx),
             updated_at=now_utc,
         )
         session.add(row)
@@ -1684,7 +1679,7 @@ async def load_performance_data_bundle_in_session(
         now_utc = datetime.now(UTC)
         policy_orm = RankingPolicyConfigORM(
             id=1,
-            updated_by=_actor_from_ctx(ctx),
+            updated_by=format_manager_actor(ctx),
             updated_at=now_utc,
         )
         session.add(policy_orm)
@@ -2634,7 +2629,7 @@ async def create_coaching_record_in_session(
             identity.external_samsara_id,
         )
 
-    actor = _actor_from_ctx(ctx)
+    actor = format_manager_actor(ctx)
     now_utc = datetime.now(UTC)
 
     row = DriverCoachingRecordORM(
@@ -2811,7 +2806,7 @@ async def update_coaching_record_in_session(
     if status is not None:
         row.completion_status = _coerce_coaching_status(status).value
 
-    actor = _actor_from_ctx(ctx)
+    actor = format_manager_actor(ctx)
     now_utc = datetime.now(UTC)
 
     row.coaching_date = validated_c_date
@@ -2930,7 +2925,7 @@ async def create_review_snapshot_in_session(
         else datetime.now(UTC)
     )
     assert now_utc is not None
-    actor = _actor_from_ctx(ctx)
+    actor = format_manager_actor(ctx)
 
     payload_json: dict[str, Any] = {
         "driver_display_label": identity.display_label,

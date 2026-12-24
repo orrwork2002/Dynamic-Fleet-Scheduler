@@ -20,7 +20,12 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 
-from src.auth import SESSION_MANAGER_EMAIL_KEY, AuthContext, AuthorizationError
+from src.auth import (
+    SESSION_MANAGER_EMAIL_KEY,
+    AuthContext,
+    AuthorizationError,
+    format_manager_actor,
+)
 from src.database import (
     ARCHIVE_SNAPSHOTS_META_ID,
     PAYLOAD_JSON_KEY,
@@ -1957,3 +1962,98 @@ async def test_legacy_9f24a9c_loaders_seeds_and_active_roster_golden() -> None:
         }
     finally:
         await fresh_engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_ranking_store_uses_canonical_format_manager_actor_without_local_copy(
+    async_db_engine: AsyncEngine,
+) -> None:
+    """R04: `ranking_store` imports `src.auth.format_manager_actor` directly and preserves trimming, fallback, and 128-char cap."""
+    source = (REPO_ROOT / "src" / "ranking_store.py").read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    defined_funcs = {
+        node.name
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    auth_imports = {
+        alias.name
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ImportFrom) and node.module == "src.auth"
+        for alias in node.names
+    }
+    assert "_actor_from_ctx" not in defined_funcs
+    assert "format_manager_actor" in auth_imports
+
+    session_factory = async_sessionmaker(
+        bind=async_db_engine, class_=AsyncSession, expire_on_commit=False
+    )
+    padded_ctx = AuthContext(role="manager", manager_email="  Ops.Lead@Example.com  ")
+    blank_ctx = AuthContext(role="manager", manager_email="   \t  ")
+    overlong_email = f"{'r' * 140}@example.com"
+    long_ctx = AuthContext.manager(overlong_email)
+
+    # 1. Policy seed records trimmed actor
+    await get_ranking_policy(auth_context=padded_ctx, session_factory=session_factory)
+    async with session_factory() as db:
+        policy_row = await db.get(RankingPolicyConfigORM, 1)
+        assert policy_row is not None
+        assert policy_row.updated_by == "Ops.Lead@Example.com"
+
+    # 2. Policy update with whitespace-only email falls back to "manager"
+    await update_ranking_policy(
+        RankingPolicyConfig(lookback_days=45),
+        auth_context=blank_ctx,
+        session_factory=session_factory,
+    )
+    async with session_factory() as db:
+        policy_row = await db.get(RankingPolicyConfigORM, 1)
+        assert policy_row is not None
+        assert policy_row.updated_by == "manager"
+
+    # 3. Metric values & overrides cap overlong manager email at 128 chars identically
+    await upsert_ranking_metric(
+        RankingMetricSpec(
+            metric_key="safety_r04",
+            display_name="Safety R04",
+            weight=20.0,
+            direction=DIRECTION_HIGHER_IS_BETTER,
+            normalization_mode=NORM_MODE_PERCENT_0_100,
+        ),
+        auth_context=padded_ctx,
+        session_factory=session_factory,
+    )
+    await upsert_driver_ranking_value(
+        "Alex",
+        "safety_r04",
+        91.0,
+        auth_context=long_ctx,
+        session_factory=session_factory,
+    )
+    await bulk_upsert_driver_ranking_values(
+        {("Taylor", "safety_r04"): 88.0},
+        auth_context=blank_ctx,
+        session_factory=session_factory,
+    )
+    override = await upsert_driver_rank_override(
+        "Alex",
+        1,
+        "Canonical actor test",
+        auth_context=long_ctx,
+        session_factory=session_factory,
+    )
+
+    expected_long = format_manager_actor(long_ctx)
+    assert len(expected_long) == 128
+    assert override.updated_by == expected_long
+
+    async with session_factory() as db:
+        val_rows = (await db.execute(select(DriverRankingValueORM))).scalars().all()
+        by_driver = {row.driver_name: row.updated_by for row in val_rows}
+        assert by_driver == {
+            "Alex": expected_long,
+            "Taylor": "manager",
+        }
+        ov_row = (await db.execute(select(DriverRankOverrideORM))).scalars().first()
+        assert ov_row is not None
+        assert ov_row.updated_by == expected_long
