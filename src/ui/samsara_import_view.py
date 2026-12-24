@@ -1,14 +1,19 @@
-"""Manager-only Samsara CSV upload & identity resolution view (`src/ui/samsara_import_view.py`, Rows 32a–32b).
+"""Manager-only Samsara CSV upload, identity resolution & three-tier preview view (`src/ui/samsara_import_view.py`, Rows 32a–33a).
 
 Enforces fail-closed server-side `require_explicit_manager(auth_context)` before
 any DB query or UI render, loads the copyable export prompt verbatim from
 `docs/SAMSARA_AI_EXPORT_PROMPT.md`, accepts 1..N CSV files in any order/filename
 via a single dropzone, routes strictly by headers via `src/samsara_preview.py`,
 provides explicit `Map to Active Driver`, `Archived`, and `Skip` identity
-resolution controls keyed by stable `source_identity_key`, clears all stale
-derived `samsara_*` session state whenever uploads or the reporting window
-change, clears stale consent state whenever identity decisions change, and never
-persists raw uploaded CSV bytes.
+resolution controls keyed by stable `source_identity_key`, exposes interactive
+`ShiftMatchDecision` controls when ambiguous/anchor-changed shift matches occur,
+renders the full read-only Three-Tier Preview Contract (Red / Yellow / Green-Blue
+status, categorized issues with expected/computed/delta/unit/source/remedy,
+Before -> After shift diffs, driver validation & speed coverage summary, hub
+reconciliation summary, and legacy vs scorecard ranking impact), clears all stale
+derived `samsara_*` session state whenever uploads or the reporting window change,
+clears stale consent state whenever decisions or the server preview fingerprint
+change, and never persists raw uploaded CSV bytes or executes DB writes.
 
 Owns `samsara_*` widget/session keys exclusively. Zero `sqlalchemy`,
 `src.database`, `src.samsara_import_store`, or `src.performance_store` imports.
@@ -20,7 +25,7 @@ import hashlib
 import logging
 from collections.abc import Awaitable, Callable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass, field
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, cast
@@ -31,21 +36,41 @@ import streamlit as st
 from src.auth import AuthContext, AuthorizationError, require_explicit_manager
 from src.history_store import run_async
 from src.models import get_hub_today
+from src.performance_engine import (
+    SPEEDING_BRIDGE_LABEL,
+    SPEEDING_EXACT_LABEL,
+    SPEEDING_UNAVAILABLE_LABEL,
+    format_seconds_hm,
+)
 from src.performance_models import (
     CsvFileKind,
     DateWindow,
+    DriverIdentityKind,
     IdentityCandidate,
     IdentityDecision,
     IdentityResolutionAction,
+    ImportPreviewResult,
+    PreviewIssue,
+    PreviewSeverity,
+    ShiftDiffOperation,
+    SpeedingProvenance,
+    SummaryValidationResult,
 )
 from src.performance_service import SessionFactory
 from src.samsara_csv import (
+    ParsedShiftRow,
     RawCsvUpload,
+    ShiftMatchDecision,
     compute_batch_source_digest,
     compute_file_sha256,
     sanitize_upload_filename,
 )
-from src.samsara_preview import ImportProposal, resolve_import_proposal
+from src.samsara_preview import (
+    ImportProposal,
+    SamsaraImportPreviewBundle,
+    build_samsara_import_preview,
+    resolve_import_proposal,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +81,10 @@ SAMSARA_EXPORT_PROMPT_PATH: Path = (
 SAMSARA_UPLOAD_SIGNATURE_KEY: str = "samsara_upload_signature"
 SAMSARA_IDENTITY_DECISIONS_KEY: str = "samsara_identity_decisions"
 SAMSARA_IDENTITY_DECISIONS_DIGEST_KEY: str = "samsara_identity_decisions_digest"
+SAMSARA_SHIFT_DECISIONS_KEY: str = "samsara_shift_decisions"
+SAMSARA_SHIFT_DECISIONS_DIGEST_KEY: str = "samsara_shift_decisions_digest"
+SAMSARA_LAST_PREVIEW_FINGERPRINT_KEY: str = "samsara_last_preview_fingerprint"
+SAMSARA_LAST_PREVIEW_META_KEY: str = "samsara_last_preview_meta"
 
 SAMSARA_CONSENT_STATE_KEYS: tuple[str, ...] = (
     "samsara_yellow_ack",
@@ -66,7 +95,10 @@ SAMSARA_CONSENT_STATE_KEYS: tuple[str, ...] = (
 SAMSARA_DERIVED_STATE_KEYS: tuple[str, ...] = (
     SAMSARA_IDENTITY_DECISIONS_KEY,
     SAMSARA_IDENTITY_DECISIONS_DIGEST_KEY,
-    "samsara_shift_decisions",
+    SAMSARA_SHIFT_DECISIONS_KEY,
+    SAMSARA_SHIFT_DECISIONS_DIGEST_KEY,
+    SAMSARA_LAST_PREVIEW_FINGERPRINT_KEY,
+    SAMSARA_LAST_PREVIEW_META_KEY,
     *SAMSARA_CONSENT_STATE_KEYS,
     "samsara_commit_status",
     "samsara_commit_error",
@@ -79,6 +111,7 @@ SAMSARA_DERIVED_STATE_PREFIXES: tuple[str, ...] = (
     "samsara_id_target_",
     "samsara_id_archive_",
     "samsara_shift_decision_",
+    "samsara_shift_match_",
 )
 
 CSV_FILE_KIND_LABELS: dict[CsvFileKind | None, str] = {
@@ -87,6 +120,53 @@ CSV_FILE_KIND_LABELS: dict[CsvFileKind | None, str] = {
     CsvFileKind.HUB_SUMMARY: "CSV 3 · Hub Summary",
     None: "Unrecognized",
 }
+
+PREVIEW_SEVERITY_LABELS: dict[PreviewSeverity | None, str] = {
+    PreviewSeverity.RED: "🔴 Red · Fix Required",
+    PreviewSeverity.YELLOW: "🟡 Yellow · Review & Acknowledge",
+    PreviewSeverity.GREEN_BLUE: "🟢 Green / Blue · Handled Automatically",
+    None: "🟢 Green / Blue · Handled Automatically",
+}
+
+VALIDATION_STATUS_LABELS: dict[SummaryValidationResult, str] = {
+    SummaryValidationResult.VALIDATED: "Matched",
+    SummaryValidationResult.MISMATCHED: "Mismatched",
+    SummaryValidationResult.UNVALIDATED: "Unvalidated",
+    SummaryValidationResult.SKIPPED: "Skipped",
+}
+
+SHIFT_MATCH_ISSUE_CODES: frozenset[str] = frozenset(
+    {
+        "CHANGED_SHIFT_ANCHOR_REQUIRES_DECISION",
+        "NEWLY_SUPPLIED_SHIFT_ID_REQUIRES_DECISION",
+        "AMBIGUOUS_SHIFT_MATCH",
+        "INVALID_SHIFT_MATCH_TARGET",
+    }
+)
+
+SHIFT_MATCH_ACTION_OPTIONS: tuple[str, ...] = (
+    "unresolved",
+    "match_existing",
+    "insert_new",
+)
+
+SHIFT_MATCH_ACTION_LABELS: dict[str, str] = {
+    "unresolved": "— Select shift match action —",
+    "match_existing": "Update Existing Shift",
+    "insert_new": "Insert as New Shift",
+}
+
+_DURATION_DIFF_FIELDS: frozenset[str] = frozenset(
+    {
+        "driving_seconds",
+        "break_seconds",
+        "speeding_seconds",
+        "on_duty_seconds",
+        "speed_tracked_seconds",
+    }
+)
+
+_SENTINEL_FILENAMES: frozenset[str] = frozenset({"(batch)", "(existing)"})
 
 IDENTITY_ACTION_OPTIONS: tuple[str, ...] = (
     "unresolved",
@@ -116,8 +196,123 @@ class DetectedUploadFileSummary:
 
 
 @dataclass(frozen=True)
+class PreviewIssueDisplayRow:
+    """Sanitized display model for one `PreviewIssue` row."""
+
+    issue_id: str
+    severity: PreviewSeverity
+    severity_label: str
+    code: str
+    filename: str
+    physical_row: int | None
+    field_name: str
+    driver_or_shift_alias: str
+    reason: str
+    expected_value: str
+    computed_value: str
+    delta_value: str
+    unit: str
+    source_label: str
+    remedy: str
+
+
+@dataclass(frozen=True)
+class ShiftBeforeAfterDisplayRow:
+    """Sanitized Before -> After display row for one historical CSV 2 shift modification."""
+
+    driver_label: str
+    shift_date: date
+    logical_shift_key: str
+    field_name: str
+    before_value: str
+    after_value: str
+    change_summary: str
+
+
+@dataclass(frozen=True)
+class DriverValidationDisplayRow:
+    """Per-driver summary reconciliation and speed-coverage display row."""
+
+    source_identity_key: str
+    driver_label: str
+    resolved_label: str
+    validation_result: SummaryValidationResult
+    validation_label: str
+    speed_bridge_eligible: bool
+    speed_coverage_label: str
+    reasons: str
+
+
+@dataclass(frozen=True)
+class HubSummaryDisplayRow:
+    """Hub reconciliation display row derived from CSV 3 summaries."""
+
+    metric_name: str
+    value_text: str
+    unit: str
+    validation_result: SummaryValidationResult
+    validation_label: str
+    validation_delta: str
+    basis_note: str
+
+
+@dataclass(frozen=True)
+class RankingImpactDisplayRow:
+    """Before -> After ranking impact display row for `legacy` or `scorecard` mode."""
+
+    driver_name: str
+    shift_type: str
+    mode: str
+    mode_label: str
+    before_rank: int | None
+    after_rank: int | None
+    rank_delta: int | None
+    rank_transition: str
+    before_score: float | None
+    after_score: float | None
+    score_delta: float | None
+    score_transition: str
+    before_tier: int | None
+    after_tier: int | None
+    tier_transition: str
+    changed: bool
+
+
+@dataclass(frozen=True)
+class SamsaraPreviewDisplayModel:
+    """Pure, sanitized three-tier preview display model (Row 33a, strictly read-only)."""
+
+    highest_severity: PreviewSeverity | None
+    highest_severity_label: str
+    status_headline: str
+    action_guidance: str
+    is_blocked: bool
+    requires_yellow_ack: bool
+    is_noop: bool
+    red_count: int
+    yellow_count: int
+    green_blue_count: int
+    insert_count: int
+    update_count: int
+    unchanged_count: int
+    skipped_count: int
+    incomplete_duty_count: int
+    preview_fingerprint: str
+    source_digest: str
+    covered_window: DateWindow | None
+    ranking_window: DateWindow
+    red_issues: tuple[PreviewIssueDisplayRow, ...]
+    yellow_issues: tuple[PreviewIssueDisplayRow, ...]
+    green_blue_issues: tuple[PreviewIssueDisplayRow, ...]
+    shift_before_after_rows: tuple[ShiftBeforeAfterDisplayRow, ...]
+    driver_validation_rows: tuple[DriverValidationDisplayRow, ...]
+    hub_summary_rows: tuple[HubSummaryDisplayRow, ...]
+    ranking_impact_rows: tuple[RankingImpactDisplayRow, ...]
+
+
+@dataclass(frozen=True)
 class SamsaraUploadViewResult:
-    """Read-only result returned by `render_samsara_import_view` (Rows 32a–32b)."""
+    """Read-only result returned by `render_samsara_import_view` (Rows 32a–33a)."""
 
     upload_signature: str
     stale_state_cleared: bool
@@ -135,6 +330,12 @@ class SamsaraUploadViewResult:
     unresolved_identity_count: int = 0
     incomplete_duty_shift_count: int = 0
     consent_state_cleared: bool = False
+    shift_match_decisions: Mapping[str, ShiftMatchDecision] = field(
+        default_factory=lambda: MappingProxyType({})
+    )
+    preview_bundle: SamsaraImportPreviewBundle | None = None
+    preview_result: ImportPreviewResult | None = None
+    preview_display: SamsaraPreviewDisplayModel | None = None
 
 
 def identity_widget_key_token(source_identity_key: str) -> str:
@@ -142,10 +343,15 @@ def identity_widget_key_token(source_identity_key: str) -> str:
     return hashlib.sha256(source_identity_key.encode("utf-8")).hexdigest()[:16]
 
 
+def shift_match_widget_key_token(incoming_row_key: str) -> str:
+    """Returns a deterministic widget-key suffix derived from `incoming_row_key`."""
+    return hashlib.sha256(incoming_row_key.encode("utf-8")).hexdigest()[:16]
+
+
 def clear_stale_samsara_consent_state(
     session_state: MutableMapping[str, Any],
 ) -> bool:
-    """Purges stale consent & preview-binding keys when identity decisions change."""
+    """Purges stale consent & preview-binding keys when decisions or preview change."""
     removed_any = False
     for key in SAMSARA_CONSENT_STATE_KEYS:
         if key in session_state:
@@ -174,6 +380,17 @@ def compute_identity_decisions_digest(
     return hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()
 
 
+def compute_shift_match_decisions_digest(
+    decisions: Mapping[str, ShiftMatchDecision],
+) -> str:
+    """Computes a deterministic SHA-256 digest over current shift-match decisions."""
+    parts = [
+        "|".join([key, dec.action, dec.target_logical_shift_key or ""])
+        for key, dec in sorted(decisions.items())
+    ]
+    return hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()
+
+
 def get_stored_identity_decisions(
     session_state: Mapping[str, Any],
 ) -> dict[str, IdentityDecision]:
@@ -186,6 +403,32 @@ def get_stored_identity_decisions(
         for k, v in raw.items()
         if isinstance(k, str) and isinstance(v, IdentityDecision)
     }
+
+
+def get_stored_shift_match_decisions(
+    session_state: Mapping[str, Any],
+) -> dict[str, ShiftMatchDecision]:
+    """Reads stored `ShiftMatchDecision` objects from `session_state`, ignoring invalid entries."""
+    raw = session_state.get(SAMSARA_SHIFT_DECISIONS_KEY)
+    if not isinstance(raw, Mapping):
+        return {}
+    return {
+        str(k): v
+        for k, v in raw.items()
+        if isinstance(k, str) and isinstance(v, ShiftMatchDecision)
+    }
+
+
+def format_preview_severity(severity: PreviewSeverity | None) -> str:
+    """Formats a `PreviewSeverity` into its icon + text label."""
+    return PREVIEW_SEVERITY_LABELS.get(
+        severity, PREVIEW_SEVERITY_LABELS[PreviewSeverity.GREEN_BLUE]
+    )
+
+
+def format_validation_status(status: SummaryValidationResult) -> str:
+    """Formats a `SummaryValidationResult` into its display label."""
+    return VALIDATION_STATUS_LABELS.get(status, status.value.title())
 
 
 def load_samsara_export_prompt_text(prompt_path: Path | None = None) -> str:
@@ -277,6 +520,7 @@ def load_samsara_import_proposal(
     auth_context: AuthContext | None,
     selected_window: DateWindow | None = None,
     identity_decisions: Sequence[IdentityDecision] = (),
+    shift_match_decisions: Sequence[ShiftMatchDecision] = (),
     session_factory: SessionFactory | None = None,
     async_runner: Callable[[Awaitable[Any]], Any] | None = None,
 ) -> ImportProposal:
@@ -292,10 +536,42 @@ def load_samsara_import_proposal(
             auth_context=ctx,
             selected_window=selected_window,
             identity_decisions=tuple(identity_decisions),
+            shift_match_decisions=tuple(shift_match_decisions),
             session_factory=session_factory,
         )
     )
     return result
+
+
+def load_samsara_import_preview(
+    uploads: Sequence[RawCsvUpload],
+    *,
+    auth_context: AuthContext | None,
+    selected_window: DateWindow | None = None,
+    identity_decisions: Sequence[IdentityDecision] = (),
+    shift_match_decisions: Sequence[ShiftMatchDecision] = (),
+    as_of_date: date | None = None,
+    session_factory: SessionFactory | None = None,
+    async_runner: Callable[[Awaitable[Any]], Any] | None = None,
+) -> SamsaraImportPreviewBundle:
+    """Loads the full read-only `SamsaraImportPreviewBundle` via `src.samsara_preview`.
+
+    Enforces `require_explicit_manager(auth_context)` BEFORE ANY SQL.
+    """
+    ctx = require_explicit_manager(auth_context)
+    runner = async_runner if async_runner is not None else run_async
+    bundle: SamsaraImportPreviewBundle = runner(
+        build_samsara_import_preview(
+            uploads,
+            auth_context=ctx,
+            selected_window=selected_window,
+            identity_decisions=tuple(identity_decisions),
+            shift_match_decisions=tuple(shift_match_decisions),
+            as_of_date=as_of_date,
+            session_factory=session_factory,
+        )
+    )
+    return bundle
 
 
 def build_detected_upload_summaries(
@@ -550,6 +826,820 @@ def _render_identity_resolution_section(
     )
 
 
+def _format_exact_hms(seconds: int) -> str:
+    hours, rem = divmod(int(seconds), 3600)
+    minutes, secs = divmod(rem, 60)
+    return f"{hours:02d}:{minutes:02d}:{secs:02d}"
+
+
+def _format_shift_diff_value(field_name: str, value: object) -> str:
+    if value is None:
+        return "—"
+    if field_name in _DURATION_DIFF_FIELDS and isinstance(value, int):
+        return _format_exact_hms(value)
+    if isinstance(value, datetime):
+        return value.isoformat()
+    if field_name == "displayed_speeding_pct":
+        return f"{value}%"
+    return str(value)
+
+
+def _display_issue_filename(raw_filename: str) -> str:
+    if raw_filename in _SENTINEL_FILENAMES:
+        return raw_filename
+    return sanitize_upload_filename(raw_filename)
+
+
+def _to_preview_issue_display_row(issue: PreviewIssue) -> PreviewIssueDisplayRow:
+    source_label = (
+        format_csv_file_kind(issue.source) if issue.source is not None else "Batch"
+    )
+    return PreviewIssueDisplayRow(
+        issue_id=issue.issue_id,
+        severity=issue.severity,
+        severity_label=format_preview_severity(issue.severity),
+        code=issue.code,
+        filename=_display_issue_filename(issue.filename),
+        physical_row=issue.physical_row,
+        field_name=issue.field_name or "—",
+        driver_or_shift_alias=issue.driver_or_shift_alias or "—",
+        reason=issue.reason,
+        expected_value=issue.expected_value or "—",
+        computed_value=issue.computed_value or "—",
+        delta_value=issue.delta_value or "—",
+        unit=issue.unit or "—",
+        source_label=source_label,
+        remedy=issue.remedy or "—",
+    )
+
+
+def build_samsara_preview_display_model(
+    bundle: SamsaraImportPreviewBundle,
+) -> SamsaraPreviewDisplayModel:
+    """Builds a pure, sanitized three-tier preview display model from `SamsaraImportPreviewBundle`."""
+    preview = bundle.preview
+    reconciled = bundle.reconciled
+    proposal = reconciled.proposal
+
+    red_rows = tuple(
+        _to_preview_issue_display_row(i)
+        for i in preview.issues
+        if i.severity is PreviewSeverity.RED
+    )
+    yellow_rows = tuple(
+        _to_preview_issue_display_row(i)
+        for i in preview.issues
+        if i.severity is PreviewSeverity.YELLOW
+    )
+    green_blue_rows = tuple(
+        _to_preview_issue_display_row(i)
+        for i in preview.issues
+        if i.severity is PreviewSeverity.GREEN_BLUE
+    )
+
+    highest = preview.highest_severity
+    highest_label = format_preview_severity(highest)
+    is_blocked = preview.is_blocked
+    requires_yellow_ack = preview.requires_yellow_ack
+    is_noop = reconciled.is_noop
+
+    if is_blocked:
+        if preview.yellow_count > 0:
+            status_headline = (
+                f"{highest_label} — Blocked ({preview.red_count} Red, "
+                f"{preview.yellow_count} Yellow, {preview.green_blue_count} Green / Blue)"
+            )
+            action_guidance = (
+                "Progress is blocked until all Red issues are resolved. "
+                "Yellow warnings remain and will still require review and explicit "
+                "acknowledgement after Red issues are cleared."
+            )
+        else:
+            status_headline = (
+                f"{highest_label} — Blocked ({preview.red_count} Red, "
+                f"{preview.green_blue_count} Green / Blue)"
+            )
+            action_guidance = (
+                "Progress is blocked until all Red issues are resolved. "
+                "Follow the corrective remedy steps below and re-preview."
+            )
+    elif requires_yellow_ack:
+        status_headline = (
+            f"{highest_label} ({preview.yellow_count} Yellow, "
+            f"{preview.green_blue_count} Green / Blue)"
+        )
+        action_guidance = (
+            "No blocking Red errors remain. Review every Yellow discrepancy, "
+            "Before -> After historical shift modification, and speed coverage notice "
+            "below; explicit acknowledgement will be required before committing."
+        )
+    else:
+        status_headline = (
+            f"{highest_label} ({preview.green_blue_count} Automatic Notice(s))"
+            if preview.green_blue_count > 0
+            else f"{highest_label} (No Issues)"
+        )
+        if is_noop:
+            action_guidance = (
+                "All uploaded shifts match existing records (no-op); no new shifts "
+                "or ranking snapshot will be written."
+            )
+        else:
+            action_guidance = (
+                "All checks passed automatically with zero Red or Yellow items. "
+                "No extra confirmation or manual resolution is required."
+            )
+
+    # Before -> After historical shift diffs (`operation == UPDATE`)
+    before_after_rows: list[ShiftBeforeAfterDisplayRow] = []
+    for diff in preview.shift_diffs:
+        if (
+            diff.operation is not ShiftDiffOperation.UPDATE
+            or diff.before is None
+            or diff.after is None
+        ):
+            continue
+        drv_label = (
+            diff.driver_identity.display_label
+            if diff.driver_identity is not None
+            else diff.before.driver_identity.display_label
+        )
+        for fname in diff.changed_fields:
+            b_val = _format_shift_diff_value(fname, getattr(diff.before, fname))
+            a_val = _format_shift_diff_value(fname, getattr(diff.after, fname))
+            before_after_rows.append(
+                ShiftBeforeAfterDisplayRow(
+                    driver_label=drv_label,
+                    shift_date=diff.shift_date,
+                    logical_shift_key=diff.logical_shift_key,
+                    field_name=fname,
+                    before_value=b_val,
+                    after_value=a_val,
+                    change_summary=f"{fname}: {b_val} -> {a_val}",
+                )
+            )
+
+    # Driver validation & speed coverage summary
+    safety_by_key = reconciled.driver_safety_by_key
+    label_by_key: dict[str, str] = {}
+    kind_by_key: dict[str, DriverIdentityKind] = {}
+    for sh in reconciled.accepted_shifts_in_window:
+        ident = sh.driver_identity
+        label_by_key.setdefault(ident.canonical_key, ident.display_label)
+        kind_by_key.setdefault(ident.canonical_key, ident.kind)
+
+    def _speed_coverage_for_key(
+        canonical_key: str | None,
+        *,
+        is_skipped: bool,
+        bridge_eligible: bool,
+    ) -> str:
+        if is_skipped:
+            return "Skipped"
+        safety = safety_by_key.get(canonical_key) if canonical_key is not None else None
+        if safety is not None:
+            if (
+                safety.provenance is SpeedingProvenance.EXACT_SHIFT
+                and safety.pooled_speeding_pct is not None
+            ):
+                return f"{SPEEDING_EXACT_LABEL} ({safety.pooled_speeding_pct:.2f}%)"
+            if (
+                safety.provenance is SpeedingProvenance.VALIDATED_CSV1_BRIDGE
+                and safety.pooled_speeding_pct is not None
+            ):
+                return f"{SPEEDING_BRIDGE_LABEL} ({safety.pooled_speeding_pct:.2f}%)"
+            return SPEEDING_UNAVAILABLE_LABEL
+        if bridge_eligible:
+            return SPEEDING_BRIDGE_LABEL
+        return "No accepted shifts"
+
+    driver_val_rows: list[DriverValidationDisplayRow] = []
+    seen_canonical_keys: set[str] = set()
+    for status in preview.driver_validations:
+        resolved = status.resolved_identity
+        c_key = resolved.canonical_key if resolved is not None else None
+        if c_key is not None:
+            seen_canonical_keys.add(c_key)
+        if status.validation_result is SummaryValidationResult.SKIPPED:
+            resolved_label = "Skipped"
+        elif resolved is None:
+            resolved_label = "Unresolved"
+        else:
+            kind_tag = (
+                "Active"
+                if resolved.kind is DriverIdentityKind.SCHEDULER
+                else "Archived"
+            )
+            resolved_label = f"{resolved.display_label} ({kind_tag})"
+        driver_val_rows.append(
+            DriverValidationDisplayRow(
+                source_identity_key=status.source_identity_key,
+                driver_label=status.driver_label,
+                resolved_label=resolved_label,
+                validation_result=status.validation_result,
+                validation_label=format_validation_status(status.validation_result),
+                speed_bridge_eligible=status.speed_bridge_eligible,
+                speed_coverage_label=_speed_coverage_for_key(
+                    c_key,
+                    is_skipped=status.validation_result
+                    is SummaryValidationResult.SKIPPED,
+                    bridge_eligible=status.speed_bridge_eligible,
+                ),
+                reasons="; ".join(status.reasons) if status.reasons else "—",
+            )
+        )
+
+    # Also surface speed coverage for shift-only drivers not present in CSV 1
+    for c_key in sorted(safety_by_key.keys()):
+        if c_key in seen_canonical_keys:
+            continue
+        drv_label = label_by_key.get(c_key, c_key)
+        kind_tag = (
+            "Archived"
+            if kind_by_key.get(c_key) is DriverIdentityKind.ARCHIVED
+            else "Active"
+        )
+        driver_val_rows.append(
+            DriverValidationDisplayRow(
+                source_identity_key=c_key,
+                driver_label=drv_label,
+                resolved_label=f"{drv_label} ({kind_tag})",
+                validation_result=SummaryValidationResult.UNVALIDATED,
+                validation_label=format_validation_status(
+                    SummaryValidationResult.UNVALIDATED
+                ),
+                speed_bridge_eligible=False,
+                speed_coverage_label=_speed_coverage_for_key(
+                    c_key, is_skipped=False, bridge_eligible=False
+                ),
+                reasons="No CSV 1 summary row uploaded.",
+            )
+        )
+
+    hub_rows = tuple(
+        HubSummaryDisplayRow(
+            metric_name=h.metric_name,
+            value_text=h.value_text,
+            unit=h.unit or "—",
+            validation_result=h.validation_result,
+            validation_label=format_validation_status(h.validation_result),
+            validation_delta=(
+                str(h.validation_delta) if h.validation_delta is not None else "—"
+            ),
+            basis_note=h.basis_note or "—",
+        )
+        for h in preview.hub_summaries
+    )
+
+    ranking_rows: list[RankingImpactDisplayRow] = []
+    for entry in preview.ranking_impact:
+        mode_label = "Legacy" if entry.mode == "legacy" else "Scorecard"
+        b_rk, a_rk = entry.before_rank, entry.after_rank
+        rank_delta = (b_rk - a_rk) if b_rk is not None and a_rk is not None else None
+        rank_transition = (
+            f"#{b_rk if b_rk is not None else '—'} -> "
+            f"#{a_rk if a_rk is not None else '—'}"
+        )
+        b_sc, a_sc = entry.before_score, entry.after_score
+        score_delta = (
+            round(a_sc - b_sc, 4) if b_sc is not None and a_sc is not None else None
+        )
+        score_transition = (
+            f"{f'{b_sc:.2f}' if b_sc is not None else '—'} -> "
+            f"{f'{a_sc:.2f}' if a_sc is not None else '—'}"
+        )
+        b_tr, a_tr = entry.before_tier, entry.after_tier
+        tier_transition = (
+            f"{f'Tier {b_tr}' if b_tr is not None else '—'} -> "
+            f"{f'Tier {a_tr}' if a_tr is not None else '—'}"
+        )
+        changed = (
+            b_rk != a_rk
+            or (score_delta is not None and abs(score_delta) > 1e-6)
+            or b_tr != a_tr
+        )
+        ranking_rows.append(
+            RankingImpactDisplayRow(
+                driver_name=entry.driver_name,
+                shift_type=entry.shift_type,
+                mode=entry.mode,
+                mode_label=mode_label,
+                before_rank=b_rk,
+                after_rank=a_rk,
+                rank_delta=rank_delta,
+                rank_transition=rank_transition,
+                before_score=b_sc,
+                after_score=a_sc,
+                score_delta=score_delta,
+                score_transition=score_transition,
+                before_tier=b_tr,
+                after_tier=a_tr,
+                tier_transition=tier_transition,
+                changed=changed,
+            )
+        )
+
+    incomplete_duty_count = sum(
+        1 for sh in proposal.in_window_shift_rows if sh.duty_record_incomplete
+    )
+
+    return SamsaraPreviewDisplayModel(
+        highest_severity=highest,
+        highest_severity_label=highest_label,
+        status_headline=status_headline,
+        action_guidance=action_guidance,
+        is_blocked=is_blocked,
+        requires_yellow_ack=requires_yellow_ack,
+        is_noop=is_noop,
+        red_count=preview.red_count,
+        yellow_count=preview.yellow_count,
+        green_blue_count=preview.green_blue_count,
+        insert_count=proposal.shift_match.insert_count,
+        update_count=proposal.shift_match.update_count,
+        unchanged_count=proposal.shift_match.unchanged_count,
+        skipped_count=proposal.shift_match.skipped_count,
+        incomplete_duty_count=incomplete_duty_count,
+        preview_fingerprint=preview.preview_fingerprint,
+        source_digest=preview.source_digest,
+        covered_window=preview.covered_window,
+        ranking_window=bundle.ranking_window,
+        red_issues=red_rows,
+        yellow_issues=yellow_rows,
+        green_blue_issues=green_blue_rows,
+        shift_before_after_rows=tuple(before_after_rows),
+        driver_validation_rows=tuple(driver_val_rows),
+        hub_summary_rows=hub_rows,
+        ranking_impact_rows=tuple(ranking_rows),
+    )
+
+
+def build_preview_issues_df(
+    rows: Sequence[PreviewIssueDisplayRow],
+) -> pd.DataFrame:
+    """Builds a structured DataFrame of categorized three-tier preview issues."""
+    records = [
+        {
+            "Severity": r.severity_label,
+            "File": r.filename,
+            "Row": str(r.physical_row) if r.physical_row is not None else "—",
+            "Field": r.field_name,
+            "Driver / Shift": r.driver_or_shift_alias,
+            "Source": r.source_label,
+            "Reason": r.reason,
+            "Expected": r.expected_value,
+            "Computed": r.computed_value,
+            "Delta": r.delta_value,
+            "Unit": r.unit,
+            "Remedy": r.remedy,
+        }
+        for r in rows
+    ]
+    return pd.DataFrame(
+        records,
+        columns=[
+            "Severity",
+            "File",
+            "Row",
+            "Field",
+            "Driver / Shift",
+            "Source",
+            "Reason",
+            "Expected",
+            "Computed",
+            "Delta",
+            "Unit",
+            "Remedy",
+        ],
+    )
+
+
+def build_shift_before_after_df(
+    rows: Sequence[ShiftBeforeAfterDisplayRow],
+) -> pd.DataFrame:
+    """Builds a structured Before -> After DataFrame for historical CSV 2 modifications."""
+    records = [
+        {
+            "Driver": r.driver_label,
+            "Shift Date (PT)": r.shift_date.isoformat(),
+            "Field": r.field_name,
+            "Before": r.before_value,
+            "After": r.after_value,
+            "Change": r.change_summary,
+        }
+        for r in rows
+    ]
+    return pd.DataFrame(
+        records,
+        columns=["Driver", "Shift Date (PT)", "Field", "Before", "After", "Change"],
+    )
+
+
+def build_driver_validation_df(
+    rows: Sequence[DriverValidationDisplayRow],
+) -> pd.DataFrame:
+    """Builds the per-driver validation and speed-coverage summary DataFrame."""
+    records = [
+        {
+            "Driver": r.driver_label,
+            "Resolved Identity": r.resolved_label,
+            "Validation": r.validation_label,
+            "Speed Bridge Usable": "Yes" if r.speed_bridge_eligible else "No",
+            "Speed Coverage": r.speed_coverage_label,
+            "Details": r.reasons,
+        }
+        for r in rows
+    ]
+    return pd.DataFrame(
+        records,
+        columns=[
+            "Driver",
+            "Resolved Identity",
+            "Validation",
+            "Speed Bridge Usable",
+            "Speed Coverage",
+            "Details",
+        ],
+    )
+
+
+def build_hub_reconciliation_df(
+    rows: Sequence[HubSummaryDisplayRow],
+) -> pd.DataFrame:
+    """Builds the CSV 3 hub reconciliation summary DataFrame."""
+    records = [
+        {
+            "Metric": r.metric_name,
+            "Reported Value": r.value_text,
+            "Unit": r.unit,
+            "Validation": r.validation_label,
+            "Delta": r.validation_delta,
+            "Basis / Note": r.basis_note,
+        }
+        for r in rows
+    ]
+    return pd.DataFrame(
+        records,
+        columns=[
+            "Metric",
+            "Reported Value",
+            "Unit",
+            "Validation",
+            "Delta",
+            "Basis / Note",
+        ],
+    )
+
+
+def build_ranking_impact_df(
+    rows: Sequence[RankingImpactDisplayRow],
+) -> pd.DataFrame:
+    """Builds the structured Before -> After ranking impact DataFrame (`legacy` & `scorecard`)."""
+    records = [
+        {
+            "Driver": r.driver_name,
+            "Shift": r.shift_type,
+            "Mode": r.mode_label,
+            "Rank": r.rank_transition,
+            "Rank Delta": (
+                f"{r.rank_delta:+d}"
+                if r.rank_delta is not None and r.rank_delta != 0
+                else ("0" if r.rank_delta == 0 else "—")
+            ),
+            "Score": r.score_transition,
+            "Score Delta": (
+                f"{r.score_delta:+.2f}" if r.score_delta is not None else "—"
+            ),
+            "Tier": r.tier_transition,
+        }
+        for r in rows
+    ]
+    return pd.DataFrame(
+        records,
+        columns=[
+            "Driver",
+            "Shift",
+            "Mode",
+            "Rank",
+            "Rank Delta",
+            "Score",
+            "Score Delta",
+            "Tier",
+        ],
+    )
+
+
+def _render_shift_match_resolution_section(
+    proposal: ImportProposal,
+    *,
+    existing_decisions: Mapping[str, ShiftMatchDecision],
+    db_degraded: bool,
+) -> dict[str, ShiftMatchDecision]:
+    """Renders interactive `ShiftMatchDecision` controls for ambiguous/anchor-changed rows."""
+    shift_issues_by_row_key: dict[str, PreviewIssue] = {}
+    for issue in proposal.shift_match.issues:
+        if issue.code in SHIFT_MATCH_ISSUE_CODES and issue.physical_row is not None:
+            row_key = f"{issue.filename}:{issue.physical_row}"
+            shift_issues_by_row_key.setdefault(row_key, issue)
+
+    actionable_row_keys = sorted(
+        set(shift_issues_by_row_key.keys()) | set(existing_decisions.keys())
+    )
+    if not actionable_row_keys:
+        return {}
+
+    parsed_row_by_key: dict[str, ParsedShiftRow] = {
+        f"{sh.source_filename}:{sh.physical_row}": sh
+        for sh in proposal.in_window_shift_rows
+    }
+
+    st.subheader("🔀 Shift Match Resolution")
+    st.caption(
+        "Resolve overlapping, ambiguous, or anchor-changed shift rows by selecting "
+        "an existing shift to update or inserting the row as a new shift."
+    )
+
+    new_decisions: dict[str, ShiftMatchDecision] = {}
+    for row_key in actionable_row_keys:
+        parsed_sh = parsed_row_by_key.get(row_key)
+        row_issue = shift_issues_by_row_key.get(row_key)
+        existing = existing_decisions.get(row_key)
+        token = shift_match_widget_key_token(row_key)
+
+        if parsed_sh is None and existing is None:
+            continue
+
+        resolved_ident = (
+            proposal.resolved_identities_by_source_key.get(
+                parsed_sh.source_identity_key
+            )
+            if parsed_sh is not None
+            else None
+        )
+        candidate_shifts = []
+        if resolved_ident is not None and parsed_sh is not None:
+            same_day = [
+                ex
+                for ex in proposal.reference_state.existing_shifts
+                if ex.driver_identity.canonical_key == resolved_ident.canonical_key
+                and ex.shift_date == parsed_sh.shift_date
+            ]
+            candidate_shifts = same_day or [
+                ex
+                for ex in proposal.reference_state.existing_shifts
+                if ex.driver_identity.canonical_key == resolved_ident.canonical_key
+            ]
+        candidate_by_key = {ex.natural_shift_key: ex for ex in candidate_shifts}
+        target_keys = sorted(candidate_by_key.keys())
+
+        driver_label = (
+            resolved_ident.display_label
+            if resolved_ident is not None
+            else (
+                row_issue.driver_or_shift_alias
+                if row_issue is not None and row_issue.driver_or_shift_alias
+                else row_key
+            )
+        )
+        date_text = (
+            parsed_sh.shift_date.isoformat() if parsed_sh is not None else "unknown"
+        )
+        st.markdown(f"**{driver_label}** · `{row_key}` (Shift date: {date_text})")
+        if row_issue is not None:
+            st.caption(row_issue.reason)
+
+        default_action = existing.action if existing is not None else "unresolved"
+        action_index = (
+            SHIFT_MATCH_ACTION_OPTIONS.index(default_action)
+            if default_action in SHIFT_MATCH_ACTION_OPTIONS
+            else 0
+        )
+
+        col_action, col_target = st.columns([1.2, 2.0])
+        with col_action:
+            chosen_action = str(
+                st.selectbox(
+                    f"Shift match action for {row_key}",
+                    options=list(SHIFT_MATCH_ACTION_OPTIONS),
+                    index=action_index,
+                    format_func=lambda v: SHIFT_MATCH_ACTION_LABELS.get(str(v), str(v)),
+                    key=f"samsara_shift_match_action_{token}",
+                    disabled=db_degraded,
+                )
+            )
+        with col_target:
+            if chosen_action == "match_existing":
+                if not target_keys:
+                    st.warning(
+                        "No existing shifts for this driver are available to match."
+                    )
+                else:
+                    default_target_idx = 0
+                    if (
+                        existing is not None
+                        and existing.target_logical_shift_key in target_keys
+                    ):
+                        default_target_idx = target_keys.index(
+                            existing.target_logical_shift_key
+                        )
+                    target_labels = {
+                        k: (
+                            f"{ex.shift_date.isoformat()} · "
+                            f"Drive {format_seconds_hm(ex.driving_seconds)} · "
+                            f"{ex.samsara_shift_id or k}"
+                        )
+                        for k, ex in candidate_by_key.items()
+                    }
+                    target_key = str(
+                        st.selectbox(
+                            f"Existing shift target for {row_key}",
+                            options=target_keys,
+                            index=default_target_idx,
+                            format_func=target_labels.__getitem__,
+                            key=f"samsara_shift_match_target_{token}",
+                            disabled=db_degraded,
+                        )
+                    )
+                    new_decisions[row_key] = ShiftMatchDecision(
+                        incoming_row_key=row_key,
+                        action="match_existing",
+                        target_logical_shift_key=target_key,
+                    )
+            elif chosen_action == "insert_new":
+                st.caption("Row will be inserted as a new shift record.")
+                new_decisions[row_key] = ShiftMatchDecision(
+                    incoming_row_key=row_key,
+                    action="insert_new",
+                    target_logical_shift_key=None,
+                )
+
+    return new_decisions
+
+
+def _render_three_tier_preview_section(
+    display: SamsaraPreviewDisplayModel,
+) -> None:
+    """Renders the full read-only Three-Tier Preview Contract (Row 33a)."""
+    st.divider()
+    st.subheader("🔍 Import Impact Preview (Read-Only)")
+
+    # 1. Highest-severity status banner (text + icon + color)
+    if display.is_blocked:
+        st.error(f"**{display.status_headline}**\n\n{display.action_guidance}")
+    elif display.requires_yellow_ack:
+        st.warning(f"**{display.status_headline}**\n\n{display.action_guidance}")
+    else:
+        st.success(f"**{display.status_headline}**\n\n{display.action_guidance}")
+
+    # Tier counts + shift change counts
+    c_red, c_yellow, c_gb = st.columns(3)
+    with c_red:
+        st.metric(PREVIEW_SEVERITY_LABELS[PreviewSeverity.RED], display.red_count)
+    with c_yellow:
+        st.metric(PREVIEW_SEVERITY_LABELS[PreviewSeverity.YELLOW], display.yellow_count)
+    with c_gb:
+        st.metric(
+            PREVIEW_SEVERITY_LABELS[PreviewSeverity.GREEN_BLUE],
+            display.green_blue_count,
+        )
+
+    st.caption(
+        f"Proposed shifts — Inserts: {display.insert_count} · "
+        f"Updates: {display.update_count} · "
+        f"Unchanged (skipped): {display.unchanged_count} · "
+        f"Skipped drivers: {display.skipped_count} · "
+        f"Duty log incomplete: {display.incomplete_duty_count} · "
+        f"Preview fingerprint: `{display.preview_fingerprint[:16]}…`"
+    )
+
+    # 2. Categorized issue details (Red -> Yellow -> Green / Blue)
+    if display.red_issues:
+        st.markdown(
+            f"### {PREVIEW_SEVERITY_LABELS[PreviewSeverity.RED]} ({display.red_count})"
+        )
+        st.dataframe(
+            build_preview_issues_df(display.red_issues),
+            width="stretch",
+            hide_index=True,
+        )
+
+    if display.yellow_issues:
+        st.markdown(
+            f"### {PREVIEW_SEVERITY_LABELS[PreviewSeverity.YELLOW]} ({display.yellow_count})"
+        )
+        st.dataframe(
+            build_preview_issues_df(display.yellow_issues),
+            width="stretch",
+            hide_index=True,
+        )
+
+    if display.shift_before_after_rows:
+        st.markdown(
+            f"#### Historical Shift Modifications (Before -> After) "
+            f"({len(display.shift_before_after_rows)} field change(s))"
+        )
+        st.dataframe(
+            build_shift_before_after_df(display.shift_before_after_rows),
+            width="stretch",
+            hide_index=True,
+        )
+
+    if display.green_blue_issues:
+        with st.expander(
+            f"{PREVIEW_SEVERITY_LABELS[PreviewSeverity.GREEN_BLUE]} "
+            f"({display.green_blue_count} automatic item(s))",
+            expanded=display.highest_severity is PreviewSeverity.GREEN_BLUE,
+        ):
+            if display.incomplete_duty_count > 0:
+                st.caption(
+                    f"Duty log incomplete on {display.incomplete_duty_count} shift(s): "
+                    "excluded from duty averages only; driving and break observations remain intact."
+                )
+            st.dataframe(
+                build_preview_issues_df(display.green_blue_issues),
+                width="stretch",
+                hide_index=True,
+            )
+
+    # 3. Driver validation & speed coverage summary + Hub reconciliation
+    if display.driver_validation_rows:
+        st.markdown("### ✅ Driver Validation & Speed Coverage Summary")
+        st.dataframe(
+            build_driver_validation_df(display.driver_validation_rows),
+            width="stretch",
+            hide_index=True,
+        )
+
+    if display.hub_summary_rows:
+        st.markdown("### 🏢 Hub Reconciliation Summary (CSV 3)")
+        st.dataframe(
+            build_hub_reconciliation_df(display.hub_summary_rows),
+            width="stretch",
+            hide_index=True,
+        )
+
+    # 4. Before / After ranking impact (`legacy` vs `scorecard`)
+    if display.ranking_impact_rows:
+        st.markdown("### 📊 Predicted Before -> After Ranking Impact")
+        legacy_moved = sum(
+            1 for r in display.ranking_impact_rows if r.mode == "legacy" and r.changed
+        )
+        scorecard_moved = sum(
+            1
+            for r in display.ranking_impact_rows
+            if r.mode == "scorecard" and r.changed
+        )
+        st.caption(
+            f"Ranking window: {display.ranking_window.start_date.isoformat()} to "
+            f"{display.ranking_window.end_date.isoformat()} · "
+            f"Legacy mode changes: {legacy_moved} · "
+            f"Scorecard mode changes: {scorecard_moved}"
+        )
+        st.dataframe(
+            build_ranking_impact_df(display.ranking_impact_rows),
+            width="stretch",
+            hide_index=True,
+        )
+
+
+def _store_sanitized_preview_metadata(
+    session_map: MutableMapping[str, Any],
+    preview: ImportPreviewResult,
+) -> bool:
+    """Stores sanitized preview metadata under `samsara_*` keys; clears consent if changed."""
+    prev_fp = session_map.get(SAMSARA_LAST_PREVIEW_FINGERPRINT_KEY)
+    consent_cleared = False
+    if prev_fp is not None and prev_fp != preview.preview_fingerprint:
+        consent_cleared = clear_stale_samsara_consent_state(session_map)
+
+    session_map[SAMSARA_LAST_PREVIEW_FINGERPRINT_KEY] = preview.preview_fingerprint
+    session_map[SAMSARA_LAST_PREVIEW_META_KEY] = {
+        "preview_fingerprint": preview.preview_fingerprint,
+        "source_digest": preview.source_digest,
+        "actor": preview.actor,
+        "rule_version": preview.rule_version,
+        "highest_severity": (
+            preview.highest_severity.value
+            if preview.highest_severity is not None
+            else None
+        ),
+        "red_count": preview.red_count,
+        "yellow_count": preview.yellow_count,
+        "green_blue_count": preview.green_blue_count,
+        "yellow_issue_ids": list(preview.yellow_issue_ids),
+        "covered_window_start": (
+            preview.covered_window.start_date.isoformat()
+            if preview.covered_window is not None
+            else None
+        ),
+        "covered_window_end": (
+            preview.covered_window.end_date.isoformat()
+            if preview.covered_window is not None
+            else None
+        ),
+    }
+    return consent_cleared
+
+
 def render_samsara_import_view(
     *,
     auth_context: AuthContext | None = None,
@@ -557,7 +1647,7 @@ def render_samsara_import_view(
     as_of_date: date | None = None,
     async_runner: Callable[[Awaitable[Any]], Any] | None = None,
 ) -> SamsaraUploadViewResult | None:
-    """Renders the Manager-only Samsara CSV upload & identity resolution view (Rows 32a–32b)."""
+    """Renders the Manager-only Samsara CSV upload, identity & preview view (Rows 32a–33a)."""
     try:
         ctx = require_explicit_manager(auth_context)
     except AuthorizationError:
@@ -652,13 +1742,16 @@ def render_samsara_import_view(
 
     session_map = cast(MutableMapping[str, Any], st.session_state)
     existing_decisions = get_stored_identity_decisions(session_map)
+    existing_shift_decisions = get_stored_shift_match_decisions(session_map)
 
     try:
-        proposal = load_samsara_import_proposal(
+        preview_bundle = load_samsara_import_preview(
             uploads,
             auth_context=ctx,
             selected_window=selected_window,
             identity_decisions=tuple(existing_decisions.values()),
+            shift_match_decisions=tuple(existing_shift_decisions.values()),
+            as_of_date=ref_today,
             session_factory=session_factory,
             async_runner=async_runner,
         )
@@ -668,13 +1761,14 @@ def render_samsara_import_view(
         )
         return None
     except Exception:
-        logger.exception("Failed to resolve Samsara CSV import proposal.")
+        logger.exception("Failed to build read-only Samsara CSV import preview.")
         st.warning(
             "Unable to analyze uploaded Samsara CSV files right now. "
             "Please try again shortly."
         )
         return None
 
+    proposal = preview_bundle.reconciled.proposal
     detected_files = build_detected_upload_summaries(proposal)
     source_digest = proposal.source_digest or compute_batch_source_digest(
         [f.sha256 for f in detected_files]
@@ -708,6 +1802,7 @@ def render_samsara_import_view(
             "Samsara CSV header signature."
         )
 
+    db_degraded = bool(st.session_state.get("db_read_error", False))
     (
         new_decisions,
         auto_resolved_count,
@@ -716,7 +1811,13 @@ def render_samsara_import_view(
     ) = _render_identity_resolution_section(
         proposal,
         existing_decisions=existing_decisions,
-        db_degraded=bool(st.session_state.get("db_read_error", False)),
+        db_degraded=db_degraded,
+    )
+
+    new_shift_decisions = _render_shift_match_resolution_section(
+        proposal,
+        existing_decisions=existing_shift_decisions,
+        db_degraded=db_degraded,
     )
 
     consent_state_cleared = False
@@ -729,38 +1830,60 @@ def render_samsara_import_view(
         session_map.pop(SAMSARA_IDENTITY_DECISIONS_KEY, None)
         session_map.pop(SAMSARA_IDENTITY_DECISIONS_DIGEST_KEY, None)
 
-    if new_decisions != existing_decisions:
+    new_shift_digest = compute_shift_match_decisions_digest(new_shift_decisions)
+    prev_shift_digest = session_map.get(SAMSARA_SHIFT_DECISIONS_DIGEST_KEY)
+    if new_shift_decisions:
+        session_map[SAMSARA_SHIFT_DECISIONS_KEY] = dict(new_shift_decisions)
+        session_map[SAMSARA_SHIFT_DECISIONS_DIGEST_KEY] = new_shift_digest
+    else:
+        session_map.pop(SAMSARA_SHIFT_DECISIONS_KEY, None)
+        session_map.pop(SAMSARA_SHIFT_DECISIONS_DIGEST_KEY, None)
+
+    decisions_changed = (
+        new_decisions != existing_decisions
+        or new_shift_decisions != existing_shift_decisions
+    )
+    if decisions_changed:
         clear_stale_samsara_consent_state(session_map)
         consent_state_cleared = True
         try:
-            proposal = load_samsara_import_proposal(
+            preview_bundle = load_samsara_import_preview(
                 uploads,
                 auth_context=ctx,
                 selected_window=selected_window,
                 identity_decisions=tuple(new_decisions.values()),
+                shift_match_decisions=tuple(new_shift_decisions.values()),
+                as_of_date=ref_today,
                 session_factory=session_factory,
                 async_runner=async_runner,
             )
+            proposal = preview_bundle.reconciled.proposal
         except AuthorizationError:
             st.error(
-                "Dispatch Manager authorization is required to resolve driver identities."
+                "Dispatch Manager authorization is required to re-evaluate import preview."
             )
             return None
         except Exception:
             logger.exception(
-                "Failed to re-resolve Samsara import proposal with updated decisions."
+                "Failed to rebuild Samsara import preview with updated decisions."
             )
             st.warning(
-                "Unable to re-evaluate driver identity selections right now. "
+                "Unable to re-evaluate import preview selections right now. "
                 "Please try again shortly."
             )
             return None
     elif (
         prev_decisions_digest is not None
         and prev_decisions_digest != new_decisions_digest
-    ):
+    ) or (prev_shift_digest is not None and prev_shift_digest != new_shift_digest):
         clear_stale_samsara_consent_state(session_map)
         consent_state_cleared = True
+
+    if _store_sanitized_preview_metadata(session_map, preview_bundle.preview):
+        consent_state_cleared = True
+
+    preview_display = build_samsara_preview_display_model(preview_bundle)
+    _render_three_tier_preview_section(preview_display)
 
     unresolved_identity_count = sum(
         1
@@ -785,6 +1908,10 @@ def render_samsara_import_view(
         unresolved_identity_count=unresolved_identity_count,
         incomplete_duty_shift_count=incomplete_duty_count,
         consent_state_cleared=consent_state_cleared,
+        shift_match_decisions=MappingProxyType(dict(new_shift_decisions)),
+        preview_bundle=preview_bundle,
+        preview_result=preview_bundle.preview,
+        preview_display=preview_display,
     )
 
 
@@ -792,28 +1919,55 @@ __all__ = [
     "CSV_FILE_KIND_LABELS",
     "IDENTITY_ACTION_LABELS",
     "IDENTITY_ACTION_OPTIONS",
+    "PREVIEW_SEVERITY_LABELS",
     "SAMSARA_CONSENT_STATE_KEYS",
     "SAMSARA_DERIVED_STATE_KEYS",
     "SAMSARA_DERIVED_STATE_PREFIXES",
     "SAMSARA_EXPORT_PROMPT_PATH",
     "SAMSARA_IDENTITY_DECISIONS_DIGEST_KEY",
     "SAMSARA_IDENTITY_DECISIONS_KEY",
+    "SAMSARA_LAST_PREVIEW_FINGERPRINT_KEY",
+    "SAMSARA_LAST_PREVIEW_META_KEY",
+    "SAMSARA_SHIFT_DECISIONS_DIGEST_KEY",
+    "SAMSARA_SHIFT_DECISIONS_KEY",
     "SAMSARA_UPLOAD_SIGNATURE_KEY",
+    "SHIFT_MATCH_ACTION_LABELS",
+    "SHIFT_MATCH_ACTION_OPTIONS",
+    "SHIFT_MATCH_ISSUE_CODES",
+    "VALIDATION_STATUS_LABELS",
     "DetectedUploadFileSummary",
+    "DriverValidationDisplayRow",
+    "HubSummaryDisplayRow",
+    "PreviewIssueDisplayRow",
+    "RankingImpactDisplayRow",
+    "SamsaraPreviewDisplayModel",
     "SamsaraUploadViewResult",
+    "ShiftBeforeAfterDisplayRow",
     "build_detected_upload_summaries",
+    "build_driver_validation_df",
+    "build_hub_reconciliation_df",
+    "build_preview_issues_df",
+    "build_ranking_impact_df",
+    "build_samsara_preview_display_model",
+    "build_shift_before_after_df",
     "build_uploaded_files_summary_df",
     "clear_stale_samsara_consent_state",
     "clear_stale_samsara_derived_state",
     "compute_identity_decisions_digest",
+    "compute_shift_match_decisions_digest",
     "compute_upload_input_signature",
     "extract_raw_csv_uploads",
     "format_csv_file_kind",
+    "format_preview_severity",
+    "format_validation_status",
     "get_stored_identity_decisions",
+    "get_stored_shift_match_decisions",
     "identity_widget_key_token",
     "load_samsara_export_prompt_text",
+    "load_samsara_import_preview",
     "load_samsara_import_proposal",
     "render_samsara_import_view",
     "run_async",
+    "shift_match_widget_key_token",
     "sync_upload_signature_and_clear_stale_state",
 ]

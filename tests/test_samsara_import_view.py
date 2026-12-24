@@ -1,4 +1,4 @@
-"""Tests for Manager-only Samsara CSV upload view (`src/ui/samsara_import_view.py`, Row 32a).
+"""Tests for Manager-only Samsara CSV import view (`src/ui/samsara_import_view.py`, Rows 32a–33a).
 
 Executes against real async SQLite, real `tests/fixtures/scorecards/` CSVs, and real
 `src/samsara_preview.py` / `src/samsara_csv.py` (zero mocked local `src/` services),
@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import csv
 import hashlib
+import io
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
-from datetime import date
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any, Self
 
@@ -39,17 +41,23 @@ from src.database import (
     DriverProfileORM,
     PerformanceArchivedDriverORM,
     SamsaraDriverMappingORM,
+    SamsaraImportBatchORM,
+    SamsaraShiftRecordORM,
 )
 from src.performance_models import (
+    CanonicalDriverIdentity,
     CsvFileKind,
     DateWindow,
     DriverIdentityKind,
     IdentityResolutionAction,
+    PreviewSeverity,
+    SummaryValidationResult,
 )
 from src.samsara_csv import (
     RawCsvUpload,
     compute_batch_source_digest,
     compute_file_sha256,
+    compute_natural_shift_key,
 )
 from src.ui import samsara_import_view as imp_mod
 
@@ -184,6 +192,8 @@ def _install_fake_widgets(
         "errors": [],
         "warnings": [],
         "infos": [],
+        "successes": [],
+        "metrics": [],
         "captions": [],
         "subheaders": [],
         "markdowns": [],
@@ -193,6 +203,8 @@ def _install_fake_widgets(
         "file_uploaders": [],
         "selectboxes": {},
         "text_inputs": {},
+        "buttons": [],
+        "checkboxes": {},
         "session_keys_written": [],
     }
 
@@ -232,6 +244,24 @@ def _install_fake_widgets(
         st, "info", lambda msg, **_kw: recorded["infos"].append(str(msg))
     )
     monkeypatch.setattr(
+        st, "success", lambda msg, **_kw: recorded["successes"].append(str(msg))
+    )
+    monkeypatch.setattr(
+        st,
+        "metric",
+        lambda label, value, delta=None, **_kw: recorded["metrics"].append(
+            {"label": str(label), "value": value, "delta": delta}
+        ),
+    )
+    monkeypatch.setattr(
+        st,
+        "button",
+        lambda label, **kw: (
+            recorded["buttons"].append({"label": str(label), "key": kw.get("key")})
+            or False
+        ),
+    )
+    monkeypatch.setattr(
         st,
         "code",
         lambda body, language=None, **_kw: recorded["codes"].append(
@@ -250,6 +280,7 @@ def _install_fake_widgets(
     def _fake_checkbox(label: str, value: bool = False, **kw: Any) -> bool:
         key = str(kw.get("key") or label)
         res = bool(values[key]) if key in values else bool(value)
+        recorded["checkboxes"][key] = {"label": str(label), "value": res}
         _record_key(kw.get("key"), res)
         return res
 
@@ -324,12 +355,15 @@ def _collect_all_rendered_text(recorded: dict[str, Any]) -> str:
         "errors",
         "warnings",
         "infos",
+        "successes",
         "captions",
         "subheaders",
         "markdowns",
         "expanders",
     ):
         parts.extend(str(item) for item in recorded[key])
+    for metric_entry in recorded["metrics"]:
+        parts.append(f"{metric_entry['label']}: {metric_entry['value']}")
     for code_entry in recorded["codes"]:
         parts.append(str(code_entry["body"]))
     for df in recorded["dataframes"]:
@@ -562,7 +596,7 @@ def test_shuffled_and_renamed_3_file_kit_detected_by_headers_with_zero_db_writes
     assert result.source_digest == expected_batch_digest
 
     # Summary dataframe rendered with sanitized filenames, normalized types, row counts & SHA-256
-    assert len(recorded["dataframes"]) == 1
+    assert len(recorded["dataframes"]) >= 1
     df = recorded["dataframes"][0]
     assert set(df["File"].tolist()) == {"c.csv", "a.csv", "b.csv"}
     assert set(df["Detected Type"].tolist()) == {
@@ -605,7 +639,7 @@ def test_unrecognized_csv_displays_unrecognized_type_cleanly(
     assert result.detected_files[0].file_kind is None
     assert result.detected_files[0].file_kind_label == "Unrecognized"
     assert result.detected_files[0].sha256 == compute_file_sha256(bad_csv.getvalue())
-    assert len(recorded["dataframes"]) == 1
+    assert len(recorded["dataframes"]) >= 1
     assert recorded["dataframes"][0]["Detected Type"].tolist() == ["Unrecognized"]
 
 
@@ -1269,3 +1303,959 @@ def test_input_or_window_change_clears_all_samsara_identity_keys(
     assert r2 is not None
     assert r2.stale_state_cleared is True
     assert not any(str(k).startswith("samsara_identity_") for k in st.session_state)
+
+
+# ---------------------------------------------------------------------------
+# 10. Row 33a — Three-Tier Preview, Impact Display & Shift Match Controls
+# ---------------------------------------------------------------------------
+
+
+def _rewrite_csv_rows(
+    raw_bytes: bytes,
+    mutate_fn: Any,
+) -> bytes:
+    """Rewrites a CSV file in memory by applying `mutate_fn(headers, rows)`."""
+    text = raw_bytes.decode("utf-8-sig")
+    reader = csv.reader(io.StringIO(text))
+    all_rows = list(reader)
+    headers = list(all_rows[0])
+    body = [list(r) for r in all_rows[1:]]
+    mutate_fn(headers, body)
+    out = io.StringIO(newline="")
+    writer = csv.writer(out, lineterminator="\n")
+    writer.writerow(headers)
+    writer.writerows(body)
+    return out.getvalue().encode("utf-8")
+
+
+def _make_csv_bytes(headers: list[str], rows: list[list[str]]) -> bytes:
+    buf = io.StringIO(newline="")
+    writer = csv.writer(buf, lineterminator="\n")
+    writer.writerow(headers)
+    writer.writerows(rows)
+    return buf.getvalue().encode("utf-8")
+
+
+@pytest.mark.parametrize(
+    ("label", "auth_ctx"),
+    [
+        ("none_with_ambient_mgr", None),
+        ("unauthenticated", _UNAUTH),
+        ("driver_no_pin", _DRV_NO_PIN),
+        ("driver_with_pin", _DRV_PIN),
+    ],
+)
+def test_load_samsara_import_preview_fails_closed_before_any_sql(
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+    label: str,
+    auth_ctx: AuthContext | None,
+) -> None:
+    engine, sf = sqlite_env
+    st.session_state[SESSION_MANAGER_EMAIL_KEY] = "fleet.manager@example.com"
+
+    sql_count = 0
+
+    @event.listens_for(engine.sync_engine, "before_cursor_execute")
+    def _count_sql(*_args: Any) -> None:
+        nonlocal sql_count
+        sql_count += 1
+
+    uploads = [
+        RawCsvUpload(
+            filename="shifts.csv",
+            content=(FIXTURE_DIR / "shifts.csv").read_bytes(),
+        )
+    ]
+    with pytest.raises(AuthorizationError):
+        imp_mod.load_samsara_import_preview(
+            uploads,
+            auth_context=auth_ctx,
+            as_of_date=_TODAY,
+            session_factory=sf,
+        )
+    assert sql_count == 0, f"Unexpected SQL in load_samsara_import_preview for {label}"
+
+
+def test_mixed_red_yellow_green_blue_preview_renders_all_three_tiers_and_zero_writes(
+    monkeypatch: pytest.MonkeyPatch,
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    engine, sf = sqlite_env
+    asyncio.run(_seed_roster(sf))
+
+    # Seed one pre-existing committed shift for Fixture Driver 01's first in-window row
+    # with a 5-minute driving duration difference to trigger a real UPDATE diff!
+    shifts_raw = (FIXTURE_DIR / "shifts.csv").read_bytes()
+    s_reader = list(csv.DictReader(io.StringIO(shifts_raw.decode("utf-8-sig"))))
+    d01_row = next(
+        r
+        for r in s_reader
+        if r["Driver name"] == "Fixture Driver 01"
+        and "2026-12-09" <= r["Shift date (PT, date shift began)"] <= "2026-12-22"
+    )
+    d01_shift_id = d01_row["Shift ID"]
+    d01_shift_date = date.fromisoformat(d01_row["Shift date (PT, date shift began)"])
+
+    async def _seed_historical_shift() -> None:
+        d01_ident = CanonicalDriverIdentity.for_scheduler(
+            "Fixture Driver 01", external_samsara_id="D01"
+        )
+        nat_key = compute_natural_shift_key(
+            driver_identity=d01_ident,
+            shift_date=d01_shift_date,
+            on_duty_start_utc=datetime(
+                d01_shift_date.year,
+                d01_shift_date.month,
+                d01_shift_date.day,
+                14,
+                0,
+                tzinfo=UTC,
+            ),
+            first_drive_departure_utc=datetime(
+                d01_shift_date.year,
+                d01_shift_date.month,
+                d01_shift_date.day,
+                14,
+                5,
+                tzinfo=UTC,
+            ),
+            last_drive_return_utc=datetime(
+                d01_shift_date.year,
+                d01_shift_date.month,
+                d01_shift_date.day,
+                21,
+                5,
+                tzinfo=UTC,
+            ),
+            off_duty_utc=datetime(
+                d01_shift_date.year,
+                d01_shift_date.month,
+                d01_shift_date.day,
+                21,
+                19,
+                tzinfo=UTC,
+            ),
+            samsara_shift_id=d01_shift_id,
+        )
+        async with sf() as db:
+            batch = SamsaraImportBatchORM(
+                status="committed",
+                window_start_date=d01_shift_date,
+                window_end_date=d01_shift_date,
+                source_basenames_json=["prior.csv"],
+                file_sha256_hashes_json={"prior.csv": "a" * 64},
+                content_set_digest="b" * 64,
+                reconciliation_json={},
+                inserted_shift_count=1,
+                preview_digest="c" * 64,
+                yellow_acknowledgements_json={},
+                actor="fleet.manager@example.com",
+                committed_at=datetime(2026, 12, 10, 12, 0, tzinfo=UTC),
+            )
+            db.add(batch)
+            await db.flush()
+            db.add(
+                SamsaraShiftRecordORM(
+                    canonical_driver_key=d01_ident.canonical_key,
+                    shift_date=d01_shift_date,
+                    on_duty_start_at=datetime(
+                        d01_shift_date.year,
+                        d01_shift_date.month,
+                        d01_shift_date.day,
+                        14,
+                        0,
+                        tzinfo=UTC,
+                    ),
+                    first_drive_departure_at=datetime(
+                        d01_shift_date.year,
+                        d01_shift_date.month,
+                        d01_shift_date.day,
+                        14,
+                        5,
+                        tzinfo=UTC,
+                    ),
+                    last_drive_return_at=datetime(
+                        d01_shift_date.year,
+                        d01_shift_date.month,
+                        d01_shift_date.day,
+                        21,
+                        5,
+                        tzinfo=UTC,
+                    ),
+                    off_duty_at=datetime(
+                        d01_shift_date.year,
+                        d01_shift_date.month,
+                        d01_shift_date.day,
+                        21,
+                        19,
+                        tzinfo=UTC,
+                    ),
+                    driving_seconds=22200,  # 06:10 vs CSV value (real historical edit!)
+                    on_duty_seconds=26340,
+                    break_seconds=3840,
+                    speeding_seconds=60,
+                    speed_tracked_seconds=22500,
+                    duty_record_incomplete=False,
+                    quality_codes_json=[],
+                    samsara_shift_id=d01_shift_id,
+                    natural_shift_key=nat_key,
+                    source_import_batch_id=batch.id,
+                    last_updated_batch_id=batch.id,
+                    version=1,
+                )
+            )
+            await db.commit()
+
+    asyncio.run(_seed_historical_shift())
+
+    # Mutate drivers.csv so D02 has a material total drive time mismatch (+15 min -> Yellow)
+    def _mutate_drivers(headers: list[str], body: list[list[str]]) -> None:
+        name_idx = headers.index("Driver name")
+        tot_idx = headers.index("Total drive time (HH:MM)")
+        for row in body:
+            if row[name_idx] == "Fixture Driver 02":
+                hh, mm = (int(x) for x in row[tot_idx].split(":"))
+                total_m = hh * 60 + mm + 15
+                row[tot_idx] = f"{total_m // 60:02d}:{total_m % 60:02d}"
+                break
+
+    mutated_drivers = _rewrite_csv_rows(
+        (FIXTURE_DIR / "drivers.csv").read_bytes(), _mutate_drivers
+    )
+
+    # Mutate hub.csv so Total driving duration is off by +20 min -> Yellow CSV 3 mismatch
+    def _mutate_hub(headers: list[str], body: list[list[str]]) -> None:
+        m_idx = headers.index("Metric")
+        v_idx = headers.index("Value")
+        for row in body:
+            if (
+                "total drive" in row[m_idx].lower()
+                or "total driving" in row[m_idx].lower()
+            ):
+                hh, mm = (int(x) for x in row[v_idx].split(":"))
+                total_m = hh * 60 + mm + 20
+                row[v_idx] = f"{total_m // 60:02d}:{total_m % 60:02d}"
+                break
+
+    mutated_hub = _rewrite_csv_rows((FIXTURE_DIR / "hub.csv").read_bytes(), _mutate_hub)
+
+    mixed_uploads = [
+        _FakeUploadedFile("hub_mut.csv", mutated_hub),
+        _FakeUploadedFile("drivers_mut.csv", mutated_drivers),
+        _FakeUploadedFile("shifts_kit.csv", shifts_raw),
+    ]
+
+    write_sql: list[str] = []
+
+    @event.listens_for(engine.sync_engine, "before_cursor_execute")
+    def _track_writes(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+        if statement.strip().upper().startswith(_WRITE_SQL_PREFIXES):
+            write_sql.append(statement.strip())
+
+    window_inputs: dict[str, Any] = {
+        "samsara_use_explicit_window": True,
+        "samsara_window_start": date(2026, 12, 9),
+        "samsara_window_end": date(2026, 12, 22),
+    }
+
+    recorded = _install_fake_widgets(
+        monkeypatch, uploaded_files=mixed_uploads, inputs=dict(window_inputs)
+    )
+    res = imp_mod.render_samsara_import_view(
+        auth_context=_MGR,
+        session_factory=sf,
+        as_of_date=_TODAY,
+    )
+
+    assert res is not None
+    assert res.preview_bundle is not None
+    assert res.preview_result is not None
+    assert res.preview_display is not None
+
+    disp = res.preview_display
+    prev = res.preview_result
+
+    # Exact 3-tier counts match server ImportPreviewResult
+    assert disp.red_count == prev.red_count > 0
+    assert disp.yellow_count == prev.yellow_count >= 3
+    assert disp.green_blue_count == prev.green_blue_count >= 25
+    assert disp.highest_severity is PreviewSeverity.RED
+    assert disp.is_blocked is True
+
+    # Read-only 33a: zero Commit buttons and zero consent acknowledgement checkboxes
+    assert recorded["buttons"] == []
+    assert "samsara_yellow_ack" not in recorded["checkboxes"]
+
+    all_output = _collect_all_rendered_text(recorded)
+
+    # 1. Highest-severity status header & all three tier labels (icon + text)
+    assert "🔴 Red · Fix Required" in all_output
+    assert "🟡 Yellow · Review & Acknowledge" in all_output
+    assert "🟢 Green / Blue · Handled Automatically" in all_output
+    # Red blocks progress even with mixed Yellow issues
+    assert any(
+        "blocked" in err.lower() or "fix required" in err.lower()
+        for err in recorded["errors"]
+    )
+
+    # 2. Categorized Red issue includes filename, row, field, alias, reason & remedy
+    red_rows = disp.red_issues
+    assert red_rows
+    d18_red = next(
+        r for r in red_rows if "Fixture Driver 18" in r.driver_or_shift_alias
+    )
+    assert d18_red.remedy != "—"
+    assert d18_red.remedy in all_output
+    assert d18_red.filename in all_output
+
+    # 3. Yellow CSV 1 & CSV 3 mismatches include expected / computed / delta / unit / source
+    yellow_rows = disp.yellow_issues
+    c1_mismatch = [r for r in yellow_rows if r.source_label == "CSV 1 · Driver Summary"]
+    c3_mismatch = [r for r in yellow_rows if r.source_label == "CSV 3 · Hub Summary"]
+    assert c1_mismatch, "Expected at least one Yellow CSV 1 mismatch issue"
+    assert c3_mismatch, "Expected at least one Yellow CSV 3 mismatch issue"
+    for y_row in (c1_mismatch[0], c3_mismatch[0]):
+        assert y_row.expected_value != "—"
+        assert y_row.computed_value != "—"
+        assert y_row.delta_value != "—"
+        assert y_row.unit != "—"
+        assert y_row.expected_value in all_output
+        assert y_row.computed_value in all_output
+        assert y_row.delta_value in all_output
+
+    # 4. Historical CSV 2 edit renders Before -> After diff
+    assert len(disp.shift_before_after_rows) >= 1
+    upd_row = disp.shift_before_after_rows[0]
+    assert upd_row.driver_label == "Fixture Driver 01"
+    assert "->" in upd_row.change_summary
+    assert upd_row.before_value != upd_row.after_value
+    assert "Before" in all_output and "After" in all_output
+
+    # 5. Green/Blue automatic items (Duty log incomplete & zero-shift auto-skip) displayed
+    assert any(r.code == "DUTY_LOG_INCOMPLETE" for r in disp.green_blue_issues)
+    assert any("ZERO_SHIFT" in r.code for r in disp.green_blue_issues)
+    assert "Duty log incomplete" in all_output
+
+    # 6. Driver validation & hub reconciliation tables populated
+    d02_val = next(
+        v for v in disp.driver_validation_rows if v.driver_label == "Fixture Driver 02"
+    )
+    assert d02_val.validation_result is SummaryValidationResult.MISMATCHED
+    assert d02_val.validation_label == "Mismatched"
+    d03_val = next(
+        v for v in disp.driver_validation_rows if v.driver_label == "Fixture Driver 03"
+    )
+    assert d03_val.validation_result is SummaryValidationResult.VALIDATED
+    assert d03_val.validation_label == "Matched"
+    assert any(
+        h.validation_result is SummaryValidationResult.MISMATCHED
+        for h in disp.hub_summary_rows
+    )
+
+    # 7. Zero DB write SQL & zero canary leakage
+    assert write_sql == []
+    assert "DROP_ORIGIN_CANARY" not in all_output
+    assert "DROP_DESTINATION_CANARY" not in all_output
+    session_repr = repr(dict(st.session_state))
+    assert "DROP_ORIGIN_CANARY" not in session_repr
+    assert "DROP_DESTINATION_CANARY" not in session_repr
+    # Sanitized preview metadata stored under samsara_* keys only
+    assert (
+        st.session_state[imp_mod.SAMSARA_LAST_PREVIEW_FINGERPRINT_KEY]
+        == prev.preview_fingerprint
+    )
+    assert isinstance(st.session_state[imp_mod.SAMSARA_LAST_PREVIEW_META_KEY], dict)
+
+
+def test_resolving_red_transitions_highest_severity_to_yellow_and_green_blue_with_new_fingerprint(
+    monkeypatch: pytest.MonkeyPatch,
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    engine, sf = sqlite_env
+    asyncio.run(_seed_roster(sf))
+
+    write_sql: list[str] = []
+
+    @event.listens_for(engine.sync_engine, "before_cursor_execute")
+    def _track_writes(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+        if statement.strip().upper().startswith(_WRITE_SQL_PREFIXES):
+            write_sql.append(statement.strip())
+
+    # Part A: Clean 3-file kit with explicit window starts RED (D18 unresolved),
+    # then resolving D18 -> Archived transitions RED -> GREEN_BLUE with new fingerprint!
+    kit = _load_fixture_kit_shuffled()
+    window_inputs: dict[str, Any] = {
+        "samsara_use_explicit_window": True,
+        "samsara_window_start": date(2026, 12, 9),
+        "samsara_window_end": date(2026, 12, 22),
+    }
+
+    _install_fake_widgets(monkeypatch, uploaded_files=kit, inputs=dict(window_inputs))
+    res_red = imp_mod.render_samsara_import_view(
+        auth_context=_MGR,
+        session_factory=sf,
+        as_of_date=_TODAY,
+    )
+    assert res_red is not None and res_red.preview_display is not None
+    assert res_red.preview_display.highest_severity is PreviewSeverity.RED
+    assert res_red.preview_display.is_blocked is True
+    fp_red = res_red.preview_display.preview_fingerprint
+
+    # Seed stale consent state to prove transition clears it
+    st.session_state["samsara_yellow_ack"] = True
+    st.session_state["samsara_preview_fingerprint"] = fp_red
+
+    d18_token = imp_mod.identity_widget_key_token("id:D18")
+    d18_archive_inputs = {
+        **window_inputs,
+        f"samsara_identity_action_{d18_token}": IdentityResolutionAction.ARCHIVE.value,
+        f"samsara_identity_archive_target_{d18_token}": None,
+        f"samsara_identity_archive_label_{d18_token}": "Fixture Driver 18",
+    }
+    rec_clean = _install_fake_widgets(
+        monkeypatch, uploaded_files=kit, inputs=d18_archive_inputs
+    )
+    res_green = imp_mod.render_samsara_import_view(
+        auth_context=_MGR,
+        session_factory=sf,
+        as_of_date=_TODAY,
+    )
+    assert res_green is not None and res_green.preview_display is not None
+    assert res_green.preview_display.highest_severity is PreviewSeverity.GREEN_BLUE
+    assert res_green.preview_display.red_count == 0
+    assert res_green.preview_display.yellow_count == 0
+    assert res_green.preview_display.green_blue_count > 0
+    assert res_green.preview_display.is_blocked is False
+    assert res_green.preview_display.preview_fingerprint != fp_red
+    assert res_green.consent_state_cleared is True
+    assert "samsara_yellow_ack" not in st.session_state
+    assert any("Handled Automatically" in s for s in rec_clean["successes"])
+
+    # Part B: Same 3-file kit WITHOUT explicit window -> summary-window-missing is YELLOW,
+    # so resolving D18 -> Archived transitions RED -> YELLOW!
+    _install_fake_widgets(monkeypatch, uploaded_files=kit)
+    res_red2 = imp_mod.render_samsara_import_view(
+        auth_context=_MGR,
+        session_factory=sf,
+        as_of_date=_TODAY,
+    )
+    assert res_red2 is not None and res_red2.preview_display is not None
+    assert res_red2.preview_display.highest_severity is PreviewSeverity.RED
+    assert res_red2.preview_display.yellow_count >= 1
+    fp_red2 = res_red2.preview_display.preview_fingerprint
+
+    rec_yellow = _install_fake_widgets(
+        monkeypatch,
+        uploaded_files=kit,
+        inputs={
+            f"samsara_identity_action_{d18_token}": IdentityResolutionAction.ARCHIVE.value,
+            f"samsara_identity_archive_target_{d18_token}": None,
+            f"samsara_identity_archive_label_{d18_token}": "Fixture Driver 18",
+        },
+    )
+    res_yellow = imp_mod.render_samsara_import_view(
+        auth_context=_MGR,
+        session_factory=sf,
+        as_of_date=_TODAY,
+    )
+    assert res_yellow is not None and res_yellow.preview_display is not None
+    assert res_yellow.preview_display.highest_severity is PreviewSeverity.YELLOW
+    assert res_yellow.preview_display.red_count == 0
+    assert res_yellow.preview_display.yellow_count >= 1
+    assert res_yellow.preview_display.is_blocked is False
+    assert res_yellow.preview_display.requires_yellow_ack is True
+    assert res_yellow.preview_display.preview_fingerprint != fp_red2
+    assert any("Review & Acknowledge" in w for w in rec_yellow["warnings"])
+    assert write_sql == []
+
+
+def test_speed_coverage_distinguishes_validated_csv1_bridge_vs_unavailable_denominator(
+    monkeypatch: pytest.MonkeyPatch,
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    _, sf = sqlite_env
+    asyncio.run(_seed_roster(sf))
+
+    # Strip Speed-tracked column from shifts.csv for Fixture Driver 01 & 02 only
+    def _strip_speed_tracked(headers: list[str], body: list[list[str]]) -> None:
+        name_idx = headers.index("Driver name")
+        trk_idx = headers.index("Speed-tracked driving duration (HH:MM)")
+        for row in body:
+            if row[name_idx] in ("Fixture Driver 01", "Fixture Driver 02"):
+                row[trk_idx] = ""
+
+    shifts_missing_trk = _rewrite_csv_rows(
+        (FIXTURE_DIR / "shifts.csv").read_bytes(), _strip_speed_tracked
+    )
+
+    # Mutate drivers.csv so D02 fails CSV 1 validation (bridge ineligible -> unavailable),
+    # while D01 remains VALIDATED (usable CSV 1 bridge!)
+    def _break_d02_summary(headers: list[str], body: list[list[str]]) -> None:
+        name_idx = headers.index("Driver name")
+        tot_idx = headers.index("Total drive time (HH:MM)")
+        for row in body:
+            if row[name_idx] == "Fixture Driver 02":
+                row[tot_idx] = "99:00"
+                break
+
+    drivers_mixed = _rewrite_csv_rows(
+        (FIXTURE_DIR / "drivers.csv").read_bytes(), _break_d02_summary
+    )
+
+    d18_token = imp_mod.identity_widget_key_token("id:D18")
+    inputs: dict[str, Any] = {
+        "samsara_use_explicit_window": True,
+        "samsara_window_start": date(2026, 12, 9),
+        "samsara_window_end": date(2026, 12, 22),
+        f"samsara_identity_action_{d18_token}": IdentityResolutionAction.ARCHIVE.value,
+        f"samsara_identity_archive_target_{d18_token}": None,
+        f"samsara_identity_archive_label_{d18_token}": "Fixture Driver 18",
+    }
+
+    uploads = [
+        _FakeUploadedFile("drivers.csv", drivers_mixed),
+        _FakeUploadedFile("shifts.csv", shifts_missing_trk),
+    ]
+    recorded = _install_fake_widgets(monkeypatch, uploaded_files=uploads, inputs=inputs)
+    res = imp_mod.render_samsara_import_view(
+        auth_context=_MGR,
+        session_factory=sf,
+        as_of_date=_TODAY,
+    )
+    assert res is not None and res.preview_display is not None
+    disp = res.preview_display
+
+    d01_row = next(
+        v for v in disp.driver_validation_rows if v.driver_label == "Fixture Driver 01"
+    )
+    d02_row = next(
+        v for v in disp.driver_validation_rows if v.driver_label == "Fixture Driver 02"
+    )
+    d03_row = next(
+        v for v in disp.driver_validation_rows if v.driver_label == "Fixture Driver 03"
+    )
+
+    assert d01_row.speed_bridge_eligible is True
+    assert "Validated Summary (CSV 1)" in d01_row.speed_coverage_label
+    assert d02_row.speed_bridge_eligible is False
+    assert "Unavailable" in d02_row.speed_coverage_label
+    assert "Exact (Shift-Level)" in d03_row.speed_coverage_label
+
+    all_output = _collect_all_rendered_text(recorded)
+    assert "Validated Summary (CSV 1)" in all_output
+    assert "Unavailable" in all_output
+
+
+def test_shift_match_decision_controls_resolve_changed_anchor_and_clear_consent(
+    monkeypatch: pytest.MonkeyPatch,
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    engine, sf = sqlite_env
+    asyncio.run(_seed_roster(sf))
+
+    d01_ident = CanonicalDriverIdentity.for_scheduler("Fixture Driver 01")
+    existing_nat_key = compute_natural_shift_key(
+        driver_identity=d01_ident,
+        shift_date=date(2026, 12, 15),
+        on_duty_start_utc=datetime(2026, 12, 15, 14, 0, tzinfo=UTC),  # 06:00 PT
+        first_drive_departure_utc=datetime(2026, 12, 15, 14, 5, tzinfo=UTC),
+        last_drive_return_utc=datetime(2026, 12, 15, 21, 5, tzinfo=UTC),
+        off_duty_utc=datetime(2026, 12, 15, 21, 10, tzinfo=UTC),
+    )
+
+    async def _seed_idless_shift() -> None:
+        async with sf() as db:
+            batch = SamsaraImportBatchORM(
+                status="committed",
+                window_start_date=date(2026, 12, 15),
+                window_end_date=date(2026, 12, 15),
+                source_basenames_json=["prior_anchor.csv"],
+                file_sha256_hashes_json={"prior_anchor.csv": "d" * 64},
+                content_set_digest="e" * 64,
+                reconciliation_json={},
+                inserted_shift_count=1,
+                preview_digest="f" * 64,
+                yellow_acknowledgements_json={},
+                actor="fleet.manager@example.com",
+                committed_at=datetime(2026, 12, 16, 12, 0, tzinfo=UTC),
+            )
+            db.add(batch)
+            await db.flush()
+            db.add(
+                SamsaraShiftRecordORM(
+                    canonical_driver_key=d01_ident.canonical_key,
+                    shift_date=date(2026, 12, 15),
+                    on_duty_start_at=datetime(2026, 12, 15, 14, 0, tzinfo=UTC),
+                    first_drive_departure_at=datetime(2026, 12, 15, 14, 5, tzinfo=UTC),
+                    last_drive_return_at=datetime(2026, 12, 15, 21, 5, tzinfo=UTC),
+                    off_duty_at=datetime(2026, 12, 15, 21, 10, tzinfo=UTC),
+                    driving_seconds=23400,
+                    on_duty_seconds=25800,
+                    break_seconds=2400,
+                    speeding_seconds=60,
+                    speed_tracked_seconds=23400,
+                    duty_record_incomplete=False,
+                    quality_codes_json=[],
+                    samsara_shift_id=None,
+                    natural_shift_key=existing_nat_key,
+                    source_import_batch_id=batch.id,
+                    last_updated_batch_id=batch.id,
+                    version=1,
+                )
+            )
+            await db.commit()
+
+    asyncio.run(_seed_idless_shift())
+
+    write_sql: list[str] = []
+
+    @event.listens_for(engine.sync_engine, "before_cursor_execute")
+    def _track_writes(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+        if statement.strip().upper().startswith(_WRITE_SQL_PREFIXES):
+            write_sql.append(statement.strip())
+
+    # Upload overlapping ID-less shift with changed start anchor (06:15 PT instead of 06:00 PT)
+    csv2_headers = [
+        "Driver name",
+        "Shift date (PT, date shift began)",
+        "On-duty start time",
+        "Garage departure time (first drive segment start)",
+        "Garage return time (last drive segment end)",
+        "Off-duty time",
+        "Total driving duration (HH:MM)",
+        "Total on-duty duration (HH:MM)",
+        "Total break duration (HH:MM)",
+        "Total speeding duration (HH:MM)",
+        "Speeding percentage",
+        "6h30m driving target achieved",
+        "Data notes",
+        "Speed-tracked driving duration (HH:MM)",
+    ]
+    changed_anchor_csv = _FakeUploadedFile(
+        "anchor_change.csv",
+        _make_csv_bytes(
+            csv2_headers,
+            [
+                [
+                    "Fixture Driver 01",
+                    "2026-12-15",
+                    "06:15",
+                    "06:20",
+                    "13:20",
+                    "13:25",
+                    "06:35",
+                    "07:10",
+                    "00:35",
+                    "00:01",
+                    "0.25%",
+                    "Yes",
+                    "",
+                    "06:35",
+                ]
+            ],
+        ),
+    )
+
+    # Step 1: Starts RED (`CHANGED_SHIFT_ANCHOR_REQUIRES_DECISION`)
+    rec_1 = _install_fake_widgets(monkeypatch, uploaded_files=[changed_anchor_csv])
+    res_1 = imp_mod.render_samsara_import_view(
+        auth_context=_MGR,
+        session_factory=sf,
+        as_of_date=_TODAY,
+    )
+    assert res_1 is not None and res_1.preview_display is not None
+    assert res_1.preview_display.highest_severity is PreviewSeverity.RED
+    assert any(
+        i.code == "CHANGED_SHIFT_ANCHOR_REQUIRES_DECISION"
+        for i in res_1.preview_display.red_issues
+    )
+    fp_1 = res_1.preview_display.preview_fingerprint
+
+    row_key = "anchor_change.csv:2"
+    token = imp_mod.shift_match_widget_key_token(row_key)
+    action_key = f"samsara_shift_match_action_{token}"
+    target_key = f"samsara_shift_match_target_{token}"
+    assert action_key in rec_1["selectboxes"]
+
+    # Seed stale consent state
+    st.session_state["samsara_yellow_ack"] = True
+    st.session_state["samsara_preview_fingerprint"] = fp_1
+
+    # Step 2: Manager chooses "match_existing" -> RED becomes YELLOW with Before -> After diff!
+    _install_fake_widgets(
+        monkeypatch,
+        uploaded_files=[changed_anchor_csv],
+        inputs={
+            action_key: "match_existing",
+            target_key: existing_nat_key,
+        },
+    )
+    res_2 = imp_mod.render_samsara_import_view(
+        auth_context=_MGR,
+        session_factory=sf,
+        as_of_date=_TODAY,
+    )
+    assert res_2 is not None and res_2.preview_display is not None
+    assert res_2.preview_display.highest_severity is PreviewSeverity.YELLOW
+    assert res_2.preview_display.red_count == 0
+    assert len(res_2.preview_display.shift_before_after_rows) >= 1
+    assert res_2.preview_display.preview_fingerprint != fp_1
+    assert res_2.consent_state_cleared is True
+    assert "samsara_yellow_ack" not in st.session_state
+    assert row_key in res_2.shift_match_decisions
+    assert res_2.shift_match_decisions[row_key].action == "match_existing"
+
+    # Step 3: Manager switches to "insert_new" -> resolves cleanly (no RED/YELLOW), clears consent
+    st.session_state["samsara_yellow_ack"] = True
+    st.session_state["samsara_preview_fingerprint"] = (
+        res_2.preview_display.preview_fingerprint
+    )
+    _install_fake_widgets(
+        monkeypatch,
+        uploaded_files=[changed_anchor_csv],
+        inputs={action_key: "insert_new"},
+    )
+    res_3 = imp_mod.render_samsara_import_view(
+        auth_context=_MGR,
+        session_factory=sf,
+        as_of_date=_TODAY,
+    )
+    assert res_3 is not None and res_3.preview_display is not None
+    assert res_3.preview_display.red_count == 0
+    assert res_3.preview_display.yellow_count == 0
+    assert res_3.consent_state_cleared is True
+    assert res_3.shift_match_decisions[row_key].action == "insert_new"
+    assert write_sql == []
+
+
+def test_ranking_impact_table_displays_legacy_unchanged_and_scorecard_movement(
+    monkeypatch: pytest.MonkeyPatch,
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    engine, sf = sqlite_env
+
+    # Seed two active Morning drivers: Alpha (alphabetically #1 before import)
+    # and Zulu (alphabetically #2 before import).
+    # After importing 6 shifts each, Zulu drives 06:30/shift while Alpha drives 04:30/shift,
+    # so in scorecard mode Zulu jumps from rank #2 -> #1 and Alpha drops #1 -> #2,
+    # while legacy mode stays unchanged (before == after)!
+    async def _seed_two_morning_drivers() -> None:
+        async with sf() as db:
+            db.add_all(
+                [
+                    DriverProfileORM(
+                        name="Alpha Driver",
+                        status="Active",
+                        shift_type="Morning",
+                        roster_order=1,
+                        avail_days_per_wk=5,
+                        min_wkly=3,
+                        max_wkly=5,
+                        target_2wk=8,
+                        target_w1=4,
+                        target_w2=4,
+                        hard_min_wkly=2,
+                    ),
+                    DriverProfileORM(
+                        name="Zulu Driver",
+                        status="Active",
+                        shift_type="Morning",
+                        roster_order=2,
+                        avail_days_per_wk=5,
+                        min_wkly=3,
+                        max_wkly=5,
+                        target_2wk=8,
+                        target_w1=4,
+                        target_w2=4,
+                        hard_min_wkly=2,
+                    ),
+                ]
+            )
+            await db.commit()
+
+    asyncio.run(_seed_two_morning_drivers())
+
+    write_sql: list[str] = []
+
+    @event.listens_for(engine.sync_engine, "before_cursor_execute")
+    def _track_writes(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+        if statement.strip().upper().startswith(_WRITE_SQL_PREFIXES):
+            write_sql.append(statement.strip())
+
+    csv2_headers = [
+        "Driver name",
+        "Shift date (PT, date shift began)",
+        "On-duty start time",
+        "Garage departure time (first drive segment start)",
+        "Garage return time (last drive segment end)",
+        "Off-duty time",
+        "Total driving duration (HH:MM)",
+        "Total on-duty duration (HH:MM)",
+        "Total break duration (HH:MM)",
+        "Total speeding duration (HH:MM)",
+        "Speeding percentage",
+        "6h30m driving target achieved",
+        "Data notes",
+        "Speed-tracked driving duration (HH:MM)",
+    ]
+    rows: list[list[str]] = []
+    for day_offset in range(6):
+        shift_d = date(2026, 12, 10 + day_offset).isoformat()
+        # Alpha: 04:30 drive, higher speeding (2.0%)
+        rows.append(
+            [
+                "Alpha Driver",
+                shift_d,
+                "06:00",
+                "06:05",
+                "11:05",
+                "11:15",
+                "04:30",
+                "05:15",
+                "00:45",
+                "00:05",
+                "1.85%",
+                "No",
+                "",
+                "04:30",
+            ]
+        )
+        # Zulu: 06:30 drive, 0% speeding
+        rows.append(
+            [
+                "Zulu Driver",
+                shift_d,
+                "06:00",
+                "06:05",
+                "13:05",
+                "13:15",
+                "06:30",
+                "07:15",
+                "00:45",
+                "00:00",
+                "0.00%",
+                "Yes",
+                "",
+                "06:30",
+            ]
+        )
+
+    shift_upload = _FakeUploadedFile(
+        "ranking_move.csv", _make_csv_bytes(csv2_headers, rows)
+    )
+    recorded = _install_fake_widgets(monkeypatch, uploaded_files=[shift_upload])
+    res = imp_mod.render_samsara_import_view(
+        auth_context=_MGR,
+        session_factory=sf,
+        as_of_date=_TODAY,
+    )
+    assert res is not None and res.preview_display is not None
+    disp = res.preview_display
+
+    legacy_rows = [r for r in disp.ranking_impact_rows if r.mode == "legacy"]
+    scorecard_rows = [r for r in disp.ranking_impact_rows if r.mode == "scorecard"]
+    assert len(legacy_rows) == 2
+    assert len(scorecard_rows) == 2
+
+    # Legacy mode: before == after for every driver
+    for lr in legacy_rows:
+        assert lr.before_rank == lr.after_rank
+        assert lr.before_score == lr.after_score
+        assert lr.before_tier == lr.after_tier
+        assert lr.changed is False
+
+    # Scorecard mode: Zulu moves #2 -> #1 and Alpha moves #1 -> #2 with score movement!
+    sc_by_driver = {r.driver_name: r for r in scorecard_rows}
+    zulu_sc = sc_by_driver["Zulu Driver"]
+    alpha_sc = sc_by_driver["Alpha Driver"]
+    assert zulu_sc.before_rank == 2
+    assert zulu_sc.after_rank == 1
+    assert zulu_sc.rank_delta == 1
+    assert zulu_sc.after_score is not None and zulu_sc.before_score is not None
+    assert zulu_sc.after_score > zulu_sc.before_score
+    assert alpha_sc.before_rank == 1
+    assert alpha_sc.after_rank == 2
+    assert alpha_sc.rank_delta == -1
+    assert zulu_sc.changed is True
+
+    # Structured ranking impact dataframe rendered with all required columns
+    ranking_dfs = [
+        df
+        for df in recorded["dataframes"]
+        if isinstance(df, pd.DataFrame)
+        and "Mode" in df.columns
+        and "Rank" in df.columns
+    ]
+    assert len(ranking_dfs) == 1
+    rk_df = ranking_dfs[0]
+    assert set(rk_df["Mode"].tolist()) == {"Legacy", "Scorecard"}
+    assert {"Driver", "Shift", "Mode", "Rank", "Rank Delta", "Score", "Tier"}.issubset(
+        set(rk_df.columns)
+    )
+    assert write_sql == []
+
+
+def test_out_of_band_db_change_updates_preview_fingerprint_and_clears_stale_consent(
+    monkeypatch: pytest.MonkeyPatch,
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    _, sf = sqlite_env
+    asyncio.run(_seed_roster(sf))
+    kit = _load_fixture_kit_shuffled()
+    window_inputs: dict[str, Any] = {
+        "samsara_use_explicit_window": True,
+        "samsara_window_start": date(2026, 12, 9),
+        "samsara_window_end": date(2026, 12, 22),
+    }
+
+    _install_fake_widgets(monkeypatch, uploaded_files=kit, inputs=dict(window_inputs))
+    r1 = imp_mod.render_samsara_import_view(
+        auth_context=_MGR,
+        session_factory=sf,
+        as_of_date=_TODAY,
+    )
+    assert r1 is not None and r1.preview_display is not None
+    fp1 = r1.preview_display.preview_fingerprint
+
+    # Simulate manager previously acknowledging fp1
+    st.session_state["samsara_yellow_ack"] = True
+    st.session_state["samsara_preview_fingerprint"] = fp1
+
+    # Another manager adds an active driver to the roster out-of-band
+    async def _add_driver_out_of_band() -> None:
+        async with sf() as db:
+            db.add(
+                DriverProfileORM(
+                    name="Out Of Band Driver",
+                    status="Active",
+                    shift_type="Morning",
+                    roster_order=50,
+                    avail_days_per_wk=5,
+                    min_wkly=3,
+                    max_wkly=5,
+                    target_2wk=8,
+                    target_w1=4,
+                    target_w2=4,
+                    hard_min_wkly=2,
+                )
+            )
+            await db.commit()
+
+    asyncio.run(_add_driver_out_of_band())
+
+    # Same upload, same decisions -> server recomputes a NEW fingerprint & clears stale consent!
+    _install_fake_widgets(monkeypatch, uploaded_files=kit, inputs=dict(window_inputs))
+    r2 = imp_mod.render_samsara_import_view(
+        auth_context=_MGR,
+        session_factory=sf,
+        as_of_date=_TODAY,
+    )
+    assert r2 is not None and r2.preview_display is not None
+    assert r2.preview_display.preview_fingerprint != fp1
+    assert r2.consent_state_cleared is True
+    assert "samsara_yellow_ack" not in st.session_state
+    assert "samsara_preview_fingerprint" not in st.session_state
+    assert (
+        st.session_state[imp_mod.SAMSARA_LAST_PREVIEW_FINGERPRINT_KEY]
+        == r2.preview_display.preview_fingerprint
+    )
