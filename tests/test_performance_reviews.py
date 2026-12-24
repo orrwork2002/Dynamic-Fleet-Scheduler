@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import sqlite3
 from collections.abc import AsyncGenerator
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -27,6 +28,7 @@ from src.database import (
     Base,
     DriverCoachingRecordORM,
     DriverProfileORM,
+    PerformanceArchivedDriverORM,
     PerformanceReviewSnapshotORM,
     RankingPolicyConfigORM,
     SamsaraImportBatchORM,
@@ -59,6 +61,7 @@ from src.performance_store import (
     get_review_snapshot_in_session,
     list_coaching_records_in_session,
     list_review_snapshots_in_session,
+    load_performance_data_bundle_in_session,
     update_coaching_record_in_session,
 )
 from tests.conftest import AttrDict
@@ -910,3 +913,428 @@ async def test_review_snapshot_malformed_timestamp_warns_safely_and_preserves_im
     for canary in canaries:
         assert canary not in caplog.records[0].getMessage()
     assert await _raw_payload_rows() == raw_before
+
+
+def _capture_sql_statements(
+    engine: AsyncEngine,
+) -> tuple[list[tuple[str, Any]], Any]:
+    """Captures `(statement, parameters)` for every SQL statement executed on `engine`."""
+    captured: list[tuple[str, Any]] = []
+
+    def _before_cursor_execute(
+        _conn: Any,
+        _cursor: Any,
+        statement: str,
+        parameters: Any,
+        _context: Any,
+        _executemany: bool,
+    ) -> None:
+        captured.append((statement, parameters))
+
+    event.listen(engine.sync_engine, "before_cursor_execute", _before_cursor_execute)
+    return captured, _before_cursor_execute
+
+
+def _replay_fetched_int_ids(
+    db_file: Path,
+    captured: list[tuple[str, Any]],
+    table_name: str,
+) -> tuple[int, set[int]]:
+    """Replays captured SQL for `table_name` against `db_file` to inspect actual fetched row IDs."""
+    needle = table_name.lower()
+    matching = [
+        (stmt, params)
+        for stmt, params in captured
+        if needle in stmt.lower() and stmt.lstrip().upper().startswith("SELECT")
+    ]
+    fetched_ids: set[int] = set()
+    with sqlite3.connect(db_file) as conn:
+        for stmt, params in matching:
+            cur = conn.execute(stmt, params if params is not None else ())
+            col_names = [desc[0].lower() for desc in (cur.description or ())]
+            id_col = col_names.index("id")
+            for row in cur.fetchall():
+                fetched_ids.add(int(row[id_col]))
+    return len(matching), fetched_ids
+
+
+@pytest.mark.asyncio
+async def test_r15_loads_only_selected_employee_coaching_and_reviews_and_keeps_atomicity(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """R15: Coaching & review queries filter by canonical_driver_key in SQL, keep full history & atomicity."""
+    db_file = tmp_path / "r15_reviews_isolation.db"
+    url = f"sqlite+aiosqlite:///{db_file.as_posix()}"
+    engine_a = create_async_engine(url)
+    engine_b = create_async_engine(url)
+    _enable_sqlite_fks(engine_a)
+    _enable_sqlite_fks(engine_b)
+    async with engine_a.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    factory_a = async_sessionmaker(
+        bind=engine_a, class_=AsyncSession, expire_on_commit=False, autoflush=False
+    )
+    factory_b = async_sessionmaker(
+        bind=engine_b, class_=AsyncSession, expire_on_commit=False, autoflush=False
+    )
+
+    try:
+        async with factory_a() as db:
+            db.add(SystemConstraintParamsORM(id=1))
+            db.add_all(
+                [
+                    DriverProfileORM(
+                        name="Alex",
+                        shift_type="Morning",
+                        min_wkly=3,
+                        max_wkly=5,
+                        hard_min_wkly=2,
+                    ),
+                    DriverProfileORM(
+                        name="Blair",
+                        shift_type="Afternoon",
+                        min_wkly=3,
+                        max_wkly=5,
+                        hard_min_wkly=2,
+                    ),
+                ]
+            )
+            arch = PerformanceArchivedDriverORM(
+                display_label="Dana Former",
+                normalized_label="dana former",
+                samsara_driver_id="SAM-ARCH-R15",
+                created_by="fleet.manager@example.com",
+            )
+            db.add(arch)
+            await db.flush()
+            arch_id = int(arch.id)
+            dana_ident = CanonicalDriverIdentity.for_archived(
+                arch_id, "Dana Former", external_samsara_id="SAM-ARCH-R15"
+            )
+            await db.commit()
+
+        blair_ident = CanonicalDriverIdentity.for_scheduler("Blair")
+        prior_window = DateWindow(date(2026, 11, 25), date(2026, 12, 8))
+
+        # Seed multiple coaching & review records for Alex (active), Blair (active), and Dana (archived)
+        alex_c1, alex_r1 = await create_coaching_record(
+            driver_identity=_ALEX,
+            coaching_date=date(2026, 12, 10),
+            agreed_objectives="Alex objective 1",
+            manager_notes="ALEX_PRIVATE_NOTE_1",
+            attach_review_window=prior_window,
+            as_of_date=date(2026, 12, 10),
+            auth_context=_MGR_1,
+            session_factory=factory_a,
+        )
+        alex_c2, _ = await create_coaching_record(
+            driver_identity=_ALEX,
+            coaching_date=date(2026, 12, 23),
+            agreed_objectives="Alex objective 2",
+            manager_notes="ALEX_PRIVATE_NOTE_2",
+            auth_context=_MGR_1,
+            session_factory=factory_a,
+        )
+        alex_r2 = await save_performance_review_snapshot(
+            _ALEX,
+            window=_WINDOW,
+            as_of_date=date(2026, 12, 23),
+            auth_context=_MGR_1,
+            session_factory=factory_a,
+        )
+        assert alex_c1.coaching_id is not None and alex_c2.coaching_id is not None
+        assert alex_r1 is not None and alex_r1.snapshot_id is not None
+        assert alex_r2.snapshot_id is not None
+
+        blair_c1, blair_r1 = await create_coaching_record(
+            driver_identity=blair_ident,
+            coaching_date=date(2026, 12, 12),
+            agreed_objectives="Blair private objective",
+            manager_notes="BLAIR_SECRET_CANARY_NOTE",
+            attach_review_window=_WINDOW,
+            as_of_date=date(2026, 12, 12),
+            auth_context=_MGR_1,
+            session_factory=factory_a,
+        )
+        assert blair_c1.coaching_id is not None
+        assert blair_r1 is not None and blair_r1.snapshot_id is not None
+
+        # Also seed a malformed-timestamp review for Blair: loading Alex must NEVER fetch or warn on it!
+        async with factory_a() as db:
+            blair_bad_rev = PerformanceReviewSnapshotORM(
+                canonical_driver_key=blair_ident.canonical_key,
+                as_of_date=date(2026, 12, 14),
+                window_start_date=_WINDOW.start_date,
+                window_end_date=_WINDOW.end_date,
+                actor="fleet.manager@example.com",
+                snapshot_payload_json={
+                    "as_of_utc": "BLAIR_BAD_TS_CANARY",
+                    "kpi_payload": {},
+                    "eligibility_payload": {},
+                },
+                created_at=datetime(2026, 12, 14, 12, 0, tzinfo=UTC),
+            )
+            db.add(blair_bad_rev)
+            await db.commit()
+            blair_bad_rev_id = int(blair_bad_rev.id)
+
+        dana_c1, dana_r1 = await create_coaching_record(
+            driver_identity=dana_ident,
+            coaching_date=date(2026, 12, 15),
+            agreed_objectives="Dana archived objective",
+            manager_notes="DANA_SECRET_CANARY_NOTE",
+            attach_review_window=_WINDOW,
+            as_of_date=date(2026, 12, 15),
+            auth_context=_MGR_1,
+            session_factory=factory_a,
+        )
+        assert dana_c1.coaching_id is not None
+        assert dana_r1 is not None and dana_r1.snapshot_id is not None
+
+        alex_c_ids = {alex_c1.coaching_id, alex_c2.coaching_id}
+        alex_r_ids = {alex_r1.snapshot_id, alex_r2.snapshot_id}
+        blair_c_ids = {blair_c1.coaching_id}
+        blair_r_ids = {blair_r1.snapshot_id, blair_bad_rev_id}
+        dana_c_ids = {dana_c1.coaching_id}
+        dana_r_ids = {dana_r1.snapshot_id}
+
+        captured, listener = _capture_sql_statements(engine_b)
+        try:
+            # 1. load_driver_scorecard for Alex fetches ONLY Alex's coaching & review rows
+            captured.clear()
+            caplog.clear()
+            with caplog.at_level(logging.WARNING):
+                alex_sc = await load_driver_scorecard(
+                    _ALEX,
+                    window=_WINDOW,
+                    as_of_date=date(2026, 12, 23),
+                    auth_context=_MGR_2,
+                    session_factory=factory_b,
+                )
+            c_q, fetched_c = _replay_fetched_int_ids(
+                db_file, captured, "driver_coaching_records"
+            )
+            r_q, fetched_r = _replay_fetched_int_ids(
+                db_file, captured, "performance_review_snapshots"
+            )
+            assert c_q == 1
+            assert r_q == 1
+            assert fetched_c == alex_c_ids
+            assert fetched_r == alex_r_ids
+            assert fetched_c.isdisjoint(blair_c_ids | dana_c_ids)
+            assert fetched_r.isdisjoint(blair_r_ids | dana_r_ids)
+            # Full history for Alex (including prior-window review + attached link) preserved!
+            assert {c.coaching_id for c in alex_sc.coaching_records} == alex_c_ids
+            assert {r.snapshot_id for r in alex_sc.review_snapshots} == alex_r_ids
+            c1_loaded = next(
+                c
+                for c in alex_sc.coaching_records
+                if c.coaching_id == alex_c1.coaching_id
+            )
+            assert c1_loaded.attached_review_snapshot_id == alex_r1.snapshot_id
+            # Blair's malformed review was never fetched, so zero timestamp warnings fired!
+            assert [r for r in caplog.records if r.levelno == logging.WARNING] == []
+
+            # 2. load_driver_scorecard for Archived driver Dana fetches ONLY Dana's rows
+            captured.clear()
+            dana_sc = await load_driver_scorecard(
+                f"archived:{arch_id}",
+                window=_WINDOW,
+                as_of_date=date(2026, 12, 23),
+                auth_context=_MGR_2,
+                session_factory=factory_b,
+            )
+            dc_q, dana_fetched_c = _replay_fetched_int_ids(
+                db_file, captured, "driver_coaching_records"
+            )
+            dr_q, dana_fetched_r = _replay_fetched_int_ids(
+                db_file, captured, "performance_review_snapshots"
+            )
+            assert dc_q == 1
+            assert dr_q == 1
+            assert dana_fetched_c == dana_c_ids
+            assert dana_fetched_r == dana_r_ids
+            assert {c.coaching_id for c in dana_sc.coaching_records} == dana_c_ids
+            assert {r.snapshot_id for r in dana_sc.review_snapshots} == dana_r_ids
+            assert (
+                dana_sc.coaching_records[0].attached_review_snapshot_id
+                == dana_r1.snapshot_id
+            )
+
+            # 3. Direct list helpers also constrain in SQL (including mixed-case canonicalization)
+            captured.clear()
+            listed_c = await list_coaching_records(
+                driver_key="scheduler:Alex",
+                auth_context=_MGR_2,
+                session_factory=factory_b,
+            )
+            _, listed_c_ids = _replay_fetched_int_ids(
+                db_file, captured, "driver_coaching_records"
+            )
+            assert listed_c_ids == alex_c_ids
+            assert {c.coaching_id for c in listed_c} == alex_c_ids
+
+            captured.clear()
+            listed_r = await list_performance_review_snapshots(
+                driver_key="scheduler:Alex",
+                auth_context=_MGR_2,
+                session_factory=factory_b,
+            )
+            _, listed_r_ids = _replay_fetched_int_ids(
+                db_file, captured, "performance_review_snapshots"
+            )
+            assert listed_r_ids == alex_r_ids
+            assert {r.snapshot_id for r in listed_r} == alex_r_ids
+
+            # 4. Attached review atomicity: injected failure on review insert rolls back coaching row
+            async with engine_a.begin() as conn:
+                await conn.execute(
+                    text(
+                        "CREATE TRIGGER trg_r15_fail_attached_review "
+                        "BEFORE INSERT ON performance_review_snapshots "
+                        "BEGIN "
+                        "  SELECT RAISE(ABORT, 'r15 simulated review insert failure'); "
+                        "END;"
+                    )
+                )
+            try:
+                with pytest.raises(
+                    IntegrityError, match="r15 simulated review insert failure"
+                ):
+                    await create_coaching_record(
+                        driver_identity=_ALEX,
+                        coaching_date=date(2026, 12, 24),
+                        agreed_objectives="Must roll back cleanly",
+                        attach_review_window=_WINDOW,
+                        as_of_date=date(2026, 12, 24),
+                        auth_context=_MGR_1,
+                        session_factory=factory_a,
+                    )
+            finally:
+                async with engine_a.begin() as conn:
+                    await conn.execute(
+                        text("DROP TRIGGER IF EXISTS trg_r15_fail_attached_review")
+                    )
+
+            # Reopen on second connection: Alex's coaching & review sets remain unchanged
+            reopened_sc = await load_driver_scorecard(
+                _ALEX,
+                window=_WINDOW,
+                as_of_date=date(2026, 12, 24),
+                auth_context=_MGR_2,
+                session_factory=factory_b,
+            )
+            assert {c.coaching_id for c in reopened_sc.coaching_records} == alex_c_ids
+            assert {r.snapshot_id for r in reopened_sc.review_snapshots} == alex_r_ids
+        finally:
+            event.remove(engine_b.sync_engine, "before_cursor_execute", listener)
+    finally:
+        await engine_a.dispose()
+        await engine_b.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad_ctx",
+    [None, _UNAUTH, _DRV_NO_PIN, _DRV_PIN],
+    ids=[
+        "none_with_ambient_manager",
+        "unauthenticated",
+        "driver_no_pin",
+        "driver_with_pin",
+    ],
+)
+async def test_r15_denied_review_and_scorecard_reads_fail_before_any_sql(
+    bad_ctx: AuthContext | None,
+    dual_conn_db: tuple[
+        AsyncEngine,
+        async_sessionmaker[AsyncSession],
+        AsyncEngine,
+        async_sessionmaker[AsyncSession],
+        int,
+        int,
+    ],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R15: Every denied coaching, review, and scorecard read rejects BEFORE executing any SQL."""
+    engine_a, factory_a, _, _, _, _ = dual_conn_db
+    monkeypatch.setattr(
+        st,
+        "session_state",
+        AttrDict({SESSION_MANAGER_EMAIL_KEY: "fleet.manager@example.com"}),
+    )
+
+    seeded_c, seeded_r = await create_coaching_record(
+        driver_identity=_ALEX,
+        coaching_date=date(2026, 12, 23),
+        agreed_objectives="Goal 1",
+        attach_review_window=_WINDOW,
+        as_of_date=date(2026, 12, 23),
+        auth_context=_MGR_1,
+        session_factory=factory_a,
+    )
+    assert seeded_c.coaching_id is not None
+    assert seeded_r is not None and seeded_r.snapshot_id is not None
+
+    captured, listener = _capture_sql_statements(engine_a)
+    try:
+        captured.clear()
+        with pytest.raises(AuthorizationError):
+            await load_driver_scorecard(
+                _ALEX,
+                window=_WINDOW,
+                auth_context=bad_ctx,
+                session_factory=factory_a,
+            )
+        with pytest.raises(AuthorizationError):
+            await list_coaching_records(
+                driver_key=_ALEX.canonical_key,
+                auth_context=bad_ctx,
+                session_factory=factory_a,
+            )
+        with pytest.raises(AuthorizationError):
+            await get_coaching_record(
+                seeded_c.coaching_id,
+                auth_context=bad_ctx,
+                session_factory=factory_a,
+            )
+        with pytest.raises(AuthorizationError):
+            await list_performance_review_snapshots(
+                driver_key=_ALEX.canonical_key,
+                auth_context=bad_ctx,
+                session_factory=factory_a,
+            )
+        with pytest.raises(AuthorizationError):
+            await get_performance_review_snapshot(
+                seeded_r.snapshot_id,
+                auth_context=bad_ctx,
+                session_factory=factory_a,
+            )
+        with pytest.raises(AuthorizationError):
+            await save_performance_review_snapshot(
+                _ALEX,
+                window=_WINDOW,
+                auth_context=bad_ctx,
+                session_factory=factory_a,
+            )
+
+        async with factory_a() as db:
+            with pytest.raises(AuthorizationError):
+                await load_performance_data_bundle_in_session(
+                    db,
+                    window=_WINDOW,
+                    auth_context=bad_ctx,
+                )
+            with pytest.raises(AuthorizationError):
+                await list_coaching_records_in_session(
+                    db, driver_key=_ALEX.canonical_key, auth_context=bad_ctx
+                )
+            with pytest.raises(AuthorizationError):
+                await list_review_snapshots_in_session(
+                    db, driver_key=_ALEX.canonical_key, auth_context=bad_ctx
+                )
+
+        assert captured == [], f"Denied reads unexpectedly executed SQL: {captured}"
+    finally:
+        event.remove(engine_a.sync_engine, "before_cursor_execute", listener)

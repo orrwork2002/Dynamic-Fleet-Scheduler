@@ -2649,3 +2649,177 @@ async def test_r14_limits_swap_requests_before_materialization_and_warns_safely(
             event.remove(engine.sync_engine, "before_cursor_execute", listener)
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_r15_scorecard_fetches_only_selected_driver_reviews_and_non_detail_skips_tables(
+    tmp_path: Path,
+) -> None:
+    """R15: `load_driver_scorecard` materializes only the selected driver's coaching/reviews; overview/trend/ranking skip them."""
+    db_file = tmp_path / "r15_service_reviews.db"
+    engine = create_async_engine(f"sqlite+aiosqlite:///{db_file.as_posix()}")
+    _enable_sqlite_fks(engine)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    factory = async_sessionmaker(
+        bind=engine, class_=AsyncSession, expire_on_commit=False, autoflush=False
+    )
+
+    try:
+        arch_id, _ = await _seed_rich_dataset(factory)
+        alex_c, alex_r = await create_coaching_record(
+            driver_identity="scheduler:alex",
+            coaching_date=date(2026, 12, 23),
+            agreed_objectives="Alex objective",
+            manager_notes="ALEX_PRIVATE_NOTE",
+            attach_review_window=_WINDOW,
+            as_of_date=date(2026, 12, 22),
+            auth_context=_MGR,
+            session_factory=factory,
+        )
+        blair_c, blair_r = await create_coaching_record(
+            driver_identity="scheduler:blair",
+            coaching_date=date(2026, 12, 23),
+            agreed_objectives="Blair objective",
+            manager_notes="BLAIR_PRIVATE_NOTE",
+            attach_review_window=_WINDOW,
+            as_of_date=date(2026, 12, 22),
+            auth_context=_MGR,
+            session_factory=factory,
+        )
+        dana_c, dana_r = await create_coaching_record(
+            driver_identity=f"archived:{arch_id}",
+            coaching_date=date(2026, 12, 23),
+            agreed_objectives="Dana archived objective",
+            manager_notes="DANA_PRIVATE_NOTE",
+            attach_review_window=_WINDOW,
+            as_of_date=date(2026, 12, 22),
+            auth_context=_MGR,
+            session_factory=factory,
+        )
+        assert alex_c.coaching_id is not None and alex_r is not None
+        assert blair_c.coaching_id is not None and blair_r is not None
+        assert dana_c.coaching_id is not None and dana_r is not None
+        assert (
+            alex_r.snapshot_id is not None
+            and blair_r.snapshot_id is not None
+            and dana_r.snapshot_id is not None
+        )
+
+        captured, listener = _trace_sql_with_params(engine)
+        try:
+            # 1. Overview, trend, and ranking emit ZERO coaching/review queries
+            captured.clear()
+            await load_hub_overview(
+                window=_WINDOW,
+                as_of_date=date(2026, 12, 22),
+                auth_context=_MGR,
+                session_factory=factory,
+            )
+            assert (
+                _fetch_executed_row_ids(db_file, captured, "driver_coaching_records")[0]
+                == 0
+            )
+            assert (
+                _fetch_executed_row_ids(
+                    db_file, captured, "performance_review_snapshots"
+                )[0]
+                == 0
+            )
+
+            captured.clear()
+            await load_daily_trend_points(
+                window=_WINDOW,
+                as_of_date=date(2026, 12, 22),
+                auth_context=_MGR,
+                session_factory=factory,
+            )
+            assert (
+                _fetch_executed_row_ids(db_file, captured, "driver_coaching_records")[0]
+                == 0
+            )
+            assert (
+                _fetch_executed_row_ids(
+                    db_file, captured, "performance_review_snapshots"
+                )[0]
+                == 0
+            )
+
+            captured.clear()
+            async with factory() as db:
+                await load_scorecard_ranking_inputs_in_session(
+                    db,
+                    drivers=[
+                        _make_driver("Alex", "Morning"),
+                        _make_driver("Blair", "Afternoon"),
+                    ],
+                    auth_context=_MGR,
+                    as_of_date=date(2026, 12, 22),
+                    lookback_days=14,
+                )
+            assert (
+                _fetch_executed_row_ids(db_file, captured, "driver_coaching_records")[0]
+                == 0
+            )
+            assert (
+                _fetch_executed_row_ids(
+                    db_file, captured, "performance_review_snapshots"
+                )[0]
+                == 0
+            )
+
+            # 2. load_driver_scorecard for Alex materializes ONLY Alex's coaching & review rows
+            captured.clear()
+            alex_sc = await load_driver_scorecard(
+                "scheduler:alex",
+                window=_WINDOW,
+                as_of_date=date(2026, 12, 22),
+                auth_context=_MGR,
+                session_factory=factory,
+            )
+            c_cnt, c_ids = _fetch_executed_row_ids(
+                db_file, captured, "driver_coaching_records"
+            )
+            r_cnt, r_ids = _fetch_executed_row_ids(
+                db_file, captured, "performance_review_snapshots"
+            )
+            assert c_cnt == 1
+            assert r_cnt == 1
+            assert c_ids == {str(alex_c.coaching_id)}
+            assert r_ids == {str(alex_r.snapshot_id)}
+            assert {c.coaching_id for c in alex_sc.coaching_records} == {
+                alex_c.coaching_id
+            }
+            assert {r.snapshot_id for r in alex_sc.review_snapshots} == {
+                alex_r.snapshot_id
+            }
+
+            # 3. load_driver_scorecard for archived driver Dana materializes ONLY Dana's rows
+            captured.clear()
+            dana_sc = await load_driver_scorecard(
+                f"archived:{arch_id}",
+                window=_WINDOW,
+                as_of_date=date(2026, 12, 22),
+                auth_context=_MGR,
+                session_factory=factory,
+            )
+            dc_cnt, dc_ids = _fetch_executed_row_ids(
+                db_file, captured, "driver_coaching_records"
+            )
+            dr_cnt, dr_ids = _fetch_executed_row_ids(
+                db_file, captured, "performance_review_snapshots"
+            )
+            assert dc_cnt == 1
+            assert dr_cnt == 1
+            assert dc_ids == {str(dana_c.coaching_id)}
+            assert dr_ids == {str(dana_r.snapshot_id)}
+            assert {c.coaching_id for c in dana_sc.coaching_records} == {
+                dana_c.coaching_id
+            }
+            assert {r.snapshot_id for r in dana_sc.review_snapshots} == {
+                dana_r.snapshot_id
+            }
+        finally:
+            event.remove(engine.sync_engine, "before_cursor_execute", listener)
+    finally:
+        await engine.dispose()

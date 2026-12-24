@@ -595,6 +595,7 @@ async def load_driver_scorecard(
             include_coaching_and_reviews=True,
             include_swap_cancellations=True,
             swap_cancellation_driver_key=target_driver_key,
+            coaching_and_review_driver_key=target_driver_key,
             seed_defaults=False,
         )
         return _project_driver_scorecard_from_bundle(bundle, driver_identity_or_key)
@@ -895,6 +896,7 @@ async def create_coaching_record(
             include_coaching_and_reviews=False,
             include_swap_cancellations=True,
             swap_cancellation_driver_key=coaching_dto.driver_identity.canonical_key,
+            coaching_and_review_driver_key=coaching_dto.driver_identity.canonical_key,
             seed_defaults=False,
         )
         scorecard = _project_driver_scorecard_from_bundle(
@@ -1013,6 +1015,7 @@ async def save_performance_review_snapshot(
             include_coaching_and_reviews=False,
             include_swap_cancellations=True,
             swap_cancellation_driver_key=target_driver_key,
+            coaching_and_review_driver_key=target_driver_key,
             seed_defaults=False,
         )
         scorecard = _project_driver_scorecard_from_bundle(

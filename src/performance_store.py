@@ -1688,6 +1688,7 @@ async def load_performance_data_bundle_in_session(
     include_coaching_and_reviews: bool = True,
     include_swap_cancellations: bool = True,
     swap_cancellation_driver_key: CanonicalDriverIdentity | str | None = None,
+    coaching_and_review_driver_key: CanonicalDriverIdentity | str | None = None,
     seed_defaults: bool = False,
 ) -> PerformanceDataBundle:
     """Batch-loads all scorecard inputs in a constant, bounded number of SQL queries.
@@ -1705,6 +1706,11 @@ async def load_performance_data_bundle_in_session(
     canonical_swap_driver_key = (
         coerce_driver_identity(swap_cancellation_driver_key).canonical_key
         if swap_cancellation_driver_key is not None
+        else None
+    )
+    canonical_review_driver_key = (
+        coerce_driver_identity(coaching_and_review_driver_key).canonical_key
+        if coaching_and_review_driver_key is not None
         else None
     )
 
@@ -1989,22 +1995,21 @@ async def load_performance_data_bundle_in_session(
         elif include_previous_window and prev_window.contains(e_dto.shift_date):
             previous_exceptions.append(e_dto)
 
-    # 13. Coaching records & immutable review snapshots (optional for ranking-only reads).
+    # 13. Coaching records & immutable review snapshots (optional & driver-bounded in SQL).
     coaching_records: tuple[DriverCoachingRecordDTO, ...] = ()
     review_snapshots: tuple[PerformanceReviewSnapshotDTO, ...] = ()
     if include_coaching_and_reviews:
-        review_rows = (
-            (
-                await session.execute(
-                    select(PerformanceReviewSnapshotORM).order_by(
-                        PerformanceReviewSnapshotORM.as_of_date.desc(),
-                        PerformanceReviewSnapshotORM.id.desc(),
-                    )
-                )
+        review_stmt = select(PerformanceReviewSnapshotORM)
+        if canonical_review_driver_key is not None:
+            review_stmt = review_stmt.where(
+                PerformanceReviewSnapshotORM.canonical_driver_key
+                == canonical_review_driver_key
             )
-            .scalars()
-            .all()
+        review_stmt = review_stmt.order_by(
+            PerformanceReviewSnapshotORM.as_of_date.desc(),
+            PerformanceReviewSnapshotORM.id.desc(),
         )
+        review_rows = (await session.execute(review_stmt)).scalars().all()
         attached_by_coaching_id: dict[int, int] = {}
         review_dtos: list[PerformanceReviewSnapshotDTO] = []
         for rev in review_rows:
@@ -2020,18 +2025,17 @@ async def load_performance_data_bundle_in_session(
                 )
         review_snapshots = tuple(review_dtos)
 
-        coaching_rows = (
-            (
-                await session.execute(
-                    select(DriverCoachingRecordORM).order_by(
-                        DriverCoachingRecordORM.coaching_date.desc(),
-                        DriverCoachingRecordORM.id.desc(),
-                    )
-                )
+        coaching_stmt = select(DriverCoachingRecordORM)
+        if canonical_review_driver_key is not None:
+            coaching_stmt = coaching_stmt.where(
+                DriverCoachingRecordORM.canonical_driver_key
+                == canonical_review_driver_key
             )
-            .scalars()
-            .all()
+        coaching_stmt = coaching_stmt.order_by(
+            DriverCoachingRecordORM.coaching_date.desc(),
+            DriverCoachingRecordORM.id.desc(),
         )
+        coaching_rows = (await session.execute(coaching_stmt)).scalars().all()
         coaching_records = tuple(
             _coaching_orm_to_dto(
                 c,
@@ -2544,8 +2548,9 @@ async def list_coaching_records_in_session(
 
     stmt = select(DriverCoachingRecordORM)
     if driver_key is not None and driver_key.strip():
+        canonical_driver_key = coerce_driver_identity(driver_key).canonical_key
         stmt = stmt.where(
-            DriverCoachingRecordORM.canonical_driver_key == driver_key.strip()
+            DriverCoachingRecordORM.canonical_driver_key == canonical_driver_key
         )
     stmt = stmt.order_by(
         DriverCoachingRecordORM.coaching_date.desc(),
@@ -2831,8 +2836,9 @@ async def list_review_snapshots_in_session(
 
     stmt = select(PerformanceReviewSnapshotORM)
     if driver_key is not None and driver_key.strip():
+        canonical_driver_key = coerce_driver_identity(driver_key).canonical_key
         stmt = stmt.where(
-            PerformanceReviewSnapshotORM.canonical_driver_key == driver_key.strip()
+            PerformanceReviewSnapshotORM.canonical_driver_key == canonical_driver_key
         )
     stmt = stmt.order_by(
         PerformanceReviewSnapshotORM.as_of_date.desc(),
