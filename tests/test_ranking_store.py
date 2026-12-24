@@ -1834,3 +1834,126 @@ async def test_read_only_paths_match_post_upgrade_scores_on_untouched_legacy_db_
             assert seeded_avail.weight == 25.0
         finally:
             await custom_engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_legacy_9f24a9c_loaders_seeds_and_active_roster_golden() -> None:
+    """Task 1 golden characterization freezing both DB loaders across unseeded, untouched legacy, and customized DBs."""
+    drivers = [
+        _make_driver("Alice", shift_type="Morning", avail_days=5),
+        _make_driver("Bob", shift_type="Morning", avail_days=4),
+        DriverProfile(
+            name="InactiveOutlier",
+            shift_type="Morning",
+            status="Inactive",
+            avail_days_per_wk=7,
+            min_wkly=3,
+            max_wkly=5,
+            target_2wk=8,
+            target_w1=4,
+            target_w2=4,
+            available_weekdays=[0, 1, 2, 3, 4, 5, 6],
+            hard_min_wkly=2,
+        ),
+    ]
+    as_of = date(2026, 11, 7)
+
+    # Case A: Fresh unseeded DB — read-only bundle and live loader match identically without mutating DB
+    fresh_engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    try:
+        async with fresh_engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        fresh_sf = async_sessionmaker(
+            bind=fresh_engine, class_=AsyncSession, expire_on_commit=False
+        )
+        (
+            pol_ro,
+            metrics_ro,
+            vals_ro,
+            ovs_ro,
+            att_ro,
+            snaps_bundle_ro,
+        ) = await load_rankings_bundle_db(
+            drivers,
+            auth_context=_MGR_CTX,
+            as_of_date=as_of,
+            seed_defaults=False,
+            session_factory=fresh_sf,
+        )
+        snaps_live_ro = await compute_live_ranking_snapshots_db(
+            None,
+            drivers,
+            auth_context=_MGR_CTX,
+            as_of_date=as_of,
+            session_factory=fresh_sf,
+        )
+        assert pol_ro == RankingPolicyConfig()
+        assert [m.metric_key for m in metrics_ro] == [
+            "shifts_finished_early",
+            BUILTIN_METRIC_ON_TIME,
+            "speed_percentage",
+            BUILTIN_METRIC_AVAIL_DAYS,
+            BUILTIN_METRIC_ATTENDANCE_RELIABILITY,
+        ]
+        assert vals_ro == {}
+        assert ovs_ro == []
+        assert att_ro == {}
+        assert snaps_bundle_ro == snaps_live_ro
+        assert set(snaps_bundle_ro.keys()) == {"Alice", "Bob"}
+        assert "InactiveOutlier" not in snaps_bundle_ro
+        assert snaps_bundle_ro["Alice"].final_shift_rank == 1
+        assert snaps_bundle_ro["Bob"].final_shift_rank == 2
+        # Confirm unseeded read-only did not insert policy or metric rows
+        async with fresh_sf() as check_db:
+            assert await check_db.get(RankingPolicyConfigORM, 1) is None
+            assert (
+                await check_db.execute(select(RankingMetricDefinitionORM))
+            ).scalars().all() == []
+
+        # Case B: Seeded + customized metric values + manual override — both loaders stay identical
+        await seed_default_ranking_metrics(
+            auth_context=_MGR_CTX, session_factory=fresh_sf
+        )
+        await bulk_upsert_driver_ranking_values(
+            {
+                ("Alice", "shifts_finished_early"): 30.0,
+                ("Bob", "shifts_finished_early"): 5.0,
+                ("Alice", "speed_percentage"): 4.0,
+                ("Bob", "speed_percentage"): 1.0,
+                ("InactiveOutlier", "speed_percentage"): 50.0,
+            },
+            auth_context=_MGR_CTX,
+            session_factory=fresh_sf,
+        )
+        await upsert_driver_rank_override(
+            "Alice",
+            1,
+            "Legacy pin parity check",
+            auth_context=_MGR_CTX,
+            session_factory=fresh_sf,
+        )
+
+        _, _, _, _, _, snaps_bundle_seeded = await load_rankings_bundle_db(
+            drivers,
+            auth_context=_MGR_CTX,
+            as_of_date=as_of,
+            seed_defaults=True,
+            session_factory=fresh_sf,
+        )
+        snaps_live_seeded = await compute_live_ranking_snapshots_db(
+            None,
+            drivers,
+            auth_context=_MGR_CTX,
+            as_of_date=as_of,
+            session_factory=fresh_sf,
+        )
+        assert snaps_bundle_seeded == snaps_live_seeded
+        assert {
+            k: (s.composite_score, s.computed_shift_rank, s.final_shift_rank)
+            for k, s in snaps_live_seeded.items()
+        } == {
+            "Bob": (97.5, 1, 2),
+            "Alice": (65.0, 2, 1),
+        }
+    finally:
+        await fresh_engine.dispose()

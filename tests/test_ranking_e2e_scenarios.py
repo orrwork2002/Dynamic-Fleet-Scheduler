@@ -1503,3 +1503,175 @@ async def test_e2e_scenario_6_hierarchical_ranking_priority_and_surplus_allocati
     assert t2_w2 <= snaps["Tier2Ace"].eff_max_wkly
     assert t2_w1 >= snaps["Tier2Ace"].hard_min_wkly
     assert t2_w2 >= snaps["Tier2Ace"].hard_min_wkly
+
+
+@pytest.mark.asyncio
+async def test_legacy_9f24a9c_dual_flag_precedence_floor_save_and_quick_log_guards(
+    e2e_sqlite_db: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    """Task 1 regression characterization: dual-flag precedence, 65ee2a2 atomic floor-save rollback, and fee1491 Quick-Log stale-overwrite guard."""
+    from src.attendance_service import AttendanceConflictError
+    from src.state_persistence import _persist_and_sync_state_async
+
+    _engine, session_factory = e2e_sqlite_db
+    fleet = [_make_van("101"), _make_van("102")]
+    drivers = [
+        _make_driver("Alice", min_wkly=3, max_wkly=5, hard_min_wkly=2),
+        _make_driver("Bob", min_wkly=3, max_wkly=5, hard_min_wkly=2),
+        _make_driver("Cara", min_wkly=3, max_wkly=5, hard_min_wkly=2),
+        _make_driver("Dana", min_wkly=3, max_wkly=5, hard_min_wkly=2),
+    ]
+    assignments: list[tuple[int, str, str, str]] = []
+    for day_idx in range(10):
+        assignments.append((day_idx, "101", "Morning", "Alice"))
+        assignments.append((day_idx, "102", "Morning", "Bob"))
+        assignments.append((day_idx, "101", "Afternoon", "Cara"))
+        assignments.append((day_idx, "102", "Afternoon", "Dana"))
+    cd = await _seed_primary_schedule_in_db(
+        session_factory, fleet=fleet, drivers=drivers, assignments_spec=assignments
+    )
+
+    # Make Dana Tier 2 (70% reliability -> eff_max_wkly == hard_min_wkly == 2)
+    for d_i in (0, 1, 2):
+        await _execute_mark_slot_called_out(
+            day_idx=d_i,
+            vehicle_id="102",
+            shift="Afternoon",
+            driver_name="Dana",
+            vacate_to_open=False,
+            is_excused=False,
+            incident_category="unexcused_callout",
+            auth_context=_MGR_CTX,
+        )
+
+    snaps = await compute_live_ranking_snapshots_db(
+        None,
+        drivers,
+        auth_context=_MGR_CTX,
+        as_of_date=_CYCLE_END,
+        session_factory=session_factory,
+    )
+    assert snaps["Dana"].tier == 2
+    assert snaps["Dana"].eff_max_wkly == 2
+
+    # 1. Dual-flag precedence: use_rank_priority_mode=False ignores snapshots (Legacy Fair-Share parity)
+    res_flag_off_with_snaps = FleetScheduleSolver(
+        fleet=fleet,
+        drivers=drivers,
+        system_params=SystemConstraintParams(),
+        cycle_dates=cd,
+        config=SolverConfig(
+            use_rank_priority_mode=False,
+            num_search_workers=1,
+            time_limit_seconds=10.0,
+        ),
+        ranking_snapshots=snaps,
+    ).solve()
+    res_flag_off_no_snaps = FleetScheduleSolver(
+        fleet=fleet,
+        drivers=drivers,
+        system_params=SystemConstraintParams(),
+        cycle_dates=cd,
+        config=SolverConfig(
+            use_rank_priority_mode=False,
+            num_search_workers=1,
+            time_limit_seconds=10.0,
+        ),
+        ranking_snapshots=None,
+    ).solve()
+    assert res_flag_off_with_snaps.status.startswith(("OPTIMAL", "FEASIBLE"))
+    assert res_flag_off_with_snaps.grid_lookup == res_flag_off_no_snaps.grid_lookup
+
+    # Policy enabled=False yields empty snapshots in live gate (dual-flag off), whereas both True caps Tier 2 Dana
+    res_flag_on = FleetScheduleSolver(
+        fleet=fleet,
+        drivers=drivers,
+        system_params=SystemConstraintParams(),
+        cycle_dates=cd,
+        config=SolverConfig(
+            use_rank_priority_mode=True,
+            num_search_workers=1,
+            time_limit_seconds=10.0,
+        ),
+        ranking_snapshots=snaps,
+    ).solve()
+    assert res_flag_on.status.startswith(("OPTIMAL", "FEASIBLE"))
+    dana_w1, dana_w2 = _driver_weekly_counts(res_flag_on, "Dana")
+    assert dana_w1 == 2 and dana_w2 == 2
+
+    # 2. Regression 65ee2a2: Hard Floor edit + invalid ranking value rolls back BOTH atomically
+    edited_drivers = [
+        _make_driver("Alice", min_wkly=3, max_wkly=5, hard_min_wkly=3),
+        *drivers[1:],
+    ]
+    with pytest.raises(ValueError, match="Unknown ranking metric_key"):
+        await _persist_and_sync_state_async(
+            re_solve=False,
+            anchor_ref=False,
+            target_fleet=fleet,
+            target_drivers=edited_drivers,
+            target_sys_params=SystemConstraintParams(),
+            target_cycle_dates=cd,
+            target_config=SolverConfig(use_rank_priority_mode=True),
+            updated_crew_sizes={v.vehicle_id: v.crew_size for v in fleet},
+            updated_driver_qual={
+                d.name: d.two_person_qualified for d in edited_drivers
+            },
+            updated_driver_fill_in={d.name: d.is_fill_in for d in edited_drivers},
+            auth_context=_MGR_CTX,
+            ranking_value_upserts={("Alice", "nonexistent_metric"): 10.0},
+            session_factory=session_factory,
+        )
+    async with session_factory() as check_db:
+        alice_row = (
+            (
+                await check_db.execute(
+                    select(DriverProfileORM).where(DriverProfileORM.name == "Alice")
+                )
+            )
+            .scalars()
+            .one()
+        )
+        assert alice_row.hard_min_wkly == 2
+
+    # 3. Regression fee1491: Quick-Log tardiness rejects duplicate overwrite and stale expected_is_excused
+    td = await _db_record_tardiness(
+        calendar_date_iso=_CYCLE_START.isoformat(),
+        driver_name="Alice",
+        vehicle_id="101",
+        shift_key="Morning",
+        notes="Initial unexcused tardy",
+        is_excused=False,
+        incident_category="unexcused_tardy",
+        auth_context=_MGR_CTX,
+    )
+    with pytest.raises(AttendanceConflictError):
+        await _db_record_tardiness(
+            calendar_date_iso=_CYCLE_START.isoformat(),
+            driver_name="Alice",
+            vehicle_id="101",
+            shift_key="Morning",
+            notes="Duplicate quick-log overwrite attempt",
+            is_excused=True,
+            incident_category="excused_tardy",
+            auth_context=_MGR_CTX,
+        )
+    reclassified = await update_tardiness_excused(
+        record_id=int(td["id"]),
+        is_excused=True,
+        incident_category="excused_tardy",
+        notes="Session A excused",
+        expected_is_excused=False,
+        auth_context=_MGR_CTX,
+    )
+    assert reclassified["isExcused"] is True
+    assert reclassified["incidentCategory"] == "excused_tardy"
+    with pytest.raises(AttendanceConflictError):
+        await update_tardiness_excused(
+            record_id=int(td["id"]),
+            is_excused=False,
+            incident_category="unexcused_tardy",
+            notes="Stale Session B overwrite",
+            expected_is_excused=False,
+            auth_context=_MGR_CTX,
+        )
