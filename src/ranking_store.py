@@ -97,6 +97,7 @@ __all__ = [
     "list_ranking_metrics",
     "load_db_attendance_summaries",
     "load_rankings_bundle_db",
+    "needs_default_ranking_metrics_seed",
     "seed_default_ranking_metrics",
     "update_ranking_policy",
     "upsert_driver_rank_override",
@@ -520,13 +521,20 @@ def _is_untouched_legacy_default_metrics(
     )
 
 
+def needs_default_ranking_metrics_seed(
+    metrics: Sequence[RankingMetricSpec],
+) -> bool:
+    """Returns True iff stored metrics are empty or untouched legacy 50/25/25 defaults."""
+    return not metrics or _is_untouched_legacy_default_metrics(
+        {m.metric_key: m for m in metrics}
+    )
+
+
 def _resolve_read_only_metrics(
     metrics: list[RankingMetricSpec],
 ) -> list[RankingMetricSpec]:
     """Substitutes default 50/30/20 metrics in memory for unseeded or untouched legacy 50/25/25 DBs."""
-    if not metrics or _is_untouched_legacy_default_metrics(
-        {m.metric_key: m for m in metrics}
-    ):
+    if needs_default_ranking_metrics_seed(metrics):
         return get_default_ranking_metrics()
     return metrics
 
@@ -777,6 +785,7 @@ async def bulk_upsert_ranking_metrics(
     specs: Sequence[RankingMetricSpec],
     *,
     auth_context: AuthContext | None = None,
+    seed_defaults_if_needed: bool = False,
     session: AsyncSession | None = None,
     session_factory: SessionFactory | None = None,
 ) -> list[RankingMetricSpec]:
@@ -784,6 +793,12 @@ async def bulk_upsert_ranking_metrics(
     ctx = _require_explicit_manager(auth_context)
 
     async def _op(db: AsyncSession) -> list[RankingMetricSpec]:
+        if seed_defaults_if_needed:
+            existing = await _execute_list_ranking_metrics(
+                db, auth_context=ctx, seed_defaults=False
+            )
+            if needs_default_ranking_metrics_seed(existing):
+                await _execute_seed_default_ranking_metrics(db, auth_context=ctx)
         saved: list[RankingMetricSpec] = []
         for spec in specs:
             saved.append(

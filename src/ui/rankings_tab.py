@@ -13,6 +13,7 @@ import math
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from copy import deepcopy
+from dataclasses import replace
 from typing import Any
 
 import pandas as pd
@@ -50,12 +51,16 @@ from src.ranking_engine import (
 )
 from src.ranking_store import (
     SessionFactory,
+    acknowledge_legacy_review,
     apply_driver_ranking_value_changes,
     bulk_upsert_driver_ranking_values,
     bulk_upsert_ranking_metrics,
     delete_driver_rank_override,
     delete_ranking_metric,
+    list_ranking_metrics,
     load_rankings_bundle_db,
+    needs_default_ranking_metrics_seed,
+    seed_default_ranking_metrics,
     update_ranking_policy,
     upsert_driver_rank_override,
 )
@@ -205,10 +210,32 @@ def _load_rankings_tab_bundle(
         load_rankings_bundle_db(
             drivers,
             auth_context=ctx,
-            seed_defaults=True,
+            seed_defaults=False,
             session_factory=session_factory,
         )
     )
+
+
+def _ensure_default_metrics_seeded_for_write(
+    ctx: AuthContext,
+    *,
+    session_factory: SessionFactory | None = None,
+) -> None:
+    """Seeds/upgrades default ranking metrics only on explicit writes against empty or untouched 50/25/25 DBs."""
+    existing = run_async(
+        list_ranking_metrics(
+            auth_context=ctx,
+            seed_defaults=False,
+            session_factory=session_factory,
+        )
+    )
+    if needs_default_ranking_metrics_seed(existing):
+        run_async(
+            seed_default_ranking_metrics(
+                auth_context=ctx,
+                session_factory=session_factory,
+            )
+        )
 
 
 def _save_ranking_policy_action(
@@ -219,15 +246,7 @@ def _save_ranking_policy_action(
 ) -> RankingPolicyConfig:
     ctx = _require_rankings_manager(auth_context)
     _ensure_not_db_degraded()
-    validated = RankingPolicyConfig(
-        enabled=policy.enabled,
-        tier1_reliability_threshold=policy.tier1_reliability_threshold,
-        tier2_floor_reliability_pct=policy.tier2_floor_reliability_pct,
-        tardy_weight=policy.tardy_weight,
-        lookback_days=policy.lookback_days,
-        min_scheduled_shifts_for_tier2=policy.min_scheduled_shifts_for_tier2,
-        legacy_review_acknowledged=policy.legacy_review_acknowledged,
-    )
+    validated = replace(policy)
     saved_policy = run_async(
         update_ranking_policy(
             validated, auth_context=ctx, session_factory=session_factory
@@ -238,26 +257,16 @@ def _save_ranking_policy_action(
 
 
 def _acknowledge_legacy_review_action(
-    current_policy: RankingPolicyConfig,
+    current_policy: RankingPolicyConfig | None = None,
     *,
     auth_context: AuthContext | None | object = _UNSET_AUTH_CONTEXT,
     session_factory: SessionFactory | None = None,
 ) -> RankingPolicyConfig:
+    _ = current_policy
     ctx = _require_rankings_manager(auth_context)
     _ensure_not_db_degraded()
-    updated = RankingPolicyConfig(
-        enabled=current_policy.enabled,
-        tier1_reliability_threshold=current_policy.tier1_reliability_threshold,
-        tier2_floor_reliability_pct=current_policy.tier2_floor_reliability_pct,
-        tardy_weight=current_policy.tardy_weight,
-        lookback_days=current_policy.lookback_days,
-        min_scheduled_shifts_for_tier2=current_policy.min_scheduled_shifts_for_tier2,
-        legacy_review_acknowledged=True,
-    )
     saved_policy = run_async(
-        update_ranking_policy(
-            updated, auth_context=ctx, session_factory=session_factory
-        )
+        acknowledge_legacy_review(auth_context=ctx, session_factory=session_factory)
     )
     _clear_ranking_rerun_memo()
     return saved_policy
@@ -273,7 +282,10 @@ def _save_ranking_metrics_action(
     _ensure_not_db_degraded()
     saved = run_async(
         bulk_upsert_ranking_metrics(
-            list(specs), auth_context=ctx, session_factory=session_factory
+            list(specs),
+            auth_context=ctx,
+            seed_defaults_if_needed=True,
+            session_factory=session_factory,
         )
     )
     _clear_ranking_rerun_memo()
@@ -291,6 +303,7 @@ def _delete_ranking_metric_action(
     clean_key = str(metric_key or "").strip()
     if clean_key in BUILTIN_METRIC_KEYS:
         raise ValueError(f"Built-in ranking metric {clean_key!r} cannot be deleted.")
+    _ensure_default_metrics_seeded_for_write(ctx, session_factory=session_factory)
     deleted = run_async(
         delete_ranking_metric(
             clean_key, auth_context=ctx, session_factory=session_factory
@@ -413,6 +426,8 @@ def _save_driver_matrix_action(
             upserts[(drv_name, metric_key)] = num_val
 
     persisted_values: dict[tuple[str, str], float] = {}
+    if upserts:
+        _ensure_default_metrics_seeded_for_write(ctx, session_factory=session_factory)
     if persist_drivers and drivers_changed:
         # Commit Hard Floor roster edits and custom metric upserts/deletes in one transaction
         _persist_and_sync_state(
@@ -453,6 +468,7 @@ def _import_ranking_csv_action(
         )
     parsed = parse_ranking_stats_csv(raw_csv, allowed_metric_keys=allowed_keys)
     if parsed.values:
+        _ensure_default_metrics_seeded_for_write(ctx, session_factory=session_factory)
         run_async(
             bulk_upsert_driver_ranking_values(
                 parsed.values,
@@ -805,14 +821,14 @@ def _render_rankings_tab(
         disabled=db_degraded,
     ):
         try:
-            new_policy = RankingPolicyConfig(
+            new_policy = replace(
+                policy,
                 enabled=policy_enabled,
                 tier1_reliability_threshold=preset_value,
                 tier2_floor_reliability_pct=tier2_floor,
                 tardy_weight=tardy_weight,
                 lookback_days=lookback_days,
                 min_scheduled_shifts_for_tier2=min_grace_shifts,
-                legacy_review_acknowledged=policy.legacy_review_acknowledged,
             )
             _save_ranking_policy_action(
                 new_policy, auth_context=ctx, session_factory=session_factory

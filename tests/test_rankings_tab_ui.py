@@ -7,12 +7,15 @@ Uses real SQLite (via `async_db_engine`), real `src/ranking_engine.py`, and real
 from __future__ import annotations
 
 import asyncio
-from datetime import date, timedelta
+from dataclasses import replace
+from datetime import date, time, timedelta
+from decimal import Decimal
 from typing import Any, Self
 
 import pandas as pd
 import pytest
 import streamlit as st
+from sqlalchemy import event, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from src.auth import (
@@ -24,6 +27,8 @@ from src.database import (
     AssignmentRecordORM,
     CallOutRecordORM,
     CycleDateConfigORM,
+    RankingMetricDefinitionORM,
+    RankingPolicyConfigORM,
     VehicleSpecORM,
 )
 from src.models import (
@@ -40,6 +45,7 @@ from src.ranking_engine import (
     evaluate_driver_rankings,
 )
 from src.ranking_store import (
+    get_ranking_policy,
     list_driver_rank_overrides,
     list_driver_ranking_values,
     list_ranking_metrics,
@@ -1301,3 +1307,342 @@ def test_rankings_tab_metrics_save_guards_and_alias_matrix_round_trip(
         persist_drivers=False,
     )
     assert updated_drvs[0].hard_min_wkly == 3
+
+
+def test_rankings_tab_policy_save_and_acknowledge_preserve_all_12_d014_fields_and_legacy_weights(
+    monkeypatch: pytest.MonkeyPatch,
+    async_db_engine: Any,
+) -> None:
+    """Verifies UI policy save, legacy acknowledgement, and helper actions preserve all 12 D-014 fields & legacy weights."""
+    sf = _make_session_factory(async_db_engine)
+    mgr = _mgr_ctx()
+
+    async def _seed_customized_db() -> None:
+        async with sf() as db:
+            db.add(
+                RankingPolicyConfigORM(
+                    id=1,
+                    enabled=True,
+                    tier1_reliability_threshold=95.0,
+                    tier2_floor_reliability_pct=70.0,
+                    tardy_weight=0.5,
+                    lookback_days=60,
+                    min_scheduled_shifts_for_tier2=5,
+                    legacy_review_acknowledged=False,
+                    use_scorecard_ranking_inputs=True,
+                    driving_target_minutes=415,
+                    min_performance_shifts=8,
+                    morning_shift_start_time=time(5, 45),
+                    afternoon_shift_start_time=time(15, 15),
+                    shift_midpoint_cutoff_time=time(12, 15),
+                    short_shift_display_minutes=345,
+                    scorecard_drive_weight=Decimal("41.2500"),
+                    scorecard_on_time_weight=Decimal("28.7500"),
+                    scorecard_speed_weight=Decimal("15.0000"),
+                    scorecard_target_weight=Decimal("10.0000"),
+                    scorecard_incomplete_weight=Decimal("5.0000"),
+                    updated_by="seed.manager@example.com",
+                )
+            )
+            db.add(
+                RankingMetricDefinitionORM(
+                    metric_key="legacy_ui_metric",
+                    display_name="Legacy UI Metric",
+                    is_builtin=False,
+                    is_active=True,
+                    weight=72.5,
+                    direction=DIRECTION_HIGHER_IS_BETTER,
+                    normalization_mode=NORM_MODE_FLEET_MINMAX,
+                    display_order=1,
+                )
+            )
+            await db.commit()
+
+    asyncio.run(_seed_customized_db())
+
+    def _assert_all_12_d014_preserved(
+        pol: RankingPolicyConfig, *, expected_use_scorecard: bool = True
+    ) -> None:
+        assert pol.use_scorecard_ranking_inputs is expected_use_scorecard
+        assert pol.driving_target_minutes == 415
+        assert pol.min_performance_shifts == 8
+        assert pol.morning_shift_start_time == time(5, 45)
+        assert pol.afternoon_shift_start_time == time(15, 15)
+        assert pol.shift_midpoint_cutoff_time == time(12, 15)
+        assert pol.short_shift_display_minutes == 345
+        assert pol.scorecard_drive_weight == Decimal("41.2500")
+        assert pol.scorecard_on_time_weight == Decimal("28.7500")
+        assert pol.scorecard_speed_weight == Decimal("15.0000")
+        assert pol.scorecard_target_weight == Decimal("10.0000")
+        assert pol.scorecard_incomplete_weight == Decimal("5.0000")
+
+    # 1. Acknowledge Legacy Review via UI button preserves all 12 D-014 fields & legacy weights
+    rec_ack = _install_fake_widgets(
+        monkeypatch, button_clicks={"ranking_btn_ack_legacy": True}
+    )
+    rt_mod._render_rankings_tab(auth_context=mgr, session_factory=sf)
+    assert rec_ack["errors"] == []
+
+    after_ack = asyncio.run(
+        get_ranking_policy(auth_context=mgr, seed_if_missing=False, session_factory=sf)
+    )
+    assert after_ack.legacy_review_acknowledged is True
+    _assert_all_12_d014_preserved(after_ack)
+
+    # 2. Save unrelated legacy policy fields via UI button preserves all 12 D-014 fields & legacy weights
+    rec_save = _install_fake_widgets(
+        monkeypatch,
+        button_clicks={"ranking_btn_save_policy": True},
+        inputs={
+            "ranking_policy_enabled": True,
+            "ranking_tier1_preset": "90%",
+            "ranking_tier2_floor": 65.0,
+            "ranking_min_grace_shifts": 4,
+            "ranking_tardy_weight": 0.75,
+            "ranking_lookback_days": 45,
+        },
+    )
+    rt_mod._render_rankings_tab(auth_context=mgr, session_factory=sf)
+    assert rec_save["errors"] == []
+    # Confirm no direct scorecard activation widget is exposed in the UI
+    assert not any(
+        "scorecard" in str(b.get("key", "")).lower() for b in rec_save["buttons"]
+    )
+
+    after_ui_save = asyncio.run(
+        get_ranking_policy(auth_context=mgr, seed_if_missing=False, session_factory=sf)
+    )
+    assert after_ui_save.tier1_reliability_threshold == 90.0
+    assert after_ui_save.tier2_floor_reliability_pct == 65.0
+    assert after_ui_save.min_scheduled_shifts_for_tier2 == 4
+    assert after_ui_save.tardy_weight == 0.75
+    assert after_ui_save.lookback_days == 45
+    assert after_ui_save.legacy_review_acknowledged is True
+    _assert_all_12_d014_preserved(after_ui_save)
+
+    # 3. Direct `_save_ranking_policy_action` preserves all 12 D-014 fields and keeps legacy metrics intact
+    rt_mod._save_ranking_policy_action(
+        replace(after_ui_save, lookback_days=30),
+        auth_context=mgr,
+        session_factory=sf,
+    )
+    after_action_save = asyncio.run(
+        get_ranking_policy(auth_context=mgr, seed_if_missing=False, session_factory=sf)
+    )
+    assert after_action_save.lookback_days == 30
+    _assert_all_12_d014_preserved(after_action_save)
+
+    metrics = asyncio.run(
+        list_ranking_metrics(auth_context=mgr, seed_defaults=False, session_factory=sf)
+    )
+    assert [(m.metric_key, m.weight) for m in metrics] == [("legacy_ui_metric", 72.5)]
+
+    # 4. Deactivate to False, then verify direct False -> True activation through UI action is fenced
+    rt_mod._save_ranking_policy_action(
+        replace(after_action_save, use_scorecard_ranking_inputs=False),
+        auth_context=mgr,
+        session_factory=sf,
+    )
+    with pytest.raises(ValueError, match="use_scorecard_ranking_inputs"):
+        rt_mod._save_ranking_policy_action(
+            replace(after_action_save, use_scorecard_ranking_inputs=True),
+            auth_context=mgr,
+            session_factory=sf,
+        )
+    final_pol = asyncio.run(
+        get_ranking_policy(auth_context=mgr, seed_if_missing=False, session_factory=sf)
+    )
+    _assert_all_12_d014_preserved(final_pol, expected_use_scorecard=False)
+
+
+def test_rankings_tab_preview_render_performs_zero_db_writes_on_empty_db(
+    monkeypatch: pytest.MonkeyPatch,
+    async_db_engine: Any,
+) -> None:
+    """Verifies rendering the Rankings tab preview on an empty DB executes zero write SQL and leaves tables empty."""
+    sf = _make_session_factory(async_db_engine)
+    mgr = _mgr_ctx()
+    write_statements: list[str] = []
+
+    def _record_writes(
+        _conn: Any,
+        _cursor: Any,
+        statement: str,
+        _parameters: Any,
+        _context: Any,
+        _executemany: bool,
+    ) -> None:
+        head = statement.lstrip().split(None, 1)[0].upper() if statement.strip() else ""
+        if head in {"INSERT", "UPDATE", "DELETE", "REPLACE"}:
+            write_statements.append(statement)
+
+    event.listen(async_db_engine.sync_engine, "before_cursor_execute", _record_writes)
+    try:
+        rec = _install_fake_widgets(monkeypatch)
+        rt_mod._render_rankings_tab(auth_context=mgr, session_factory=sf)
+        assert rec["errors"] == []
+    finally:
+        event.remove(
+            async_db_engine.sync_engine, "before_cursor_execute", _record_writes
+        )
+
+    assert write_statements == []
+
+    async def _verify_empty() -> tuple[Any, list[Any]]:
+        async with sf() as check_db:
+            pol_row = await check_db.get(RankingPolicyConfigORM, 1)
+            metric_rows = (
+                (await check_db.execute(select(RankingMetricDefinitionORM)))
+                .scalars()
+                .all()
+            )
+            return pol_row, list(metric_rows)
+
+    pol_row, metric_rows = asyncio.run(_verify_empty())
+    assert pol_row is None
+    assert metric_rows == []
+
+
+def test_rankings_tab_add_custom_metric_on_empty_db_preserves_default_metrics(
+    monkeypatch: pytest.MonkeyPatch,
+    async_db_engine: Any,
+) -> None:
+    """Adding a custom metric on an empty DB seeds the 50/30/20 defaults atomically instead of dropping them."""
+    sf = _make_session_factory(async_db_engine)
+    mgr = _mgr_ctx()
+
+    rec = _install_fake_widgets(
+        monkeypatch,
+        button_clicks={"ranking_btn_add_metric": True},
+        inputs={
+            "ranking_add_metric_key": "customer_csat",
+            "ranking_add_metric_name": "Customer CSAT",
+            "ranking_add_metric_weight": 10.0,
+            "ranking_add_metric_direction": DIRECTION_HIGHER_IS_BETTER,
+            "ranking_add_metric_norm": NORM_MODE_FLEET_MINMAX,
+        },
+    )
+    rt_mod._render_rankings_tab(auth_context=mgr, session_factory=sf)
+    assert rec["errors"] == []
+
+    persisted = asyncio.run(
+        list_ranking_metrics(auth_context=mgr, seed_defaults=False, session_factory=sf)
+    )
+    by_key = {m.metric_key: m for m in persisted}
+    assert {
+        "shifts_finished_early",
+        "on_time_pct",
+        "speed_percentage",
+        "available_days_per_wk",
+        BUILTIN_METRIC_ATTENDANCE_RELIABILITY,
+        "customer_csat",
+    }.issubset(by_key.keys())
+    assert by_key["shifts_finished_early"].weight == 50.0
+    assert by_key["on_time_pct"].weight == 30.0
+    assert by_key["speed_percentage"].weight == 20.0
+    assert by_key["available_days_per_wk"].is_active is False
+    assert by_key["customer_csat"].weight == 10.0
+
+
+def test_rankings_tab_untouched_legacy_50_25_25_db_upgrades_on_write_without_preview_write(
+    monkeypatch: pytest.MonkeyPatch,
+    async_db_engine: Any,
+) -> None:
+    """Previewing an untouched legacy 50/25/25 DB writes zero SQL; explicit writes upgrade cleanly to 50/30/20."""
+    sf = _make_session_factory(async_db_engine)
+    mgr = _mgr_ctx()
+
+    async def _seed_untouched_legacy() -> None:
+        async with sf() as db:
+            db.add_all(
+                [
+                    RankingMetricDefinitionORM(
+                        metric_key=BUILTIN_METRIC_ATTENDANCE_RELIABILITY,
+                        display_name="Attendance Reliability %",
+                        is_builtin=True,
+                        is_active=True,
+                        weight=50.0,
+                        direction=DIRECTION_HIGHER_IS_BETTER,
+                        normalization_mode="percent_0_100",
+                        display_order=1,
+                    ),
+                    RankingMetricDefinitionORM(
+                        metric_key="on_time_pct",
+                        display_name="On-Time Arrival %",
+                        is_builtin=True,
+                        is_active=True,
+                        weight=25.0,
+                        direction=DIRECTION_HIGHER_IS_BETTER,
+                        normalization_mode="percent_0_100",
+                        display_order=2,
+                    ),
+                    RankingMetricDefinitionORM(
+                        metric_key="available_days_per_wk",
+                        display_name="Available Days / Wk",
+                        is_builtin=True,
+                        is_active=True,
+                        weight=25.0,
+                        direction=DIRECTION_HIGHER_IS_BETTER,
+                        normalization_mode=NORM_MODE_FLEET_MINMAX,
+                        display_order=3,
+                    ),
+                ]
+            )
+            await db.commit()
+
+    asyncio.run(_seed_untouched_legacy())
+
+    # 1. Preview render performs zero write SQL and leaves the 3 legacy rows untouched
+    write_statements: list[str] = []
+
+    def _record_writes(
+        _conn: Any,
+        _cursor: Any,
+        statement: str,
+        _parameters: Any,
+        _context: Any,
+        _executemany: bool,
+    ) -> None:
+        head = statement.lstrip().split(None, 1)[0].upper() if statement.strip() else ""
+        if head in {"INSERT", "UPDATE", "DELETE", "REPLACE"}:
+            write_statements.append(statement)
+
+    event.listen(async_db_engine.sync_engine, "before_cursor_execute", _record_writes)
+    try:
+        rec_preview = _install_fake_widgets(monkeypatch)
+        rt_mod._render_rankings_tab(auth_context=mgr, session_factory=sf)
+        assert rec_preview["errors"] == []
+    finally:
+        event.remove(
+            async_db_engine.sync_engine, "before_cursor_execute", _record_writes
+        )
+    assert write_statements == []
+
+    # 2. Explicit CSV import for `shifts_finished_early` upgrades legacy 50/25/25 to 50/30/20 and persists values
+    _, rendered_metrics, *_ = rt_mod._load_rankings_tab_bundle(
+        _make_drivers(), auth_context=mgr, session_factory=sf
+    )
+    csv_payload = "driver_name,shifts_finished_early\nAlice,8.5\nBob,12.0\n"
+    parsed = rt_mod._import_ranking_csv_action(
+        csv_payload,
+        custom_metrics=rendered_metrics,
+        auth_context=mgr,
+        session_factory=sf,
+    )
+    assert parsed.row_count == 2
+
+    persisted_metrics = asyncio.run(
+        list_ranking_metrics(auth_context=mgr, seed_defaults=False, session_factory=sf)
+    )
+    by_key = {m.metric_key: m for m in persisted_metrics}
+    assert by_key["shifts_finished_early"].weight == 50.0
+    assert by_key["on_time_pct"].weight == 30.0
+    assert by_key["speed_percentage"].weight == 20.0
+    assert by_key["available_days_per_wk"].weight == 0.0
+    assert by_key["available_days_per_wk"].is_active is False
+
+    persisted_vals = asyncio.run(
+        list_driver_ranking_values(auth_context=mgr, session_factory=sf)
+    )
+    assert persisted_vals[("Alice", "shifts_finished_early")] == 8.5
+    assert persisted_vals[("Bob", "shifts_finished_early")] == 12.0
