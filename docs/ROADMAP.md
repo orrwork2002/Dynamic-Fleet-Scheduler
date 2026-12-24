@@ -1,6 +1,6 @@
 # Driver performance scorecards · Execution roadmap
 
-**Branch** `feat/driver-performance-scorecards` from `62eecbbdfd94b42c8f013a79476d1bfe5081b996`. **State** Planned. No implementation or release claim. [Confirmed design](PERFORMANCE_SCORECARDS_HANDOFF.md) · [Prior roadmap](archive/ROADMAP-driver-rankings-9f24a9c.md) · [Prior handoff](archive/HANDOFF-driver-rankings-9f24a9c.md).
+**Branch** `feat/driver-performance-scorecards` from `62eecbbdfd94b42c8f013a79476d1bfe5081b996`. **Checkpoint** Tasks 1–15 accepted. Preserve the commits for 16–18 and hold their acceptance at `b4c996a`. Start at R01 only on explicit resume. No release approval. [Confirmed design](PERFORMANCE_SCORECARDS_HANDOFF.md) · [Prior roadmap](archive/ROADMAP-driver-rankings-9f24a9c.md) · [Prior handoff](archive/HANDOFF-driver-rankings-9f24a9c.md).
 
 ## Acceptance Checks
 
@@ -14,6 +14,15 @@
 - **A8:** Every privileged surface denies unauthorized calls and print is safe to hand to one employee (D-001–003, D-014b/i). - *Try:* Run the matrix below, inspect manager-to-driver transitions and search the downloaded HTML, exports and payloads for seeded secrets and other employees.
 - **A9:** Manager tasks are reachable and usable (D-014a/e–i). - *Try:* Reach the intended scorecard in at most two clicks from each shortcut, complete a repeat weekly update in under two minutes, save a review and print. Check desktop and a measured viewport below 640 CSS px.
 - **A10:** Results can be independently reproduced on the same candidate (handoff §§5–6, D-011). - *Try:* Repeat both verification suites, app walkthrough, migration and blind review at the recorded revision. Inspect the manager guide, export instructions, formulas and unverified items before owner sign-off.
+
+## Resuming Wave 4B
+
+**Dispatch only one row from [SCORECARD_STEPS.md](SCORECARD_STEPS.md) at a time per eligible track.** Numbered tasks preserve the original acceptance and scenario mapping. They are not work orders. The table gives the narrower file list, proof and budget for each commit. Retain all requirements below, including the Wave 2 correction, privacy matrix, original independent tests, two-stack verification and final browser checks.
+
+- The coordinator resumes the same Goal and native board with the existing branch. Never replay setup, reapply fixtures, rewrite history or treat the acceptance hold as a rollback. The approved base stays `62eecbbdfd94b42c8f013a79476d1bfe5081b996`.
+- Read the two Devkit rules on reuse and silent failures. During 4B, run R01 through R15 in table order across Tasks 16–18. Keep the Task 18 tip as the repair base. Only the coordinator can lift the 4B hold after independent review, P2, evidence, scoped receipts and a separate handoff. Do not dispatch 19a while held.
+- Keep the original coordinator and verifier responsibilities. Require a fresh worker at each existing boundary and after at most three related rows. Keep a single writer on shared files. An oversized or out-of-scope diff pauses the affected assignment before commit. Preserve existing changes and replan that assignment where needed.
+- The full acceptance case and original task tests still apply. Task 43 freezes the builder candidate. Keep Task 44 and A10 open for a separate, owner-initiated blind review.
 
 ## Execution order
 
@@ -29,9 +38,9 @@
 | 8 | One integrator for routing, legacy tabs, shortcuts and session transitions | A selected driver in state alone does not prove visible navigation | Nine tabs, role transitions and complete manager journey |
 | 9 | Operator docs, combined verification, then independent review | A merged application and earlier isolated checks can behave differently | Exact candidate evidence, advisory verdict, separate owner decision |
 
-**Use this plan by pointer.** Find a chat in the execution map at the end, then use its fenced launcher. Each task lists its write scope. Read the applicable decision, proof and guardrail sections on demand. Do not paste the entire roadmap into every worker. Treat the 18 boundaries as context and evidence checkpoints within the approved implementation run.
+**Use this plan by pointer.** Find a chat in the execution map at the end, then use its fenced launcher. Each task lists the union of possible paths. Only the current row grants write access. Read the applicable decision, proof and guardrail sections on demand. Do not paste the entire roadmap into every worker. Treat the 18 boundaries as context and evidence checkpoints within the approved implementation run.
 
-The next wave depends on the preceding integrated result. Within each chat, tasks run in numeric order. Parallel tracks start from one clean SHA and may read only already-landed shared code. A failed join holds dependent work. Do not publish or deploy an intermediate migration, half-written workflow or alternate scorecard configuration. Keep verified local work moving if an external gate alone is unavailable, record that gate as **unverified** and withhold final Ship. No production DB, employee records, outbound messages, deployment, main merge or default activation. No additional dependencies or external analytics.
+The next wave depends on the preceding integrated result. After the R01–R15 repair sequence, follow the numbered tasks and their rows in order per track. Parallel tracks start from one clean SHA and may read only already-landed shared code. A failed join holds dependent work. Do not publish or deploy an intermediate migration, half-written workflow or alternate scorecard configuration. Keep verified local work moving if an external gate alone is unavailable, record that gate as **unverified** and withhold final Ship. No production DB, employee records, outbound messages, deployment, main merge or default activation. No additional dependencies or external analytics.
 
 ## Audit Coverage
 
@@ -56,12 +65,25 @@ The counts measure search coverage only. No exhaustive frontend, solver, exporte
 | `src/scorecard_export.py` | Pure escaped print renderer over a restricted employee projection | Guarded service builds allowlist server-side. No full record passed to template or browser. |
 | `src/database.py` and `alembic/versions/0005_driver_performance_scorecards.py` | Matching ORM and DDL only | No ingestion or policy logic. Applied migrations remain unchanged. |
 | `src/performance_store.py` | Async, explicit manager context, bounded reads and same-session writes for new tables | Accept an existing session, flush only. No caller-owned commit, UI state, ranking imports or nested event loop. |
-| `src/performance_service.py` | Authenticated use cases, schedule and ledger joins, reconciliation, import transactions, reviews and redaction | Supplies one consistent data cut. Calls lower modules only. One outer transaction per action. |
+| `src/performance_service.py` | Authenticated use cases, schedule and ledger joins, reconciliation, import transactions, reviews and redaction | Supplies one consistent data cut. Calls lower modules only. One outer transaction per action. See the refined ownership below. |
 | `src/ranking_engine.py` and `src/ranking_store.py` | Pure per-driver scoring and existing bundle/live callers, config mutation and snapshot coordination | Both loaders use the same transaction-scoped input adapter over the lower store and engine. Keep `DriverRankingSnapshot` unchanged. No import back into performance service. |
 | `src/attendance_service.py`, `src/swap_routes.py`, `src/board_actions.py` | Existing incident authorities, optional arrival and notice fields, reclassification and redacted responses | Reuse stored attribution, natural keys, category parity and stale-write checks. |
 | `app.py`, `src/ui/performance_tab.py` and five views | Manager router, selected sub-view, one-shot navigation, namespaced widgets and degraded-state handling | Only UI invokes existing sync bridge. No SQL, sessions, solver policy or arithmetic in views. |
 
 **Call direction.** UI → guarded performance service → ranking store or performance store → database. Ranking store may read typed inputs from performance store and invoke pure engines. No reverse import. Share a single lower-level input assembler for preview, batch overlay and live DB reads. Keep I/O outside the engines. A preview uses read-only loaders with `seed_defaults=False`. A committed snapshot uses a flushed transaction, including its pending changes. Never let an admin tab’s fallback defaults become the live solver’s inputs.
+
+### Ownership after the acceptance hold
+
+| Owner | Contract |
+|---|---|
+| `src/schedule_ledger_store.py` | One authenticated, session-bound source of schedule slots and verified attendance facts. Both stores consume it. No imports from ranking, scorecards, UI or the service layer. Preserve consumer-specific details. |
+| `src/auth.py` and `src/attendance_time.py` | One actor formatter in the existing auth layer. One UTC normalization boundary for attendance data. Reuse existing helpers where semantically identical. |
+| `src/scorecard_comparison.py` and `src/ranking_history_store.py` | Comparison is read-only. Config and import transactions use the same history writer in their existing session. No independent commit. |
+| `src/samsara_preview.py` and `src/samsara_import_store.py` | Resolve and reconcile proposals using existing parser and engine APIs. Isolate persistence of import rows, mappings and revisions in the lower store. |
+| `src/samsara_import_service.py` and `src/samsara_reversal.py` | Orchestrate one protected commit or reversal through the shared lower store. Keep import transaction code out of the existing performance service. |
+| `src/ui/scorecard_coaching.py` and `src/ui/samsara_import_history.py` | Optional focused renderers owned by their respective Wave 7 tracks. Use the track’s state prefix and authorized public APIs. |
+
+These refinements supersede broader assignments above. Future paths are allowances, not an obligation to add a module. Reuse canonical behavior. Before edits verify actual callers, test coverage and dependency direction. A new owner outside the table requires a reviewed scope amendment.
 
 ## Alembic 0005 design
 
@@ -130,7 +152,7 @@ Apply minimum n per driver per metric, default five, then normalize surviving po
 
 ## Independent 104-shift fixture
 
-Task 2 copies the unchanged fixture from the planning kit. Task 28 later installs its export prompt. The supplied synthetic files under `tests/fixtures/scorecards/` are test inputs, never live data. They pin an independently computed result before production code exists. Header strings come from handoff §4.1. Use `drivers.csv`, `shifts.csv`, `hub.csv` and `expected.json`. Test the exported bytes through the actual importer, persistence, reload, dashboard and driver drill-downs. Do not compute expected values using application functions.
+Task 2 already installed the unchanged fixture. Do not reinstall it. Task 28 later installs its export prompt. The supplied synthetic files under `tests/fixtures/scorecards/` are test inputs, never live data. They pin an independently computed result before production code exists. Header strings come from handoff §4.1. Use `drivers.csv`, `shifts.csv`, `hub.csv` and `expected.json`. Test the exported bytes through the actual importer, persistence, reload, dashboard and driver drill-downs. Do not compute expected values using application functions.
 
 | Check | Expected | How to falsify a faulty implementation |
 |---|---|---|
@@ -209,7 +231,7 @@ The handoff cites §10 without reproducing it. These are the 21 scenario categor
 
 ## Verification protocol
 
-**Every concern.** Read the decision and required proof for the cited acceptance IDs. Each task pairs the failure it prevents with the check that detects it. Only the listed files are writable. Treat paths relative to the current worktree. Re-grep affected interfaces and test imports before starting. If a contract, shared file or omitted caller needs work, pause the affected track and have the coordinator amend and revalidate the file assignment before resuming. One behavioral concern per commit with its callers and tests. Split mechanical preparation first. Use real local services, database, solver and Streamlit integration. Mock only external SMTP and Gemini. Use isolated fixtures and strict async tests. No fallback to production variables or real APIs. Do not use raw checks as a substitute for the receipt-producing runners.
+**Every concern.** Read the decision and required proof for the cited acceptance IDs. Each task pairs the failure it prevents with the check that detects it. Only the current assignment’s listed files are writable. Treat paths relative to the current worktree. Re-grep affected interfaces and test imports before starting. If a contract, shared file or omitted caller needs work, pause the affected track and have the coordinator amend and revalidate the file assignment before resuming. One behavioral concern per commit with its callers and tests. Split mechanical preparation first. Use real local services, database, solver and Streamlit integration. Mock only external SMTP and Gemini. Use isolated fixtures and strict async tests. No fallback to production variables or real APIs. Do not use raw checks as a substitute for the receipt-producing runners.
 
 **Command key.** From the worktree root in PowerShell, set `$kit = "$HOME/repos/agy-config/dev-kit"`. Use Python 3.12 for CI parity and Node 22 LTS satisfying the board manifest. Each task’s **P1** expands to the first scoped Green command below using every listed Python path. Put those paths in `$files` and the relevant test paths in `$tests` as PowerShell arrays. **P2** is the entire branch Python gate. **Full** adds frontend, smoke, integrated evidence and independent review. Check each exit immediately. Stop on nonzero, repair the cause and rerun the affected proof. Never copy another worktree’s receipts.
 
@@ -233,7 +255,7 @@ python -B "$kit/hooks/_evidence.py" check
 python -B "$kit/hooks/_receipt.py" check --scoped
 ```
 
-**Scope of command keys.** P1 and P2 are verification stages, separate from ranking Stages 1 and 2. For the two parallel waves each worker runs P1 per change. The coordinator owns P2 at the integrated handoff. No developer task may declare the milestone reviewed. Full verification by the builder ends before the independent reviewer starts.
+**Scope of command keys.** P1 and P2 are verification stages, separate from ranking Stages 1 and 2. For all waves each worker runs P1 per change. The coordinator owns P2 at the integrated handoff. No developer task may declare the milestone reviewed. Full verification by the builder ends before the independent reviewer starts.
 
 P1 includes compile/import, lint, type checking and relevant tests. Test files must actually exercise each changed producer. New capabilities start with a failing behavioral assertion once their interface is importable. Characterizations and audit-only work instead prove the check can detect a known wrong result. Red collection errors or missing dependencies do not count. For docs-only edits check links and run `validate_roadmap.py` on roadmap changes. For changed frontend sources use scoped `run_ts_checks.py` from the package, rebuild tracked assets and commit them with the change. With no frontend edits still run the Full frontend gate. Log setup, skipped tests and audit connectivity truthfully. Run `_evidence.py check` and `_receipt.py check --scoped` at P2 handoff after all required stacks. No skipped tools, waived checks, evidence reuse on final verification or diluted assertions.
 
@@ -258,11 +280,11 @@ Use the 7-vehicle, 18-driver, 14-day synthetic benchmark with the configured 15-
 
 ```text
 First run `python -B "$HOME/repos/agy-config/dev-kit/hooks/_receipt.py" check --scoped`. Stop and report on failure.
-Execute only Wave 1 / Chat 1A / Tasks 1-2 from @docs/ROADMAP.md with @docs/INVARIANTS.md and @docs/HANDOFF.md.
-Follow the verification protocol. Commit per concern, then record the handoff. Exit gate is P1 · independent baselines.
+Historical only. Do not execute. Wave 1 / Chat 1A / Tasks 1-2 from @docs/ROADMAP.md with @docs/INVARIANTS.md and @docs/HANDOFF.md.
+Completed gate for historical reference only. Exit gate is P1 · independent baselines.
 ```
 
-#### Task 1: Freeze legacy behavior before touching inputs
+#### Task 1: Freeze legacy behavior before touching inputs *(Done)*
 
 - **Model:** Gemini 4 Neon (Medium) - ranking defaults and snapshot contract
 - **Files:** `tests/test_ranking_engine.py`, `tests/test_ranking_store.py`, `tests/test_ranking_e2e_scenarios.py`
@@ -270,7 +292,7 @@ Follow the verification protocol. Commit per concern, then record the handoff. E
 - **Outcome & Guardrails:** Characterize defaults, customized and untouched legacy seeds, median, tier/grace, pins, both loaders, flags and roster membership at the base. Preserve D-013 and existing floor-save and Quick-Log regressions.
 - **Verification:** P1. Record golden inputs and results on the original tree. Perturb one expected rank to demonstrate detection, then restore the oracle.
 
-#### Task 2: Lock the independent reconciliation inputs
+#### Task 2: Lock the independent reconciliation inputs *(Done)*
 
 - **Model:** Gemini 4 Hydrogen (High) - fixture drift could hide a scoring error
 - **Files:** `tests/fixtures/scorecards/drivers.csv`, `tests/fixtures/scorecards/shifts.csv`, `tests/fixtures/scorecards/hub.csv`, `tests/fixtures/scorecards/expected.json`, `tests/test_scorecard_fixture.py`
@@ -284,11 +306,11 @@ Follow the verification protocol. Commit per concern, then record the handoff. E
 
 ```text
 First run `python -B "$HOME/repos/agy-config/dev-kit/hooks/_receipt.py" check --scoped`. Stop and report on failure.
-Execute only Wave 1 / Chat 1B / Tasks 3-4 from @docs/ROADMAP.md with @docs/INVARIANTS.md and @docs/HANDOFF.md.
-Follow the verification protocol. Commit per concern, then record the handoff. Exit gate is P2 · shared types and authorization.
+Historical only. Do not execute. Wave 1 / Chat 1B / Tasks 3-4 from @docs/ROADMAP.md with @docs/INVARIANTS.md and @docs/HANDOFF.md.
+Completed gate for historical reference only. Exit gate is P2 · shared types and authorization.
 ```
 
-#### Task 3: Freeze typed cross-track contracts
+#### Task 3: Freeze typed cross-track contracts *(Done)*
 
 - **Model:** Gemini 4 Neon (Medium) - shared identities, time and privacy semantics
 - **Files:** `src/performance_models.py`, `tests/test_performance_models.py`
@@ -296,7 +318,7 @@ Follow the verification protocol. Commit per concern, then record the handoff. E
 - **Outcome & Guardrails:** Specify typed input, rows, summary provenance, per-metric eligibility, snapshots, redacted DTO, preview issue severity and fingerprint. Preserve unknown versus zero and UTC versus PT date.
 - **Verification:** P1, then Stage 2 at handoff (shared types and authorization). Reject malformed units, impossible intervals, negative or nonfinite values and untyped records. Import without UI or DB.
 
-#### Task 4: Fail closed on implicit authority and role changes
+#### Task 4: Fail closed on implicit authority and role changes *(Done)*
 
 - **Model:** Gemini 4 Neon (Medium) - privileged session lifecycle
 - **Files:** `src/auth.py`, `src/schedule_manager.py`, `tests/test_auth.py`, `tests/test_ui_auth_gate.py`
@@ -313,11 +335,11 @@ Follow the verification protocol. Commit per concern, then record the handoff. E
 
 ```text
 First run `python -B "$HOME/repos/agy-config/dev-kit/hooks/_receipt.py" check --scoped`. Stop and report on failure.
-Execute only Wave 2 / Chat 2A / Task 5 from @docs/ROADMAP.md with @docs/INVARIANTS.md and @docs/HANDOFF.md.
-Follow the verification protocol. Commit per concern, then record the handoff. Require Task 5 P1 and independent inspection; run P2 diagnostically in a disposable worktree at the Task 5 commit and record failures. Only the isolated Task 6 migration owner may proceed if the verifier proves every failure is due solely to the pending 0005 against tests/test_migrations.py line 1600; otherwise block on any failure. Hold Task 5 open until Task 6 passes combined P2, receipts and all migration proofs.
+Historical only. Do not execute. Wave 2 / Chat 2A / Task 5 from @docs/ROADMAP.md with @docs/INVARIANTS.md and @docs/HANDOFF.md.
+Completed gate for historical reference only. Require Task 5 P1 and independent inspection; run P2 diagnostically in a disposable worktree at the Task 5 commit and record failures. Only the isolated Task 6 migration owner may proceed if the verifier proves every failure is due solely to the pending 0005 against tests/test_migrations.py line 1600; otherwise block on any failure. Hold Task 5 open until Task 6 passes combined P2, receipts and all migration proofs.
 ```
 
-#### Task 5: Define the ORM expansion
+#### Task 5: Define the ORM expansion *(Done)*
 
 - **Model:** Gemini 4 Neon (High) - coupled constraints and roster replacement
 - **Files:** `src/database.py`, `tests/test_performance_schema.py`, `tests/test_persistence.py`
@@ -332,11 +354,11 @@ Follow the verification protocol. Commit per concern, then record the handoff. R
 ```text
 First run `python -B "$HOME/repos/agy-config/dev-kit/hooks/_receipt.py" check --scoped`. Stop and report on failure.
 Confirm the verifier proved every Task 5 diagnostic P2 failure is due solely to the pending 0005; otherwise stop and block.
-Execute only Wave 2 / Chat 2B / Task 6 from @docs/ROADMAP.md with @docs/INVARIANTS.md and @docs/HANDOFF.md. Read @.agents/skills/safe-db-migration/SKILL.md first.
-Pin historical 0004 tests to their intended revision and separately require full current ORM parity at head while preserving every assertion and applied migration. Follow the verification protocol. Commit per concern, then record the handoff. Exit gate is combined Task 5 + Task 6 P2, receipts and all migration proofs before closing Wave 2 or starting Wave 3.
+Historical only. Do not execute. Wave 2 / Chat 2B / Task 6 from @docs/ROADMAP.md with @docs/INVARIANTS.md and @docs/HANDOFF.md. Read @.agents/skills/safe-db-migration/SKILL.md first.
+Pin historical 0004 tests to their intended revision and separately require full current ORM parity at head while preserving every assertion and applied migration. Completed gate for historical reference only. Exit gate is combined Task 5 + Task 6 P2, receipts and all migration proofs before closing Wave 2 or starting Wave 3.
 ```
 
-#### Task 6: [isolated] Migrate 0004 safely
+#### Task 6: [isolated] Migrate 0004 safely *(Done)*
 
 - **Model:** Gemini 4 Neon (High) - two dialects and online DDL lock hazards
 - **Files:** `alembic/versions/0005_driver_performance_scorecards.py`, `tests/test_migrations.py`, `tests/test_neon_integration.py`
@@ -350,7 +372,7 @@ Pin historical 0004 tests to their intended revision and separately require full
 **Model:** Gemini 4 Neon (High) *(Fresh chat)*
 
 ```text
-/swarm Run Wave 3 of @docs/ROADMAP.md under @docs/INVARIANTS.md and @docs/HANDOFF.md.
+/swarm Historical only. Do not launch Wave 3 of @docs/ROADMAP.md under @docs/INVARIANTS.md and @docs/HANDOFF.md.
 First run `python -B "$HOME/repos/agy-config/dev-kit/hooks/_receipt.py" check --scoped`. Stop and report on failure. Record the clean base SHA before dispatch.
 - Track A (workspace: share, model: Gemini 4 Neon (Medium)): Tasks 7-9.
 - Track B (workspace: share, model: Gemini 4 Neon (Medium)): Tasks 10-12.
@@ -359,7 +381,7 @@ Use one shared read-only @verifier. Follow Parallel joins, verify raw frozen-fil
 
 ### Track A - CSV ingestion
 
-#### Task 7: Detect, bound and sanitize each CSV
+#### Task 7: Detect, bound and sanitize each CSV *(Done)*
 
 - **Model:** Gemini 4 Neon (Medium) - untrusted uploads and private columns
 - **Files:** `src/samsara_csv.py`, `tests/test_samsara_csv.py`
@@ -367,7 +389,7 @@ Use one shared read-only @verifier. Follow Parallel joins, verify raw frozen-fil
 - **Outcome & Guardrails:** Recognize the three header signatures from §4.1, BOM and future aliases. Enforce limits before expansion. Never store address columns. Emit row and field for red parse errors.
 - **Verification:** P1. Coordinator runs Stage 2 after merge for calculation integrity. Rename files, reorder fields, duplicate headers, add unknown columns, inject malformed UTF-8, quotes, formulas and canaries. Check limit and limit+1.
 
-#### Task 8: Parse Pacific shifts without inventing observations
+#### Task 8: Parse Pacific shifts without inventing observations *(Done)*
 
 - **Model:** Gemini 4 Neon (Medium) - DST and incomplete-record distinctions
 - **Files:** `src/samsara_csv.py`, `tests/test_samsara_csv.py`
@@ -375,7 +397,7 @@ Use one shared read-only @verifier. Follow Parallel joins, verify raw frozen-fil
 - **Outcome & Guardrails:** Parse strict seconds, >24h totals, percentages, optional IDs, offset timestamps and overnight legacy times. Missing duty fields generate a blue quality code. Missing tracked duration generates yellow.
 - **Verification:** P1. Coordinator runs Stage 2 after merge for calculation integrity. Exercise both DST folds, gap, blanks, incomplete note, corrupt time, overnight and zero tracked time. Assert exact reported field and row.
 
-#### Task 9: Classify identities and corrections
+#### Task 9: Classify identities and corrections *(Done)*
 
 - **Model:** Gemini 4 Neon (Medium) - ambiguous keys can overwrite a different shift
 - **Files:** `src/samsara_csv.py`, `tests/test_samsara_matching.py`
@@ -385,7 +407,7 @@ Use one shared read-only @verifier. Follow Parallel joins, verify raw frozen-fil
 
 ### Track B - Pure metrics
 
-#### Task 10: Reduce raw and eligible productivity
+#### Task 10: Reduce raw and eligible productivity *(Done)*
 
 - **Model:** Gemini 4 Neon (Medium) - denominators differ by metric
 - **Files:** `src/performance_engine.py`, `tests/test_performance_engine.py`
@@ -393,7 +415,7 @@ Use one shared read-only @verifier. Follow Parallel joins, verify raw frozen-fil
 - **Outcome & Guardrails:** Compute raw, adjusted and target-capped drive, duty, break, target and short counts in seconds. Apply independent exception masks once with complete reason lists.
 - **Verification:** P1. Coordinator runs Stage 2 after merge for calculation integrity. Test 104/99, ±1 second thresholds, 435+315 minute cap, any two reasons on one shift, excusal reversal and a changed target.
 
-#### Task 11: Resolve speed provenance and summary differences
+#### Task 11: Resolve speed provenance and summary differences *(Done)*
 
 - **Model:** Gemini 4 Neon (Medium) - wrong denominator can reverse a ranking
 - **Files:** `src/performance_engine.py`, `tests/test_performance_speed.py`
@@ -401,7 +423,7 @@ Use one shared read-only @verifier. Follow Parallel joins, verify raw frozen-fil
 - **Outcome & Guardrails:** Compute pooled speed, exact-window summary eligibility and unavailable status. Compare per-driver and hub projections with summary values using the explicit tolerance rules.
 - **Verification:** P1. Coordinator runs Stage 2 after merge for calculation integrity. Prove 0.40% versus 0.41%, exact first, invalidated bridge, zero numerator, partial coverage, rounding at both limits and material count changes.
 
-#### Task 12: Compute comparable hub and driver periods
+#### Task 12: Compute comparable hub and driver periods *(Done)*
 
 - **Model:** Gemini 4 Neon (Medium) - time windows and roster populations differ
 - **Files:** `src/performance_engine.py`, `tests/test_performance_periods.py`
@@ -418,11 +440,11 @@ Use one shared read-only @verifier. Follow Parallel joins, verify raw frozen-fil
 
 ```text
 First run `python -B "$HOME/repos/agy-config/dev-kit/hooks/_receipt.py" check --scoped`. Stop and report on failure.
-Execute only Wave 4 / Chat 4A / Tasks 13-15 from @docs/ROADMAP.md with @docs/INVARIANTS.md and @docs/HANDOFF.md.
-Follow the verification protocol. Commit per concern, then record the handoff. Exit gate is P2 · historical ledger writes.
+Historical only. Do not execute. Wave 4 / Chat 4A / Tasks 13-15 from @docs/ROADMAP.md with @docs/INVARIANTS.md and @docs/HANDOFF.md.
+Completed gate for historical reference only. Exit gate is P2 · historical ledger writes.
 ```
 
-#### Task 13: Prove the parser and engine work together
+#### Task 13: Prove the parser and engine work together *(Done)*
 
 - **Model:** Gemini 4 Neon (Medium) - independent modules can disagree on units
 - **Files:** `tests/test_performance_reconciliation.py`
@@ -430,7 +452,7 @@ Follow the verification protocol. Commit per concern, then record the handoff. E
 - **Outcome & Guardrails:** Feed all three supplied CSVs and CSV 2 alone through the merged public pure APIs. Compare IDs, all totals, bridge provenance, validation state and quality codes with independent expectations.
 - **Verification:** P1, then Stage 2 at handoff (historical ledger writes). Run the actual two modules together. Change a summary, recompute without denominators and confirm raw totals stay fixed.
 
-#### Task 14: Capture optional cancellation details
+#### Task 14: Capture optional cancellation details *(Done)*
 
 - **Model:** Gemini 4 Neon (High) - existing ledger writes, conflicts and redaction
 - **Files:** `src/swap_routes.py`, `tests/test_swap_routes.py`, `tests/test_role_enforcement.py`
@@ -438,7 +460,7 @@ Follow the verification protocol. Commit per concern, then record the handoff. E
 - **Outcome & Guardrails:** Extend call-out commands and CallOutRecordResponse, preserving existing positional callers and manager-only fields. Keep retained and vacated attribution, date lookup and stale conflict guards.
 - **Verification:** P1, then Stage 2 at handoff (historical ledger writes). Log without details and with zero/positive notice. Reject negative values. Verify private fields are None in each non-manager response and no new email fields appear.
 
-#### Task 15: Capture optional verified tardiness
+#### Task 15: Capture optional verified tardiness *(Done)*
 
 - **Model:** Gemini 4 Neon (High) - two sessions can overwrite classification
 - **Files:** `src/attendance_service.py`, `tests/test_persistence.py`, `tests/test_availability_and_callout_ui.py`
@@ -446,39 +468,39 @@ Follow the verification protocol. Commit per concern, then record the handoff. E
 - **Outcome & Guardrails:** Persist arrival and late minutes on the existing row. Preserve latest classification, explicit reclassification and selected-day reads outside the rolling analytics range.
 - **Verification:** P1, then Stage 2 at handoff (historical ledger writes). Use two sessions, past and future dates, both filters and duplicate clicks. Reject stale repeats and negative minutes. Preserve legacy quick entry.
 
-### Chat 4B: Exceptions, reads and coaching
+### Chat 4B: Repair exceptions, reads and coaching before acceptance
 
 **Model:** Gemini 4 Neon (High) *(Fresh chat)*
 
 ```text
 First run `python -B "$HOME/repos/agy-config/dev-kit/hooks/_receipt.py" check --scoped`. Stop and report on failure.
-Execute only Wave 4 / Chat 4B / Tasks 16-18 from @docs/ROADMAP.md with @docs/INVARIANTS.md and @docs/HANDOFF.md.
-Follow the verification protocol. Commit per concern, then record the handoff. Exit gate is P2 · protected reads and manual records.
+Wave 4 / Chat 4B / Tasks 16-18 are implemented and HELD. Read @docs/ROADMAP.md with @docs/INVARIANTS.md and @docs/HANDOFF.md. Dispatch only the next R row in @docs/SCORECARD_STEPS.md. No Task 19 until acceptance.
+Use the receipt and scope checks, independent diff approval and P2 for protected reads and writes. Close 4B only after R15.
 ```
 
-#### Task 16: Persist exceptions and immutable changes
+#### Task 16: Repair exception identity and shared time handling
 
 - **Model:** Gemini 4 Neon (High) - actor history and concurrent reclassification
-- **Files:** `src/performance_store.py`, `src/performance_service.py`, `tests/test_performance_exceptions.py`
+- **Files:** `src/performance_store.py`, `tests/test_performance_exceptions.py`, `src/performance_service.py`, `src/attendance_time.py`, `src/attendance_service.py`, `src/swap_routes.py`, `tests/test_persistence.py`
 - **Serves:** A3, A5, A8
-- **Outcome & Guardrails:** Enforce manager context, versioned edits and soft-delete. Persist five independent flags and immutable actor/before/after records. Reuse existing attendance ownership. Lock or compare versions before writing.
-- **Verification:** P1, then Stage 2 at handoff (protected reads and manual records). Check every default, custom reason, double exclusion, stale reclassification, disabled parent and audit failure. Reopen in a second connection.
+- **Outcome & Guardrails:** Preserve five exclusion flags, soft deletion, manager guards, version locks and immutable history. Re-link one exception to exactly one shift and keep existing incident ownership and time semantics.
+- **Verification:** R01, R02, R03, R05. P1, then Stage 2 at handoff (protected reads and manual records). Check every default, custom reason, double exclusion, stale reclassification, disabled parent and audit failure. Reopen in a second connection.
 
-#### Task 17: Assemble a single manager read model
+#### Task 17: Share verified attendance and bound manager reads
 
 - **Model:** Gemini 4 Neon (Medium) - joined ledgers, archives and background execution
-- **Files:** `src/performance_store.py`, `src/performance_service.py`, `tests/test_performance_service.py`
+- **Files:** `src/auth.py`, `src/ranking_store.py`, `src/performance_store.py`, `tests/test_auth.py`, `tests/test_ranking_store.py`, `tests/test_performance_exceptions.py`, `tests/test_schedule_ledger_store.py`, `src/schedule_ledger_store.py`, `tests/test_performance_service.py`, `tests/test_persistence.py`, `tests/test_performance_reviews.py`, `src/performance_service.py`
 - **Serves:** A4, A5, A8
-- **Outcome & Guardrails:** Batch-load accepted shifts, mappings, summaries, schedule blocks, call-outs, tardies, swaps and exceptions into the pure engine. Reuse schedule aggregation. Keep roster and imported history distinct.
-- **Verification:** P1, then Stage 2 at handoff (protected reads and manual records). Test active, stacked and archived blocks, date-level duplicates, linked exceptions, request versus absence, empty windows, query counts and a true background thread.
+- **Outcome & Guardrails:** Preserve the existing read contract while both stores consume the same schedule facts. Report malformed rows safely, keep roster and history distinct, and limit reads to the use case.
+- **Verification:** R04, R06, R07, R08, R09, R10, R11, R12, R13, R14. P1, then Stage 2 at handoff (protected reads and manual records). Test active, stacked and archived blocks, date-level duplicates, linked exceptions, request versus absence, empty windows, query counts and a true background thread.
 
-#### Task 18: Freeze reviews and keep coaching private
+#### Task 18: Limit review and coaching reads to the selected employee
 
 - **Model:** Gemini 4 Neon (High) - immutable history with optional linked writes
-- **Files:** `src/performance_store.py`, `src/performance_service.py`, `tests/test_performance_reviews.py`
+- **Files:** `src/performance_store.py`, `src/performance_service.py`, `tests/test_performance_reviews.py`, `tests/test_performance_service.py`
 - **Serves:** A5, A8
 - **Outcome & Guardrails:** Support dated coaching, three statuses, objectives, confidential notes, follow-up and optional attached review in one transaction. Save standalone review KPIs from the same projection.
-- **Verification:** P1, then Stage 2 at handoff (protected reads and manual records). Read old reviews after corrections, policy and objective edits. Fail the second write, reject stale edits and check no partial attachment or unauthorized read.
+- **Verification:** R15. P1, then Stage 2 at handoff (protected reads and manual records). Read old reviews after corrections, policy and objective edits. Fail the second write, reject stale edits and check no partial attachment or unauthorized read.
 
 ### Chat 4C: Employee print boundary
 
@@ -486,17 +508,17 @@ Follow the verification protocol. Commit per concern, then record the handoff. E
 
 ```text
 First run `python -B "$HOME/repos/agy-config/dev-kit/hooks/_receipt.py" check --scoped`. Stop and report on failure.
-Execute only Wave 4 / Chat 4C / Task 19 from @docs/ROADMAP.md with @docs/INVARIANTS.md and @docs/HANDOFF.md.
-Follow the verification protocol. Commit per concern, then record the handoff. Exit gate is P2 · confidential export.
+Coordinate Wave 4 / Chat 4C / Task 19 from @docs/ROADMAP.md with @docs/INVARIANTS.md and @docs/HANDOFF.md.
+Authorize one row from @docs/SCORECARD_STEPS.md at a time. Check scope, review, commit and record the handoff. Exit gate is P2 · confidential export.
 ```
 
 #### Task 19: Project a safe one-on-one document
 
 - **Model:** Gemini 4 Neon (Medium) - sensitive data crosses the browser boundary
-- **Files:** `src/scorecard_export.py`, `src/performance_service.py`, `tests/test_scorecard_export.py`
+- **Files:** `src/performance_service.py`, `src/scorecard_export.py`, `tests/test_scorecard_export.py`
 - **Serves:** A5, A8, A9
 - **Outcome & Guardrails:** Guard download and preview, construct the restricted employee DTO and render escaped self-contained print HTML. Pass exactly the same HTML bytes to both paths.
-- **Verification:** P1, then Stage 2 at handoff (confidential export). Assert positive sections, no scripts or remote fetches and no manager-only or other-driver canaries anywhere in the HTML including attributes and user text.
+- **Verification:** 19a, 19b. P1, then Stage 2 at handoff (confidential export). Assert positive sections, no scripts or remote fetches and no manager-only or other-driver canaries anywhere in the HTML including attributes and user text.
 
 
 ## Wave 5: Connect ranking inputs (Sequential - 2 chats)
@@ -507,17 +529,17 @@ Follow the verification protocol. Commit per concern, then record the handoff. E
 
 ```text
 First run `python -B "$HOME/repos/agy-config/dev-kit/hooks/_receipt.py" check --scoped`. Stop and report on failure.
-Execute only Wave 5 / Chat 5A / Tasks 20-22 from @docs/ROADMAP.md with @docs/INVARIANTS.md and @docs/HANDOFF.md.
-Follow the verification protocol. Commit per concern, then record the handoff. Exit gate is P2 · solver input contract.
+Coordinate Wave 5 / Chat 5A / Tasks 20-22 from @docs/ROADMAP.md with @docs/INVARIANTS.md and @docs/HANDOFF.md.
+Authorize one row from @docs/SCORECARD_STEPS.md at a time. Check scope, review, commit and record the handoff. Exit gate is P2 · solver input contract.
 ```
 
 #### Task 20: Round-trip policy without silent resets
 
 - **Model:** Gemini 4 Neon (Medium) - field-by-field reconstruction and legacy seeding
-- **Files:** `src/ranking_engine.py`, `src/ranking_store.py`, `src/ui/rankings_tab.py`, `tests/test_ranking_store.py`, `tests/test_rankings_tab_ui.py`
+- **Files:** `src/ranking_store.py`, `src/ranking_engine.py`, `tests/test_ranking_store.py`, `tests/test_ranking_engine.py`, `src/ui/rankings_tab.py`, `tests/test_rankings_tab_ui.py`
 - **Serves:** A1, A6
 - **Outcome & Guardrails:** Propagate every setting through read-only defaults, ORM conversions, validation, update, acknowledgement and save constructors. Fence activation from generic saves. Keep legacy weights intact.
-- **Verification:** P1, then Stage 2 at handoff (solver input contract). Set nondefaults for every field, save unrelated changes, reload, then inspect empty, historical and customized databases.
+- **Verification:** 20a, 20b. P1, then Stage 2 at handoff (solver input contract). Set nondefaults for every field, save unrelated changes, reload, then inspect empty, historical and customized databases.
 
 #### Task 21: Introduce the scorecard input path
 
@@ -525,7 +547,7 @@ Follow the verification protocol. Commit per concern, then record the handoff. E
 - **Files:** `src/ranking_engine.py`, `tests/test_ranking_engine.py`, `tests/test_scorecard_ranking.py`
 - **Serves:** A4, A6, A7
 - **Outcome & Guardrails:** Branch only at scorecard input selection. Preserve existing stage 1, comparison order, ties, pins, solver contract and legacy imputation. Expose included/skipped contributions and neutral 50.
-- **Verification:** P1, then Stage 2 at handoff (solver input contract). Prove 86.25, 50.0, cap, exact gate boundaries, reversed performance across tiers, inactive outlier, manual pin scope, no availability or departure effect.
+- **Verification:** 21a, 21b. P1, then Stage 2 at handoff (solver input contract). Prove 86.25, 50.0, cap, exact gate boundaries, reversed performance across tiers, inactive outlier, manual pin scope, no availability or departure effect.
 
 #### Task 22: Unify bundle and live solve inputs
 
@@ -533,7 +555,7 @@ Follow the verification protocol. Commit per concern, then record the handoff. E
 - **Files:** `src/ranking_store.py`, `src/performance_store.py`, `tests/test_ranking_store.py`, `tests/test_scorecard_solve_inputs.py`
 - **Serves:** A6, A7, A8
 - **Outcome & Guardrails:** Use one explicit-manager same-session adapter in compute_live_ranking_snapshots_db and load_rankings_bundle_db. Never read UI state, mutate on preview or substitute stale values on DB failure.
-- **Verification:** P1, then Stage 2 at handoff (solver input contract). Compare both results with identical as-of, active/archive, enabled/disabled, unseeded and custom policy data. Use a worker thread and real SQLite.
+- **Verification:** 22a, 22b. P1, then Stage 2 at handoff (solver input contract). Compare both results with identical as-of, active/archive, enabled/disabled, unseeded and custom policy data. Use a worker thread and real SQLite.
 
 ### Chat 5B: Comparison and immutable config history
 
@@ -541,25 +563,25 @@ Follow the verification protocol. Commit per concern, then record the handoff. E
 
 ```text
 First run `python -B "$HOME/repos/agy-config/dev-kit/hooks/_receipt.py" check --scoped`. Stop and report on failure.
-Execute only Wave 5 / Chat 5B / Tasks 23-24 from @docs/ROADMAP.md with @docs/INVARIANTS.md and @docs/HANDOFF.md.
-Follow the verification protocol. Commit per concern, then record the handoff. Exit gate is P2 · explicit activation.
+Coordinate Wave 5 / Chat 5B / Tasks 23-24 from @docs/ROADMAP.md with @docs/INVARIANTS.md and @docs/HANDOFF.md.
+Authorize one row from @docs/SCORECARD_STEPS.md at a time. Check scope, review, commit and record the handoff. Exit gate is P2 · explicit activation.
 ```
 
 #### Task 23: Bind explicit activation to a reviewed comparison
 
 - **Model:** Gemini 4 Neon (High) - stale and bypassed activation writes
-- **Files:** `src/ranking_store.py`, `src/performance_service.py`, `tests/test_scorecard_activation.py`
+- **Files:** `src/ranking_store.py`, `src/scorecard_comparison.py`, `tests/test_scorecard_activation.py`
 - **Serves:** A3, A6, A8
 - **Outcome & Guardrails:** Compute both modes on one data cut, expose per-metric reasons and require a current manager-bound comparison for off→on. Keep activation unreachable from UI until snapshot atomicity passes.
-- **Verification:** P1, then Stage 2 at handoff (explicit activation). Keep activation inaccessible until Task 24. Reject direct flag writes, cross-user confirmation and changed policy, roster, data or exceptions. Compare shadow against a subsequent isolated activation.
+- **Verification:** 23a, 23b. P1, then Stage 2 at handoff (explicit activation). Keep activation inaccessible until Task 24. Reject direct flag writes, cross-user confirmation and changed policy, roster, data or exceptions. Compare shadow against a subsequent isolated activation.
 
 #### Task 24: Commit configuration with ranking history
 
 - **Model:** Gemini 4 Neon (High) - snapshot failure must roll back a multi-table edit
-- **Files:** `src/ranking_store.py`, `src/performance_store.py`, `src/performance_service.py`, `tests/test_ranking_snapshot_history.py`, `tests/test_rankings_tab_ui.py`
+- **Files:** `src/ranking_history_store.py`, `src/ranking_store.py`, `tests/test_ranking_snapshot_history.py`, `tests/test_rankings_tab_ui.py`, `src/scorecard_comparison.py`, `tests/test_scorecard_activation.py`
 - **Serves:** A3, A6, A8
 - **Outcome & Guardrails:** Append one immutable ranking snapshot for every config mutation and activation in the owning transaction. Include metric CRUD, bulk edits and override changes. Reuse the same writer for imports.
-- **Verification:** P1, then Stage 2 at handoff (explicit activation). Fail the final snapshot, prove no partial policy or metric changes from a fresh session. Check successful edit, duplicate/no-op, rollback to legacy and point-in-time replay.
+- **Verification:** 24a, 24b, 24c. P1, then Stage 2 at handoff (explicit activation). Fail the final snapshot, prove no partial policy or metric changes from a fresh session. Check successful edit, duplicate/no-op, rollback to legacy and point-in-time replay.
 
 
 ## Wave 6: Import and undo (Sequential - 2 chats)
@@ -570,33 +592,33 @@ Follow the verification protocol. Commit per concern, then record the handoff. E
 
 ```text
 First run `python -B "$HOME/repos/agy-config/dev-kit/hooks/_receipt.py" check --scoped`. Stop and report on failure.
-Execute only Wave 6 / Chat 6A / Tasks 25-27 from @docs/ROADMAP.md with @docs/INVARIANTS.md and @docs/HANDOFF.md.
-Follow the verification protocol. Commit per concern, then record the handoff. Exit gate is P2 · batch integrity.
+Coordinate Wave 6 / Chat 6A / Tasks 25-27 from @docs/ROADMAP.md with @docs/INVARIANTS.md and @docs/HANDOFF.md.
+Authorize one row from @docs/SCORECARD_STEPS.md at a time. Check scope, review, commit and record the handoff. Exit gate is P2 · batch integrity.
 ```
 
 #### Task 25: Build a read-only three-tier import preview
 
 - **Model:** Gemini 4 Neon (High) - source and policy races affect manager consent
-- **Files:** `src/performance_service.py`, `src/performance_store.py`, `tests/test_samsara_preview.py`
+- **Files:** `src/samsara_preview.py`, `src/samsara_import_store.py`, `tests/test_samsara_preview.py`, `src/scorecard_comparison.py`
 - **Serves:** A2, A3, A6, A8
 - **Outcome & Guardrails:** Combine mappings, accepted-row overlay, reconciliation and both-mode ranking changes. Classify red, yellow and green/blue issues, attach evidence and bind the exact reviewed state to the actor.
-- **Verification:** P1, then Stage 2 at handoff (batch integrity). Exercise each issue alone and mixed, ±1/2/3 minutes and ±0.01/0.02/0.03 points, rank delta and summary bridge invalidation. Prove no business, mapping, seeding or snapshot write on preview.
+- **Verification:** 25a, 25b, 25c. P1, then Stage 2 at handoff (batch integrity). Exercise each issue alone and mixed, ±1/2/3 minutes and ±0.01/0.02/0.03 points, rank delta and summary bridge invalidation. Prove no business, mapping, seeding or snapshot write on preview.
 
 #### Task 26: Commit an acknowledged import exactly once
 
 - **Model:** Gemini 4 Neon (High) - concurrent commits and partial-write recovery
-- **Files:** `src/performance_service.py`, `src/performance_store.py`, `tests/test_samsara_commit.py`, `tests/test_neon_integration.py`
+- **Files:** `src/samsara_import_service.py`, `src/samsara_preview.py`, `tests/test_samsara_commit.py`, `src/samsara_import_store.py`, `src/ranking_history_store.py`, `tests/test_neon_integration.py`
 - **Serves:** A2, A3, A6, A8
 - **Outcome & Guardrails:** Revalidate under canonical locks. Reject any red or stale/unacknowledged yellow. Commit sanitized provenance, mappings, rows, revisions, summaries, acknowledgement and snapshot atomically.
-- **Verification:** P1, then Stage 2 at handoff (batch integrity). Race two submissions. Fail first, middle and final writes separately and reload. Check prior digest, visible data and counts. Then confirm success and no duplicate snapshots.
+- **Verification:** 26a, 26b, 26c, 26d, 26e. P1, then Stage 2 at handoff (batch integrity). Race two submissions. Fail first, middle and final writes separately and reload. Check prior digest, visible data and counts. Then confirm success and no duplicate snapshots.
 
 #### Task 27: Undo a batch without erasing later work
 
 - **Model:** Gemini 4 Neon (High) - reversal can orphan manual classifications
-- **Files:** `src/performance_service.py`, `src/performance_store.py`, `tests/test_samsara_rollback.py`
+- **Files:** `src/samsara_reversal.py`, `src/samsara_import_store.py`, `tests/test_samsara_rollback.py`, `src/ranking_history_store.py`
 - **Serves:** A3, A5, A6
 - **Outcome & Guardrails:** Reverse inserts and modifications only when after-images still agree. Preserve annotations, confirmed mappings, coaching and snapshots. Invalidate stale summaries and caches after success.
-- **Verification:** P1, then Stage 2 at handoff (batch integrity). Exercise A then B then conflicting undo A. Undo B then A. Fail midway, retry, verify manual links, history, ranking recovery and no published edits.
+- **Verification:** 27a, 27b. P1, then Stage 2 at handoff (batch integrity). Exercise A then B then conflicting undo A. Undo B then A. Fail midway, retry, verify manual links, history, ranking recovery and no published edits.
 
 ### Chat 6B: Reusable export document
 
@@ -604,8 +626,8 @@ Follow the verification protocol. Commit per concern, then record the handoff. E
 
 ```text
 First run `python -B "$HOME/repos/agy-config/dev-kit/hooks/_receipt.py" check --scoped`. Stop and report on failure.
-Execute only Wave 6 / Chat 6B / Task 28 from @docs/ROADMAP.md with @docs/INVARIANTS.md and @docs/HANDOFF.md.
-Follow the verification protocol. Commit per concern, then record the handoff. Exit gate is P1 · schema contract.
+Coordinate Wave 6 / Chat 6B / Task 28 from @docs/ROADMAP.md with @docs/INVARIANTS.md and @docs/HANDOFF.md.
+Authorize one row from @docs/SCORECARD_STEPS.md at a time. Check scope, review, commit and record the handoff. Exit gate is P1 · schema contract.
 ```
 
 #### Task 28: Pin the reusable export instructions
@@ -614,7 +636,7 @@ Follow the verification protocol. Commit per concern, then record the handoff. E
 - **Files:** `docs/SAMSARA_AI_EXPORT_PROMPT.md`, `tests/test_samsara_export_contract.py`
 - **Serves:** A2, A9, A10
 - **Outcome & Guardrails:** Publish the supplied prompt with precise three schemas and optional IDs, tracked duration, offset times, precision and non-inference rules. Keep one source for UI copy.
-- **Verification:** P1. Compare the three literal header records with the parser. Test omitted optional fields and a reporting period without fabricated denominators.
+- **Verification:** 28a. P1. Compare the three literal header records with the parser. Test omitted optional fields and a reporting period without fabricated denominators.
 
 
 ## Wave 7: Parallel manager views (Parallel - 2 tracks)
@@ -626,7 +648,7 @@ Follow the verification protocol. Commit per concern, then record the handoff. E
 First run `python -B "$HOME/repos/agy-config/dev-kit/hooks/_receipt.py" check --scoped`. Stop and report on failure. Record the clean base SHA before dispatch.
 - Track A (workspace: share, model: Gemini 4 Neon (Medium)): Tasks 29-31.
 - Track B (workspace: share, model: Gemini 4 Neon (High)): Tasks 32-34.
-Use one shared read-only @verifier. Follow Parallel joins, verify raw frozen-file diffs, checkpoint cleared tips and merge sequentially. Run integrated P2 and evidence. Only the coordinator writes the handoff. Stop before Wave 8.
+Assign one @docs/SCORECARD_STEPS.md row per track at a time. One shared read-only @verifier. Follow Parallel joins, check frozen diffs, checkpoint and merge A then B. Run integrated P2 and evidence. Coordinator records handoff. Stop before Wave 8.
 ```
 
 ### Track A - Overview and scorecard
@@ -637,7 +659,7 @@ Use one shared read-only @verifier. Follow Parallel joins, verify raw frozen-fil
 - **Files:** `src/ui/performance_overview_view.py`, `tests/test_performance_overview_view.py`
 - **Serves:** A4, A9
 - **Outcome & Guardrails:** Build the Hub Overview with searchable, filterable and sortable comparison, presets, prior-period deltas, coverage and trends. Return a driver selection to the router. Own perf_overview_ keys only.
-- **Verification:** P1. Coordinator runs Stage 2 after merge for access and state isolation. Check AM/PM roster versus archived cutoff, no data, stale dates, exact pooled source and selected driver identity.
+- **Verification:** 29a, 29b. P1. Coordinator runs Stage 2 after merge for access and state isolation. Check AM/PM roster versus archived cutoff, no data, stale dates, exact pooled source and selected driver identity.
 
 #### Task 30: Render a driver drill-down
 
@@ -645,15 +667,15 @@ Use one shared read-only @verifier. Follow Parallel joins, verify raw frozen-fil
 - **Files:** `src/ui/driver_scorecard_view.py`, `tests/test_driver_scorecard_view.py`
 - **Serves:** A4, A5, A9
 - **Outcome & Guardrails:** Show Attendance, Productivity, Safety, History and Coaching with raw, adjusted and credited values, n, badges, all explained shifts and one-click Add Reason / Excuse for short shifts. Own scorecard_ keys.
-- **Verification:** P1. Coordinator runs Stage 2 after merge for access and state isolation. Change dates and driver repeatedly. Verify reason target identity, cancellation history, duty labels, delays and missing speed state. Never infer late arrival.
+- **Verification:** 30a, 30b. P1. Coordinator runs Stage 2 after merge for access and state isolation. Change dates and driver repeatedly. Verify reason target identity, cancellation history, duty labels, delays and missing speed state. Never infer late arrival.
 
 #### Task 31: Finish a one-on-one from the scorecard
 
 - **Model:** Gemini 4 Neon (Medium) - private notes share a screen with employee output
-- **Files:** `src/ui/driver_scorecard_view.py`, `tests/test_driver_scorecard_view.py`
+- **Files:** `src/ui/driver_scorecard_view.py`, `src/ui/scorecard_coaching.py`, `tests/test_driver_scorecard_view.py`
 - **Serves:** A5, A8, A9
 - **Outcome & Guardrails:** Wire coaching state under coaching_, optional snapshot attachment, one-click frozen review, history, inline preview and print download. Disable unavailable actions on DB error.
-- **Verification:** P1. Coordinator runs Stage 2 after merge for access and state isolation. Save and reload objectives and follow-up, compare a prior review, then inspect downloaded bytes for canaries. Change selected driver mid-form.
+- **Verification:** 31a, 31b. P1. Coordinator runs Stage 2 after merge for access and state isolation. Save and reload objectives and follow-up, compare a prior review, then inspect downloaded bytes for canaries. Change selected driver mid-form.
 
 ### Track B - Imports and exceptions
 
@@ -663,15 +685,15 @@ Use one shared read-only @verifier. Follow Parallel joins, verify raw frozen-fil
 - **Files:** `src/ui/samsara_import_view.py`, `tests/test_samsara_import_view.py`
 - **Serves:** A2, A8, A9
 - **Outcome & Guardrails:** Add 1..N CSV dropzone, copyable prompt, normalized file types and Map / Archived / Skip resolution. Own samsara_ keys. Clear derived state after an input change.
-- **Verification:** P1. Coordinator runs Stage 2 after merge for access and state isolation. Upload all files shuffled, resolve D18 as archived, switch an ambiguous mapping and confirm no roster creation, leaked raw bytes or forced duty action.
+- **Verification:** 32a, 32b. P1. Coordinator runs Stage 2 after merge for access and state isolation. Upload all files shuffled, resolve D18 as archived, switch an ambiguous mapping and confirm no roster creation, leaked raw bytes or forced duty action.
 
 #### Task 33: Explain and apply the reviewed diff
 
 - **Model:** Gemini 4 Neon (High) - operator consent must survive reruns safely
-- **Files:** `src/ui/samsara_import_view.py`, `tests/test_samsara_import_view.py`
+- **Files:** `src/ui/samsara_import_view.py`, `tests/test_samsara_import_view.py`, `src/ui/samsara_import_history.py`
 - **Serves:** A2, A3, A6, A9
 - **Outcome & Guardrails:** Render the three-tier contract, rank movement, before/after, expected/computed/delta, acknowledgement, commit, history and reversal. Reset consent on every changed preview. Never auto-submit.
-- **Verification:** P1. Coordinator runs Stage 2 after merge for access and state isolation. Drive red → yellow → stale → fresh confirm and green-only. Check double-click, changed history, snapshot failure, reloaded status and blocked older undo.
+- **Verification:** 33a, 33b, 33c. P1. Coordinator runs Stage 2 after merge for access and state isolation. Drive red → yellow → stale → fresh confirm and green-only. Check double-click, changed history, snapshot failure, reloaded status and blocked older undo.
 
 #### Task 34: Manage incident eligibility in one place
 
@@ -679,7 +701,7 @@ Use one shared read-only @verifier. Follow Parallel joins, verify raw frozen-fil
 - **Files:** `src/ui/performance_exceptions_view.py`, `tests/test_performance_exceptions_view.py`
 - **Serves:** A4, A5, A9
 - **Outcome & Guardrails:** Use perf_exc_ keys for unified attendance and operational list, fast entry, category defaults, five independent flags, exact linked shift, reason, reclassification, audit and soft delete.
-- **Verification:** P1. Coordinator runs Stage 2 after merge for access and state isolation. Check intentional reclassification outside the rolling filter, two-session conflicts, independent flags and no second ledger row.
+- **Verification:** 34a, 34b. P1. Coordinator runs Stage 2 after merge for access and state isolation. Check intentional reclassification outside the rolling filter, two-session conflicts, independent flags and no second ledger row.
 
 
 ## Wave 8: Integrate the manager workflow (Sequential - 3 chats)
@@ -690,8 +712,8 @@ Use one shared read-only @verifier. Follow Parallel joins, verify raw frozen-fil
 
 ```text
 First run `python -B "$HOME/repos/agy-config/dev-kit/hooks/_receipt.py" check --scoped`. Stop and report on failure.
-Execute only Wave 8 / Chat 8A / Tasks 35-37 from @docs/ROADMAP.md with @docs/INVARIANTS.md and @docs/HANDOFF.md.
-Follow the verification protocol. Commit per concern, then record the handoff. Exit gate is P2 · cross-view state.
+Coordinate Wave 8 / Chat 8A / Tasks 35-37 from @docs/ROADMAP.md with @docs/INVARIANTS.md and @docs/HANDOFF.md.
+Authorize one row from @docs/SCORECARD_STEPS.md at a time. Check scope, review, commit and record the handoff. Exit gate is P2 · cross-view state.
 ```
 
 #### Task 35: Embed ranking controls with a reversible switch
@@ -700,7 +722,7 @@ Follow the verification protocol. Commit per concern, then record the handoff. E
 - **Files:** `src/ui/rankings_tab.py`, `tests/test_rankings_tab_ui.py`
 - **Serves:** A6, A8, A9
 - **Outcome & Guardrails:** Retain all tiers, custom stats, weights, imports, hard floors and overrides. Add starts, cutoff, sample, target, short threshold, weights, comparison, activation, deactivation and history. Clear affected memo after successful changes.
-- **Verification:** P1, then Stage 2 at handoff (cross-view state). Test review, acknowledgement, a new import invalidating stale comparison, on/off and DB failure. Save a floor plus custom value and reject each write in turn.
+- **Verification:** 35a, 35b. P1, then Stage 2 at handoff (cross-view state). Test review, acknowledgement, a new import invalidating stale comparison, on/off and DB failure. Save a floor plus custom value and reject each write in turn.
 
 #### Task 36: Replace the ninth tab and route manager views
 
@@ -708,15 +730,15 @@ Follow the verification protocol. Commit per concern, then record the handoff. E
 - **Files:** `app.py`, `src/ui/performance_tab.py`, `tests/test_performance_tab.py`, `tests/test_ui_auth_gate.py`
 - **Serves:** A8, A9
 - **Outcome & Guardrails:** Rename tab nine Performance & Rankings. Route Hub Overview, Driver Scorecards, Performance Exceptions, Samsara Imports & History and Performance & Ranking Config. Consume the navigation target before widget creation. Recover after DB errors and preserve Driver View.
-- **Verification:** P1, then Stage 2 at handoff (cross-view state). Assert nine manager tabs, three driver tabs, selected driver and sub-view after rerun, role switch, hidden stale deep link and sanitized DB recovery.
+- **Verification:** 36a, 36b. P1, then Stage 2 at handoff (cross-view state). Assert nine manager tabs, three driver tabs, selected driver and sub-view after rerun, role switch, hidden stale deep link and sanitized DB recovery.
 
 #### Task 37: Open the right scorecard from each schedule
 
 - **Model:** Gemini 4 Neon (Medium) - shared manager/driver UI boundary
-- **Files:** `src/ui/individual_schedule.py`, `src/ui/master_board.py`, `src/ui/availability_rules_tab.py`, `src/ui/performance_tab.py`, `tests/test_scorecard_navigation.py`
+- **Files:** `src/ui/individual_schedule.py`, `src/ui/performance_tab.py`, `tests/test_scorecard_navigation.py`, `src/ui/master_board.py`, `src/ui/availability_rules_tab.py`
 - **Serves:** A8, A9
 - **Outcome & Guardrails:** After separate format prep, add manager-only shortcuts from Individual, Master Board/roster and Availability. Wire Hub selection via router. Keep read-only board events, drag state and Driver payloads unchanged.
-- **Verification:** P1, then Stage 2 at handoff (cross-view state). Measure actual clicks to visible selected content from all four sources, including a different prior selection. Test static fallback, PIN driver and stale target.
+- **Verification:** 37p, 37a, 37b. P1, then Stage 2 at handoff (cross-view state). Measure actual clicks to visible selected content from all four sources, including a different prior selection. Test static fallback, PIN driver and stale target.
 
 ### Chat 8B: Quick-Log and cross-role privacy
 
@@ -724,17 +746,17 @@ Follow the verification protocol. Commit per concern, then record the handoff. E
 
 ```text
 First run `python -B "$HOME/repos/agy-config/dev-kit/hooks/_receipt.py" check --scoped`. Stop and report on failure.
-Execute only Wave 8 / Chat 8B / Tasks 38-39 from @docs/ROADMAP.md with @docs/INVARIANTS.md and @docs/HANDOFF.md.
-Follow the verification protocol. Commit per concern, then record the handoff. Exit gate is P2 · shared UI permissions.
+Coordinate Wave 8 / Chat 8B / Tasks 38-39 from @docs/ROADMAP.md with @docs/INVARIANTS.md and @docs/HANDOFF.md.
+Authorize one row from @docs/SCORECARD_STEPS.md at a time. Check scope, review, commit and record the handoff. Exit gate is P2 · shared UI permissions.
 ```
 
 #### Task 38: Keep both Quick-Logs and reciprocal links
 
 - **Model:** Gemini 4 Neon (Medium) - optional data must not slow the existing flow
-- **Files:** `src/ui/callout_stats_tab.py`, `src/ui/board_dialogs.py`, `src/ui/performance_tab.py`, `tests/test_availability_and_callout_ui.py`, `tests/test_board_dialogs.py`
+- **Files:** `src/ui/callout_stats_tab.py`, `src/ui/performance_tab.py`, `tests/test_availability_and_callout_ui.py`, `src/ui/board_dialogs.py`, `tests/test_board_dialogs.py`
 - **Serves:** A5, A8, A9
 - **Outcome & Guardrails:** Retain the Call-Out & Reliability Stats tab, link both ways and offer optional notice, scheduled start, arrival and minutes in both workflows. Keep existing stale, staged-edit and healthy-Live restrictions.
-- **Verification:** P1, then Stage 2 at handoff (shared UI permissions). Log with and without optional fields, vacate and retain, test staged, Draft and Past rejection, second manager, quick reclassification and redacted broadcast.
+- **Verification:** 38a, 38b. P1, then Stage 2 at handoff (shared UI permissions). Log with and without optional fields, vacate and retain, test staged, Draft and Past rejection, second manager, quick reclassification and redacted broadcast.
 
 #### Task 39: Exercise every protected surface after integration
 
@@ -742,7 +764,7 @@ Follow the verification protocol. Commit per concern, then record the handoff. E
 - **Files:** `tests/test_performance_rbac.py`, `tests/test_role_enforcement.py`, `tests/test_ui_auth_gate.py`, `tests/test_scorecard_privacy.py`
 - **Serves:** A7, A8, A9
 - **Outcome & Guardrails:** Parameterize the matrix against real services, all render/download paths, cached views, logout and role downgrade. Include quick-log payloads, XLSX, calendar, portal and email bodies.
-- **Verification:** P1, then Stage 2 at handoff (shared UI permissions). Inspect actual serialized output and session contents. Revoke credentials and issue direct calls. Require zero private canary leaks and zero unauthorized changes.
+- **Verification:** 39a, 39b. P1, then Stage 2 at handoff (shared UI permissions). Inspect actual serialized output and session contents. Revoke credentials and issue direct calls. Require zero private canary leaks and zero unauthorized changes.
 
 ### Chat 8C: Solver parity and full manager journey
 
@@ -750,17 +772,17 @@ Follow the verification protocol. Commit per concern, then record the handoff. E
 
 ```text
 First run `python -B "$HOME/repos/agy-config/dev-kit/hooks/_receipt.py" check --scoped`. Stop and report on failure.
-Execute only Wave 8 / Chat 8C / Tasks 40-41 from @docs/ROADMAP.md with @docs/INVARIANTS.md and @docs/HANDOFF.md.
-Follow the verification protocol. Commit per concern, then record the handoff. Exit gate is P2 · joined workflows.
+Coordinate Wave 8 / Chat 8C / Tasks 40-41 from @docs/ROADMAP.md with @docs/INVARIANTS.md and @docs/HANDOFF.md.
+Authorize one row from @docs/SCORECARD_STEPS.md at a time. Check scope, review, commit and record the handoff. Exit gate is P2 · joined workflows.
 ```
 
 #### Task 40: Prove solver parity on all six triggers
 
 - **Model:** Gemini 4 Neon (High) - a green preview can mask a wrong schedule
-- **Files:** `tests/test_scorecard_solver_paths.py`, `tests/test_mid_cycle_freeze.py`, `tests/test_solver.py`, `tests/test_ranking_e2e_scenarios.py`
+- **Files:** `tests/test_scorecard_solver_paths.py`, `tests/test_ranking_e2e_scenarios.py`, `tests/test_mid_cycle_freeze.py`, `tests/test_solver.py`
 - **Serves:** A6, A7, A10
 - **Outcome & Guardrails:** Exercise state persistence, schedule manager, both Control Panel calls, sidebar and Draft Sandbox. Preserve legacy off, tier hierarchy, rank waterfall, weekend rest, frozen assignments and no writes on non-solutions.
-- **Verification:** P1, then Stage 2 at handoff (joined workflows). Run both strict-target settings, counterexamples, pins, crew, six-day, fill-in, invalid/timeout and standard benchmark. Compare equal-input snapshots and persisted assignments.
+- **Verification:** 40a, 40b. P1, then Stage 2 at handoff (joined workflows). Run both strict-target settings, counterexamples, pins, crew, six-day, fill-in, invalid/timeout and standard benchmark. Compare equal-input snapshots and persisted assignments.
 
 #### Task 41: Replay the entire manager journey
 
@@ -768,7 +790,7 @@ Follow the verification protocol. Commit per concern, then record the handoff. E
 - **Files:** `tests/test_scorecards_e2e.py`, `tests/test_scorecards_failures.py`
 - **Serves:** A2, A3, A4, A5, A6, A7, A8, A9
 - **Outcome & Guardrails:** Use real CSV bytes, SQL, Streamlit, a second manager and the solver. Preview, acknowledge, commit, classify, coach, save, print, compare, correct, simulate activation, draft and reverse.
-- **Verification:** P1, then Stage 2 at handoff (joined workflows). Exercise S01–S21 and preview transitions. Reload from a new connection after each failed write and control success. No production, real contacts or external calls.
+- **Verification:** 41a, 41b. P1, then Stage 2 at handoff (joined workflows). Exercise S01–S21 and preview transitions. Reload from a new connection after each failed write and control success. No production, real contacts or external calls.
 
 
 ## Wave 9: Prove the candidate (Sequential - 2 chats)
@@ -779,8 +801,8 @@ Follow the verification protocol. Commit per concern, then record the handoff. E
 
 ```text
 First run `python -B "$HOME/repos/agy-config/dev-kit/hooks/_receipt.py" check --scoped`. Stop and report on failure.
-Execute only Wave 9 / Chat 9A / Tasks 42-43 from @docs/ROADMAP.md with @docs/INVARIANTS.md and @docs/HANDOFF.md.
-Follow the verification protocol. Commit per concern, then record the handoff. Exit gate is Full · both stacks and real application. Freeze and recheck the final SHA. Stop for an independent review.
+Coordinate Wave 9 / Chat 9A / Tasks 42-43 from @docs/ROADMAP.md with @docs/INVARIANTS.md and @docs/HANDOFF.md.
+Authorize one row from @docs/SCORECARD_STEPS.md at a time. Check scope, review, commit and record the handoff. Exit gate is Full · both stacks and real application. Freeze and recheck the final SHA. Stop for an independent review.
 ```
 
 #### Task 42: Document operator and recovery procedures
@@ -789,7 +811,7 @@ Follow the verification protocol. Commit per concern, then record the handoff. E
 - **Files:** `README.md`, `docs/SCORECARD_MANAGER_GUIDE.md`, `docs/SCORECARD_ARCHITECTURE.md`, `docs/DECISIONS.md`, `docs/INVARIANTS.md`
 - **Serves:** A1, A6, A9, A10
 - **Outcome & Guardrails:** Link operator workflow, exact formulas, alert tiers, review and reversal, protected data, activation, prior behavior, architecture and migration recovery. Preserve confirmed decisions and previous history.
-- **Verification:** Operator walkthrough. Follow the guide from a fresh synthetic manager session. Verify links, migration revision names, thresholds, preview states and sample calculations against tests.
+- **Verification:** 42a, 42b. Operator walkthrough. Follow the guide from a fresh synthetic manager session. Verify links, migration revision names, thresholds, preview states and sample calculations against tests.
 
 #### Task 43: Verify the integrated candidate
 
@@ -797,7 +819,7 @@ Follow the verification protocol. Commit per concern, then record the handoff. E
 - **Files:** `docs/HANDOFF.md`
 - **Serves:** A1, A2, A3, A4, A5, A6, A7, A8, A9, A10
 - **Outcome & Guardrails:** Pin a clean candidate SHA/tree. Run the complete verification protocol below. Record observed counts, timings, failures, skips, unverified dependencies, browser evidence and open issues separately.
-- **Verification:** Full. No stale receipts or UI captures. If recording a handoff commit changes HEAD, rebind proof to the final SHA as specified. Keep reviewer independent.
+- **Verification:** 43a. Full. No stale receipts or UI captures. If recording a handoff commit changes HEAD, rebind proof to the final SHA as specified. Keep reviewer independent.
 
 ### Chat 9B: Blind independent decision
 
@@ -826,7 +848,7 @@ Run read-only adversarial-code-review for 62eecbbdfd94b42c8f013a79476d1bfe5081b9
 | Wave 2 / Chat 2B | Task 6 | isolated chat | Gemini 4 Neon (High) | Combined Task 5+6 P2, receipts & migration proofs · isolated DDL and restore |
 | Wave 3 | Tasks 7-12 | `/swarm` | Gemini 4 Neon (High) | P2 · merged math and parsers |
 | Wave 4 / Chat 4A | Tasks 13-15 | batched chat | Gemini 4 Neon (High) | P2 · historical ledger writes |
-| Wave 4 / Chat 4B | Tasks 16-18 | batched chat | Gemini 4 Neon (High) | P2 · protected reads and manual records |
+| Wave 4 / Chat 4B | Tasks 16-18 | batched chat | Gemini 4 Neon (High) | P2 · HELD pending R01–R15 and independent verification |
 | Wave 4 / Chat 4C | Task 19 | sequential chat | Gemini 4 Neon (Medium) | P2 · confidential export |
 | Wave 5 / Chat 5A | Tasks 20-22 | batched chat | Gemini 4 Neon (High) | P2 · solver input contract |
 | Wave 5 / Chat 5B | Tasks 23-24 | batched chat | Gemini 4 Neon (High) | P2 · explicit activation |
