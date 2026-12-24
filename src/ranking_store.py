@@ -15,7 +15,7 @@ from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
-from typing import Any, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
@@ -25,6 +25,7 @@ from src.auth import (
     AuthContext,
     AuthorizationError,
     format_manager_actor,
+    require_explicit_manager,
     require_manager,
 )
 from src.database import (
@@ -66,6 +67,10 @@ from src.ranking_engine import (
 )
 from src.schedule_ledger_store import load_schedule_and_attendance_in_session
 
+if TYPE_CHECKING:
+    from src.performance_models import RankingSnapshotDTO
+    from src.scorecard_comparison import ScorecardModeComparisonResult
+
 logger = logging.getLogger(__name__)
 
 _T = TypeVar("_T")
@@ -79,9 +84,12 @@ _POLICY_WEIGHT_QUANT: Decimal = Decimal("0.0001")
 __all__ = [
     "RankingEvaluationInputs",
     "ScorecardDataStateSnapshot",
+    "ScorecardModeSwitchResult",
     "SessionFactory",
     "_execute_acknowledge_legacy_review",
+    "_execute_activate_scorecard_ranking_inputs",
     "_execute_bulk_upsert_driver_ranking_values",
+    "_execute_deactivate_scorecard_ranking_inputs",
     "_execute_delete_driver_rank_override",
     "_execute_delete_driver_ranking_value",
     "_execute_delete_ranking_metric",
@@ -95,10 +103,12 @@ __all__ = [
     "_execute_upsert_driver_ranking_value",
     "_execute_upsert_ranking_metric",
     "acknowledge_legacy_review",
+    "activate_scorecard_ranking_inputs",
     "apply_driver_ranking_value_changes",
     "bulk_upsert_driver_ranking_values",
     "bulk_upsert_ranking_metrics",
     "compute_live_ranking_snapshots_db",
+    "deactivate_scorecard_ranking_inputs",
     "delete_driver_rank_override",
     "delete_driver_ranking_value",
     "delete_ranking_metric",
@@ -699,6 +709,240 @@ async def acknowledge_legacy_review(
 
     async def _op(db: AsyncSession) -> RankingPolicyConfig:
         return await _execute_acknowledge_legacy_review(
+            db,
+            auth_context=ctx,
+            drivers=drivers,
+            as_of_date=as_of_date,
+            event_id=event_id,
+        )
+
+    return await _run_write(_op, session=session, session_factory=session_factory)
+
+
+@dataclass(frozen=True)
+class ScorecardModeSwitchResult:
+    """Typed result of a reviewed scorecard mode activation or return-to-legacy switch."""
+
+    policy: RankingPolicyConfig
+    snapshot: RankingSnapshotDTO | None
+    changed: bool
+    comparison: ScorecardModeComparisonResult | None = None
+
+
+async def _execute_activate_scorecard_ranking_inputs(
+    session: AsyncSession,
+    drivers: Sequence[DriverProfile],
+    *,
+    reviewed_fingerprint: str,
+    auth_context: AuthContext | None,
+    as_of_date: date | None = None,
+    policy_override: RankingPolicyConfig | None = None,
+    event_id: str | None = None,
+) -> ScorecardModeSwitchResult:
+    """Verifies actor-bound consent under D-008 lock, enables scorecard inputs, and appends history."""
+    ctx = require_explicit_manager(auth_context)
+    from src.scorecard_comparison import (
+        _validate_reviewed_fingerprint,
+        verify_activation_comparison_in_session,
+    )
+
+    clean_fp = _validate_reviewed_fingerprint(reviewed_fingerprint)
+    driver_list = list(drivers)
+
+    await _acquire_d008_system_lock(session)
+
+    stmt = (
+        select(RankingPolicyConfigORM)
+        .where(RankingPolicyConfigORM.id == 1)
+        .with_for_update()
+    )
+    existing = (await session.execute(stmt)).scalars().first()
+
+    verified = await verify_activation_comparison_in_session(
+        session,
+        driver_list,
+        reviewed_fingerprint=clean_fp,
+        auth_context=ctx,
+        as_of_date=as_of_date,
+        policy_override=policy_override,
+    )
+
+    target_policy = verified.proposed_policy
+    if existing is not None:
+        current_policy = _policy_from_orm(existing)
+        if (
+            current_policy.use_scorecard_ranking_inputs
+            and current_policy == target_policy
+        ):
+            return ScorecardModeSwitchResult(
+                policy=current_policy,
+                snapshot=None,
+                changed=False,
+                comparison=verified,
+            )
+
+    actor = format_manager_actor(ctx)
+    now_utc = datetime.now(UTC)
+
+    if existing is not None:
+        _apply_policy_to_orm(existing, target_policy, actor=actor, now_utc=now_utc)
+        row = existing
+    else:
+        row = _build_policy_orm(target_policy, actor=actor, now_utc=now_utc)
+        try:
+            async with _insert_savepoint(session):
+                session.add(row)
+                await session.flush()
+        except IntegrityError:
+            raced = (await session.execute(stmt)).scalars().first()
+            if raced is None:
+                raise
+            raced_policy = _policy_from_orm(raced)
+            if (
+                raced_policy.use_scorecard_ranking_inputs
+                and raced_policy == target_policy
+            ):
+                return ScorecardModeSwitchResult(
+                    policy=raced_policy,
+                    snapshot=None,
+                    changed=False,
+                    comparison=verified,
+                )
+            _apply_policy_to_orm(raced, target_policy, actor=actor, now_utc=now_utc)
+            row = raced
+
+    await session.flush()
+    from src.ranking_history_store import (
+        CAUSE_MODE_ACTIVATION,
+        append_ranking_snapshot_in_session,
+    )
+
+    snapshot = await append_ranking_snapshot_in_session(
+        session,
+        cause=CAUSE_MODE_ACTIVATION,
+        auth_context=ctx,
+        drivers=driver_list,
+        as_of_date=verified.as_of_date,
+        event_id=event_id,
+        input_summary_extra={
+            "comparison_fingerprint": verified.comparison_fingerprint,
+            "comparison_rule_version": verified.rule_version,
+            "moved_driver_count": verified.moved_driver_count,
+        },
+    )
+    return ScorecardModeSwitchResult(
+        policy=_policy_from_orm(row),
+        snapshot=snapshot,
+        changed=True,
+        comparison=verified,
+    )
+
+
+async def activate_scorecard_ranking_inputs(
+    drivers: Sequence[DriverProfile],
+    *,
+    reviewed_fingerprint: str,
+    auth_context: AuthContext | None,
+    as_of_date: date | None = None,
+    policy_override: RankingPolicyConfig | None = None,
+    event_id: str | None = None,
+    session: AsyncSession | None = None,
+    session_factory: SessionFactory | None = None,
+) -> ScorecardModeSwitchResult:
+    """Atomically activates `use_scorecard_ranking_inputs=True` after verifying reviewed consent."""
+    ctx = require_explicit_manager(auth_context)
+    from src.scorecard_comparison import _validate_reviewed_fingerprint
+
+    clean_fp = _validate_reviewed_fingerprint(reviewed_fingerprint)
+    driver_list = list(drivers)
+
+    async def _op(db: AsyncSession) -> ScorecardModeSwitchResult:
+        return await _execute_activate_scorecard_ranking_inputs(
+            db,
+            driver_list,
+            reviewed_fingerprint=clean_fp,
+            auth_context=ctx,
+            as_of_date=as_of_date,
+            policy_override=policy_override,
+            event_id=event_id,
+        )
+
+    return await _run_write(_op, session=session, session_factory=session_factory)
+
+
+async def _execute_deactivate_scorecard_ranking_inputs(
+    session: AsyncSession,
+    *,
+    auth_context: AuthContext | None,
+    drivers: Sequence[DriverProfile] | None = None,
+    as_of_date: date | None = None,
+    event_id: str | None = None,
+) -> ScorecardModeSwitchResult:
+    """Atomically returns ranking mode to legacy (`False`) under D-008 lock with snapshot history."""
+    ctx = require_explicit_manager(auth_context)
+    await _acquire_d008_system_lock(session)
+
+    stmt = (
+        select(RankingPolicyConfigORM)
+        .where(RankingPolicyConfigORM.id == 1)
+        .with_for_update()
+    )
+    existing = (await session.execute(stmt)).scalars().first()
+    if existing is None:
+        return ScorecardModeSwitchResult(
+            policy=RankingPolicyConfig(),
+            snapshot=None,
+            changed=False,
+            comparison=None,
+        )
+    if not bool(existing.use_scorecard_ranking_inputs):
+        return ScorecardModeSwitchResult(
+            policy=_policy_from_orm(existing),
+            snapshot=None,
+            changed=False,
+            comparison=None,
+        )
+
+    existing.use_scorecard_ranking_inputs = False
+    existing.updated_by = format_manager_actor(ctx)
+    existing.updated_at = datetime.now(UTC)
+    await session.flush()
+
+    from src.ranking_history_store import (
+        CAUSE_MODE_DEACTIVATION,
+        append_ranking_snapshot_in_session,
+    )
+
+    snapshot = await append_ranking_snapshot_in_session(
+        session,
+        cause=CAUSE_MODE_DEACTIVATION,
+        auth_context=ctx,
+        drivers=drivers,
+        as_of_date=as_of_date,
+        event_id=event_id,
+    )
+    return ScorecardModeSwitchResult(
+        policy=_policy_from_orm(existing),
+        snapshot=snapshot,
+        changed=True,
+        comparison=None,
+    )
+
+
+async def deactivate_scorecard_ranking_inputs(
+    *,
+    auth_context: AuthContext | None,
+    drivers: Sequence[DriverProfile] | None = None,
+    as_of_date: date | None = None,
+    event_id: str | None = None,
+    session: AsyncSession | None = None,
+    session_factory: SessionFactory | None = None,
+) -> ScorecardModeSwitchResult:
+    """Explicitly returns ranking mode to legacy (`use_scorecard_ranking_inputs=False`) atomically."""
+    ctx = require_explicit_manager(auth_context)
+
+    async def _op(db: AsyncSession) -> ScorecardModeSwitchResult:
+        return await _execute_deactivate_scorecard_ranking_inputs(
             db,
             auth_context=ctx,
             drivers=drivers,

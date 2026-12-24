@@ -7,8 +7,10 @@ data cut (`seed_defaults=False`) with exact per-driver input attribution, reusab
 invalidates on any manager, policy, roster, attendance, override, metric, shift,
 exception, or summary change.
 
-Zero `streamlit` imports and zero DB mutations. Mode activation remains inaccessible
-until the atomic consent + ranking history workflow completes (Row `24c`).
+Zero `streamlit` imports. Comparison and consent verification remain strictly read-only;
+reviewed mode switching (`activate_scorecard_ranking_inputs` /
+`deactivate_scorecard_ranking_inputs`) is delegated to `src.ranking_store` under D-008
+locks with atomic `ranking_snapshots` history (`Row 24c`).
 """
 
 from __future__ import annotations
@@ -21,7 +23,6 @@ import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import date, datetime
-from decimal import Decimal
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -40,20 +41,28 @@ from src.ranking_engine import (
 )
 from src.ranking_store import (
     ScorecardDataStateSnapshot,
+    ScorecardModeSwitchResult,
     SessionFactory,
+    activate_scorecard_ranking_inputs,
+    deactivate_scorecard_ranking_inputs,
     load_ranking_inputs_in_session,
     run_read_session,
+    serialize_ranking_policy,
+    shift_sort_key,
 )
 
 __all__ = [
     "SCORECARD_COMPARISON_RULE_VERSION",
     "DriverModeComparisonRow",
     "ScorecardModeComparisonResult",
+    "ScorecardModeSwitchResult",
     "StaleActivationComparisonError",
+    "activate_scorecard_ranking_inputs",
     "build_ranking_impact_entries",
     "build_scorecard_mode_comparison",
     "compute_scorecard_mode_comparison",
     "compute_scorecard_mode_comparison_in_session",
+    "deactivate_scorecard_ranking_inputs",
     "format_driver_comparison_attribution",
     "verify_activation_comparison",
     "verify_activation_comparison_in_session",
@@ -62,17 +71,6 @@ __all__ = [
 SCORECARD_COMPARISON_RULE_VERSION: str = "scorecard_comparison.v1"
 _VALID_IMPACT_MODES: frozenset[str] = frozenset({"legacy", "scorecard"})
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
-_WEIGHT_QUANT = Decimal("0.0001")
-
-
-def _shift_sort_key(shift_type: str) -> tuple[int, str]:
-    """Deterministic shift ordering placing Morning before Afternoon."""
-    lower = shift_type.strip().lower()
-    if lower == "morning":
-        return (0, lower)
-    if lower == "afternoon":
-        return (1, lower)
-    return (2, lower)
 
 
 def _validate_reviewed_fingerprint(reviewed_fingerprint: object) -> str:
@@ -88,47 +86,6 @@ def _validate_reviewed_fingerprint(reviewed_fingerprint: object) -> str:
             "reviewed_fingerprint must be a valid 64-character lowercase hex SHA-256 digest."
         )
     return cleaned
-
-
-def _serialize_policy(policy: RankingPolicyConfig) -> dict[str, object]:
-    """Serializes all 19 `RankingPolicyConfig` fields canonically for hashing."""
-    return {
-        "enabled": policy.enabled,
-        "tier1_reliability_threshold": policy.tier1_reliability_threshold,
-        "tier2_floor_reliability_pct": policy.tier2_floor_reliability_pct,
-        "tardy_weight": policy.tardy_weight,
-        "lookback_days": policy.lookback_days,
-        "min_scheduled_shifts_for_tier2": policy.min_scheduled_shifts_for_tier2,
-        "legacy_review_acknowledged": policy.legacy_review_acknowledged,
-        "use_scorecard_ranking_inputs": policy.use_scorecard_ranking_inputs,
-        "driving_target_minutes": policy.driving_target_minutes,
-        "min_performance_shifts": policy.min_performance_shifts,
-        "morning_shift_start_time": policy.morning_shift_start_time.isoformat(
-            timespec="seconds"
-        ),
-        "afternoon_shift_start_time": policy.afternoon_shift_start_time.isoformat(
-            timespec="seconds"
-        ),
-        "shift_midpoint_cutoff_time": policy.shift_midpoint_cutoff_time.isoformat(
-            timespec="seconds"
-        ),
-        "short_shift_display_minutes": policy.short_shift_display_minutes,
-        "scorecard_drive_weight": str(
-            policy.scorecard_drive_weight.quantize(_WEIGHT_QUANT)
-        ),
-        "scorecard_on_time_weight": str(
-            policy.scorecard_on_time_weight.quantize(_WEIGHT_QUANT)
-        ),
-        "scorecard_speed_weight": str(
-            policy.scorecard_speed_weight.quantize(_WEIGHT_QUANT)
-        ),
-        "scorecard_target_weight": str(
-            policy.scorecard_target_weight.quantize(_WEIGHT_QUANT)
-        ),
-        "scorecard_incomplete_weight": str(
-            policy.scorecard_incomplete_weight.quantize(_WEIGHT_QUANT)
-        ),
-    }
 
 
 def _serialize_metrics(
@@ -311,8 +268,8 @@ def _compute_comparison_fingerprint(
             "start_date": window.start_date.isoformat(),
             "end_date": window.end_date.isoformat(),
         },
-        "current_policy": _serialize_policy(current_policy),
-        "proposed_policy": _serialize_policy(proposed_policy),
+        "current_policy": serialize_ranking_policy(current_policy),
+        "proposed_policy": serialize_ranking_policy(proposed_policy),
         "metrics": _serialize_metrics(metrics),
         "custom_values": _serialize_custom_values(custom_values or {}),
         "overrides": _serialize_overrides(overrides),
@@ -557,7 +514,7 @@ def build_ranking_impact_entries(
 
     entries.sort(
         key=lambda e: (
-            _shift_sort_key(e.shift_type),
+            shift_sort_key(e.shift_type),
             e.after_rank if e.after_rank is not None else 10**9,
             e.before_rank if e.before_rank is not None else 10**9,
             e.driver_name.lower(),
@@ -709,7 +666,7 @@ def build_scorecard_mode_comparison(
 
     rows.sort(
         key=lambda r: (
-            _shift_sort_key(r.shift_type),
+            shift_sort_key(r.shift_type),
             r.scorecard_final_shift_rank,
             r.legacy_final_shift_rank,
             r.driver_name.lower(),

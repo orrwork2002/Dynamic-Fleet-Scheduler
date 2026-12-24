@@ -13,7 +13,8 @@ from typing import Any
 import pytest
 import pytest_asyncio
 import streamlit as st
-from sqlalchemy import event, select
+from sqlalchemy import event, select, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -46,9 +47,10 @@ from src.database import (
     SamsaraDriverSummaryORM,
     SamsaraImportBatchORM,
     SamsaraShiftRecordORM,
+    SystemConstraintParamsORM,
     TardinessRecordORM,
 )
-from src.models import DriverProfile
+from src.models import DriverProfile, SystemConstraintParams
 from src.performance_models import (
     DateWindow,
     MetricSkipReason,
@@ -67,8 +69,18 @@ from src.ranking_engine import (
     SCORECARD_METRIC_TARGET_ATTAINMENT,
     RankingPolicyConfig,
 )
+from src.ranking_history_store import (
+    CAUSE_MODE_ACTIVATION,
+    CAUSE_MODE_DEACTIVATION,
+    list_ranking_snapshots,
+)
 from src.ranking_store import (
+    ScorecardModeSwitchResult,
+    activate_scorecard_ranking_inputs,
     compute_live_ranking_snapshots_db,
+    deactivate_scorecard_ranking_inputs,
+    get_ranking_policy,
+    load_rankings_bundle_db,
     update_ranking_policy,
 )
 from src.scorecard_comparison import (
@@ -541,19 +553,36 @@ def test_zero_streamlit_imports_in_comparison_and_ranking_store() -> None:
                 )
 
 
-def test_no_public_activation_entrypoint_exists_in_row_23a() -> None:
-    """Activation (`off -> on`) must remain completely inaccessible in Row 23a."""
+def test_reviewed_mode_switching_entrypoints_and_shared_helpers_in_row_24c() -> None:
+    """Row 24c exposes only reviewed switch entrypoints, keeps default off, and deduplicates helpers."""
+    expected = {
+        "activate_scorecard_ranking_inputs",
+        "deactivate_scorecard_ranking_inputs",
+    }
     for mod in (comparison_mod, ranking_store_mod):
         exported = [name for name in dir(mod) if not name.startswith("_")]
-        activation_names = [
+        activation_names = {
             name
             for name in exported
             if "activate" in name.lower() or "switch_mode" in name.lower()
-        ]
-        assert activation_names == [], (
-            f"Unexpected activation entrypoint in {mod.__name__} during Row 23a: "
-            f"{activation_names}"
+        }
+        assert activation_names == expected, (
+            f"Unexpected activation surface in {mod.__name__}: {sorted(activation_names)}"
         )
+
+    assert RankingPolicyConfig().use_scorecard_ranking_inputs is False
+    # Verify src/scorecard_comparison.py reuses canonical helpers from src/ranking_store.py
+    comp_source = (REPO_ROOT / "src" / "scorecard_comparison.py").read_text(
+        encoding="utf-8"
+    )
+    comp_tree = ast.parse(comp_source)
+    defined_funcs = {
+        node.name
+        for node in ast.walk(comp_tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    assert "_serialize_policy" not in defined_funcs
+    assert "_shift_sort_key" not in defined_funcs
 
 
 @pytest.mark.asyncio
@@ -1907,3 +1936,649 @@ async def test_consent_invalidated_by_attendance_override_legacy_and_summary_edi
         exc_info.value.fresh_comparison.comparison_fingerprint
         != reviewed.comparison_fingerprint
     )
+
+
+# ==============================================================================
+# 7. ROW 24c — REVIEWED MODE ACTIVATION, RETURN TO LEGACY & ATOMIC SNAPSHOTS
+# ==============================================================================
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("role_label", "denied_ctx"),
+    [
+        ("none_with_ambient_mgr", None),
+        ("unauthenticated", AuthContext.unauthenticated()),
+        ("driver_no_pin", AuthContext.driver(passcode_version=1)),
+        (
+            "driver_with_pin",
+            AuthContext.driver(
+                passcode_version=1,
+                driver_name="Alex",
+                driver_pin_verified=True,
+                driver_pin_version=1,
+            ),
+        ),
+    ],
+)
+async def test_mode_switching_denies_non_managers_before_any_sql(
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+    fake_session_state: AttrDict,
+    monkeypatch: pytest.MonkeyPatch,
+    role_label: str,
+    denied_ctx: AuthContext | None,
+) -> None:
+    """Both activate and deactivate reject non-managers & None BEFORE executing any SQL."""
+    engine, factory = sqlite_env
+    drivers = await _seed_comparison_db(factory, use_scorecard_ranking_inputs=False)
+    reviewed = await compute_scorecard_mode_comparison(
+        drivers,
+        auth_context=_MGR,
+        as_of_date=_AS_OF,
+        session_factory=factory,
+    )
+
+    fake_session_state[SESSION_MANAGER_EMAIL_KEY] = "fleet.manager@example.com"
+    monkeypatch.setattr(st, "session_state", fake_session_state)
+    monkeypatch.setenv("DESIGNATED_MANAGER_EMAILS", "fleet.manager@example.com")
+    monkeypatch.setenv("MANAGER_PIN", "909090")
+
+    stmts, listener = _capture_sql(engine)
+    try:
+        with pytest.raises(AuthorizationError):
+            await activate_scorecard_ranking_inputs(
+                drivers,
+                reviewed_fingerprint=reviewed.comparison_fingerprint,
+                auth_context=denied_ctx,
+                as_of_date=_AS_OF,
+                session_factory=factory,
+            )
+        with pytest.raises(AuthorizationError):
+            await deactivate_scorecard_ranking_inputs(
+                auth_context=denied_ctx,
+                drivers=drivers,
+                as_of_date=_AS_OF,
+                session_factory=factory,
+            )
+    finally:
+        event.remove(engine.sync_engine, "before_cursor_execute", listener)
+
+    assert stmts == [], f"Denied role ({role_label}) executed SQL: {stmts}"
+    assert (
+        await list_ranking_snapshots(auth_context=_MGR, session_factory=factory) == []
+    )
+
+
+@pytest.mark.asyncio
+async def test_reviewed_activation_shadow_parity_and_return_to_legacy(
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    """Shadow preview matches isolated post-activation live rankings & snapshot; return to legacy restores exact legacy parity."""
+    engine, factory = sqlite_env
+    drivers = await _seed_comparison_db(
+        factory,
+        use_scorecard_ranking_inputs=False,
+        min_performance_shifts=3,
+        driving_target_minutes=390,
+    )
+    async with factory() as db:
+        db.add(
+            SystemConstraintParamsORM.from_domain(SystemConstraintParams(), row_id=1)
+        )
+        await db.commit()
+
+    # 1. Read-only shadow comparison
+    shadow = await compute_scorecard_mode_comparison(
+        drivers,
+        auth_context=_MGR,
+        as_of_date=_AS_OF,
+        session_factory=factory,
+    )
+    assert shadow.current_policy.use_scorecard_ranking_inputs is False
+    assert shadow.moved_driver_count >= 2
+
+    # 2. Reviewed activation with exact reviewed fingerprint
+    act_res = await activate_scorecard_ranking_inputs(
+        drivers,
+        reviewed_fingerprint=shadow.comparison_fingerprint,
+        auth_context=_MGR,
+        as_of_date=_AS_OF,
+        event_id="evt-24c-activate-1",
+        session_factory=factory,
+    )
+    assert isinstance(act_res, ScorecardModeSwitchResult)
+    assert act_res.changed is True
+    assert act_res.policy.use_scorecard_ranking_inputs is True
+    assert act_res.comparison == shadow
+    assert act_res.snapshot is not None
+    assert act_res.snapshot.event_id == "evt-24c-activate-1"
+    assert act_res.snapshot.cause == CAUSE_MODE_ACTIVATION
+    assert act_res.snapshot.mode == "scorecard"
+    assert (
+        act_res.snapshot.input_summary_payload["comparison_fingerprint"]
+        == shadow.comparison_fingerprint
+    )
+
+    # 3. Verify exact parity on a brand-new isolated engine/connection
+    isolated_engine = create_async_engine(str(engine.url), future=True)
+    isolated_factory = async_sessionmaker(
+        isolated_engine, class_=AsyncSession, expire_on_commit=False
+    )
+    try:
+        live_after_act = await compute_live_ranking_snapshots_db(
+            None,
+            drivers,
+            auth_context=_MGR,
+            as_of_date=_AS_OF,
+            session_factory=isolated_factory,
+        )
+        bundle_policy, _, _, _, _, bundle_after_act = await load_rankings_bundle_db(
+            drivers,
+            auth_context=_MGR,
+            as_of_date=_AS_OF,
+            seed_defaults=False,
+            session_factory=isolated_factory,
+        )
+        assert bundle_policy.use_scorecard_ranking_inputs is True
+        assert live_after_act == shadow.scorecard_snapshots
+        assert bundle_after_act == shadow.scorecard_snapshots
+
+        persisted_snaps = await list_ranking_snapshots(
+            auth_context=_MGR, session_factory=isolated_factory
+        )
+        assert len(persisted_snaps) == 1
+        snap_entries = {e.driver_name: e for e in persisted_snaps[0].driver_entries}
+        assert set(snap_entries.keys()) == set(shadow.scorecard_snapshots.keys())
+        for drv_name, expected_snap in shadow.scorecard_snapshots.items():
+            entry = snap_entries[drv_name]
+            assert entry.tier == expected_snap.tier
+            assert entry.computed_shift_rank == expected_snap.computed_shift_rank
+            assert entry.final_shift_rank == expected_snap.final_shift_rank
+            assert entry.performance_score == pytest.approx(
+                expected_snap.performance_score
+            )
+            assert entry.eff_min_wkly == expected_snap.eff_min_wkly
+            assert entry.eff_max_wkly == expected_snap.eff_max_wkly
+            assert entry.hard_min_wkly == expected_snap.hard_min_wkly
+            assert entry.is_insufficient_data == expected_snap.is_insufficient_data
+
+        # 4. Already-active idempotent activation with fresh comparison -> changed=False, 0 new snapshots
+        fresh_while_active = await compute_scorecard_mode_comparison(
+            drivers,
+            auth_context=_MGR,
+            as_of_date=_AS_OF,
+            session_factory=isolated_factory,
+        )
+        noop_act = await activate_scorecard_ranking_inputs(
+            drivers,
+            reviewed_fingerprint=fresh_while_active.comparison_fingerprint,
+            auth_context=_MGR,
+            as_of_date=_AS_OF,
+            session_factory=factory,
+        )
+        assert isinstance(noop_act, ScorecardModeSwitchResult)
+        assert noop_act.changed is False
+        assert noop_act.snapshot is None
+        assert noop_act.policy.use_scorecard_ranking_inputs is True
+        assert (
+            len(
+                await list_ranking_snapshots(
+                    auth_context=_MGR, session_factory=isolated_factory
+                )
+            )
+            == 1
+        )
+
+        # 5. Explicit return to legacy (`deactivate_scorecard_ranking_inputs`)
+        deact_res = await deactivate_scorecard_ranking_inputs(
+            auth_context=_MGR,
+            drivers=drivers,
+            as_of_date=_AS_OF,
+            event_id="evt-24c-deactivate-1",
+            session_factory=factory,
+        )
+        assert isinstance(deact_res, ScorecardModeSwitchResult)
+        assert deact_res.changed is True
+        assert deact_res.policy.use_scorecard_ranking_inputs is False
+        assert deact_res.policy.driving_target_minutes == 390
+        assert deact_res.policy.min_performance_shifts == 3
+        assert deact_res.policy.lookback_days == _LOOKBACK_DAYS
+        assert deact_res.snapshot is not None
+        assert deact_res.snapshot.event_id == "evt-24c-deactivate-1"
+        assert deact_res.snapshot.cause == CAUSE_MODE_DEACTIVATION
+        assert deact_res.snapshot.mode == "legacy"
+
+        # Verify exact legacy parity & untouched Samsara shifts/exceptions/history on isolated connection
+        live_after_deact = await compute_live_ranking_snapshots_db(
+            None,
+            drivers,
+            auth_context=_MGR,
+            as_of_date=_AS_OF,
+            session_factory=isolated_factory,
+        )
+        (
+            bundle_off_policy,
+            _,
+            _,
+            _,
+            _,
+            bundle_after_deact,
+        ) = await load_rankings_bundle_db(
+            drivers,
+            auth_context=_MGR,
+            as_of_date=_AS_OF,
+            seed_defaults=False,
+            session_factory=isolated_factory,
+        )
+        assert bundle_off_policy.use_scorecard_ranking_inputs is False
+        assert live_after_deact == shadow.legacy_snapshots
+        assert bundle_after_deact == shadow.legacy_snapshots
+
+        async with isolated_factory() as check_db:
+            shift_count = len(
+                (await check_db.execute(select(SamsaraShiftRecordORM))).scalars().all()
+            )
+            assert shift_count > 0
+
+        # 6. Repeated deactivate is an idempotent 0-snapshot no-op
+        noop_deact = await deactivate_scorecard_ranking_inputs(
+            auth_context=_MGR,
+            drivers=drivers,
+            as_of_date=_AS_OF,
+            session_factory=factory,
+        )
+        assert noop_deact.changed is False
+        assert noop_deact.snapshot is None
+        snaps_final = await list_ranking_snapshots(
+            auth_context=_MGR, session_factory=isolated_factory
+        )
+        assert [s.event_id for s in snaps_final] == [
+            "evt-24c-deactivate-1",
+            "evt-24c-activate-1",
+        ]
+    finally:
+        await isolated_engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_reviewed_activation_rejects_stale_cross_manager_malformed_and_direct_writes(
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    """Cross-manager, stale (policy/roster/shift/exception), malformed, and direct writes all fail with 0 activation."""
+    engine, factory = sqlite_env
+    drivers = await _seed_comparison_db(factory, use_scorecard_ranking_inputs=False)
+
+    reviewed = await compute_scorecard_mode_comparison(
+        drivers,
+        auth_context=_MGR,
+        as_of_date=_AS_OF,
+        session_factory=factory,
+    )
+
+    # 1. Malformed / blank / boolean tokens fail BEFORE any SQL
+    stmts, listener = _capture_sql(engine)
+    try:
+        for bad in (True, False, None, "", "   ", "bad-hex", "0" * 63):
+            bad_token: Any = bad
+            with pytest.raises((TypeError, ValueError)):
+                await activate_scorecard_ranking_inputs(
+                    drivers,
+                    reviewed_fingerprint=bad_token,
+                    auth_context=_MGR,
+                    as_of_date=_AS_OF,
+                    session_factory=factory,
+                )
+    finally:
+        event.remove(engine.sync_engine, "before_cursor_execute", listener)
+    assert stmts == []
+
+    # 2. Tampered 64-hex & cross-manager confirmation fail with StaleActivationComparisonError, 0 snapshots
+    with pytest.raises(StaleActivationComparisonError):
+        await activate_scorecard_ranking_inputs(
+            drivers,
+            reviewed_fingerprint="0" * 64,
+            auth_context=_MGR,
+            as_of_date=_AS_OF,
+            session_factory=factory,
+        )
+    with pytest.raises(StaleActivationComparisonError) as cross_exc:
+        await activate_scorecard_ranking_inputs(
+            drivers,
+            reviewed_fingerprint=reviewed.comparison_fingerprint,
+            auth_context=_MGR_B,
+            as_of_date=_AS_OF,
+            session_factory=factory,
+        )
+    assert cross_exc.value.fresh_comparison.reviewer_actor == format_manager_actor(
+        _MGR_B
+    )
+    assert (
+        await list_ranking_snapshots(auth_context=_MGR, session_factory=factory) == []
+    )
+
+    # 3. Roster mutation invalidates earlier consent
+    mutated_roster = [*drivers, _make_driver("Fiona", shift_type="Morning")]
+    with pytest.raises(StaleActivationComparisonError):
+        await activate_scorecard_ranking_inputs(
+            mutated_roster,
+            reviewed_fingerprint=reviewed.comparison_fingerprint,
+            auth_context=_MGR,
+            as_of_date=_AS_OF,
+            session_factory=factory,
+        )
+    assert (
+        await list_ranking_snapshots(auth_context=_MGR, session_factory=factory) == []
+    )
+
+    # 4. Shift mutation invalidates earlier consent
+    async with factory() as db:
+        shift = (await db.execute(select(SamsaraShiftRecordORM).limit(1))).scalar_one()
+        shift.driving_seconds += 600
+        shift.version += 1
+        await db.commit()
+    with pytest.raises(StaleActivationComparisonError):
+        await activate_scorecard_ranking_inputs(
+            drivers,
+            reviewed_fingerprint=reviewed.comparison_fingerprint,
+            auth_context=_MGR,
+            as_of_date=_AS_OF,
+            session_factory=factory,
+        )
+    assert (
+        await list_ranking_snapshots(auth_context=_MGR, session_factory=factory) == []
+    )
+
+    # 5. Re-review then add an exception -> invalidates consent
+    reviewed_2 = await compute_scorecard_mode_comparison(
+        drivers,
+        auth_context=_MGR,
+        as_of_date=_AS_OF,
+        session_factory=factory,
+    )
+    async with factory() as db:
+        db.add(
+            PerformanceExceptionORM(
+                canonical_driver_key="scheduler:alex",
+                shift_date=date(2026, 12, 15),
+                logical_shift_key="scheduler:alex|2026-12-15|0",
+                category="vehicle_failure",
+                is_excused=True,
+                exclude_from_drive_time=True,
+                created_by="fleet.manager@example.com",
+                updated_by="fleet.manager@example.com",
+            )
+        )
+        await db.commit()
+    with pytest.raises(StaleActivationComparisonError):
+        await activate_scorecard_ranking_inputs(
+            drivers,
+            reviewed_fingerprint=reviewed_2.comparison_fingerprint,
+            auth_context=_MGR,
+            as_of_date=_AS_OF,
+            session_factory=factory,
+        )
+    assert (
+        await list_ranking_snapshots(auth_context=_MGR, session_factory=factory) == []
+    )
+
+    # 6. Policy edit invalidates earlier consent; generic update_ranking_policy still blocks False->True
+    reviewed_3 = await compute_scorecard_mode_comparison(
+        drivers,
+        auth_context=_MGR,
+        as_of_date=_AS_OF,
+        session_factory=factory,
+    )
+    await update_ranking_policy(
+        replace(reviewed_3.current_policy, driving_target_minutes=405),
+        auth_context=_MGR,
+        as_of_date=_AS_OF,
+        session_factory=factory,
+    )
+    with pytest.raises(StaleActivationComparisonError):
+        await activate_scorecard_ranking_inputs(
+            drivers,
+            reviewed_fingerprint=reviewed_3.comparison_fingerprint,
+            auth_context=_MGR,
+            as_of_date=_AS_OF,
+            session_factory=factory,
+        )
+    with pytest.raises(ValueError, match="use_scorecard_ranking_inputs"):
+        await update_ranking_policy(
+            replace(reviewed_3.current_policy, use_scorecard_ranking_inputs=True),
+            auth_context=_MGR,
+            as_of_date=_AS_OF,
+            session_factory=factory,
+        )
+    final_policy = await get_ranking_policy(
+        auth_context=_MGR, seed_if_missing=False, session_factory=factory
+    )
+    assert final_policy.use_scorecard_ranking_inputs is False
+    snaps = await list_ranking_snapshots(auth_context=_MGR, session_factory=factory)
+    assert all(s.cause != CAUSE_MODE_ACTIVATION for s in snaps)
+
+
+@pytest.mark.asyncio
+async def test_mode_switching_atomic_rollback_on_snapshot_failure_verified_on_independent_connection(
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    """Real SQLite BEFORE INSERT trigger abort rolls back BOTH activate and deactivate on an independent connection."""
+    engine, factory = sqlite_env
+    drivers = await _seed_comparison_db(factory, use_scorecard_ranking_inputs=False)
+
+    reader_engine = create_async_engine(str(engine.url), future=True)
+    reader_factory = async_sessionmaker(
+        reader_engine, class_=AsyncSession, expire_on_commit=False
+    )
+    try:
+        reviewed = await compute_scorecard_mode_comparison(
+            drivers,
+            auth_context=_MGR,
+            as_of_date=_AS_OF,
+            session_factory=factory,
+        )
+
+        # Install real trigger aborting ranking_snapshots inserts
+        async with engine.begin() as conn:
+            await conn.execute(
+                text(
+                    """
+                    CREATE TRIGGER trg_fail_mode_switch_snapshot
+                    BEFORE INSERT ON ranking_snapshots
+                    BEGIN
+                        SELECT RAISE(ABORT, 'simulated 24c snapshot failure');
+                    END;
+                    """
+                )
+            )
+
+        # 1. Activate MUST roll back policy flag when snapshot write fails
+        with pytest.raises(IntegrityError, match="simulated 24c snapshot failure"):
+            await activate_scorecard_ranking_inputs(
+                drivers,
+                reviewed_fingerprint=reviewed.comparison_fingerprint,
+                auth_context=_MGR,
+                as_of_date=_AS_OF,
+                session_factory=factory,
+            )
+        pol_after_act_fail = await get_ranking_policy(
+            auth_context=_MGR, seed_if_missing=False, session_factory=reader_factory
+        )
+        assert pol_after_act_fail.use_scorecard_ranking_inputs is False
+        assert (
+            await list_ranking_snapshots(
+                auth_context=_MGR, session_factory=reader_factory
+            )
+            == []
+        )
+
+        # 2. Drop trigger -> retry activate succeeds cleanly
+        async with engine.begin() as conn:
+            await conn.execute(text("DROP TRIGGER trg_fail_mode_switch_snapshot"))
+
+        act_ok = await activate_scorecard_ranking_inputs(
+            drivers,
+            reviewed_fingerprint=reviewed.comparison_fingerprint,
+            auth_context=_MGR,
+            as_of_date=_AS_OF,
+            event_id="evt-24c-retry-act",
+            session_factory=factory,
+        )
+        assert act_ok.changed is True
+        assert (
+            await get_ranking_policy(
+                auth_context=_MGR, seed_if_missing=False, session_factory=reader_factory
+            )
+        ).use_scorecard_ranking_inputs is True
+
+        # 3. Re-install trigger -> deactivate MUST roll back policy flag
+        async with engine.begin() as conn:
+            await conn.execute(
+                text(
+                    """
+                    CREATE TRIGGER trg_fail_mode_switch_snapshot
+                    BEFORE INSERT ON ranking_snapshots
+                    BEGIN
+                        SELECT RAISE(ABORT, 'simulated 24c snapshot failure');
+                    END;
+                    """
+                )
+            )
+
+        with pytest.raises(IntegrityError, match="simulated 24c snapshot failure"):
+            await deactivate_scorecard_ranking_inputs(
+                auth_context=_MGR,
+                drivers=drivers,
+                as_of_date=_AS_OF,
+                session_factory=factory,
+            )
+        pol_after_deact_fail = await get_ranking_policy(
+            auth_context=_MGR, seed_if_missing=False, session_factory=reader_factory
+        )
+        assert pol_after_deact_fail.use_scorecard_ranking_inputs is True
+        snaps_after_deact_fail = await list_ranking_snapshots(
+            auth_context=_MGR, session_factory=reader_factory
+        )
+        assert [s.event_id for s in snaps_after_deact_fail] == ["evt-24c-retry-act"]
+
+        # 4. Drop trigger -> retry deactivate succeeds cleanly
+        async with engine.begin() as conn:
+            await conn.execute(text("DROP TRIGGER trg_fail_mode_switch_snapshot"))
+
+        deact_ok = await deactivate_scorecard_ranking_inputs(
+            auth_context=_MGR,
+            drivers=drivers,
+            as_of_date=_AS_OF,
+            event_id="evt-24c-retry-deact",
+            session_factory=factory,
+        )
+        assert deact_ok.changed is True
+        assert (
+            await get_ranking_policy(
+                auth_context=_MGR, seed_if_missing=False, session_factory=reader_factory
+            )
+        ).use_scorecard_ranking_inputs is False
+        snaps_final = await list_ranking_snapshots(
+            auth_context=_MGR, session_factory=reader_factory
+        )
+        assert [s.event_id for s in snaps_final] == [
+            "evt-24c-retry-deact",
+            "evt-24c-retry-act",
+        ]
+    finally:
+        await reader_engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_mode_switching_acquires_d008_system_lock_before_policy_row(
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    """Verifies D-008 lock order (`system_constraint_params` before `ranking_policy_configs`) on both switches."""
+    engine, factory = sqlite_env
+    drivers = await _seed_comparison_db(factory, use_scorecard_ranking_inputs=False)
+    async with factory() as db:
+        db.add(
+            SystemConstraintParamsORM.from_domain(SystemConstraintParams(), row_id=1)
+        )
+        await db.commit()
+
+    reviewed = await compute_scorecard_mode_comparison(
+        drivers,
+        auth_context=_MGR,
+        as_of_date=_AS_OF,
+        session_factory=factory,
+    )
+
+    stmts, listener = _capture_sql(engine)
+    try:
+        stmts.clear()
+        await activate_scorecard_ranking_inputs(
+            drivers,
+            reviewed_fingerprint=reviewed.comparison_fingerprint,
+            auth_context=_MGR,
+            as_of_date=_AS_OF,
+            session_factory=factory,
+        )
+        lower_act = [s.lower() for s in stmts]
+        assert next(
+            i for i, s in enumerate(lower_act) if "system_constraint_params" in s
+        ) < next(i for i, s in enumerate(lower_act) if "ranking_policy_configs" in s)
+
+        stmts.clear()
+        await deactivate_scorecard_ranking_inputs(
+            auth_context=_MGR,
+            drivers=drivers,
+            as_of_date=_AS_OF,
+            session_factory=factory,
+        )
+        lower_deact = [s.lower() for s in stmts]
+        assert next(
+            i for i, s in enumerate(lower_deact) if "system_constraint_params" in s
+        ) < next(i for i, s in enumerate(lower_deact) if "ranking_policy_configs" in s)
+    finally:
+        event.remove(engine.sync_engine, "before_cursor_execute", listener)
+
+
+@pytest.mark.asyncio
+async def test_mode_switching_handles_unseeded_policy_table_cleanly(
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    """Deactivating on an empty policy table is a zero-write no-op; activating on an empty table creates row id=1 + 1 snapshot."""
+    engine, factory = sqlite_env
+    drivers = [_make_driver("Alex", shift_type="Morning")]
+
+    # 1. Deactivate on completely empty policy table -> zero writes, zero snapshots
+    stmts, listener = _capture_sql(engine)
+    try:
+        deact_empty = await deactivate_scorecard_ranking_inputs(
+            auth_context=_MGR,
+            drivers=drivers,
+            as_of_date=_AS_OF,
+            session_factory=factory,
+        )
+    finally:
+        event.remove(engine.sync_engine, "before_cursor_execute", listener)
+    _assert_no_write_sql(stmts)
+    assert deact_empty.changed is False
+    assert deact_empty.snapshot is None
+    assert deact_empty.policy == RankingPolicyConfig()
+
+    # 2. Reviewed activate on empty policy table creates row id=1 with flag=True + 1 snapshot
+    shadow_empty = await compute_scorecard_mode_comparison(
+        drivers,
+        auth_context=_MGR,
+        as_of_date=_AS_OF,
+        session_factory=factory,
+    )
+    act_empty = await activate_scorecard_ranking_inputs(
+        drivers,
+        reviewed_fingerprint=shadow_empty.comparison_fingerprint,
+        auth_context=_MGR,
+        as_of_date=_AS_OF,
+        event_id="evt-24c-empty-activate",
+        session_factory=factory,
+    )
+    assert act_empty.changed is True
+    assert act_empty.policy.use_scorecard_ranking_inputs is True
+    assert act_empty.snapshot is not None
+    assert act_empty.snapshot.cause == CAUSE_MODE_ACTIVATION
+    assert act_empty.snapshot.mode == "scorecard"
