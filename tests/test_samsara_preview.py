@@ -51,6 +51,7 @@ from src.database import (
     SamsaraImportBatchORM,
     SamsaraShiftRecordORM,
 )
+from src.performance_engine import format_seconds_hm, round_half_up_pct
 from src.performance_models import (
     CanonicalDriverIdentity,
     CsvFileKind,
@@ -58,7 +59,9 @@ from src.performance_models import (
     DriverIdentityKind,
     IdentityDecision,
     IdentityResolutionAction,
+    PreviewSeverity,
     ShiftDiffOperation,
+    SpeedingProvenance,
     SummaryValidationResult,
 )
 from src.samsara_csv import (
@@ -76,6 +79,10 @@ from src.samsara_import_store import (
 )
 from src.samsara_preview import (
     ImportProposal,
+    ReconciledImportProposal,
+    reconcile_import_proposal,
+    resolve_and_reconcile_import_proposal,
+    resolve_and_reconcile_import_proposal_in_session,
     resolve_import_proposal,
     resolve_import_proposal_in_session,
 )
@@ -1529,3 +1536,1189 @@ async def test_aliases_stale_inactive_mapping_rolled_back_digest_and_unbound_sum
     )
     assert any(i.code == "FILE_COUNT_LIMIT_EXCEEDED" for i in limited.red_issues)
     assert limited.matching_committed_batch_ids == ()
+
+
+# ==============================================================================
+# 10. ROW 25b — ACCEPTED-ROW OVERLAY, RECONCILIATION & THREE-TIER CLASSIFICATION
+# ==============================================================================
+
+
+def _strip_csv_column(raw_bytes: bytes, column_name: str) -> bytes:
+    rows = list(csv.reader(io.StringIO(raw_bytes.decode("utf-8-sig"), newline="")))
+    col_idx = rows[0].index(column_name)
+    out = io.StringIO(newline="")
+    writer = csv.writer(out, lineterminator="\n")
+    for row in rows:
+        writer.writerow([cell for i, cell in enumerate(row) if i != col_idx])
+    return out.getvalue().encode("utf-8")
+
+
+def _mutate_csv1_cell(
+    raw_bytes: bytes,
+    *,
+    samsara_driver_id: str,
+    column_name: str,
+    new_value: str,
+) -> bytes:
+    rows = list(csv.reader(io.StringIO(raw_bytes.decode("utf-8-sig"), newline="")))
+    id_idx = rows[0].index("Samsara driver ID")
+    col_idx = rows[0].index(column_name)
+    mutated = False
+    out = io.StringIO(newline="")
+    writer = csv.writer(out, lineterminator="\n")
+    writer.writerow(rows[0])
+    for row in rows[1:]:
+        row_copy = list(row)
+        if row_copy[id_idx].strip() == samsara_driver_id:
+            row_copy[col_idx] = new_value
+            mutated = True
+        writer.writerow(row_copy)
+    assert mutated, f"Driver ID {samsara_driver_id} not found in CSV 1"
+    return out.getvalue().encode("utf-8")
+
+
+def _mutate_csv3_metric(
+    raw_bytes: bytes,
+    *,
+    metric_name: str,
+    new_value: str,
+) -> bytes:
+    rows = list(csv.reader(io.StringIO(raw_bytes.decode("utf-8-sig"), newline="")))
+    m_idx = rows[0].index("Metric")
+    v_idx = rows[0].index("Value")
+    mutated = False
+    out = io.StringIO(newline="")
+    writer = csv.writer(out, lineterminator="\n")
+    writer.writerow(rows[0])
+    for row in rows[1:]:
+        row_copy = list(row)
+        if row_copy[m_idx].strip() == metric_name:
+            row_copy[v_idx] = new_value
+            mutated = True
+        writer.writerow(row_copy)
+    assert mutated, f"Metric {metric_name!r} not found in CSV 3"
+    return out.getvalue().encode("utf-8")
+
+
+def _mutate_csv2_shift_cell(
+    raw_bytes: bytes,
+    *,
+    shift_id: str,
+    column_name: str,
+    new_value: str,
+) -> bytes:
+    rows = list(csv.reader(io.StringIO(raw_bytes.decode("utf-8-sig"), newline="")))
+    sid_idx = rows[0].index("Shift ID")
+    col_idx = rows[0].index(column_name)
+    mutated = False
+    out = io.StringIO(newline="")
+    writer = csv.writer(out, lineterminator="\n")
+    writer.writerow(rows[0])
+    for row in rows[1:]:
+        row_copy = list(row)
+        if row_copy[sid_idx].strip() == shift_id:
+            row_copy[col_idx] = new_value
+            mutated = True
+        writer.writerow(row_copy)
+    assert mutated, f"Shift ID {shift_id!r} not found in CSV 2"
+    return out.getvalue().encode("utf-8")
+
+
+def _drop_csv2_shift(raw_bytes: bytes, *, shift_id: str) -> bytes:
+    rows = list(csv.reader(io.StringIO(raw_bytes.decode("utf-8-sig"), newline="")))
+    sid_idx = rows[0].index("Shift ID")
+    removed = False
+    out = io.StringIO(newline="")
+    writer = csv.writer(out, lineterminator="\n")
+    writer.writerow(rows[0])
+    for row in rows[1:]:
+        if row[sid_idx].strip() == shift_id:
+            removed = True
+            continue
+        writer.writerow(row)
+    assert removed, f"Shift ID {shift_id!r} not found in CSV 2"
+    return out.getvalue().encode("utf-8")
+
+
+def _shift_hm(hm: str, delta_minutes: int) -> str:
+    h_str, m_str = hm.split(":")
+    total = int(h_str) * 60 + int(m_str) + delta_minutes
+    assert total >= 0
+    return f"{total // 60:02d}:{total % 60:02d}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad_auth",
+    [
+        None,
+        AuthContext.unauthenticated(),
+        AuthContext.driver(passcode_version=1),
+        AuthContext.driver(
+            passcode_version=1,
+            driver_name="Fixture Driver 01",
+            driver_pin_verified=True,
+            driver_pin_version=1,
+        ),
+    ],
+)
+async def test_reconcile_fail_closed_rbac_before_any_sql(
+    db_engine: AsyncEngine,
+    session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    bad_auth: AuthContext | None,
+) -> None:
+    fake_state = AttrDict({SESSION_MANAGER_EMAIL_KEY: "fleet.manager@example.com"})
+    monkeypatch.setattr(st, "session_state", fake_state, raising=False)
+
+    _, shifts_up, _ = _load_fixture_uploads()
+    statements, listener = _attach_sql_recorder(db_engine)
+    try:
+        async with session_factory() as session:
+            statements.clear()
+            with pytest.raises(AuthorizationError):
+                await resolve_and_reconcile_import_proposal_in_session(
+                    session,
+                    [shifts_up],
+                    auth_context=bad_auth,
+                    selected_window=FIXTURE_WINDOW,
+                )
+            assert statements == []
+
+        with pytest.raises(AuthorizationError):
+            await resolve_and_reconcile_import_proposal(
+                [shifts_up],
+                auth_context=bad_auth,
+                selected_window=FIXTURE_WINDOW,
+                session_factory=session_factory,
+            )
+        assert statements == []
+    finally:
+        event.remove(db_engine.sync_engine, "before_cursor_execute", listener)
+
+
+@pytest.mark.asyncio
+async def test_reconcile_full_104_shift_fixture_exact_totals_and_zero_writes(
+    db_engine: AsyncEngine,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    expected = json.loads(EXPECTED_JSON.read_text(encoding="utf-8"))
+    async with session_factory() as session:
+        await _seed_fixture_roster(
+            session, include_inactive=True, seed_archived_d18=False
+        )
+        await session.commit()
+        counts_before = await _table_counts(session)
+
+    d18_decision = IdentityDecision(
+        source_identity_key="id:D18",
+        action=IdentityResolutionAction.ARCHIVE,
+        archived_display_label="Fixture Driver 18",
+        external_samsara_id="D18",
+    )
+
+    statements, listener = _attach_sql_recorder(db_engine)
+    try:
+        reconciled = await resolve_and_reconcile_import_proposal(
+            list(_load_fixture_uploads()),
+            auth_context=_MGR,
+            selected_window=FIXTURE_WINDOW,
+            identity_decisions=[d18_decision],
+            session_factory=session_factory,
+        )
+        _assert_no_write_sql(statements)
+    finally:
+        event.remove(db_engine.sync_engine, "before_cursor_execute", listener)
+
+    assert isinstance(reconciled, ReconciledImportProposal)
+    assert reconciled.red_count == 0
+    assert reconciled.yellow_count == 0, (
+        f"Unexpected Yellow: {reconciled.yellow_issues}"
+    )
+    assert reconciled.green_blue_count > 0
+    assert reconciled.highest_severity is PreviewSeverity.GREEN_BLUE
+    assert reconciled.is_blocked is False
+    assert reconciled.requires_yellow_ack is False
+    assert len(reconciled.accepted_shifts_in_window) == expected["shift_count"] == 104
+
+    # Exact integer-second reconciliation against independent expected.json oracle
+    prod = reconciled.hub_productivity
+    assert prod.total_shifts == 104
+    assert prod.raw_total_driving_seconds == expected["drive_seconds"] == 2_272_200
+    assert prod.raw_avg_driving_seconds is not None
+    assert (
+        format_seconds_hm(prod.raw_avg_driving_seconds)
+        == expected["drive_mean_hm"]
+        == "06:04"
+    )
+    assert prod.duty_eligible_n == expected["duty_n"] == 99
+    assert prod.duty_incomplete_n == expected["duty_missing"] == 5
+    assert prod.avg_on_duty_seconds is not None
+    assert (
+        format_seconds_hm(prod.avg_on_duty_seconds)
+        == expected["duty_mean_hm"]
+        == "07:09"
+    )
+    assert prod.break_n == expected["break_n"] == 104
+    assert prod.avg_break_seconds is not None
+    assert (
+        format_seconds_hm(prod.avg_break_seconds)
+        == expected["break_mean_hm"]
+        == "01:04"
+    )
+    assert prod.shifts_gte_6h == expected["ge360"] == 80
+    assert prod.shifts_gte_6h30_fixed == expected["ge390"] == 51
+    assert prod.shifts_gte_7h == expected["ge420"] == 10
+    assert prod.shifts_lt_6h == expected["lt360"] == 24
+    assert prod.shifts_lt_4h == expected["lt240"] == 9
+
+    safety = reconciled.hub_safety
+    assert safety.provenance is SpeedingProvenance.EXACT_SHIFT
+    assert safety.total_speeding_seconds == expected["speed_seconds"] == 8_880
+    assert (
+        safety.total_speed_tracked_seconds == expected["tracked_seconds"] == 2_205_660
+    )
+    assert safety.pooled_speeding_pct is not None
+    assert (
+        f"{round_half_up_pct(safety.pooled_speeding_pct, 2)}%"
+        == expected["pooled_display"]
+    )
+
+    # 5 blank-duty shifts flagged GREEN_BLUE (Duty log incomplete), ZERO false Yellow!
+    duty_issues = [
+        i for i in reconciled.green_blue_issues if i.code == "DUTY_LOG_INCOMPLETE"
+    ]
+    assert len(duty_issues) == 5
+
+    # 18 active+archived CSV 1 rows VALIDATED (with covered_row_fingerprint), 20 zero-shift SKIPPED
+    validated_c1 = [
+        v
+        for v in reconciled.driver_validations
+        if v.validation_result is SummaryValidationResult.VALIDATED
+    ]
+    skipped_c1 = [
+        v
+        for v in reconciled.driver_validations
+        if v.validation_result is SummaryValidationResult.SKIPPED
+    ]
+    assert len(validated_c1) == 18
+    assert len(skipped_c1) == 20
+    assert all(
+        s.covered_row_fingerprint is not None
+        for s in reconciled.driver_summaries
+        if s.validation_result is SummaryValidationResult.VALIDATED
+    )
+
+    # 14 computable CSV 3 rows VALIDATED, 1 non-computable metadata row UNVALIDATED
+    validated_c3 = [
+        h
+        for h in reconciled.hub_summaries
+        if h.validation_result is SummaryValidationResult.VALIDATED
+    ]
+    assert len(validated_c3) == 14
+
+    # Zero canary leakage across entire reconciled proposal
+    all_text = "\n".join(_walk_strings(reconciled))
+    for canary in CANARY_TOKENS:
+        assert canary not in all_text
+
+    # Zero DB writes & zero default seeding
+    async with session_factory() as session:
+        counts_after = await _table_counts(session)
+    assert counts_after == counts_before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("delta_min", "expect_yellow"),
+    [
+        (-3, True),
+        (-2, False),
+        (-1, False),
+        (1, False),
+        (2, False),
+        (3, True),
+    ],
+)
+async def test_reconcile_duration_tolerance_boundaries_symmetric(
+    session_factory: async_sessionmaker[AsyncSession],
+    delta_min: int,
+    expect_yellow: bool,
+) -> None:
+    async with session_factory() as session:
+        await _seed_fixture_roster(session, seed_archived_d18=True)
+        await session.commit()
+
+    drivers_bytes = DRIVERS_CSV.read_bytes()
+    shifts_bytes = SHIFTS_CSV.read_bytes()
+    hub_bytes = HUB_CSV.read_bytes()
+
+    # D01 exact total drive is 36:28; Hub exact total drive is 631:10
+    mut_drivers = _mutate_csv1_cell(
+        drivers_bytes,
+        samsara_driver_id="D01",
+        column_name="Total drive time (HH:MM)",
+        new_value=_shift_hm("36:28", delta_min),
+    )
+    mut_hub = _mutate_csv3_metric(
+        hub_bytes,
+        metric_name="Total drive time (HH:MM)",
+        new_value=_shift_hm("631:10", delta_min),
+    )
+
+    reconciled = await resolve_and_reconcile_import_proposal(
+        [
+            RawCsvUpload("drivers.csv", mut_drivers),
+            RawCsvUpload("shifts.csv", shifts_bytes),
+            RawCsvUpload("hub.csv", mut_hub),
+        ],
+        auth_context=_MGR,
+        selected_window=FIXTURE_WINDOW,
+        session_factory=session_factory,
+    )
+
+    assert reconciled.red_count == 0
+    d01_status = next(
+        v for v in reconciled.driver_validations if v.source_identity_key == "id:D01"
+    )
+    hub_drive_row = next(
+        h
+        for h in reconciled.hub_summaries
+        if h.metric_name == "Total drive time (HH:MM)"
+    )
+
+    if expect_yellow:
+        assert reconciled.highest_severity is PreviewSeverity.YELLOW
+        assert reconciled.requires_yellow_ack is True
+        assert d01_status.validation_result is SummaryValidationResult.MISMATCHED
+        assert d01_status.speed_bridge_eligible is False
+        assert hub_drive_row.validation_result is SummaryValidationResult.MISMATCHED
+
+        c1_issue = next(
+            i
+            for i in reconciled.yellow_issues
+            if i.source is CsvFileKind.DRIVER_SUMMARY
+            and i.driver_or_shift_alias == "Fixture Driver 01"
+            and i.field_name == "total_drive_time"
+        )
+        assert c1_issue.code == "summary_duration_mismatch"
+        assert c1_issue.expected_value == _shift_hm("36:28", delta_min)
+        assert c1_issue.computed_value == "36:28"
+        assert c1_issue.delta_value == f"{-delta_min:+d}"
+        assert c1_issue.unit == "min"
+        assert c1_issue.physical_row == 2
+
+        c3_issue = next(
+            i
+            for i in reconciled.yellow_issues
+            if i.source is CsvFileKind.HUB_SUMMARY
+            and i.field_name == "Total drive time (HH:MM)"
+        )
+        assert c3_issue.code == "summary_duration_mismatch"
+        assert c3_issue.expected_value == _shift_hm("631:10", delta_min)
+        assert c3_issue.computed_value == "631:10"
+        assert c3_issue.delta_value == f"{-delta_min:+d}"
+        assert c3_issue.unit == "min"
+    else:
+        assert reconciled.yellow_count == 0
+        assert reconciled.highest_severity is PreviewSeverity.GREEN_BLUE
+        assert d01_status.validation_result is SummaryValidationResult.VALIDATED
+        assert d01_status.speed_bridge_eligible is True
+        assert hub_drive_row.validation_result is SummaryValidationResult.VALIDATED
+        drift_issues = [
+            i
+            for i in reconciled.green_blue_issues
+            if i.code == "summary_rounding_drift"
+        ]
+        assert any(i.source is CsvFileKind.DRIVER_SUMMARY for i in drift_issues)
+        assert any(i.source is CsvFileKind.HUB_SUMMARY for i in drift_issues)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("delta_pp", "expect_yellow"),
+    [
+        (Decimal("-0.03"), True),
+        (Decimal("-0.02"), False),
+        (Decimal("-0.01"), False),
+        (Decimal("0.01"), False),
+        (Decimal("0.02"), False),
+        (Decimal("0.03"), True),
+    ],
+)
+async def test_reconcile_percent_tolerance_boundaries_symmetric(
+    session_factory: async_sessionmaker[AsyncSession],
+    delta_pp: Decimal,
+    expect_yellow: bool,
+) -> None:
+    async with session_factory() as session:
+        await _seed_fixture_roster(session, seed_archived_d18=True)
+        await session.commit()
+
+    drivers_bytes = DRIVERS_CSV.read_bytes()
+    shifts_bytes = SHIFTS_CSV.read_bytes()
+    hub_bytes = HUB_CSV.read_bytes()
+
+    # D01 exact pooled speeding is 0.42%; Hub exact pooled speeding is 0.40%
+    new_d01_pct = f"{Decimal('0.42') + delta_pp:.2f}%"
+    new_hub_pct = f"{Decimal('0.40') + delta_pp:.2f}%"
+    mut_drivers = _mutate_csv1_cell(
+        drivers_bytes,
+        samsara_driver_id="D01",
+        column_name="Avg speeding percentage (pooled)",
+        new_value=new_d01_pct,
+    )
+    mut_hub = _mutate_csv3_metric(
+        hub_bytes,
+        metric_name="Avg speeding percentage (pooled)",
+        new_value=new_hub_pct,
+    )
+
+    reconciled = await resolve_and_reconcile_import_proposal(
+        [
+            RawCsvUpload("drivers.csv", mut_drivers),
+            RawCsvUpload("shifts.csv", shifts_bytes),
+            RawCsvUpload("hub.csv", mut_hub),
+        ],
+        auth_context=_MGR,
+        selected_window=FIXTURE_WINDOW,
+        session_factory=session_factory,
+    )
+
+    assert reconciled.red_count == 0
+    d01_status = next(
+        v for v in reconciled.driver_validations if v.source_identity_key == "id:D01"
+    )
+    hub_spd_row = next(
+        h
+        for h in reconciled.hub_summaries
+        if h.metric_name == "Avg speeding percentage (pooled)"
+    )
+
+    if expect_yellow:
+        assert reconciled.highest_severity is PreviewSeverity.YELLOW
+        assert d01_status.validation_result is SummaryValidationResult.MISMATCHED
+        assert d01_status.speed_bridge_eligible is False
+        assert hub_spd_row.validation_result is SummaryValidationResult.MISMATCHED
+        assert any(
+            i.code == "summary_percent_mismatch"
+            and i.source is CsvFileKind.DRIVER_SUMMARY
+            and i.unit == "pp"
+            for i in reconciled.yellow_issues
+        )
+        assert any(
+            i.code == "summary_percent_mismatch"
+            and i.source is CsvFileKind.HUB_SUMMARY
+            and i.unit == "pp"
+            for i in reconciled.yellow_issues
+        )
+    else:
+        assert reconciled.yellow_count == 0
+        assert reconciled.highest_severity is PreviewSeverity.GREEN_BLUE
+        assert d01_status.validation_result is SummaryValidationResult.VALIDATED
+        assert hub_spd_row.validation_result is SummaryValidationResult.VALIDATED
+        assert any(
+            i.code == "summary_rounding_drift" and i.unit == "pp"
+            for i in reconciled.green_blue_issues
+        )
+
+
+@pytest.mark.asyncio
+async def test_reconcile_integer_count_mismatch_zero_tolerance_invalidates_bridge(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    async with session_factory() as session:
+        await _seed_fixture_roster(session, seed_archived_d18=True)
+        await session.commit()
+
+    # Mutate D01 shift count 6 -> 5 (off by 1)
+    mut_drivers = _mutate_csv1_cell(
+        DRIVERS_CSV.read_bytes(),
+        samsara_driver_id="D01",
+        column_name="Total shifts worked",
+        new_value="5",
+    )
+    reconciled = await resolve_and_reconcile_import_proposal(
+        [
+            RawCsvUpload("drivers.csv", mut_drivers),
+            RawCsvUpload("shifts.csv", SHIFTS_CSV.read_bytes()),
+            RawCsvUpload("hub.csv", HUB_CSV.read_bytes()),
+        ],
+        auth_context=_MGR,
+        selected_window=FIXTURE_WINDOW,
+        session_factory=session_factory,
+    )
+    assert reconciled.red_count == 0
+    assert reconciled.highest_severity is PreviewSeverity.YELLOW
+    d01_status = next(
+        v for v in reconciled.driver_validations if v.source_identity_key == "id:D01"
+    )
+    assert d01_status.validation_result is SummaryValidationResult.MISMATCHED
+    assert d01_status.speed_bridge_eligible is False
+    cnt_issue = next(
+        i
+        for i in reconciled.yellow_issues
+        if i.code == "summary_count_mismatch"
+        and i.driver_or_shift_alias == "Fixture Driver 01"
+    )
+    assert cnt_issue.expected_value == "5"
+    assert cnt_issue.computed_value == "6"
+    assert cnt_issue.delta_value == "+1"
+    assert cnt_issue.unit == "count"
+
+
+@pytest.mark.asyncio
+async def test_reconcile_historical_csv2_1min_correction_yellow_before_after_and_partial_overlay(
+    db_engine: AsyncEngine,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    async with session_factory() as session:
+        session.add_all(
+            [
+                DriverProfileORM(
+                    name="Avery", shift_type="Morning", status="Active", roster_order=0
+                ),
+                DriverProfileORM(
+                    name="Taylor",
+                    shift_type="Afternoon",
+                    status="Active",
+                    roster_order=1,
+                ),
+            ]
+        )
+        batch = SamsaraImportBatchORM(
+            status="committed",
+            window_start_date=date(2026, 12, 10),
+            window_end_date=date(2026, 12, 11),
+            source_basenames_json=["orig.csv"],
+            file_sha256_hashes_json={"orig.csv": "1" * 64},
+            content_set_digest=compute_batch_source_digest(["1" * 64]),
+            preview_digest="2" * 64,
+            actor="fleet.manager@example.com",
+            committed_at=datetime(2026, 12, 12, 10, 0, tzinfo=UTC),
+        )
+        session.add(batch)
+        await session.flush()
+
+        ident_a = CanonicalDriverIdentity.for_scheduler("Avery")
+        ident_t = CanonicalDriverIdentity.for_scheduler("Taylor")
+        # Avery shift S-A1 (driving=06:15 = 22500s) + Taylor untouched shift S-T1 (driving=06:30 = 23400s)
+        session.add_all(
+            [
+                SamsaraShiftRecordORM(
+                    canonical_driver_key=ident_a.canonical_key,
+                    shift_date=date(2026, 12, 10),
+                    on_duty_start_at=datetime(2026, 12, 10, 14, 0, tzinfo=UTC),
+                    first_drive_departure_at=datetime(2026, 12, 10, 14, 5, tzinfo=UTC),
+                    last_drive_return_at=datetime(2026, 12, 10, 21, 0, tzinfo=UTC),
+                    off_duty_at=datetime(2026, 12, 10, 21, 5, tzinfo=UTC),
+                    driving_seconds=22500,
+                    break_seconds=1800,
+                    speeding_seconds=60,
+                    on_duty_seconds=24300,
+                    speed_tracked_seconds=22000,
+                    displayed_speeding_pct=Decimal("0.27"),
+                    samsara_shift_id="S-A1",
+                    natural_shift_key=f"{ident_a.canonical_key}|sid:S-A1",
+                    source_import_batch_id=int(batch.id),
+                    last_updated_batch_id=int(batch.id),
+                    version=1,
+                ),
+                SamsaraShiftRecordORM(
+                    canonical_driver_key=ident_t.canonical_key,
+                    shift_date=date(2026, 12, 11),
+                    on_duty_start_at=datetime(2026, 12, 11, 22, 30, tzinfo=UTC),
+                    first_drive_departure_at=datetime(2026, 12, 11, 22, 35, tzinfo=UTC),
+                    last_drive_return_at=datetime(2026, 12, 12, 5, 30, tzinfo=UTC),
+                    off_duty_at=datetime(2026, 12, 12, 5, 35, tzinfo=UTC),
+                    driving_seconds=23400,
+                    break_seconds=1800,
+                    speeding_seconds=60,
+                    on_duty_seconds=25200,
+                    speed_tracked_seconds=23000,
+                    displayed_speeding_pct=Decimal("0.26"),
+                    samsara_shift_id="S-T1",
+                    natural_shift_key=f"{ident_t.canonical_key}|sid:S-T1",
+                    source_import_batch_id=int(batch.id),
+                    last_updated_batch_id=int(batch.id),
+                    version=1,
+                ),
+            ]
+        )
+        await session.commit()
+
+    # Partial upload containing ONLY Avery's S-A1 corrected by +1 minute (06:15 -> 06:16 = 22560s)!
+    # Taylor's untouched shift S-T1 is NOT in this file and MUST be preserved in the overlay!
+    csv_bytes = _make_csv_bytes(
+        _CSV2_HEADERS,
+        [
+            [
+                "Avery",
+                "2026-12-10",
+                "06:00",
+                "06:05",
+                "13:00",
+                "13:05",
+                "06:16",
+                "06:45",
+                "00:30",
+                "00:01",
+                "0.27%",
+                "No",
+                "DROP_ORIGIN_CANARY",
+                "DROP_DESTINATION_CANARY",
+                "",
+                "",
+                "S-A1",
+                "06:06:40",
+            ]
+        ],
+    )
+    win = DateWindow(start_date=date(2026, 12, 10), end_date=date(2026, 12, 11))
+
+    statements, listener = _attach_sql_recorder(db_engine)
+    try:
+        reconciled = await resolve_and_reconcile_import_proposal(
+            [RawCsvUpload("partial_correction.csv", csv_bytes)],
+            auth_context=_MGR,
+            selected_window=win,
+            session_factory=session_factory,
+        )
+        _assert_no_write_sql(statements)
+    finally:
+        event.remove(db_engine.sync_engine, "before_cursor_execute", listener)
+
+    assert reconciled.red_count == 0
+    assert reconciled.highest_severity is PreviewSeverity.YELLOW
+    assert reconciled.requires_yellow_ack is True
+
+    # Overlay has BOTH Avery's corrected shift (22560s) AND Taylor's untouched shift (23400s)
+    assert len(reconciled.accepted_shifts_in_window) == 2
+    assert reconciled.hub_productivity.raw_total_driving_seconds == 22560 + 23400
+    avery_overlay = next(
+        s for s in reconciled.accepted_shifts_in_window if s.samsara_shift_id == "S-A1"
+    )
+    assert avery_overlay.driving_seconds == 22560
+    assert avery_overlay.version == 2
+
+    # Yellow HISTORICAL_SHIFT_MODIFIED has explicit Before -> After deltas (0 tolerance!)
+    mod_issue = next(
+        i for i in reconciled.yellow_issues if i.code == "HISTORICAL_SHIFT_MODIFIED"
+    )
+    assert "Before -> After" in mod_issue.reason
+    assert mod_issue.expected_value is not None
+    assert "06:15:00" in mod_issue.expected_value
+    assert mod_issue.computed_value is not None
+    assert "06:16:00" in mod_issue.computed_value
+    assert mod_issue.delta_value is not None
+    assert "+60s" in mod_issue.delta_value
+    assert mod_issue.unit == "seconds"
+    assert mod_issue.source is CsvFileKind.SHIFT_RECORDS
+
+
+@pytest.mark.asyncio
+async def test_reconcile_mixed_red_yellow_green_highest_severity_controls(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    async with session_factory() as session:
+        await _seed_fixture_roster(session, seed_archived_d18=False)
+        await session.commit()
+
+    # Mix: D18 unmapped (RED) + D01 drive mismatch by +5 min (YELLOW) + 5 blank duty rows (GREEN_BLUE)
+    mut_drivers = _mutate_csv1_cell(
+        DRIVERS_CSV.read_bytes(),
+        samsara_driver_id="D01",
+        column_name="Total drive time (HH:MM)",
+        new_value=_shift_hm("36:28", 5),
+    )
+    uploads = [
+        RawCsvUpload("drivers.csv", mut_drivers),
+        RawCsvUpload("shifts.csv", SHIFTS_CSV.read_bytes()),
+        RawCsvUpload("hub.csv", HUB_CSV.read_bytes()),
+    ]
+
+    # Step 1: Mixed Red + Yellow + Green/Blue -> RED wins, blocked!
+    mixed = await resolve_and_reconcile_import_proposal(
+        uploads,
+        auth_context=_MGR,
+        selected_window=FIXTURE_WINDOW,
+        session_factory=session_factory,
+    )
+    assert mixed.red_count > 0
+    assert mixed.yellow_count > 0
+    assert mixed.green_blue_count > 0
+    assert mixed.highest_severity is PreviewSeverity.RED
+    assert mixed.is_blocked is True
+    assert mixed.requires_yellow_ack is False
+
+    # Step 2: Resolve RED (archive D18) -> remaining YELLOW now controls!
+    after_red_fixed = await resolve_and_reconcile_import_proposal(
+        uploads,
+        auth_context=_MGR,
+        selected_window=FIXTURE_WINDOW,
+        identity_decisions=[
+            IdentityDecision(
+                source_identity_key="id:D18",
+                action=IdentityResolutionAction.ARCHIVE,
+                archived_display_label="Fixture Driver 18",
+                external_samsara_id="D18",
+            )
+        ],
+        session_factory=session_factory,
+    )
+    assert after_red_fixed.red_count == 0
+    assert after_red_fixed.yellow_count > 0
+    assert after_red_fixed.highest_severity is PreviewSeverity.YELLOW
+    assert after_red_fixed.is_blocked is False
+    assert after_red_fixed.requires_yellow_ack is True
+
+
+@pytest.mark.asyncio
+async def test_reconcile_csv1_speed_bridge_usable_still_yellow_and_invalidations(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    async with session_factory() as session:
+        await _seed_fixture_roster(session, seed_archived_d18=True)
+        await session.commit()
+
+    drivers_bytes = DRIVERS_CSV.read_bytes()
+    shifts_no_tracked = _strip_csv_column(
+        SHIFTS_CSV.read_bytes(), "Speed-tracked driving duration (HH:MM)"
+    )
+    hub_bytes = HUB_CSV.read_bytes()
+
+    # 1. Missing speed_tracked_seconds WITH valid CSV 1 -> usable bridge AND Yellow STILL raised!
+    bridged = await resolve_and_reconcile_import_proposal(
+        [
+            RawCsvUpload("drivers.csv", drivers_bytes),
+            RawCsvUpload("shifts.csv", shifts_no_tracked),
+            RawCsvUpload("hub.csv", hub_bytes),
+        ],
+        auth_context=_MGR,
+        selected_window=FIXTURE_WINDOW,
+        session_factory=session_factory,
+    )
+    assert bridged.red_count == 0
+    assert bridged.highest_severity is PreviewSeverity.YELLOW
+    assert bridged.requires_yellow_ack is True
+    assert bridged.hub_safety.provenance is SpeedingProvenance.UNAVAILABLE
+
+    d01_key = CanonicalDriverIdentity.for_scheduler("Fixture Driver 01").canonical_key
+    d01_safety = bridged.driver_safety_by_key[d01_key]
+    assert d01_safety.provenance is SpeedingProvenance.VALIDATED_CSV1_BRIDGE
+    assert d01_safety.pooled_speeding_pct == pytest.approx(0.42)
+    assert any(
+        i.code == "MISSING_SPEED_TRACKED_DENOMINATOR_BRIDGED"
+        and i.driver_or_shift_alias == "Fixture Driver 01"
+        for i in bridged.yellow_issues
+    )
+    # D01 has a blank-duty shift (S001) that ALSO lacks speed-tracked duration:
+    # BOTH GREEN_BLUE DUTY_LOG_INCOMPLETE and YELLOW missing tracked speed are raised!
+    assert any(
+        i.code == "DUTY_LOG_INCOMPLETE"
+        and i.driver_or_shift_alias == "Fixture Driver 01"
+        for i in bridged.green_blue_issues
+    )
+
+    # 2. Invalidation A: Mutate 1 shift (S001 of D01) drive time by +10 min -> bridge invalidated!
+    shifts_mut_drive = _mutate_csv2_shift_cell(
+        shifts_no_tracked,
+        shift_id="S001",
+        column_name="Total driving duration (HH:MM)",
+        new_value="06:45",
+    )
+    inv_mut = await resolve_and_reconcile_import_proposal(
+        [
+            RawCsvUpload("drivers.csv", drivers_bytes),
+            RawCsvUpload("shifts.csv", shifts_mut_drive),
+        ],
+        auth_context=_MGR,
+        selected_window=FIXTURE_WINDOW,
+        session_factory=session_factory,
+    )
+    assert (
+        inv_mut.driver_safety_by_key[d01_key].provenance
+        is SpeedingProvenance.UNAVAILABLE
+    )
+    assert inv_mut.driver_safety_by_key[d01_key].pooled_speeding_pct is None
+    assert any(
+        i.code == "MISSING_SPEED_TRACKED_DENOMINATOR_UNAVAILABLE"
+        and i.driver_or_shift_alias == "Fixture Driver 01"
+        for i in inv_mut.yellow_issues
+    )
+
+    # 3. Invalidation B: Remove 1 shift row (S001 of D01) -> count mismatch -> bridge invalidated!
+    shifts_dropped = _drop_csv2_shift(shifts_no_tracked, shift_id="S001")
+    inv_drop = await resolve_and_reconcile_import_proposal(
+        [
+            RawCsvUpload("drivers.csv", drivers_bytes),
+            RawCsvUpload("shifts.csv", shifts_dropped),
+        ],
+        auth_context=_MGR,
+        selected_window=FIXTURE_WINDOW,
+        session_factory=session_factory,
+    )
+    assert (
+        inv_drop.driver_safety_by_key[d01_key].provenance
+        is SpeedingProvenance.UNAVAILABLE
+    )
+
+    # 4. Invalidation C: Shift window by 1 day (Dec 10..Dec 22) -> membership mismatch -> bridge invalidated!
+    shifted_window = DateWindow(
+        start_date=date(2026, 12, 10), end_date=date(2026, 12, 22)
+    )
+    inv_win = await resolve_and_reconcile_import_proposal(
+        [
+            RawCsvUpload("drivers.csv", drivers_bytes),
+            RawCsvUpload("shifts.csv", shifts_no_tracked),
+        ],
+        auth_context=_MGR,
+        selected_window=shifted_window,
+        session_factory=session_factory,
+    )
+    d02_key = CanonicalDriverIdentity.for_scheduler("Fixture Driver 02").canonical_key
+    # D02 had a shift on Dec 9, excluded by shifted window -> count 5 != 6 -> bridge invalidated!
+    assert (
+        inv_win.driver_safety_by_key[d02_key].provenance
+        is SpeedingProvenance.UNAVAILABLE
+    )
+
+    # 5. Invalidation D: Omit selected_window (None) -> no explicit window -> bridge withheld!
+    inv_no_win = await resolve_and_reconcile_import_proposal(
+        [
+            RawCsvUpload("drivers.csv", drivers_bytes),
+            RawCsvUpload("shifts.csv", shifts_no_tracked),
+        ],
+        auth_context=_MGR,
+        selected_window=None,
+        session_factory=session_factory,
+    )
+    assert (
+        inv_no_win.driver_safety_by_key[d01_key].provenance
+        is SpeedingProvenance.UNAVAILABLE
+    )
+    assert any(
+        i.code == "SUMMARY_REPORTING_WINDOW_MISSING" for i in inv_no_win.yellow_issues
+    )
+
+
+@pytest.mark.asyncio
+async def test_reconcile_csv3_mismatch_preserves_csv2_and_csv1_and_skip_raises_yellow(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    async with session_factory() as session:
+        await _seed_fixture_roster(session, seed_archived_d18=True)
+        await session.commit()
+
+    # Part A: Material CSV 3 mismatch (Total shifts 104 -> 99) NEVER alters CSV 2 or invalidates CSV 1!
+    mut_hub = _mutate_csv3_metric(
+        HUB_CSV.read_bytes(),
+        metric_name="Total shifts (shift began Dec 9-22)",
+        new_value="99",
+    )
+    csv3_bad = await resolve_and_reconcile_import_proposal(
+        [
+            RawCsvUpload("drivers.csv", DRIVERS_CSV.read_bytes()),
+            RawCsvUpload("shifts.csv", SHIFTS_CSV.read_bytes()),
+            RawCsvUpload("hub.csv", mut_hub),
+        ],
+        auth_context=_MGR,
+        selected_window=FIXTURE_WINDOW,
+        session_factory=session_factory,
+    )
+    assert csv3_bad.red_count == 0
+    assert csv3_bad.highest_severity is PreviewSeverity.YELLOW
+    assert csv3_bad.hub_productivity.total_shifts == 104
+    assert csv3_bad.hub_productivity.raw_total_driving_seconds == 2_272_200
+    c3_issue = next(
+        i for i in csv3_bad.yellow_issues if i.source is CsvFileKind.HUB_SUMMARY
+    )
+    assert c3_issue.expected_value == "99"
+    assert c3_issue.computed_value == "104"
+    assert c3_issue.delta_value == "+5"
+    assert c3_issue.unit == "count"
+
+    # All 18 CSV 1 driver rows remain independently VALIDATED!
+    validated_c1 = [
+        v
+        for v in csv3_bad.driver_validations
+        if v.validation_result is SummaryValidationResult.VALIDATED
+    ]
+    assert len(validated_c1) == 18
+    assert all(v.speed_bridge_eligible for v in validated_c1)
+
+    # Part B: Manager SKIP on shift-bearing D01 creates material CSV 1 & CSV 3 differences -> YELLOW!
+    skip_d01 = await resolve_and_reconcile_import_proposal(
+        list(_load_fixture_uploads()),
+        auth_context=_MGR,
+        selected_window=FIXTURE_WINDOW,
+        identity_decisions=[
+            IdentityDecision(
+                source_identity_key="id:D01",
+                action=IdentityResolutionAction.SKIP,
+            )
+        ],
+        session_factory=session_factory,
+    )
+    assert skip_d01.red_count == 0
+    assert skip_d01.highest_severity is PreviewSeverity.YELLOW
+    assert skip_d01.requires_yellow_ack is True
+    assert skip_d01.hub_productivity.total_shifts == 98  # 104 - 6 skipped shifts
+    assert any(
+        i.code == "SKIPPED_DRIVER_SUMMARY_IMPACT"
+        and i.source is CsvFileKind.DRIVER_SUMMARY
+        and i.driver_or_shift_alias == "Fixture Driver 01"
+        for i in skip_d01.yellow_issues
+    )
+    assert any(
+        i.code == "summary_count_mismatch"
+        and i.source is CsvFileKind.HUB_SUMMARY
+        and i.delta_value == "-6"
+        for i in skip_d01.yellow_issues
+    )
+    # Pure `reconcile_import_proposal(proposal)` produces identical counts/severity!
+    pure_reconciled = reconcile_import_proposal(skip_d01.proposal)
+    assert pure_reconciled.yellow_count == skip_d01.yellow_count
+    assert pure_reconciled.highest_severity is PreviewSeverity.YELLOW
+
+
+@pytest.mark.asyncio
+async def test_reconcile_verifier_counterexamples_untouched_zero_tracked_and_red_rejected_row(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Pins the 3 counterexamples from #246:
+    1. Clean green-only partial upload for Taylor is NOT polluted by untouched Avery's
+       pre-existing DB shift that lacks `speed_tracked_seconds`.
+    2. Uploading a shift with `speed_tracked_seconds == 0` ("00:00") STILL raises Yellow.
+    3. A shift row rejected at shift-matching with RED (changed anchor) AND missing
+       `speed_tracked_seconds` preserves its Yellow diagnostic instead of silently dropping it.
+    """
+    async with session_factory() as session:
+        session.add_all(
+            [
+                DriverProfileORM(
+                    name="Avery", shift_type="Morning", status="Active", roster_order=0
+                ),
+                DriverProfileORM(
+                    name="Taylor",
+                    shift_type="Afternoon",
+                    status="Active",
+                    roster_order=1,
+                ),
+                DriverProfileORM(
+                    name="Morgan",
+                    shift_type="Morning",
+                    status="Active",
+                    roster_order=2,
+                ),
+            ]
+        )
+        batch = SamsaraImportBatchORM(
+            status="committed",
+            window_start_date=date(2026, 12, 10),
+            window_end_date=date(2026, 12, 11),
+            source_basenames_json=["orig.csv"],
+            file_sha256_hashes_json={"orig.csv": "9" * 64},
+            content_set_digest=compute_batch_source_digest(["9" * 64]),
+            preview_digest="8" * 64,
+            actor="fleet.manager@example.com",
+            committed_at=datetime(2026, 12, 12, 10, 0, tzinfo=UTC),
+        )
+        session.add(batch)
+        await session.flush()
+
+        ident_a = CanonicalDriverIdentity.for_scheduler("Avery")
+        ident_m = CanonicalDriverIdentity.for_scheduler("Morgan")
+        # Avery has an existing Dec 10 shift with speed_tracked_seconds=None.
+        # Morgan has an existing Dec 10 ID-less shift WITH speed_tracked_seconds=22000.
+        morgan_nat_key = compute_natural_shift_key(
+            driver_identity=ident_m,
+            shift_date=date(2026, 12, 10),
+            on_duty_start_utc=datetime(2026, 12, 10, 14, 0, tzinfo=UTC),
+            first_drive_departure_utc=datetime(2026, 12, 10, 14, 5, tzinfo=UTC),
+            last_drive_return_utc=datetime(2026, 12, 10, 20, 30, tzinfo=UTC),
+            off_duty_utc=datetime(2026, 12, 10, 20, 35, tzinfo=UTC),
+            samsara_shift_id=None,
+        )
+        session.add_all(
+            [
+                SamsaraShiftRecordORM(
+                    canonical_driver_key=ident_a.canonical_key,
+                    shift_date=date(2026, 12, 10),
+                    on_duty_start_at=datetime(2026, 12, 10, 14, 0, tzinfo=UTC),
+                    first_drive_departure_at=datetime(2026, 12, 10, 14, 5, tzinfo=UTC),
+                    last_drive_return_at=datetime(2026, 12, 10, 20, 30, tzinfo=UTC),
+                    off_duty_at=datetime(2026, 12, 10, 20, 35, tzinfo=UTC),
+                    driving_seconds=22500,
+                    break_seconds=1800,
+                    speeding_seconds=60,
+                    on_duty_seconds=24300,
+                    speed_tracked_seconds=None,
+                    samsara_shift_id="S-A-UNTRACKED",
+                    natural_shift_key=f"{ident_a.canonical_key}|sid:S-A-UNTRACKED",
+                    source_import_batch_id=int(batch.id),
+                    last_updated_batch_id=int(batch.id),
+                    version=1,
+                ),
+                SamsaraShiftRecordORM(
+                    canonical_driver_key=ident_m.canonical_key,
+                    shift_date=date(2026, 12, 10),
+                    on_duty_start_at=datetime(2026, 12, 10, 14, 0, tzinfo=UTC),
+                    first_drive_departure_at=datetime(2026, 12, 10, 14, 5, tzinfo=UTC),
+                    last_drive_return_at=datetime(2026, 12, 10, 20, 30, tzinfo=UTC),
+                    off_duty_at=datetime(2026, 12, 10, 20, 35, tzinfo=UTC),
+                    driving_seconds=22500,
+                    break_seconds=1800,
+                    speeding_seconds=60,
+                    on_duty_seconds=24300,
+                    speed_tracked_seconds=22000,
+                    samsara_shift_id=None,
+                    natural_shift_key=morgan_nat_key,
+                    source_import_batch_id=int(batch.id),
+                    last_updated_batch_id=int(batch.id),
+                    version=1,
+                ),
+            ]
+        )
+        await session.commit()
+
+    win = DateWindow(start_date=date(2026, 12, 10), end_date=date(2026, 12, 11))
+
+    # Counterexample 1: Clean green-only upload for Taylor must NOT trigger Yellow for untouched Avery!
+    taylor_clean = _make_csv_bytes(
+        _CSV2_HEADERS,
+        [
+            [
+                "Taylor",
+                "2026-12-11",
+                "14:30",
+                "14:35",
+                "21:00",
+                "21:05",
+                "06:25",
+                "06:35",
+                "00:30",
+                "00:01",
+                "0.26%",
+                "No",
+                "DROP_ORIGIN_CANARY",
+                "DROP_DESTINATION_CANARY",
+                "",
+                "",
+                "S-T-CLEAN",
+                "06:20",
+            ]
+        ],
+    )
+    res_clean = await resolve_and_reconcile_import_proposal(
+        [RawCsvUpload("taylor_clean.csv", taylor_clean)],
+        auth_context=_MGR,
+        selected_window=win,
+        session_factory=session_factory,
+    )
+    assert res_clean.red_count == 0
+    assert res_clean.yellow_count == 0, f"Unexpected Yellow: {res_clean.yellow_issues}"
+    assert res_clean.requires_yellow_ack is False
+    # Avery's safety provenance is STILL accurately computed in `driver_safety_by_key`!
+    assert (
+        res_clean.driver_safety_by_key[ident_a.canonical_key].provenance
+        is SpeedingProvenance.UNAVAILABLE
+    )
+    assert (
+        res_clean.driver_safety_by_key[
+            CanonicalDriverIdentity.for_scheduler("Taylor").canonical_key
+        ].provenance
+        is SpeedingProvenance.EXACT_SHIFT
+    )
+
+    # Counterexample 2: Zero speed_tracked_seconds ("00:00") -> UNAVAILABLE -> MUST raise Yellow!
+    taylor_zero_tracked = _make_csv_bytes(
+        _CSV2_HEADERS,
+        [
+            [
+                "Taylor",
+                "2026-12-11",
+                "14:30",
+                "14:35",
+                "21:00",
+                "21:05",
+                "06:00",
+                "06:35",
+                "00:30",
+                "00:00",
+                "0.00%",
+                "No",
+                "DROP_ORIGIN_CANARY",
+                "DROP_DESTINATION_CANARY",
+                "",
+                "",
+                "S-T-ZERO",
+                "00:00",
+            ]
+        ],
+    )
+    res_zero = await resolve_and_reconcile_import_proposal(
+        [RawCsvUpload("taylor_zero_tracked.csv", taylor_zero_tracked)],
+        auth_context=_MGR,
+        selected_window=win,
+        session_factory=session_factory,
+    )
+    assert res_zero.red_count == 0
+    assert res_zero.highest_severity is PreviewSeverity.YELLOW
+    assert res_zero.requires_yellow_ack is True
+    assert (
+        res_zero.driver_safety_by_key[
+            CanonicalDriverIdentity.for_scheduler("Taylor").canonical_key
+        ].provenance
+        is SpeedingProvenance.UNAVAILABLE
+    )
+    assert any(
+        i.code == "MISSING_SPEED_TRACKED_DENOMINATOR_UNAVAILABLE"
+        and i.driver_or_shift_alias == "Taylor"
+        for i in res_zero.yellow_issues
+    )
+
+    # Counterexample 3: Morgan's overlapping ID-less shift fails shift-matching with RED
+    # (changed start anchor) AND has blank Speed-tracked duration -> BOTH RED and YELLOW preserved!
+    morgan_red_yellow = _make_csv_bytes(
+        _CSV2_HEADERS,
+        [
+            [
+                "Morgan",
+                "2026-12-10",
+                "06:15",
+                "06:20",
+                "12:30",
+                "12:35",
+                "06:10",
+                "06:20",
+                "00:30",
+                "00:01",
+                "0.27%",
+                "No",
+                "DROP_ORIGIN_CANARY",
+                "DROP_DESTINATION_CANARY",
+                "",
+                "",
+                "",
+                "",
+            ]
+        ],
+    )
+    res_red_yellow = await resolve_and_reconcile_import_proposal(
+        [RawCsvUpload("morgan_conflict.csv", morgan_red_yellow)],
+        auth_context=_MGR,
+        selected_window=win,
+        session_factory=session_factory,
+    )
+    assert res_red_yellow.highest_severity is PreviewSeverity.RED
+    assert any(
+        i.code == "CHANGED_SHIFT_ANCHOR_REQUIRES_DECISION"
+        for i in res_red_yellow.red_issues
+    )
+    assert res_red_yellow.yellow_count > 0
+    assert any(
+        i.code == "MISSING_SPEED_TRACKED_DENOMINATOR"
+        and i.driver_or_shift_alias == "Morgan"
+        for i in res_red_yellow.yellow_issues
+    )
