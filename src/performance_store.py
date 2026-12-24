@@ -436,6 +436,63 @@ async def append_exception_audit_log_in_session(
     return _audit_orm_to_dto(audit_orm)
 
 
+async def _resolve_exception_shift_link_in_session(
+    session: AsyncSession,
+    *,
+    canonical_driver_key: str,
+    current_shift_record_id: int | None,
+    current_logical_shift_key: str | None,
+    linked_shift_record_id: Any,
+    linked_logical_shift_key: Any,
+) -> tuple[int | None, str | None]:
+    """Validates and resolves `(samsara_shift_record_id, logical_shift_key)` atomically."""
+    if linked_shift_record_id is _UNSET and linked_logical_shift_key is _UNSET:
+        return current_shift_record_id, current_logical_shift_key
+
+    if linked_shift_record_id is _UNSET:
+        target_shift_id = current_shift_record_id
+    elif linked_shift_record_id is None:
+        target_shift_id = None
+    else:
+        if isinstance(linked_shift_record_id, bool) or not isinstance(
+            linked_shift_record_id, int
+        ):
+            raise TypeError("linked_shift_record_id must be int or None.")
+        if linked_shift_record_id < 1:
+            raise ValueError("linked_shift_record_id must be >= 1.")
+        target_shift_id = int(linked_shift_record_id)
+
+    explicit_key_provided = linked_logical_shift_key is not _UNSET
+    cleaned_explicit_key = (
+        _clean_optional_str(linked_logical_shift_key, "linked_logical_shift_key")
+        if explicit_key_provided
+        else None
+    )
+
+    if target_shift_id is None:
+        if explicit_key_provided:
+            return None, cleaned_explicit_key
+        return None, current_logical_shift_key
+
+    shift_row = await session.get(SamsaraShiftRecordORM, target_shift_id)
+    if shift_row is None:
+        raise PerformanceNotFoundError(
+            f"Linked samsara_shift_records id={target_shift_id} not found."
+        )
+    if shift_row.canonical_driver_key != canonical_driver_key:
+        raise ValueError(
+            f"Linked shift id={target_shift_id} belongs to "
+            f"{shift_row.canonical_driver_key!r}, not {canonical_driver_key!r}."
+        )
+    if explicit_key_provided and cleaned_explicit_key != shift_row.natural_shift_key:
+        raise ValueError(
+            f"Conflicting shift link for samsara_shift_records id={target_shift_id}: "
+            f"linked_logical_shift_key={cleaned_explicit_key!r} does not match "
+            f"shift natural_shift_key={shift_row.natural_shift_key!r}."
+        )
+    return target_shift_id, shift_row.natural_shift_key
+
+
 async def create_performance_exception_in_session(
     session: AsyncSession,
     *,
@@ -505,20 +562,6 @@ async def create_performance_exception_in_session(
     norm_dur = _validate_duration_minutes(duration_minutes)
     clean_notes = _clean_optional_str(notes, "notes") or ""
 
-    resolved_shift_id: int | None = None
-    if linked_shift_record_id is not None:
-        if isinstance(linked_shift_record_id, bool) or not isinstance(
-            linked_shift_record_id, int
-        ):
-            raise TypeError("linked_shift_record_id must be an int or None.")
-        if linked_shift_record_id < 1:
-            raise ValueError("linked_shift_record_id must be >= 1.")
-        resolved_shift_id = int(linked_shift_record_id)
-
-    resolved_logical_key = _clean_optional_str(
-        linked_logical_shift_key, "linked_logical_shift_key"
-    )
-
     archived_labels, scheduler_display_names = await _load_identity_display_lookups(
         session
     )
@@ -537,20 +580,19 @@ async def create_performance_exception_in_session(
             identity.external_samsara_id,
         )
 
-    # Auto-resolve durable logical_shift_key when linked_shift_record_id is supplied.
-    if resolved_shift_id is not None:
-        shift_row = await session.get(SamsaraShiftRecordORM, resolved_shift_id)
-        if shift_row is None:
-            raise PerformanceNotFoundError(
-                f"Linked samsara_shift_records id={resolved_shift_id} not found."
-            )
-        if shift_row.canonical_driver_key != identity.canonical_key:
-            raise ValueError(
-                f"Linked shift id={resolved_shift_id} belongs to "
-                f"{shift_row.canonical_driver_key!r}, not {identity.canonical_key!r}."
-            )
-        if resolved_logical_key is None:
-            resolved_logical_key = shift_row.natural_shift_key
+    (
+        resolved_shift_id,
+        resolved_logical_key,
+    ) = await _resolve_exception_shift_link_in_session(
+        session,
+        canonical_driver_key=identity.canonical_key,
+        current_shift_record_id=None,
+        current_logical_shift_key=None,
+        linked_shift_record_id=linked_shift_record_id,
+        linked_logical_shift_key=(
+            _UNSET if linked_logical_shift_key is None else linked_logical_shift_key
+        ),
+    )
 
     actor = _actor_from_ctx(ctx)
     now_utc = datetime.now(UTC)
@@ -804,6 +846,18 @@ async def update_performance_exception_in_session(
             "custom_reason is required when category is PerformanceExceptionCategory.OTHER."
         )
 
+    (
+        new_shift_record_id,
+        new_logical_shift_key,
+    ) = await _resolve_exception_shift_link_in_session(
+        session,
+        canonical_driver_key=row.canonical_driver_key,
+        current_shift_record_id=row.samsara_shift_record_id,
+        current_logical_shift_key=row.logical_shift_key,
+        linked_shift_record_id=linked_shift_record_id,
+        linked_logical_shift_key=linked_logical_shift_key,
+    )
+
     if scheduled_vehicle_id is not _UNSET:
         row.schedule_vehicle = _clean_optional_str(
             scheduled_vehicle_id, "scheduled_vehicle_id"
@@ -817,36 +871,8 @@ async def update_performance_exception_in_session(
     ):
         row.schedule_calendar_date = row.shift_date.isoformat()
 
-    if linked_shift_record_id is not _UNSET:
-        if linked_shift_record_id is None:
-            row.samsara_shift_record_id = None
-        else:
-            if isinstance(linked_shift_record_id, bool) or not isinstance(
-                linked_shift_record_id, int
-            ):
-                raise TypeError("linked_shift_record_id must be int or None.")
-            if linked_shift_record_id < 1:
-                raise ValueError("linked_shift_record_id must be >= 1.")
-            shift_row = await session.get(
-                SamsaraShiftRecordORM, int(linked_shift_record_id)
-            )
-            if shift_row is None:
-                raise PerformanceNotFoundError(
-                    f"Linked samsara_shift_records id={linked_shift_record_id} not found."
-                )
-            if shift_row.canonical_driver_key != row.canonical_driver_key:
-                raise ValueError(
-                    f"Linked shift id={linked_shift_record_id} belongs to "
-                    f"{shift_row.canonical_driver_key!r}, not {row.canonical_driver_key!r}."
-                )
-            row.samsara_shift_record_id = int(linked_shift_record_id)
-            if linked_logical_shift_key is _UNSET:
-                row.logical_shift_key = shift_row.natural_shift_key
-
-    if linked_logical_shift_key is not _UNSET:
-        row.logical_shift_key = _clean_optional_str(
-            linked_logical_shift_key, "linked_logical_shift_key"
-        )
+    row.samsara_shift_record_id = new_shift_record_id
+    row.logical_shift_key = new_logical_shift_key
 
     if occurred_at_utc is not _UNSET:
         row.occurred_at = _normalize_aware_utc_datetime(

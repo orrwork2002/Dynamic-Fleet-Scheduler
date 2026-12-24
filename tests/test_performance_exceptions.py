@@ -38,6 +38,7 @@ from src.performance_models import (
     DateWindow,
     ExceptionExclusionFlags,
     PerformanceExceptionCategory,
+    PerformanceExceptionDTO,
     SamsaraShiftRecordDTO,
 )
 from src.performance_service import (
@@ -1025,3 +1026,205 @@ async def test_relink_moves_one_exception_to_one_same_day_shift(
         exc.exception_id, auth_context=_MGR_1, session_factory=reader
     )
     assert len(audits_after_stale) == 2
+
+
+@pytest.mark.asyncio
+async def test_shift_link_rejects_conflicting_identities_atomically_on_create_and_update(
+    file_sqlite_db: tuple[
+        AsyncEngine,
+        async_sessionmaker[AsyncSession],
+        AsyncEngine,
+        async_sessionmaker[AsyncSession],
+    ],
+) -> None:
+    """Rejects contradictory (id, natural_shift_key), wrong driver, missing parent, and stale version."""
+    _, writer, _, reader = file_sqlite_db
+    day = date(2026, 12, 13)
+    k1, k2 = "alex|2026-12-13|1", "alex|2026-12-13|2"
+    sam = CanonicalDriverIdentity.for_scheduler("Sam")
+
+    async with writer() as db:
+        db.add(
+            DriverProfileORM(
+                name="Sam",
+                shift_type="Morning",
+                min_wkly=3,
+                max_wkly=5,
+                hard_min_wkly=2,
+            )
+        )
+        batch = SamsaraImportBatchORM(
+            status="committed",
+            window_start_date=day,
+            window_end_date=day,
+            content_set_digest="r02-explicit-links",
+            preview_digest="r02-preview",
+            actor="fleet.manager@example.com",
+            committed_at=datetime(2026, 12, 14, 12, tzinfo=UTC),
+        )
+        db.add(batch)
+        await db.flush()
+        shifts = [
+            SamsaraShiftRecordORM(
+                canonical_driver_key=drv,
+                shift_date=day,
+                driving_seconds=secs,
+                natural_shift_key=nk,
+                source_import_batch_id=batch.id,
+                last_updated_batch_id=batch.id,
+            )
+            for drv, secs, nk in (
+                (_ALEX.canonical_key, 7200, k1),
+                (_ALEX.canonical_key, 3600, k2),
+                (sam.canonical_key, 5400, "sam|2026-12-13|1"),
+            )
+        ]
+        db.add_all(shifts)
+        await db.commit()
+        a_id, b_id, sam_id = (int(s.id) for s in shifts)
+
+    async def _create(
+        sid: int | None = None, skey: str | None = None, notes: str | None = None
+    ) -> PerformanceExceptionDTO:
+        return await create_performance_exception(
+            driver_identity=_ALEX,
+            shift_date=day,
+            category=PerformanceExceptionCategory.VEHICLE_FAILURE,
+            linked_shift_record_id=sid,
+            linked_logical_shift_key=skey,
+            notes=notes,
+            auth_context=_MGR_1,
+            session_factory=writer,
+        )
+
+    # 1. Create rejections: conflicting pair, blank explicit key, wrong driver, missing shift.
+    for sid, skey, exc_cls, msg in (
+        (a_id, k2, ValueError, "Conflicting shift link"),
+        (a_id, "   ", ValueError, "Conflicting shift link"),
+        (sam_id, None, ValueError, "belongs to"),
+        (999999, None, PerformanceNotFoundError, "not found"),
+    ):
+        with pytest.raises(exc_cls, match=msg):
+            await _create(sid, skey)
+
+    async with reader() as db:
+        exc_cnt = (
+            await db.execute(select(func.count(PerformanceExceptionORM.id)))
+        ).scalar_one()
+        aud_cnt = (
+            await db.execute(select(func.count(PerformanceExceptionAuditLogORM.id)))
+        ).scalar_one()
+        assert exc_cnt == 0 and aud_cnt == 0
+
+    # 2. Consistent explicit pair succeeds on create.
+    created = await _create(a_id, k1, notes="Initial")
+    assert created.exception_id is not None
+    exc_id = created.exception_id
+
+    async def _upd(eid: int, ver: int, **kw: object) -> PerformanceExceptionDTO:
+        return await update_performance_exception(
+            eid,
+            expected_version=ver,
+            auth_context=_MGR_1,
+            session_factory=writer,
+            **kw,  # type: ignore[arg-type]
+        )
+
+    # 3. Update rejections (paired with notes edit to verify atomic rollback).
+    upd_cases: list[tuple[dict[str, object], type[Exception], str]] = [
+        (
+            {"linked_shift_record_id": b_id, "linked_logical_shift_key": k1},
+            ValueError,
+            "Conflicting shift link",
+        ),
+        (
+            {"linked_shift_record_id": b_id, "linked_logical_shift_key": None},
+            ValueError,
+            "Conflicting shift link",
+        ),
+        ({"linked_logical_shift_key": k2}, ValueError, "Conflicting shift link"),
+        ({"linked_logical_shift_key": None}, ValueError, "Conflicting shift link"),
+        ({"linked_shift_record_id": sam_id}, ValueError, "belongs to"),
+        ({"linked_shift_record_id": 999999}, PerformanceNotFoundError, "not found"),
+    ]
+    for upd_kw, exc_cls, msg in upd_cases:
+        with pytest.raises(exc_cls, match=msg):
+            await _upd(exc_id, 1, notes="Must roll back", **upd_kw)
+
+    with pytest.raises(PerformanceNotFoundError):
+        await _upd(999999, 1, linked_shift_record_id=b_id)
+
+    # Direct in-session rejection leaves ORM row unmutated before rollback.
+    async with writer() as db:
+        with pytest.raises(ValueError, match="Conflicting shift link"):
+            await update_performance_exception_in_session(
+                db,
+                exc_id,
+                expected_version=1,
+                notes="Dirty",
+                linked_logical_shift_key=k2,
+                auth_context=_MGR_1,
+            )
+        in_mem = await db.get(PerformanceExceptionORM, exc_id)
+        assert (
+            in_mem is not None
+            and in_mem.notes == "Initial"
+            and in_mem.logical_shift_key == k1
+        )
+        await db.rollback()
+
+    unchanged = await get_performance_exception(
+        exc_id, auth_context=_MGR_2, session_factory=reader
+    )
+    assert (
+        unchanged is not None
+        and unchanged.version == 1
+        and unchanged.notes == "Initial"
+    )
+    assert (
+        unchanged.linked_shift_record_id == a_id
+        and unchanged.linked_logical_shift_key == k1
+    )
+    assert (
+        len(
+            await get_performance_exception_audit_logs(
+                exc_id, auth_context=_MGR_2, session_factory=reader
+            )
+        )
+        == 1
+    )
+
+    # 4. Consistent explicit pair succeeds (v1 -> v2); stale v1 rejected.
+    v2 = await _upd(exc_id, 1, linked_shift_record_id=b_id, linked_logical_shift_key=k2)
+    assert (
+        v2.version == 2
+        and v2.linked_shift_record_id == b_id
+        and v2.linked_logical_shift_key == k2
+    )
+    with pytest.raises(PerformanceConflictError, match="Stale version"):
+        await _upd(exc_id, 1, linked_shift_record_id=a_id, linked_logical_shift_key=k1)
+
+    # 5. Unlink retains key; re-link + shift deletion (ON DELETE SET NULL) preserves key-only survival.
+    unlinked = await _upd(exc_id, 2, linked_shift_record_id=None)
+    assert (
+        unlinked.linked_shift_record_id is None
+        and unlinked.linked_logical_shift_key == k2
+    )
+    relinked = await _upd(exc_id, 3, linked_shift_record_id=b_id)
+    assert relinked.linked_shift_record_id == b_id
+
+    async with writer() as db:
+        row_b = await db.get(SamsaraShiftRecordORM, b_id)
+        assert row_b is not None
+        await db.delete(row_b)
+        await db.commit()
+
+    surviving = await get_performance_exception(
+        exc_id, auth_context=_MGR_1, session_factory=reader
+    )
+    assert surviving is not None and surviving.linked_shift_record_id is None
+    assert surviving.linked_logical_shift_key == k2
+    edited = await _upd(exc_id, surviving.version, notes="Key-only retained")
+    assert (
+        edited.linked_shift_record_id is None and edited.linked_logical_shift_key == k2
+    )
