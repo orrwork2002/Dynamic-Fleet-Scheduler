@@ -16,8 +16,11 @@ import math
 import statistics
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
+from datetime import time
+from decimal import Decimal, InvalidOperation
 
 from src.models import DriverProfile, normalize_driver_name
+from src.performance_models import PerformancePolicyConfig
 
 BUILTIN_METRIC_ATTENDANCE_RELIABILITY: str = "attendance_reliability_pct"
 BUILTIN_METRIC_ON_TIME: str = "on_time_pct"
@@ -45,6 +48,8 @@ VALID_NORMALIZATION_MODES: frozenset[str] = frozenset(
 
 TIER1_THRESHOLD_PRESETS: tuple[float, ...] = (100.0, 95.0, 90.0)
 NEUTRAL_NORMALIZED_SCORE: float = 50.0
+MAX_SCORECARD_WEIGHT: Decimal = Decimal("999.9999")
+_SCORECARD_WEIGHT_QUANT: Decimal = Decimal("0.0001")
 _FORMULA_MARKER_CHARS: tuple[str, ...] = ("=", "+", "-", "@")
 _FORMULA_INJECTION_PREFIXES: tuple[str, ...] = ("=", "+", "-", "@", "\t", "\r", "\n")
 
@@ -66,9 +71,41 @@ def _require_finite_float(value: float, field_name: str) -> float:
     return coerced
 
 
+def _require_scorecard_weight(value: Decimal | float | str, field_name: str) -> Decimal:
+    """Validates a non-negative finite scorecard weight fitting `Numeric(7, 4)`."""
+    if isinstance(value, bool):
+        raise TypeError(f"{field_name} must be a finite Decimal, got bool")
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(f"{field_name} must be finite, got {value!r}")
+        dec = Decimal(str(value))
+    elif isinstance(value, Decimal):
+        dec = value
+    elif isinstance(value, (int, str)):
+        try:
+            dec = Decimal(str(value).strip())
+        except (InvalidOperation, ValueError) as exc:
+            raise ValueError(
+                f"{field_name} must be a valid Decimal, got {value!r}"
+            ) from exc
+    else:
+        raise TypeError(
+            f"{field_name} must be a Decimal, int, float, or str, got {type(value).__name__}"
+        )
+    if not dec.is_finite():
+        raise ValueError(f"{field_name} must be finite, got {value!r}")
+    if dec < Decimal(0):
+        raise ValueError(f"{field_name} must be >= 0, got {dec}")
+    if dec > MAX_SCORECARD_WEIGHT:
+        raise ValueError(f"{field_name} must be <= {MAX_SCORECARD_WEIGHT}, got {dec}")
+    if dec != dec.quantize(_SCORECARD_WEIGHT_QUANT):
+        raise ValueError(f"{field_name} must have at most 4 decimal places, got {dec}")
+    return dec
+
+
 @dataclass(frozen=True)
 class RankingPolicyConfig:
-    """Two-Tier attendance reliability and weighted ranking policy (`D-013`)."""
+    """Two-Tier attendance reliability, weighted ranking, and scorecard policy (`D-013`, `D-014`)."""
 
     enabled: bool = True
     tier1_reliability_threshold: float = 95.0
@@ -77,6 +114,18 @@ class RankingPolicyConfig:
     lookback_days: int = 60
     min_scheduled_shifts_for_tier2: int = 5
     legacy_review_acknowledged: bool = False
+    use_scorecard_ranking_inputs: bool = False
+    driving_target_minutes: int = 390
+    min_performance_shifts: int = 5
+    morning_shift_start_time: time = time(6, 0)
+    afternoon_shift_start_time: time = time(14, 30)
+    shift_midpoint_cutoff_time: time = time(12, 0)
+    short_shift_display_minutes: int = 360
+    scorecard_drive_weight: Decimal = Decimal(50)
+    scorecard_on_time_weight: Decimal = Decimal(30)
+    scorecard_speed_weight: Decimal = Decimal(20)
+    scorecard_target_weight: Decimal = Decimal(0)
+    scorecard_incomplete_weight: Decimal = Decimal(0)
 
     def __post_init__(self) -> None:
         t1 = _require_finite_float(
@@ -108,6 +157,39 @@ class RankingPolicyConfig:
                 "min_scheduled_shifts_for_tier2 must be >= 0, "
                 f"got {self.min_scheduled_shifts_for_tier2}"
             )
+
+        w_drive = _require_scorecard_weight(
+            self.scorecard_drive_weight, "scorecard_drive_weight"
+        )
+        w_on_time = _require_scorecard_weight(
+            self.scorecard_on_time_weight, "scorecard_on_time_weight"
+        )
+        w_speed = _require_scorecard_weight(
+            self.scorecard_speed_weight, "scorecard_speed_weight"
+        )
+        w_target = _require_scorecard_weight(
+            self.scorecard_target_weight, "scorecard_target_weight"
+        )
+        w_incomplete = _require_scorecard_weight(
+            self.scorecard_incomplete_weight, "scorecard_incomplete_weight"
+        )
+
+        # Reuse canonical D-014 domain validation for all 12 scorecard policy fields.
+        perf_policy = PerformancePolicyConfig(
+            use_scorecard_ranking_inputs=self.use_scorecard_ranking_inputs,
+            driving_target_minutes=self.driving_target_minutes,
+            min_performance_shifts=self.min_performance_shifts,
+            morning_shift_start_time=self.morning_shift_start_time,
+            afternoon_shift_start_time=self.afternoon_shift_start_time,
+            shift_midpoint_cutoff_time=self.shift_midpoint_cutoff_time,
+            short_shift_display_minutes=self.short_shift_display_minutes,
+            scorecard_drive_weight=w_drive,
+            scorecard_on_time_weight=w_on_time,
+            scorecard_speed_weight=w_speed,
+            scorecard_target_weight=w_target,
+            scorecard_incomplete_weight=w_incomplete,
+        )
+
         object.__setattr__(self, "enabled", bool(self.enabled))
         object.__setattr__(self, "tier1_reliability_threshold", t1)
         object.__setattr__(self, "tier2_floor_reliability_pct", t2)
@@ -120,6 +202,65 @@ class RankingPolicyConfig:
         )
         object.__setattr__(
             self, "legacy_review_acknowledged", bool(self.legacy_review_acknowledged)
+        )
+        object.__setattr__(
+            self,
+            "use_scorecard_ranking_inputs",
+            perf_policy.use_scorecard_ranking_inputs,
+        )
+        object.__setattr__(
+            self, "driving_target_minutes", perf_policy.driving_target_minutes
+        )
+        object.__setattr__(
+            self, "min_performance_shifts", perf_policy.min_performance_shifts
+        )
+        object.__setattr__(
+            self, "morning_shift_start_time", perf_policy.morning_shift_start_time
+        )
+        object.__setattr__(
+            self, "afternoon_shift_start_time", perf_policy.afternoon_shift_start_time
+        )
+        object.__setattr__(
+            self, "shift_midpoint_cutoff_time", perf_policy.shift_midpoint_cutoff_time
+        )
+        object.__setattr__(
+            self,
+            "short_shift_display_minutes",
+            perf_policy.short_shift_display_minutes,
+        )
+        object.__setattr__(
+            self, "scorecard_drive_weight", perf_policy.scorecard_drive_weight
+        )
+        object.__setattr__(
+            self, "scorecard_on_time_weight", perf_policy.scorecard_on_time_weight
+        )
+        object.__setattr__(
+            self, "scorecard_speed_weight", perf_policy.scorecard_speed_weight
+        )
+        object.__setattr__(
+            self, "scorecard_target_weight", perf_policy.scorecard_target_weight
+        )
+        object.__setattr__(
+            self,
+            "scorecard_incomplete_weight",
+            perf_policy.scorecard_incomplete_weight,
+        )
+
+    def to_performance_policy(self) -> PerformancePolicyConfig:
+        """Projects the 12 D-014 scorecard policy fields into `PerformancePolicyConfig`."""
+        return PerformancePolicyConfig(
+            use_scorecard_ranking_inputs=self.use_scorecard_ranking_inputs,
+            driving_target_minutes=self.driving_target_minutes,
+            min_performance_shifts=self.min_performance_shifts,
+            morning_shift_start_time=self.morning_shift_start_time,
+            afternoon_shift_start_time=self.afternoon_shift_start_time,
+            shift_midpoint_cutoff_time=self.shift_midpoint_cutoff_time,
+            short_shift_display_minutes=self.short_shift_display_minutes,
+            scorecard_drive_weight=self.scorecard_drive_weight,
+            scorecard_on_time_weight=self.scorecard_on_time_weight,
+            scorecard_speed_weight=self.scorecard_speed_weight,
+            scorecard_target_weight=self.scorecard_target_weight,
+            scorecard_incomplete_weight=self.scorecard_incomplete_weight,
         )
 
 

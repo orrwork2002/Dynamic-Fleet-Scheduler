@@ -13,6 +13,7 @@ import math
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
 from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 from typing import TypeVar
 
 from sqlalchemy import delete, func, select
@@ -68,6 +69,7 @@ MAX_METRIC_DISPLAY_NAME_LEN: int = 128
 
 __all__ = [
     "SessionFactory",
+    "_execute_acknowledge_legacy_review",
     "_execute_bulk_upsert_driver_ranking_values",
     "_execute_delete_driver_rank_override",
     "_execute_delete_driver_ranking_value",
@@ -81,6 +83,7 @@ __all__ = [
     "_execute_upsert_driver_rank_override",
     "_execute_upsert_driver_ranking_value",
     "_execute_upsert_ranking_metric",
+    "acknowledge_legacy_review",
     "apply_driver_ranking_value_changes",
     "bulk_upsert_driver_ranking_values",
     "bulk_upsert_ranking_metrics",
@@ -204,7 +207,61 @@ def _policy_from_orm(row: RankingPolicyConfigORM) -> RankingPolicyConfig:
         lookback_days=int(row.lookback_days),
         min_scheduled_shifts_for_tier2=int(row.min_scheduled_shifts_for_tier2),
         legacy_review_acknowledged=bool(row.legacy_review_acknowledged),
+        use_scorecard_ranking_inputs=bool(row.use_scorecard_ranking_inputs),
+        driving_target_minutes=int(row.driving_target_minutes),
+        min_performance_shifts=int(row.min_performance_shifts),
+        morning_shift_start_time=row.morning_shift_start_time,
+        afternoon_shift_start_time=row.afternoon_shift_start_time,
+        shift_midpoint_cutoff_time=row.shift_midpoint_cutoff_time,
+        short_shift_display_minutes=int(row.short_shift_display_minutes),
+        scorecard_drive_weight=Decimal(str(row.scorecard_drive_weight)),
+        scorecard_on_time_weight=Decimal(str(row.scorecard_on_time_weight)),
+        scorecard_speed_weight=Decimal(str(row.scorecard_speed_weight)),
+        scorecard_target_weight=Decimal(str(row.scorecard_target_weight)),
+        scorecard_incomplete_weight=Decimal(str(row.scorecard_incomplete_weight)),
     )
+
+
+def _apply_policy_to_orm(
+    row: RankingPolicyConfigORM,
+    policy: RankingPolicyConfig,
+    *,
+    actor: str,
+    now_utc: datetime,
+) -> None:
+    """Applies all 19 validated policy fields and audit metadata onto `row`."""
+    row.enabled = policy.enabled
+    row.tier1_reliability_threshold = policy.tier1_reliability_threshold
+    row.tier2_floor_reliability_pct = policy.tier2_floor_reliability_pct
+    row.tardy_weight = policy.tardy_weight
+    row.lookback_days = policy.lookback_days
+    row.min_scheduled_shifts_for_tier2 = policy.min_scheduled_shifts_for_tier2
+    row.legacy_review_acknowledged = policy.legacy_review_acknowledged
+    row.use_scorecard_ranking_inputs = policy.use_scorecard_ranking_inputs
+    row.driving_target_minutes = policy.driving_target_minutes
+    row.min_performance_shifts = policy.min_performance_shifts
+    row.morning_shift_start_time = policy.morning_shift_start_time
+    row.afternoon_shift_start_time = policy.afternoon_shift_start_time
+    row.shift_midpoint_cutoff_time = policy.shift_midpoint_cutoff_time
+    row.short_shift_display_minutes = policy.short_shift_display_minutes
+    row.scorecard_drive_weight = policy.scorecard_drive_weight
+    row.scorecard_on_time_weight = policy.scorecard_on_time_weight
+    row.scorecard_speed_weight = policy.scorecard_speed_weight
+    row.scorecard_target_weight = policy.scorecard_target_weight
+    row.scorecard_incomplete_weight = policy.scorecard_incomplete_weight
+    row.updated_by = actor
+    row.updated_at = now_utc
+
+
+def _build_policy_orm(
+    policy: RankingPolicyConfig,
+    *,
+    actor: str,
+    now_utc: datetime,
+) -> RankingPolicyConfigORM:
+    row = RankingPolicyConfigORM(id=1)
+    _apply_policy_to_orm(row, policy, actor=actor, now_utc=now_utc)
+    return row
 
 
 def _metric_from_orm(row: RankingMetricDefinitionORM) -> RankingMetricSpec:
@@ -250,17 +307,10 @@ async def _execute_get_ranking_policy(
 
     default_policy = RankingPolicyConfig()
     now_utc = datetime.now(UTC)
-    new_row = RankingPolicyConfigORM(
-        id=1,
-        enabled=default_policy.enabled,
-        tier1_reliability_threshold=default_policy.tier1_reliability_threshold,
-        tier2_floor_reliability_pct=default_policy.tier2_floor_reliability_pct,
-        tardy_weight=default_policy.tardy_weight,
-        lookback_days=default_policy.lookback_days,
-        min_scheduled_shifts_for_tier2=default_policy.min_scheduled_shifts_for_tier2,
-        legacy_review_acknowledged=default_policy.legacy_review_acknowledged,
-        updated_by=format_manager_actor(ctx),
-        updated_at=now_utc,
+    new_row = _build_policy_orm(
+        default_policy,
+        actor=format_manager_actor(ctx),
+        now_utc=now_utc,
     )
     try:
         async with session.begin_nested():
@@ -300,7 +350,11 @@ async def _execute_update_ranking_policy(
     *,
     auth_context: AuthContext | None = None,
 ) -> RankingPolicyConfig:
-    """Row-locks and upserts singleton `ranking_policy_configs(id=1)`."""
+    """Row-locks and upserts singleton `ranking_policy_configs(id=1)`.
+
+    Fences direct off->on activation (`use_scorecard_ranking_inputs: False -> True`)
+    so scorecard ranking inputs can only be enabled through the reviewed activation flow.
+    """
     ctx = _require_explicit_manager(auth_context)
     validated = RankingPolicyConfig(
         enabled=policy.enabled,
@@ -310,6 +364,18 @@ async def _execute_update_ranking_policy(
         lookback_days=policy.lookback_days,
         min_scheduled_shifts_for_tier2=policy.min_scheduled_shifts_for_tier2,
         legacy_review_acknowledged=policy.legacy_review_acknowledged,
+        use_scorecard_ranking_inputs=policy.use_scorecard_ranking_inputs,
+        driving_target_minutes=policy.driving_target_minutes,
+        min_performance_shifts=policy.min_performance_shifts,
+        morning_shift_start_time=policy.morning_shift_start_time,
+        afternoon_shift_start_time=policy.afternoon_shift_start_time,
+        shift_midpoint_cutoff_time=policy.shift_midpoint_cutoff_time,
+        short_shift_display_minutes=policy.short_shift_display_minutes,
+        scorecard_drive_weight=policy.scorecard_drive_weight,
+        scorecard_on_time_weight=policy.scorecard_on_time_weight,
+        scorecard_speed_weight=policy.scorecard_speed_weight,
+        scorecard_target_weight=policy.scorecard_target_weight,
+        scorecard_incomplete_weight=policy.scorecard_incomplete_weight,
     )
     actor = format_manager_actor(ctx)
     now_utc = datetime.now(UTC)
@@ -320,32 +386,20 @@ async def _execute_update_ranking_policy(
         .with_for_update()
     )
     existing = (await session.execute(stmt)).scalars().first()
-    if existing is not None:
-        existing.enabled = validated.enabled
-        existing.tier1_reliability_threshold = validated.tier1_reliability_threshold
-        existing.tier2_floor_reliability_pct = validated.tier2_floor_reliability_pct
-        existing.tardy_weight = validated.tardy_weight
-        existing.lookback_days = validated.lookback_days
-        existing.min_scheduled_shifts_for_tier2 = (
-            validated.min_scheduled_shifts_for_tier2
+    existing_use_scorecard = (
+        bool(existing.use_scorecard_ranking_inputs) if existing is not None else False
+    )
+    if not existing_use_scorecard and validated.use_scorecard_ranking_inputs:
+        raise ValueError(
+            "Cannot enable use_scorecard_ranking_inputs via generic policy update; "
+            "use the reviewed activation workflow."
         )
-        existing.legacy_review_acknowledged = validated.legacy_review_acknowledged
-        existing.updated_by = actor
-        existing.updated_at = now_utc
+
+    if existing is not None:
+        _apply_policy_to_orm(existing, validated, actor=actor, now_utc=now_utc)
         row = existing
     else:
-        row = RankingPolicyConfigORM(
-            id=1,
-            enabled=validated.enabled,
-            tier1_reliability_threshold=validated.tier1_reliability_threshold,
-            tier2_floor_reliability_pct=validated.tier2_floor_reliability_pct,
-            tardy_weight=validated.tardy_weight,
-            lookback_days=validated.lookback_days,
-            min_scheduled_shifts_for_tier2=validated.min_scheduled_shifts_for_tier2,
-            legacy_review_acknowledged=validated.legacy_review_acknowledged,
-            updated_by=actor,
-            updated_at=now_utc,
-        )
+        row = _build_policy_orm(validated, actor=actor, now_utc=now_utc)
         try:
             async with session.begin_nested():
                 session.add(row)
@@ -354,17 +408,7 @@ async def _execute_update_ranking_policy(
             raced = (await session.execute(stmt)).scalars().first()
             if raced is None:
                 raise
-            raced.enabled = validated.enabled
-            raced.tier1_reliability_threshold = validated.tier1_reliability_threshold
-            raced.tier2_floor_reliability_pct = validated.tier2_floor_reliability_pct
-            raced.tardy_weight = validated.tardy_weight
-            raced.lookback_days = validated.lookback_days
-            raced.min_scheduled_shifts_for_tier2 = (
-                validated.min_scheduled_shifts_for_tier2
-            )
-            raced.legacy_review_acknowledged = validated.legacy_review_acknowledged
-            raced.updated_by = actor
-            raced.updated_at = now_utc
+            _apply_policy_to_orm(raced, validated, actor=actor, now_utc=now_utc)
             row = raced
 
     await session.flush()
@@ -383,6 +427,65 @@ async def update_ranking_policy(
 
     async def _op(db: AsyncSession) -> RankingPolicyConfig:
         return await _execute_update_ranking_policy(db, policy, auth_context=ctx)
+
+    return await _run_write(_op, session=session, session_factory=session_factory)
+
+
+async def _execute_acknowledge_legacy_review(
+    session: AsyncSession,
+    *,
+    auth_context: AuthContext | None = None,
+) -> RankingPolicyConfig:
+    """Sets `legacy_review_acknowledged=True` in-place without resetting any other policy fields."""
+    ctx = _require_explicit_manager(auth_context)
+    actor = format_manager_actor(ctx)
+    now_utc = datetime.now(UTC)
+
+    stmt = (
+        select(RankingPolicyConfigORM)
+        .where(RankingPolicyConfigORM.id == 1)
+        .with_for_update()
+    )
+    existing = (await session.execute(stmt)).scalars().first()
+    if existing is not None:
+        existing.legacy_review_acknowledged = True
+        existing.updated_by = actor
+        existing.updated_at = now_utc
+        row = existing
+    else:
+        row = _build_policy_orm(
+            RankingPolicyConfig(legacy_review_acknowledged=True),
+            actor=actor,
+            now_utc=now_utc,
+        )
+        try:
+            async with session.begin_nested():
+                session.add(row)
+                await session.flush()
+        except IntegrityError:
+            raced = (await session.execute(stmt)).scalars().first()
+            if raced is None:
+                raise
+            raced.legacy_review_acknowledged = True
+            raced.updated_by = actor
+            raced.updated_at = now_utc
+            row = raced
+
+    await session.flush()
+    return _policy_from_orm(row)
+
+
+async def acknowledge_legacy_review(
+    *,
+    auth_context: AuthContext | None = None,
+    session: AsyncSession | None = None,
+    session_factory: SessionFactory | None = None,
+) -> RankingPolicyConfig:
+    """Marks legacy attendance review acknowledged while preserving all stored policy settings."""
+    ctx = _require_explicit_manager(auth_context)
+
+    async def _op(db: AsyncSession) -> RankingPolicyConfig:
+        return await _execute_acknowledge_legacy_review(db, auth_context=ctx)
 
     return await _run_write(_op, session=session, session_factory=session_factory)
 

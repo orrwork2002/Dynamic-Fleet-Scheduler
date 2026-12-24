@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import ast
+from datetime import UTC, time
+from decimal import Decimal
 from pathlib import Path
+from typing import Any, cast
 
 import pytest
 
 from src.models import DriverProfile
+from src.performance_models import PerformancePolicyConfig
 from src.ranking_engine import (
     BUILTIN_METRIC_ATTENDANCE_RELIABILITY,
     BUILTIN_METRIC_AVAIL_DAYS,
@@ -1168,3 +1172,102 @@ def test_legacy_9f24a9c_golden_characterization_oracle() -> None:
         if c.metric_key == "speed_percentage"
     )
     assert alice_zs.status == "zero_spread"
+
+
+def test_ranking_policy_d014_defaults_and_to_performance_policy() -> None:
+    """Verifies all 12 D-014 fields default accurately and convert cleanly to `PerformancePolicyConfig`."""
+    policy = RankingPolicyConfig()
+    assert policy.use_scorecard_ranking_inputs is False
+    assert policy.driving_target_minutes == 390
+    assert policy.min_performance_shifts == 5
+    assert policy.morning_shift_start_time == time(6, 0)
+    assert policy.afternoon_shift_start_time == time(14, 30)
+    assert policy.shift_midpoint_cutoff_time == time(12, 0)
+    assert policy.short_shift_display_minutes == 360
+    assert policy.scorecard_drive_weight == Decimal(50)
+    assert policy.scorecard_on_time_weight == Decimal(30)
+    assert policy.scorecard_speed_weight == Decimal(20)
+    assert policy.scorecard_target_weight == Decimal(0)
+    assert policy.scorecard_incomplete_weight == Decimal(0)
+    assert policy.to_performance_policy() == PerformancePolicyConfig()
+
+    custom = RankingPolicyConfig(
+        use_scorecard_ranking_inputs=True,
+        driving_target_minutes=405,
+        min_performance_shifts=7,
+        morning_shift_start_time=time(5, 30),
+        shift_midpoint_cutoff_time=time(11, 45),
+        afternoon_shift_start_time=time(15, 0),
+        short_shift_display_minutes=345,
+        scorecard_drive_weight=Decimal("45.25"),
+        scorecard_on_time_weight=cast(Any, 25.5),
+        scorecard_speed_weight=Decimal("19.2500"),
+        scorecard_target_weight=Decimal("5.5"),
+        scorecard_incomplete_weight=Decimal("4.5"),
+    )
+    assert custom.scorecard_on_time_weight == Decimal("25.5")
+    assert custom.to_performance_policy() == PerformancePolicyConfig(
+        use_scorecard_ranking_inputs=True,
+        driving_target_minutes=405,
+        min_performance_shifts=7,
+        morning_shift_start_time=time(5, 30),
+        afternoon_shift_start_time=time(15, 0),
+        shift_midpoint_cutoff_time=time(11, 45),
+        short_shift_display_minutes=345,
+        scorecard_drive_weight=Decimal("45.25"),
+        scorecard_on_time_weight=Decimal("25.5"),
+        scorecard_speed_weight=Decimal("19.2500"),
+        scorecard_target_weight=Decimal("5.5"),
+        scorecard_incomplete_weight=Decimal("4.5"),
+    )
+
+
+def test_ranking_policy_d014_validation_rejects_invalid_values() -> None:
+    """Verifies strict validation of all 12 D-014 fields matching DB CheckConstraints and Numeric(7,4)."""
+    # Clock ordering & naive-time enforcement
+    with pytest.raises(ValueError, match="strict ordering"):
+        RankingPolicyConfig(
+            morning_shift_start_time=time(12, 0),
+            shift_midpoint_cutoff_time=time(12, 0),
+            afternoon_shift_start_time=time(14, 30),
+        )
+    with pytest.raises(ValueError, match="strict ordering"):
+        RankingPolicyConfig(
+            morning_shift_start_time=time(6, 0),
+            shift_midpoint_cutoff_time=time(15, 0),
+            afternoon_shift_start_time=time(14, 30),
+        )
+    with pytest.raises(ValueError, match="naive"):
+        RankingPolicyConfig(morning_shift_start_time=time(6, 0, tzinfo=UTC))
+
+    # Positive integer checks & strict bool rejection
+    with pytest.raises(ValueError, match="driving_target_minutes"):
+        RankingPolicyConfig(driving_target_minutes=0)
+    with pytest.raises(ValueError, match="min_performance_shifts"):
+        RankingPolicyConfig(min_performance_shifts=0)
+    with pytest.raises(ValueError, match="short_shift_display_minutes"):
+        RankingPolicyConfig(short_shift_display_minutes=-10)
+    with pytest.raises(TypeError, match="bool"):
+        RankingPolicyConfig(use_scorecard_ranking_inputs=cast(Any, 1))
+    with pytest.raises(TypeError, match="int"):
+        RankingPolicyConfig(driving_target_minutes=cast(Any, True))
+    with pytest.raises(TypeError, match="int"):
+        RankingPolicyConfig(min_performance_shifts=cast(Any, False))
+    with pytest.raises(TypeError, match="int"):
+        RankingPolicyConfig(short_shift_display_minutes=cast(Any, True))
+
+    # Scorecard weight bounds, finiteness, scale, and bool rejection
+    with pytest.raises(ValueError, match="scorecard_drive_weight"):
+        RankingPolicyConfig(scorecard_drive_weight=Decimal("-0.0001"))
+    with pytest.raises(ValueError, match="scorecard_on_time_weight"):
+        RankingPolicyConfig(scorecard_on_time_weight=Decimal("NaN"))
+    with pytest.raises(ValueError, match="scorecard_speed_weight"):
+        RankingPolicyConfig(scorecard_speed_weight=Decimal("Infinity"))
+    with pytest.raises(ValueError, match="scorecard_target_weight"):
+        RankingPolicyConfig(scorecard_target_weight=cast(Any, float("nan")))
+    with pytest.raises(ValueError, match="scorecard_incomplete_weight"):
+        RankingPolicyConfig(scorecard_incomplete_weight=Decimal("1000.0000"))
+    with pytest.raises(ValueError, match="scorecard_drive_weight"):
+        RankingPolicyConfig(scorecard_drive_weight=Decimal("12.34567"))
+    with pytest.raises(TypeError, match="scorecard_drive_weight"):
+        RankingPolicyConfig(scorecard_drive_weight=cast(Any, True))
