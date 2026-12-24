@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from collections.abc import AsyncGenerator
 from datetime import UTC, date, datetime
 from decimal import Decimal
@@ -1026,3 +1027,182 @@ async def test_read_model_rbac_denies_all_non_managers(
             await list_import_batches_in_session(db, auth_context=bad_ctx)
         with pytest.raises(AuthorizationError):
             await list_unified_incidents_in_session(db, auth_context=bad_ctx)
+
+
+@pytest.mark.asyncio
+async def test_unified_incidents_diagnose_malformed_dates_without_leaking_pii(
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession], str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """R10: Malformed in-range call-out & tardiness dates log safe diagnostics while keeping valid rows."""
+    _, factory, _ = sqlite_env
+    canaries = (
+        "2026-12-1X",
+        "2026-12-1Y",
+        "CanaryCalloutDriver",
+        "CanaryTardyDriver",
+        "CanaryCalloutNoteSecret",
+        "CanaryTardyNoteSecret",
+        "Alex",
+    )
+
+    async with factory() as seed_db:
+        seed_db.add(
+            DriverProfileORM(
+                name="Alex",
+                shift_type="Morning",
+                min_wkly=3,
+                max_wkly=5,
+                hard_min_wkly=2,
+            )
+        )
+        good_co = CallOutRecordORM(
+            week_of="2026-12-09",
+            day_idx=1,
+            day_label="Thu 10th",
+            calendar_date="2026-12-10",
+            vehicle="V1",
+            shift="Morning",
+            driver="Alex",
+            vacated_to_open=False,
+            is_excused=False,
+            incident_category="unexcused_callout",
+            created_at=datetime(2026, 12, 10, 10, 0, tzinfo=UTC),
+        )
+        bad_co = CallOutRecordORM(
+            week_of="2026-12-09",
+            day_idx=5,
+            day_label="Mon 14th",
+            calendar_date="2026-12-1X",
+            vehicle="V1",
+            shift="Morning",
+            driver="CanaryCalloutDriver",
+            vacated_to_open=False,
+            is_excused=False,
+            incident_category="unexcused_callout",
+            notes="CanaryCalloutNoteSecret",
+            created_at=datetime(2026, 12, 14, 10, 0, tzinfo=UTC),
+        )
+        good_td = TardinessRecordORM(
+            week_of="2026-12-09",
+            day_idx=3,
+            day_label="Sat 12th",
+            calendar_date="2026-12-12",
+            vehicle="V1",
+            shift="Morning",
+            driver="Alex",
+            is_excused=False,
+            incident_category="unexcused_tardy",
+            minutes_late=11,
+            created_at=datetime(2026, 12, 12, 14, 11, tzinfo=UTC),
+        )
+        bad_td = TardinessRecordORM(
+            week_of="2026-12-09",
+            day_idx=6,
+            day_label="Tue 15th",
+            calendar_date="2026-12-1Y",
+            vehicle="V1",
+            shift="Morning",
+            driver="CanaryTardyDriver",
+            is_excused=False,
+            incident_category="unexcused_tardy",
+            minutes_late=9,
+            notes="CanaryTardyNoteSecret",
+            created_at=datetime(2026, 12, 15, 14, 9, tzinfo=UTC),
+        )
+        seed_db.add_all([good_co, bad_co, good_td, bad_td])
+        await seed_db.commit()
+        good_co_id = int(good_co.id)
+        bad_co_id = int(bad_co.id)
+        good_td_id = int(good_td.id)
+        bad_td_id = int(bad_td.id)
+
+    exc_dto = await create_performance_exception(
+        driver_identity=CanonicalDriverIdentity.for_scheduler("Alex"),
+        shift_date=date(2026, 12, 11),
+        category=PerformanceExceptionCategory.VEHICLE_FAILURE,
+        notes="Valid exception beside malformed rows",
+        auth_context=_MGR,
+        session_factory=factory,
+    )
+    assert exc_dto.exception_id is not None
+    expected_valid = {
+        ("callout", good_co_id, date(2026, 12, 10)),
+        ("performance_exception", exc_dto.exception_id, date(2026, 12, 11)),
+        ("tardiness", good_td_id, date(2026, 12, 12)),
+    }
+
+    # 1. Windowed service read exercises SQL range with in-range bad strings ("2026-12-1X" / "2026-12-1Y")
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        windowed = await list_unified_incidents_and_exceptions(
+            window=_WINDOW, auth_context=_MGR, session_factory=factory
+        )
+    windowed_warns = [rec for rec in caplog.records if rec.levelno == logging.WARNING]
+    assert {(u.source_kind, u.record_id, u.shift_date) for u in windowed} == (
+        expected_valid
+    )
+    assert len(windowed_warns) == 2
+    assert all(rec.name == "src.schedule_ledger_store" for rec in windowed_warns)
+    windowed_msgs = [rec.getMessage() for rec in windowed_warns]
+    assert any(
+        "event=invalid_callout_date" in m
+        and "source_table=call_out_records" in m
+        and f"record_id={bad_co_id}" in m
+        for m in windowed_msgs
+    ), windowed_msgs
+    assert any(
+        "event=invalid_tardiness_date" in m
+        and "source_table=tardiness_records" in m
+        and f"record_id={bad_td_id}" in m
+        for m in windowed_msgs
+    ), windowed_msgs
+    for rec in caplog.records:
+        msg = rec.getMessage()
+        for canary in canaries:
+            assert canary not in msg
+
+    # 2. Unwindowed store read also emits the same safe diagnostics & keeps valid rows
+    async with factory() as read_db:
+        caplog.clear()
+        with caplog.at_level(logging.WARNING):
+            unwindowed = await list_unified_incidents_in_session(
+                read_db, auth_context=_MGR, window=None
+            )
+        unwindowed_msgs = [
+            rec.getMessage() for rec in caplog.records if rec.levelno == logging.WARNING
+        ]
+        assert {(u.source_kind, u.record_id, u.shift_date) for u in unwindowed} == (
+            expected_valid
+        )
+        assert len(unwindowed_msgs) == 2
+        assert any(
+            "event=invalid_callout_date" in m
+            and "source_table=call_out_records" in m
+            and f"record_id={bad_co_id}" in m
+            for m in unwindowed_msgs
+        ), unwindowed_msgs
+        assert any(
+            "event=invalid_tardiness_date" in m
+            and "source_table=tardiness_records" in m
+            and f"record_id={bad_td_id}" in m
+            for m in unwindowed_msgs
+        ), unwindowed_msgs
+        for rec in caplog.records:
+            msg = rec.getMessage()
+            for canary in canaries:
+                assert canary not in msg
+
+        # 3. Single-driver filter skips unrelated drivers' bad rows without emitting their diagnostics
+        caplog.clear()
+        with caplog.at_level(logging.WARNING):
+            alex_only = await list_unified_incidents_in_session(
+                read_db,
+                auth_context=_MGR,
+                window=_WINDOW,
+                driver_key="scheduler:alex",
+            )
+        assert {(u.source_kind, u.record_id, u.shift_date) for u in alex_only} == (
+            expected_valid
+        )
+        assert [r for r in caplog.records if r.levelno == logging.WARNING] == []

@@ -74,7 +74,12 @@ from src.performance_models import (
     SummaryValidationResult,
     VerifiedAttendanceEventDTO,
 )
-from src.schedule_ledger_store import load_schedule_and_attendance_in_session
+from src.schedule_ledger_store import (
+    EVENT_INVALID_CALLOUT_DATE,
+    EVENT_INVALID_TARDINESS_DATE,
+    load_schedule_and_attendance_in_session,
+    parse_iso_ledger_date,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -2121,9 +2126,13 @@ async def list_unified_incidents_in_session(
             ident = CanonicalDriverIdentity.for_scheduler(display_name)
             if clean_driver_key is not None and ident.canonical_key != clean_driver_key:
                 continue
-            try:
-                s_dt = date.fromisoformat(str(co.calendar_date)[:10])
-            except ValueError:
+            s_dt = parse_iso_ledger_date(
+                co.calendar_date,
+                event=EVENT_INVALID_CALLOUT_DATE,
+                source_table="call_out_records",
+                record_id=co.id,
+            )
+            if s_dt is None or (window is not None and not window.contains(s_dt)):
                 continue
             items.append(
                 UnifiedIncidentRecordDTO(
@@ -2156,9 +2165,13 @@ async def list_unified_incidents_in_session(
             ident = CanonicalDriverIdentity.for_scheduler(display_name)
             if clean_driver_key is not None and ident.canonical_key != clean_driver_key:
                 continue
-            try:
-                s_dt = date.fromisoformat(str(td.calendar_date)[:10])
-            except ValueError:
+            s_dt = parse_iso_ledger_date(
+                td.calendar_date,
+                event=EVENT_INVALID_TARDINESS_DATE,
+                source_table="tardiness_records",
+                record_id=td.id,
+            )
+            if s_dt is None or (window is not None and not window.contains(s_dt)):
                 continue
             items.append(
                 UnifiedIncidentRecordDTO(
