@@ -57,6 +57,8 @@ from src.performance_engine import (
 from src.performance_models import (
     CanonicalDriverIdentity,
     DateWindow,
+    ExceptionExclusionFlags,
+    PerformanceExceptionCategory,
     SamsaraShiftRecordDTO,
     SpeedingProvenance,
 )
@@ -135,18 +137,22 @@ def _isolated_session(monkeypatch: pytest.MonkeyPatch) -> _AttrDict:
 def _install_fake_widgets(
     monkeypatch: pytest.MonkeyPatch,
     *,
+    button_clicks: dict[str, bool] | None = None,
     inputs: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    clicks = button_clicks or {}
     values = inputs or {}
     recorded: dict[str, Any] = {
         "errors": [],
         "warnings": [],
         "infos": [],
+        "successes": [],
         "captions": [],
         "subheaders": [],
         "markdowns": [],
         "dataframes": [],
         "metrics": [],
+        "buttons": [],
         "selectboxes": {},
         "session_keys_written": [],
     }
@@ -180,6 +186,9 @@ def _install_fake_widgets(
     )
     monkeypatch.setattr(
         st, "info", lambda msg, **_kw: recorded["infos"].append(str(msg))
+    )
+    monkeypatch.setattr(
+        st, "success", lambda msg, **_kw: recorded["successes"].append(str(msg))
     )
     monkeypatch.setattr(
         st, "dataframe", lambda df, **_kw: recorded["dataframes"].append(df.copy())
@@ -223,8 +232,43 @@ def _install_fake_widgets(
         _record_key(kw.get("key"), res)
         return res
 
+    def _fake_checkbox(label: str, value: bool = False, **kw: Any) -> bool:
+        key = str(kw.get("key") or label)
+        if key in values:
+            res = bool(values[key])
+        elif key in st.session_state:
+            res = bool(st.session_state[key])
+        else:
+            res = bool(value)
+        _record_key(kw.get("key"), res)
+        return res
+
+    def _fake_text_input(label: str, value: str = "", **kw: Any) -> str:
+        key = str(kw.get("key") or label)
+        if key in values:
+            res = str(values[key])
+        elif key in st.session_state:
+            res = str(st.session_state[key])
+        else:
+            res = value
+        _record_key(kw.get("key"), res)
+        return res
+
+    def _fake_text_area(label: str, value: str = "", **kw: Any) -> str:
+        return _fake_text_input(label, value=value, **kw)
+
+    def _fake_button(label: str, **kw: Any) -> bool:
+        key = str(kw.get("key") or label)
+        disabled = bool(kw.get("disabled", False))
+        recorded["buttons"].append({"label": label, "key": key, "disabled": disabled})
+        return bool(clicks.get(key, False)) and not disabled
+
     monkeypatch.setattr(st, "selectbox", _fake_selectbox)
     monkeypatch.setattr(st, "date_input", _fake_date_input)
+    monkeypatch.setattr(st, "checkbox", _fake_checkbox)
+    monkeypatch.setattr(st, "text_input", _fake_text_input)
+    monkeypatch.setattr(st, "text_area", _fake_text_area)
+    monkeypatch.setattr(st, "button", _fake_button)
     return recorded
 
 
@@ -1345,3 +1389,497 @@ def test_scorecard_second_session_db_failure_renders_sanitized_banner_without_le
     assert "SecondSessionSecret77" not in combined
     assert "postgresql" not in combined.lower()
     assert "DATABASE_URL" not in combined
+
+
+# ---------------------------------------------------------------------------
+# 8. Row 30b — Chronological Shift History & Targeted Add Reason / Excuse
+# ---------------------------------------------------------------------------
+
+
+async def _seed_same_day_two_short_shifts(
+    factory: async_sessionmaker[AsyncSession],
+    *,
+    batch_id: int,
+) -> dict[str, int]:
+    """Seeds two short shifts on the same PT date (2026-12-20) for Alex plus a 2nd exception on alex-d5."""
+    same_day = date(2026, 12, 20)
+    async with factory() as db:
+        alex_d5 = (
+            await db.execute(
+                select(SamsaraShiftRecordORM).where(
+                    SamsaraShiftRecordORM.natural_shift_key == "alex-d5"
+                )
+            )
+        ).scalar_one()
+        # Add a second exception on alex-d5 to verify multiple explanations are preserved
+        db.add(
+            PerformanceExceptionORM(
+                canonical_driver_key="scheduler:alex",
+                shift_date=date(2026, 12, 18),
+                samsara_shift_record_id=alex_d5.id,
+                logical_shift_key="alex-d5",
+                category="management_directed",
+                is_excused=True,
+                exclude_from_attendance=False,
+                exclude_from_punctuality=False,
+                exclude_from_drive_time=True,
+                exclude_from_target_rate=True,
+                exclude_from_incomplete_rate=True,
+                notes="Dispatch pulled driver back early",
+                is_active=True,
+                version=1,
+                created_by="fleet.manager@example.com",
+                updated_by="fleet.manager@example.com",
+            )
+        )
+
+        s1 = SamsaraShiftRecordORM(
+            canonical_driver_key="scheduler:alex",
+            shift_date=same_day,
+            natural_shift_key="alex-same-day-s1",
+            driving_seconds=10_800,  # 3h00m (short shift)
+            break_seconds=900,
+            on_duty_seconds=12_600,
+            speeding_seconds=30,
+            speed_tracked_seconds=10_000,
+            on_duty_start_at=_pt_utc(same_day, 6, 0),
+            first_drive_departure_at=_pt_utc(same_day, 6, 12),
+            last_drive_return_at=_pt_utc(same_day, 9, 30),
+            off_duty_at=_pt_utc(same_day, 9, 45),
+            duty_record_incomplete=False,
+            source_import_batch_id=batch_id,
+            last_updated_batch_id=batch_id,
+        )
+        s2 = SamsaraShiftRecordORM(
+            canonical_driver_key="scheduler:alex",
+            shift_date=same_day,
+            natural_shift_key="alex-same-day-s2",
+            driving_seconds=12_600,  # 3h30m (short shift)
+            break_seconds=900,
+            on_duty_seconds=14_400,
+            speeding_seconds=0,
+            speed_tracked_seconds=12_000,
+            on_duty_start_at=_pt_utc(same_day, 10, 0),
+            first_drive_departure_at=_pt_utc(same_day, 10, 15),
+            last_drive_return_at=_pt_utc(same_day, 13, 45),
+            off_duty_at=_pt_utc(same_day, 14, 0),
+            duty_record_incomplete=False,
+            source_import_batch_id=batch_id,
+            last_updated_batch_id=batch_id,
+        )
+        db.add_all([s1, s2])
+        await db.commit()
+        return {"s1_id": int(s1.id), "s2_id": int(s2.id)}
+
+
+def test_chronological_shift_history_renders_multiple_explanations_duty_incomplete_and_short_shift_badge(
+    monkeypatch: pytest.MonkeyPatch,
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    _, sf = sqlite_env
+    ids = asyncio.run(_seed_scorecard_fixture(sf))
+    asyncio.run(_seed_same_day_two_short_shifts(sf, batch_id=ids["batch_id"]))
+
+    recorded = _install_fake_widgets(
+        monkeypatch, inputs={"scorecard_date_preset": "Last 14 days"}
+    )
+    res = sc_mod.render_driver_scorecard_view(
+        selected_driver_key="scheduler:alex",
+        auth_context=_MGR,
+        session_factory=sf,
+        as_of_date=_TODAY,
+    )
+    assert res is not None
+    shift_rows = res.view_model.shift_rows
+    assert len(shift_rows) == 7
+    # Chronological order verified
+    dates = [r.shift_date for r in shift_rows]
+    assert dates == sorted(dates)
+
+    by_key = {r.logical_shift_key: r for r in shift_rows}
+    # d3 has Duty log incomplete
+    assert by_key["alex-d3"].duty_incomplete is True
+    assert by_key["alex-d3"].on_duty_text == "Duty log incomplete"
+    # d4 is an unexplained short shift (<6h)
+    assert by_key["alex-d4"].is_short_shift is True
+    assert by_key["alex-d4"].needs_reason_prompt is True
+    assert "short shift" in by_key["alex-d4"].short_shift_badge.lower()
+    # d5 has BOTH vehicle_failure and management_directed explanations preserved!
+    assert len(by_key["alex-d5"].exception_reasons) == 2
+    assert "vehicle_failure" in by_key["alex-d5"].explanations_text
+    assert "management_directed" in by_key["alex-d5"].explanations_text
+    assert by_key["alex-d5"].needs_reason_prompt is False
+    # Same-day secondary shift S2 has N/A departure delay (only first qualifying shift on date gets delay)
+    assert by_key["alex-same-day-s1"].departure_delay_text != "N/A"
+    assert by_key["alex-same-day-s2"].departure_delay_text == "N/A"
+    # Button keys are keyed by stable shift identity (not positional index)
+    assert "alex-same-day-s2" in by_key["alex-same-day-s2"].action_button_key
+    assert len(recorded["dataframes"]) >= 2
+
+
+def test_same_day_two_short_shifts_targets_exact_shift_s2_leaving_s1_untouched(
+    monkeypatch: pytest.MonkeyPatch,
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    _, sf = sqlite_env
+    ids = asyncio.run(_seed_scorecard_fixture(sf))
+    same_ids = asyncio.run(
+        _seed_same_day_two_short_shifts(sf, batch_id=ids["batch_id"])
+    )
+
+    # Rerun 1: discover S2's stable action button key
+    _install_fake_widgets(monkeypatch, inputs={"scorecard_date_preset": "Last 14 days"})
+    res_1 = sc_mod.render_driver_scorecard_view(
+        selected_driver_key="scheduler:alex",
+        auth_context=_MGR,
+        session_factory=sf,
+        as_of_date=_TODAY,
+    )
+    assert res_1 is not None
+    by_key_1 = {r.logical_shift_key: r for r in res_1.view_model.shift_rows}
+    s2_btn_key = by_key_1["alex-same-day-s2"].action_button_key
+
+    # Rerun 2: click Add Reason / Excuse on S2
+    _install_fake_widgets(
+        monkeypatch,
+        inputs={"scorecard_date_preset": "Last 14 days"},
+        button_clicks={s2_btn_key: True},
+    )
+    res_2 = sc_mod.render_driver_scorecard_view(
+        selected_driver_key="scheduler:alex",
+        auth_context=_MGR,
+        session_factory=sf,
+        as_of_date=_TODAY,
+    )
+    assert res_2 is not None
+    assert res_2.active_shift_target is not None
+    assert res_2.active_shift_target.shift_record_id == same_ids["s2_id"]
+    assert res_2.active_shift_target.logical_shift_key == "alex-same-day-s2"
+
+    # Rerun 3: submit Weather Interruption reason for S2
+    rec_3 = _install_fake_widgets(
+        monkeypatch,
+        inputs={
+            "scorecard_date_preset": "Last 14 days",
+            "scorecard_reason_category": PerformanceExceptionCategory.WEATHER_INTERRUPTION.value,
+            "scorecard_reason_notes": "Heavy snow closed mountain pass",
+        },
+        button_clicks={"scorecard_reason_submit": True},
+    )
+    res_3 = sc_mod.render_driver_scorecard_view(
+        selected_driver_key="scheduler:alex",
+        auth_context=_MGR,
+        session_factory=sf,
+        as_of_date=_TODAY,
+    )
+    assert res_3 is not None
+    assert res_3.created_exception is not None
+    assert res_3.created_exception.linked_shift_record_id == same_ids["s2_id"]
+    assert res_3.created_exception.linked_logical_shift_key == "alex-same-day-s2"
+    assert res_3.active_shift_target is None
+    assert all(k.startswith("scorecard_") for k in rec_3["session_keys_written"])
+
+    # Verify in real SQLite: ONLY S2 got the new exception; S1 is completely untouched!
+    async def _load_same_day_excs() -> list[PerformanceExceptionORM]:
+        async with sf() as db:
+            rows = (
+                (
+                    await db.execute(
+                        select(PerformanceExceptionORM).where(
+                            PerformanceExceptionORM.shift_date == date(2026, 12, 20)
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            return list(rows)
+
+    db_excs = asyncio.run(_load_same_day_excs())
+    assert len(db_excs) == 1
+    assert db_excs[0].samsara_shift_record_id == same_ids["s2_id"]
+    assert db_excs[0].logical_shift_key == "alex-same-day-s2"
+
+    by_key_3 = {r.logical_shift_key: r for r in res_3.view_model.shift_rows}
+    assert by_key_3["alex-same-day-s1"].needs_reason_prompt is True
+    assert by_key_3["alex-same-day-s1"].exception_reasons == ()
+    assert by_key_3["alex-same-day-s2"].needs_reason_prompt is False
+    assert "weather_interruption" in by_key_3["alex-same-day-s2"].explanations_text
+
+
+def test_mid_action_identity_switch_clears_target_and_blocks_stale_submission(
+    monkeypatch: pytest.MonkeyPatch,
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    _, sf = sqlite_env
+    ids = asyncio.run(_seed_scorecard_fixture(sf))
+    same_ids = asyncio.run(
+        _seed_same_day_two_short_shifts(sf, batch_id=ids["batch_id"])
+    )
+
+    # Open Add Reason / Excuse on Alex's S2
+    _install_fake_widgets(monkeypatch, inputs={"scorecard_date_preset": "Last 14 days"})
+    res_1 = sc_mod.render_driver_scorecard_view(
+        selected_driver_key="scheduler:alex",
+        auth_context=_MGR,
+        session_factory=sf,
+        as_of_date=_TODAY,
+    )
+    assert res_1 is not None
+    s2_btn_key = next(
+        r.action_button_key
+        for r in res_1.view_model.shift_rows
+        if r.logical_shift_key == "alex-same-day-s2"
+    )
+    _install_fake_widgets(
+        monkeypatch,
+        inputs={"scorecard_date_preset": "Last 14 days"},
+        button_clicks={s2_btn_key: True},
+    )
+    res_open = sc_mod.render_driver_scorecard_view(
+        selected_driver_key="scheduler:alex",
+        auth_context=_MGR,
+        session_factory=sf,
+        as_of_date=_TODAY,
+    )
+    assert res_open is not None
+    stale_target = res_open.active_shift_target
+    assert stale_target is not None
+    assert stale_target.shift_record_id == same_ids["s2_id"]
+
+    # Switch driver to Blake mid-action (even with submit clicked!) -> target cleared, 0 writes!
+    _install_fake_widgets(
+        monkeypatch,
+        inputs={
+            "scorecard_date_preset": "Last 14 days",
+            "scorecard_driver_key": "scheduler:blake",
+        },
+        button_clicks={"scorecard_reason_submit": True},
+    )
+    res_blake = sc_mod.render_driver_scorecard_view(
+        selected_driver_key="scheduler:alex",
+        auth_context=_MGR,
+        session_factory=sf,
+        as_of_date=_TODAY,
+    )
+    assert res_blake is not None
+    assert res_blake.driver_key == "scheduler:blake"
+    assert res_blake.state_was_reset is True
+    assert res_blake.active_shift_target is None
+    assert res_blake.created_exception is None
+
+    # Direct stale submission against Blake's projection also fails closed with ValueError!
+    with pytest.raises(ValueError, match="stale"):
+        sc_mod.submit_shift_exception_reason(
+            target=stale_target,
+            projection=res_blake.projection,
+            category=PerformanceExceptionCategory.WEATHER_INTERRUPTION,
+            is_excused=True,
+            exclusion_flags=ExceptionExclusionFlags.default_for_category(
+                PerformanceExceptionCategory.WEATHER_INTERRUPTION
+            ),
+            auth_context=_MGR,
+            session_factory=sf,
+        )
+
+    async def _count_same_day_excs() -> int:
+        async with sf() as db:
+            return len(
+                (
+                    await db.execute(
+                        select(PerformanceExceptionORM).where(
+                            PerformanceExceptionORM.shift_date == date(2026, 12, 20)
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+
+    assert asyncio.run(_count_same_day_excs()) == 0
+
+
+def test_mid_action_date_range_switch_clears_target_and_blocks_stale_submission(
+    monkeypatch: pytest.MonkeyPatch,
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    _, sf = sqlite_env
+    ids = asyncio.run(_seed_scorecard_fixture(sf))
+    d18_key = f"archived:{ids['arch_d18_id']}"
+
+    # Open Add Reason on D18's Nov 10 shift in 60d window
+    _install_fake_widgets(monkeypatch, inputs={"scorecard_date_preset": "Last 60 days"})
+    res_1 = sc_mod.render_driver_scorecard_view(
+        selected_driver_key=d18_key,
+        auth_context=_MGR,
+        session_factory=sf,
+        as_of_date=_TODAY,
+    )
+    assert res_1 is not None
+    old_btn_key = next(
+        r.action_button_key
+        for r in res_1.view_model.shift_rows
+        if r.logical_shift_key == "d18-old45"
+    )
+    _install_fake_widgets(
+        monkeypatch,
+        inputs={"scorecard_date_preset": "Last 60 days"},
+        button_clicks={old_btn_key: True},
+    )
+    res_open = sc_mod.render_driver_scorecard_view(
+        selected_driver_key=d18_key,
+        auth_context=_MGR,
+        session_factory=sf,
+        as_of_date=_TODAY,
+    )
+    assert res_open is not None
+    stale_target = res_open.active_shift_target
+    assert stale_target is not None
+    assert stale_target.logical_shift_key == "d18-old45"
+
+    # Switch to Last 14 days (excludes Nov 10) mid-action -> target cleared, 0 writes!
+    _install_fake_widgets(
+        monkeypatch,
+        inputs={"scorecard_date_preset": "Last 14 days"},
+        button_clicks={"scorecard_reason_submit": True},
+    )
+    res_14 = sc_mod.render_driver_scorecard_view(
+        selected_driver_key=d18_key,
+        auth_context=_MGR,
+        session_factory=sf,
+        as_of_date=_TODAY,
+    )
+    assert res_14 is not None
+    assert res_14.state_was_reset is True
+    assert res_14.active_shift_target is None
+    assert res_14.created_exception is None
+
+    with pytest.raises(ValueError, match="stale"):
+        sc_mod.submit_shift_exception_reason(
+            target=stale_target,
+            projection=res_14.projection,
+            category=PerformanceExceptionCategory.VEHICLE_FAILURE,
+            is_excused=True,
+            exclusion_flags=ExceptionExclusionFlags.default_for_category(
+                PerformanceExceptionCategory.VEHICLE_FAILURE
+            ),
+            auth_context=_MGR,
+            session_factory=sf,
+        )
+
+    async def _count_d18_excs() -> int:
+        async with sf() as db:
+            return len(
+                (
+                    await db.execute(
+                        select(PerformanceExceptionORM).where(
+                            PerformanceExceptionORM.canonical_driver_key == d18_key
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+
+    assert asyncio.run(_count_d18_excs()) == 0
+
+
+@pytest.mark.parametrize(
+    ("label", "auth_ctx"),
+    [
+        ("none", None),
+        ("unauthenticated", _UNAUTH),
+        ("driver_no_pin", _DRV_NO_PIN),
+        ("driver_with_pin", _DRV_PIN),
+    ],
+)
+def test_submit_shift_exception_reason_fails_closed_for_non_managers_with_zero_sql(
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+    label: str,
+    auth_ctx: AuthContext | None,
+) -> None:
+    engine, sf = sqlite_env
+    asyncio.run(_seed_scorecard_fixture(sf))
+    win = DateWindow(date(2026, 12, 9), _TODAY)
+    proj = sc_mod.load_driver_scorecard_projection(
+        "scheduler:alex",
+        window=win,
+        auth_context=_MGR,
+        session_factory=sf,
+        as_of_date=_TODAY,
+    )
+    target = sc_mod.ScorecardShiftTargetDTO(
+        canonical_driver_key="scheduler:alex",
+        window_start=win.start_date,
+        window_end=win.end_date,
+        shift_record_id=proj.shifts[0].shift_record_id,
+        logical_shift_key=proj.shifts[0].natural_shift_key,
+        shift_date=proj.shifts[0].shift_date,
+    )
+
+    st.session_state[SESSION_MANAGER_EMAIL_KEY] = "fleet.manager@example.com"
+    sql_count = 0
+
+    @event.listens_for(engine.sync_engine, "before_cursor_execute")
+    def _count_sql(*_args: Any) -> None:
+        nonlocal sql_count
+        sql_count += 1
+
+    with pytest.raises(AuthorizationError):
+        sc_mod.submit_shift_exception_reason(
+            target=target,
+            projection=proj,
+            category=PerformanceExceptionCategory.VEHICLE_FAILURE,
+            is_excused=True,
+            exclusion_flags=ExceptionExclusionFlags.default_for_category(
+                PerformanceExceptionCategory.VEHICLE_FAILURE
+            ),
+            auth_context=auth_ctx,
+            session_factory=sf,
+        )
+    assert sql_count == 0, f"Unexpected SQL executed for {label}"
+
+
+def test_submit_shift_exception_reason_blocks_when_degraded_db(
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    engine, sf = sqlite_env
+    asyncio.run(_seed_scorecard_fixture(sf))
+    win = DateWindow(date(2026, 12, 9), _TODAY)
+    proj = sc_mod.load_driver_scorecard_projection(
+        "scheduler:alex",
+        window=win,
+        auth_context=_MGR,
+        session_factory=sf,
+        as_of_date=_TODAY,
+    )
+    target = sc_mod.ScorecardShiftTargetDTO(
+        canonical_driver_key="scheduler:alex",
+        window_start=win.start_date,
+        window_end=win.end_date,
+        shift_record_id=proj.shifts[0].shift_record_id,
+        logical_shift_key=proj.shifts[0].natural_shift_key,
+        shift_date=proj.shifts[0].shift_date,
+    )
+
+    sql_count = 0
+
+    @event.listens_for(engine.sync_engine, "before_cursor_execute")
+    def _count_sql(*_args: Any) -> None:
+        nonlocal sql_count
+        sql_count += 1
+
+    with pytest.raises(RuntimeError, match="degraded"):
+        sc_mod.submit_shift_exception_reason(
+            target=target,
+            projection=proj,
+            category=PerformanceExceptionCategory.VEHICLE_FAILURE,
+            is_excused=True,
+            exclusion_flags=ExceptionExclusionFlags.default_for_category(
+                PerformanceExceptionCategory.VEHICLE_FAILURE
+            ),
+            db_degraded=True,
+            auth_context=_MGR,
+            session_factory=sf,
+        )
+    assert sql_count == 0

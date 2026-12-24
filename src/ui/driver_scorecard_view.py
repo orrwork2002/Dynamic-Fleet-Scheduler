@@ -13,7 +13,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Awaitable, Callable, MutableMapping, Sequence
 from dataclasses import dataclass, field
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any
 
 import pandas as pd
@@ -23,7 +23,9 @@ from src.auth import AuthContext, AuthorizationError, require_explicit_manager
 from src.history_store import run_async
 from src.models import get_hub_today
 from src.performance_engine import (
+    PT_TZ,
     SPEEDING_UNAVAILABLE_LABEL,
+    build_driver_shift_drilldown,
     format_seconds_hm,
     format_speeding_provenance_label,
     round_half_up_pct,
@@ -32,12 +34,17 @@ from src.performance_models import (
     CancellationEventDTO,
     DateWindow,
     DriverScorecardProjection,
+    ExceptionExclusionFlags,
     MetricSkipReason,
     MetricValueWithEligibility,
+    PerformanceExceptionCategory,
+    PerformanceExceptionDTO,
+    PerformancePolicyConfig,
     SpeedingProvenance,
 )
 from src.performance_service import (
     SessionFactory,
+    create_performance_exception,
     load_driver_scorecard,
     load_hub_overview,
 )
@@ -176,8 +183,45 @@ class ScorecardSafetyViewDTO:
 
 
 @dataclass(frozen=True)
+class ScorecardShiftTargetDTO:
+    """Stable shift target identity for the Add Reason / Excuse form (`scorecard_*`)."""
+
+    canonical_driver_key: str
+    window_start: date
+    window_end: date
+    shift_record_id: int | None
+    logical_shift_key: str
+    shift_date: date
+
+
+@dataclass(frozen=True)
+class ScorecardShiftRowViewDTO:
+    """Formatted chronological shift drill-down row with stable action key."""
+
+    shift_date_text: str
+    departure_pt_text: str
+    return_pt_text: str
+    driving_hm: str
+    on_duty_text: str
+    break_hm: str
+    speeding_hm: str
+    departure_delay_text: str
+    is_short_shift: bool
+    needs_reason_prompt: bool
+    short_shift_badge: str
+    duty_incomplete: bool
+    exception_reasons: tuple[str, ...]
+    explanations_text: str
+    shift_record_id: int | None
+    logical_shift_key: str
+    shift_date: date
+    canonical_driver_key: str
+    action_button_key: str
+
+
+@dataclass(frozen=True)
 class DriverScorecardViewModel:
-    """Complete pure presentation model for Row 30a driver scorecard sections."""
+    """Complete pure presentation model for Row 30a–30b driver scorecard sections."""
 
     driver_key: str
     display_label: str
@@ -194,6 +238,7 @@ class DriverScorecardViewModel:
     safety: ScorecardSafetyViewDTO
     period_deltas: dict[str, str] = field(default_factory=dict)
     metric_eligibility_badges: dict[str, str] = field(default_factory=dict)
+    shift_rows: tuple[ScorecardShiftRowViewDTO, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -205,6 +250,8 @@ class DriverScorecardViewResult:
     view_model: DriverScorecardViewModel
     projection: DriverScorecardProjection
     state_was_reset: bool = False
+    active_shift_target: ScorecardShiftTargetDTO | None = None
+    created_exception: PerformanceExceptionDTO | None = None
 
 
 def _format_shift_badge(shift_type: str | None) -> str:
@@ -337,6 +384,204 @@ def build_cancellation_history_df(
             }
         )
     return pd.DataFrame(rows)
+
+
+def _format_pt_clock(dt_utc: datetime | None) -> str:
+    if dt_utc is None:
+        return "—"
+    return dt_utc.astimezone(PT_TZ).strftime("%I:%M %p PT")
+
+
+def _stable_shift_button_key(
+    *,
+    canonical_driver_key: str,
+    shift_record_id: int | None,
+    logical_shift_key: str,
+) -> str:
+    rec_part = str(shift_record_id) if shift_record_id is not None else "none"
+    raw = f"scorecard_add_reason_{canonical_driver_key}_{rec_part}_{logical_shift_key}"
+    return "_".join(raw.split())
+
+
+def build_shift_history_view_rows(
+    projection: DriverScorecardProjection,
+) -> tuple[ScorecardShiftRowViewDTO, ...]:
+    """Builds chronological shift drill-down view rows reusing `build_driver_shift_drilldown`."""
+    policy = PerformancePolicyConfig(
+        driving_target_minutes=projection.productivity.driving_target_minutes,
+        short_shift_display_minutes=projection.productivity.short_shift_threshold_minutes,
+    )
+    drilldown_rows = build_driver_shift_drilldown(
+        projection.shifts,
+        projection.exceptions,
+        policy=policy,
+        window=projection.window,
+    )
+    driver_key = projection.driver_identity.canonical_key
+    result: list[ScorecardShiftRowViewDTO] = []
+    for row in drilldown_rows:
+        shift = row.shift
+        if row.duty_incomplete:
+            on_duty_text = "Duty log incomplete"
+        else:
+            on_duty_text = _format_optional_hm(shift.on_duty_seconds)
+        dep_delay_text = (
+            f"{row.departure_delay_minutes:+.1f} min"
+            if row.departure_delay_minutes is not None
+            else "N/A"
+        )
+        if row.needs_reason_prompt:
+            short_badge = "Short shift (needs reason)"
+        elif row.is_short_shift:
+            short_badge = "Short shift (explained)"
+        else:
+            short_badge = ""
+        explanations_text = (
+            "; ".join(row.exception_reasons) if row.exception_reasons else "—"
+        )
+        result.append(
+            ScorecardShiftRowViewDTO(
+                shift_date_text=shift.shift_date.isoformat(),
+                departure_pt_text=_format_pt_clock(shift.first_drive_departure_utc),
+                return_pt_text=_format_pt_clock(shift.last_drive_return_utc),
+                driving_hm=format_seconds_hm(shift.driving_seconds),
+                on_duty_text=on_duty_text,
+                break_hm=format_seconds_hm(shift.break_seconds),
+                speeding_hm=format_seconds_hm(shift.speeding_seconds),
+                departure_delay_text=dep_delay_text,
+                is_short_shift=row.is_short_shift,
+                needs_reason_prompt=row.needs_reason_prompt,
+                short_shift_badge=short_badge,
+                duty_incomplete=row.duty_incomplete,
+                exception_reasons=row.exception_reasons,
+                explanations_text=explanations_text,
+                shift_record_id=shift.shift_record_id,
+                logical_shift_key=shift.natural_shift_key,
+                shift_date=shift.shift_date,
+                canonical_driver_key=driver_key,
+                action_button_key=_stable_shift_button_key(
+                    canonical_driver_key=driver_key,
+                    shift_record_id=shift.shift_record_id,
+                    logical_shift_key=shift.natural_shift_key,
+                ),
+            )
+        )
+    return tuple(result)
+
+
+def build_shift_history_df(
+    shift_rows: Sequence[ScorecardShiftRowViewDTO],
+) -> pd.DataFrame:
+    """Builds the formatted chronological shift history DataFrame for display."""
+    rows: list[dict[str, Any]] = []
+    for row in shift_rows:
+        rows.append(
+            {
+                "Date": row.shift_date_text,
+                "First Drive (PT)": row.departure_pt_text,
+                "Last Return (PT)": row.return_pt_text,
+                "Drive": row.driving_hm,
+                "On-Duty": row.on_duty_text,
+                "Break": row.break_hm,
+                "Speeding": row.speeding_hm,
+                "Departure Delay": row.departure_delay_text,
+                "Status": row.short_shift_badge or "Standard",
+                "Explanations": row.explanations_text,
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def validate_shift_target_against_projection(
+    target: ScorecardShiftTargetDTO | None,
+    projection: DriverScorecardProjection,
+) -> ScorecardShiftRowViewDTO | None:
+    """Returns the matching displayed shift row iff `target` matches active driver, window, and shift."""
+    if target is None:
+        return None
+    if target.canonical_driver_key != projection.driver_identity.canonical_key:
+        return None
+    if (
+        target.window_start != projection.window.start_date
+        or target.window_end != projection.window.end_date
+    ):
+        return None
+
+    for row in build_shift_history_view_rows(projection):
+        if row.logical_shift_key != target.logical_shift_key:
+            continue
+        if row.shift_date != target.shift_date:
+            continue
+        if (
+            target.shift_record_id is not None or row.shift_record_id is not None
+        ) and row.shift_record_id != target.shift_record_id:
+            continue
+        return row
+    return None
+
+
+def _clear_reason_form_state(session_state: MutableMapping[Any, Any]) -> None:
+    for key in list(session_state.keys()):
+        if str(key).startswith("scorecard_reason_"):
+            session_state.pop(key, None)
+
+
+def submit_shift_exception_reason(
+    *,
+    target: ScorecardShiftTargetDTO | None,
+    projection: DriverScorecardProjection,
+    category: PerformanceExceptionCategory | str,
+    is_excused: bool,
+    exclusion_flags: ExceptionExclusionFlags,
+    custom_reason: str | None = None,
+    notes: str | None = None,
+    db_degraded: bool = False,
+    auth_context: AuthContext | None = None,
+    session_factory: SessionFactory | None = None,
+    async_runner: Callable[
+        [Awaitable[PerformanceExceptionDTO]], PerformanceExceptionDTO
+    ]
+    | None = None,
+) -> PerformanceExceptionDTO:
+    """Enforces manager auth, degraded-DB guard, and target freshness before creating an exception."""
+    ctx = require_explicit_manager(auth_context)
+    if db_degraded:
+        raise RuntimeError(
+            "Database connection is degraded; saving shift exceptions is disabled."
+        )
+
+    matched_row = validate_shift_target_against_projection(target, projection)
+    if matched_row is None:
+        raise ValueError(
+            "Selected shift target is stale or no longer matches the active driver and window."
+        )
+
+    resolved_cat = (
+        category
+        if isinstance(category, PerformanceExceptionCategory)
+        else PerformanceExceptionCategory(str(category).strip())
+    )
+    clean_custom = (custom_reason or "").strip() or None
+    if resolved_cat is PerformanceExceptionCategory.OTHER and clean_custom is None:
+        raise ValueError("Custom reason is required when category is 'other'.")
+    clean_notes = (notes or "").strip() or None
+
+    runner = async_runner if async_runner is not None else run_async
+    return runner(
+        create_performance_exception(
+            driver_identity=projection.driver_identity,
+            shift_date=matched_row.shift_date,
+            category=resolved_cat,
+            auth_context=ctx,
+            is_excused=is_excused,
+            exclusion_flags=exclusion_flags,
+            linked_shift_record_id=matched_row.shift_record_id,
+            linked_logical_shift_key=matched_row.logical_shift_key,
+            custom_reason=clean_custom,
+            notes=clean_notes,
+            session_factory=session_factory,
+        )
+    )
 
 
 def build_driver_scorecard_view_model(
@@ -536,6 +781,7 @@ def build_driver_scorecard_view_model(
         safety=safety_vm,
         period_deltas=period_deltas,
         metric_eligibility_badges=eligibility_badges,
+        shift_rows=build_shift_history_view_rows(projection),
     )
 
 
@@ -762,6 +1008,262 @@ def _render_safety_section(safety: ScorecardSafetyViewDTO) -> None:
         st.caption(safety.approx_vs_total_drive_text)
 
 
+def _render_shift_history_and_reason_section(
+    *,
+    projection: DriverScorecardProjection,
+    shift_rows: Sequence[ScorecardShiftRowViewDTO],
+    db_degraded: bool,
+    auth_context: AuthContext,
+    session_factory: SessionFactory | None,
+    async_runner: Callable[[Awaitable[Any]], Any] | None,
+) -> tuple[ScorecardShiftTargetDTO | None, PerformanceExceptionDTO | None]:
+    """Renders Section 4 chronological shift history and targeted Add Reason / Excuse form."""
+    st.subheader("4. Chronological Shift History & Exceptions")
+
+    if not shift_rows:
+        _clear_reason_form_state(st.session_state)
+        st.info("No shift records in the selected reporting window.")
+        return None, None
+
+    st.dataframe(
+        build_shift_history_df(shift_rows),
+        width="stretch",
+        hide_index=True,
+    )
+
+    unresolved_short = [r for r in shift_rows if r.needs_reason_prompt]
+    if unresolved_short:
+        st.markdown(
+            f"**Unresolved Short Shifts ({len(unresolved_short)})** — "
+            "click below to log a reason or operational excuse for an exact shift:"
+        )
+        for row in unresolved_short:
+            if st.button(
+                f"Add Reason / Excuse · {row.shift_date_text} ({row.departure_pt_text}, {row.driving_hm})",
+                key=row.action_button_key,
+                disabled=db_degraded,
+            ):
+                _clear_reason_form_state(st.session_state)
+                st.session_state["scorecard_reason_target"] = ScorecardShiftTargetDTO(
+                    canonical_driver_key=row.canonical_driver_key,
+                    window_start=projection.window.start_date,
+                    window_end=projection.window.end_date,
+                    shift_record_id=row.shift_record_id,
+                    logical_shift_key=row.logical_shift_key,
+                    shift_date=row.shift_date,
+                )
+
+    other_rows = [r for r in shift_rows if not r.needs_reason_prompt]
+    if other_rows:
+        with st.expander("Add Reason / Excuse for Other Shifts", expanded=False):
+            for row in other_rows:
+                if st.button(
+                    f"Add Reason / Excuse · {row.shift_date_text} ({row.departure_pt_text}, {row.driving_hm})",
+                    key=row.action_button_key,
+                    disabled=db_degraded,
+                ):
+                    _clear_reason_form_state(st.session_state)
+                    st.session_state["scorecard_reason_target"] = (
+                        ScorecardShiftTargetDTO(
+                            canonical_driver_key=row.canonical_driver_key,
+                            window_start=projection.window.start_date,
+                            window_end=projection.window.end_date,
+                            shift_record_id=row.shift_record_id,
+                            logical_shift_key=row.logical_shift_key,
+                            shift_date=row.shift_date,
+                        )
+                    )
+
+    raw_target = st.session_state.get("scorecard_reason_target")
+    pending_target = (
+        raw_target if isinstance(raw_target, ScorecardShiftTargetDTO) else None
+    )
+    matched_row = validate_shift_target_against_projection(pending_target, projection)
+    if pending_target is not None and matched_row is None:
+        _clear_reason_form_state(st.session_state)
+        return None, None
+
+    if pending_target is None or matched_row is None:
+        return None, None
+
+    st.markdown(
+        f"**Add Reason / Excuse for Shift:** `{matched_row.shift_date_text}` · "
+        f"`{matched_row.departure_pt_text}` · Drive `{matched_row.driving_hm}` · "
+        f"Key `{matched_row.logical_shift_key}`"
+    )
+
+    category_values = [cat.value for cat in PerformanceExceptionCategory]
+    selected_cat_val = str(
+        st.selectbox(
+            "Exception Category",
+            options=category_values,
+            index=category_values.index(
+                PerformanceExceptionCategory.VEHICLE_FAILURE.value
+            ),
+            key="scorecard_reason_category",
+        )
+    )
+    selected_cat = PerformanceExceptionCategory(selected_cat_val)
+
+    if st.session_state.get("scorecard_reason_last_category") != selected_cat.value:
+        defaults = ExceptionExclusionFlags.default_for_category(selected_cat)
+        st.session_state["scorecard_reason_is_excused"] = (
+            ExceptionExclusionFlags.default_is_excused(selected_cat)
+        )
+        st.session_state["scorecard_reason_excl_attendance"] = (
+            defaults.exclude_from_attendance
+        )
+        st.session_state["scorecard_reason_excl_punctuality"] = (
+            defaults.exclude_from_punctuality
+        )
+        st.session_state["scorecard_reason_excl_drive_time"] = (
+            defaults.exclude_from_drive_time
+        )
+        st.session_state["scorecard_reason_excl_target_rate"] = (
+            defaults.exclude_from_target_rate
+        )
+        st.session_state["scorecard_reason_excl_incomplete_rate"] = (
+            defaults.exclude_from_incomplete_rate
+        )
+        st.session_state["scorecard_reason_last_category"] = selected_cat.value
+
+    is_excused = bool(
+        st.checkbox(
+            "Excused operational/documented reason",
+            value=bool(st.session_state.get("scorecard_reason_is_excused", False)),
+            key="scorecard_reason_is_excused",
+        )
+    )
+    e1, e2, e3, e4, e5 = st.columns(5)
+    with e1:
+        excl_att = bool(
+            st.checkbox(
+                "Exclude Attendance",
+                value=bool(
+                    st.session_state.get("scorecard_reason_excl_attendance", False)
+                ),
+                key="scorecard_reason_excl_attendance",
+            )
+        )
+    with e2:
+        excl_punc = bool(
+            st.checkbox(
+                "Exclude Punctuality",
+                value=bool(
+                    st.session_state.get("scorecard_reason_excl_punctuality", False)
+                ),
+                key="scorecard_reason_excl_punctuality",
+            )
+        )
+    with e3:
+        excl_drive = bool(
+            st.checkbox(
+                "Exclude Drive Time",
+                value=bool(
+                    st.session_state.get("scorecard_reason_excl_drive_time", False)
+                ),
+                key="scorecard_reason_excl_drive_time",
+            )
+        )
+    with e4:
+        excl_target = bool(
+            st.checkbox(
+                "Exclude Target Rate",
+                value=bool(
+                    st.session_state.get("scorecard_reason_excl_target_rate", False)
+                ),
+                key="scorecard_reason_excl_target_rate",
+            )
+        )
+    with e5:
+        excl_incomp = bool(
+            st.checkbox(
+                "Exclude Short-Shift Rate",
+                value=bool(
+                    st.session_state.get("scorecard_reason_excl_incomplete_rate", False)
+                ),
+                key="scorecard_reason_excl_incomplete_rate",
+            )
+        )
+
+    custom_reason: str | None = None
+    if selected_cat is PerformanceExceptionCategory.OTHER:
+        custom_reason = str(
+            st.text_input(
+                "Custom Reason (required for Other)",
+                value="",
+                key="scorecard_reason_custom_reason",
+            )
+        )
+
+    notes = str(
+        st.text_area(
+            "Manager Notes (optional)",
+            value="",
+            key="scorecard_reason_notes",
+        )
+    )
+
+    b_col1, b_col2 = st.columns(2)
+    with b_col1:
+        submitted = st.button(
+            "Save Shift Reason / Excuse",
+            key="scorecard_reason_submit",
+            disabled=db_degraded,
+        )
+    with b_col2:
+        cancelled = st.button("Cancel", key="scorecard_reason_cancel")
+
+    if cancelled:
+        _clear_reason_form_state(st.session_state)
+        return None, None
+
+    if submitted:
+        flags = ExceptionExclusionFlags(
+            exclude_from_attendance=excl_att,
+            exclude_from_punctuality=excl_punc,
+            exclude_from_drive_time=excl_drive,
+            exclude_from_target_rate=excl_target,
+            exclude_from_incomplete_rate=excl_incomp,
+        )
+        try:
+            created = submit_shift_exception_reason(
+                target=pending_target,
+                projection=projection,
+                category=selected_cat,
+                is_excused=is_excused,
+                exclusion_flags=flags,
+                custom_reason=custom_reason,
+                notes=notes,
+                db_degraded=db_degraded,
+                auth_context=auth_context,
+                session_factory=session_factory,
+                async_runner=async_runner,
+            )
+        except AuthorizationError:
+            st.error(
+                "Dispatch Manager authorization is required to save shift exceptions."
+            )
+            return pending_target, None
+        except ValueError as exc:
+            st.error(str(exc))
+            return pending_target, None
+        except Exception:
+            logger.exception("Failed to save shift exception from Driver Scorecard.")
+            st.warning(
+                "Unable to save shift exception right now. Please try again shortly."
+            )
+            return pending_target, None
+
+        _clear_reason_form_state(st.session_state)
+        st.success(
+            f"Saved exception for shift {matched_row.shift_date_text} ({matched_row.logical_shift_key})."
+        )
+        return None, created
+
+    return pending_target, None
+
+
 def _seed_initial_window_state(
     initial_window: DateWindow | None,
     *,
@@ -959,6 +1461,32 @@ def render_driver_scorecard_view(
     _render_productivity_section(view_model.productivity)
     st.divider()
     _render_safety_section(view_model.safety)
+    st.divider()
+
+    active_shift_target, created_exception = _render_shift_history_and_reason_section(
+        projection=projection,
+        shift_rows=view_model.shift_rows,
+        db_degraded=bool(st.session_state.get("db_read_error", False)),
+        auth_context=ctx,
+        session_factory=session_factory,
+        async_runner=async_runner,
+    )
+
+    if created_exception is not None:
+        try:
+            projection = load_driver_scorecard_projection(
+                chosen_driver_key,
+                window=window,
+                as_of_date=ref_today,
+                auth_context=ctx,
+                session_factory=session_factory,
+                async_runner=async_runner,
+            )
+            view_model = build_driver_scorecard_view_model(projection)
+        except Exception:
+            logger.exception(
+                "Failed to refresh Driver Scorecard after saving exception."
+            )
 
     return DriverScorecardViewResult(
         driver_key=view_model.driver_key,
@@ -966,6 +1494,8 @@ def render_driver_scorecard_view(
         view_model=view_model,
         projection=projection,
         state_was_reset=state_was_reset,
+        active_shift_target=active_shift_target,
+        created_exception=created_exception,
     )
 
 
@@ -976,11 +1506,17 @@ __all__ = [
     "ScorecardDriverOptionDTO",
     "ScorecardProductivityViewDTO",
     "ScorecardSafetyViewDTO",
+    "ScorecardShiftRowViewDTO",
+    "ScorecardShiftTargetDTO",
     "build_cancellation_history_df",
     "build_driver_scorecard_view_model",
+    "build_shift_history_df",
+    "build_shift_history_view_rows",
     "load_driver_scorecard_projection",
     "load_scorecard_driver_options",
     "render_driver_scorecard_view",
     "reset_transient_scorecard_state",
     "run_async",
+    "submit_shift_exception_reason",
+    "validate_shift_target_against_projection",
 ]
