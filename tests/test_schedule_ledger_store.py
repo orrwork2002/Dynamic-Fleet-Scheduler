@@ -1,0 +1,1155 @@
+"""Characterization tests for the two DB schedule & attendance readers (Row R06).
+
+Pins independent hand-calculated expected counts across BOTH current DB readers
+against ONE real synthetic SQLite database (zero mocked `src/` collaborators):
+- `src.ranking_store._load_db_attendance_summaries` & `load_db_attendance_summaries`
+- `src.performance_store.load_performance_data_bundle_in_session` &
+  `load_scorecard_ranking_inputs_in_session`
+
+Covers all 5 schedule sources (active assignments, primary/stacked/archived metadata,
+and `HistoricalCycleRecordORM` with both `grid_cell_rows` and JSON-only history),
+archive overlap deduplication, mixed-case driver names, synthetic open/status cells,
+same-day AM+PM double shifts, grid-only call-outs and excused DB overrides, vacated
+call-out attribution, latest `(created_at, id)` tie-breaks, inclusive/exclusive
+window boundaries, like-for-like unadjusted shared facts vs exception-adjusted
+scorecard outputs (`AUDIT.md` adjustment #2), and fail-closed manager RBAC.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from datetime import UTC, date, datetime
+from typing import Any
+
+import pytest
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+
+from src.auth import AuthContext, AuthorizationError
+from src.database import (
+    ARCHIVE_SNAPSHOTS_META_ID,
+    PAYLOAD_JSON_KEY,
+    PRIMARY_ACTIVE_META_ID,
+    STACKED_BLOCKS_META_ID,
+    ActiveScheduleMetadataORM,
+    AssignmentRecordORM,
+    CallOutRecordORM,
+    CycleDateConfigORM,
+    DriverProfileORM,
+    HistoricalCycleRecordORM,
+    HistoricalGridCellORM,
+    PerformanceExceptionORM,
+    TardinessRecordORM,
+    VehicleSpecORM,
+)
+from src.models import DriverProfile, _format_called_out_cell
+from src.performance_engine import reduce_attendance
+from src.performance_models import (
+    CanonicalDriverIdentity,
+    DateWindow,
+    MetricSkipReason,
+    PerformanceExceptionCategory,
+)
+from src.performance_store import (
+    load_performance_data_bundle_in_session,
+    load_scorecard_ranking_inputs_in_session,
+)
+from src.ranking_engine import compute_reliability_metrics
+from src.ranking_store import (
+    _load_db_attendance_summaries,
+    load_db_attendance_summaries,
+)
+
+_MGR = AuthContext.manager("fleet.manager@example.com")
+_UNAUTH = AuthContext.unauthenticated()
+_DRV_NO_PIN = AuthContext.driver(passcode_version=1)
+_DRV_PIN = AuthContext.driver(
+    passcode_version=1,
+    driver_name="Alex",
+    driver_pin_verified=True,
+    driver_pin_version=1,
+)
+
+# 14-day inclusive window: [2026-12-09, 2026-12-22]
+_START_DATE = date(2026, 12, 9)
+_END_DATE = date(2026, 12, 22)
+_LOOKBACK_DAYS = 14
+_WINDOW = DateWindow(start_date=_START_DATE, end_date=_END_DATE)
+_TARDY_WEIGHT = 0.5
+
+
+@dataclass(frozen=True)
+class _ExpectedUnadjustedFacts:
+    canonical_key: str
+    roster_display_name: str
+    ranking_first_seen_key: str
+    total_scheduled_shifts: int
+    unexcused_callouts: int
+    excused_callouts: int
+    unexcused_tardies: int
+    excused_tardies: int
+    effective_scheduled_shifts: int
+    verified_worked_opportunities: int
+    expected_reliability_pct_rounded: float
+    expected_on_time_pct_rounded: float
+    expected_on_time_pct_exact: float
+    expected_on_time_eligible: bool
+    expected_on_time_skip_reason: MetricSkipReason | None
+    expected_total_minutes_late: int
+    expected_known_tardy_minutes_n: int
+
+
+# Independent hand-calculated oracle for the synthetic dataset seeded below.
+# Every count is derived directly from the seeded rows in `_seed_five_source_db`.
+_EXPECTED_BY_CANONICAL_KEY: dict[str, _ExpectedUnadjustedFacts] = {
+    "scheduler:alex": _ExpectedUnadjustedFacts(
+        canonical_key="scheduler:alex",
+        roster_display_name="Alex",
+        # Existing reader behavior: `ranking_store` keys by first-seen casing in
+        # `scheduled_slots` (`"alex"` inserted first in `AssignmentRecordORM`),
+        # whereas `performance_store` normalizes keys to `"scheduler:alex"` and
+        # resolves `display_label` via `DriverProfileORM.name` (`"Alex"`).
+        ranking_first_seen_key="alex",
+        # 14 unique (date, alex, base_shift) slots in [2026-12-09, 2026-12-22]:
+        #  1. Dec 09 AM  (Source 1 active "alex"; duplicated in Source 2)
+        #  2. Dec 10 AM  (Source 1 active "Alex" — same-day AM+PM double shift #1)
+        #  3. Dec 10 PM  (Source 1 active "Alex" — same-day AM+PM double shift #2)
+        #  4. Dec 11 PM  (Source 2 primary grid-only)
+        #  5. Dec 12 AM  (Source 2 primary grid-only "CALLED OUT: Alex" -> unexcused CO #1)
+        #  6. Dec 13 AM  (Vacated CallOutRecordORM covered by Blair -> unexcused CO #2)
+        #  7. Dec 14 AM  (Source 2 grid-only "CALLED OUT: Alex" overridden by excused CO #1)
+        #  8. Dec 15 AM  (Source 3 stacked block id=3)
+        #  9. Dec 16 AM  (Source 4 archived id=4 rec-1; Hist rec-1 skipped)
+        # 10. Dec 17 AM  (Source 5 Hist rec-2 via grid_cell_rows)
+        # 11. Dec 18 AM  (CallOutRecordORM newer created_at beats later-id older row -> excused CO #2)
+        # 12. Dec 19 AM  (Source 5 Hist rec-3 via grid_lookup_serialized ONLY)
+        # 13. Dec 21 AM  (CallOutRecordORM same-ts higher-id tie-break -> unexcused CO #3)
+        # 14. Dec 22 AM  (Source 1 active end_date boundary)
+        total_scheduled_shifts=14,
+        unexcused_callouts=3,
+        excused_callouts=2,
+        # Dec 09 AM (12m unexcused); Dec 10 PM (5m excused wins over 20m older unexcused)
+        unexcused_tardies=1,
+        excused_tardies=1,
+        effective_scheduled_shifts=12,  # 14 - 2 excused CO
+        verified_worked_opportunities=9,  # 12 - 3 unexcused CO
+        expected_reliability_pct_rounded=70.83,  # round(100 * (1 - 3.5 / 12), 2)
+        expected_on_time_pct_rounded=88.89,  # round(100 * (1 - 1 / 9), 2)
+        expected_on_time_pct_exact=100.0 * (8.0 / 9.0),
+        expected_on_time_eligible=True,  # 9 >= default min_performance_shifts (5)
+        expected_on_time_skip_reason=None,
+        expected_total_minutes_late=17,  # 12 + 5
+        expected_known_tardy_minutes_n=2,
+    ),
+    "scheduler:blair": _ExpectedUnadjustedFacts(
+        canonical_key="scheduler:blair",
+        roster_display_name="Blair",
+        ranking_first_seen_key="Blair",
+        # 6 unique (date, blair, base_shift) slots in [2026-12-09, 2026-12-22]:
+        #  1. Dec 09 PM  (Source 2 primary start_date boundary)
+        #  2. Dec 13 AM  (Source 1 active covering Alex's vacated slot; dup in Source 2)
+        #  3. Dec 15 PM  (Source 3 stacked block id=3)
+        #  4. Dec 17 PM  (Source 5 Hist rec-2 via grid_cell_rows)
+        #  5. Dec 20 PM  (Source 5 Hist rec-3 via grid_lookup_serialized ONLY)
+        #  6. Dec 22 PM  (CallOutRecordORM end_date boundary -> excused CO #1)
+        total_scheduled_shifts=6,
+        unexcused_callouts=0,
+        excused_callouts=1,
+        # Dec 13 AM (10m unexcused); Dec 15 PM (same-ts higher-id 0m excused beats 18m unexcused)
+        unexcused_tardies=1,
+        excused_tardies=1,
+        effective_scheduled_shifts=5,  # 6 - 1 excused CO
+        verified_worked_opportunities=5,  # 5 - 0 unexcused CO
+        expected_reliability_pct_rounded=90.0,  # 100 * (1 - 0.5 / 5)
+        expected_on_time_pct_rounded=80.0,  # 100 * (1 - 1 / 5)
+        expected_on_time_pct_exact=80.0,
+        expected_on_time_eligible=True,  # 5 >= default min_performance_shifts (5)
+        expected_on_time_skip_reason=None,
+        expected_total_minutes_late=10,  # 10 + 0
+        expected_known_tardy_minutes_n=2,
+    ),
+    "scheduler:casey": _ExpectedUnadjustedFacts(
+        canonical_key="scheduler:casey",
+        roster_display_name="Casey",
+        ranking_first_seen_key="Casey",
+        # 4 unique (date, casey, base_shift) slots in [2026-12-09, 2026-12-22]:
+        #  1. Dec 16 PM  (Source 4 archived id=4 rec-1; Hist rec-1 sentinel skipped)
+        #  2. Dec 18 AM  (Source 5 Hist rec-2 via grid_cell_rows; JSON sentinel ignored)
+        #  3. Dec 20 AM  (Source 5 Hist rec-3 via grid_lookup_serialized ONLY)
+        #  4. Dec 22 PM  (Source 1 active end_date boundary)
+        total_scheduled_shifts=4,
+        unexcused_callouts=0,
+        excused_callouts=0,
+        unexcused_tardies=0,
+        excused_tardies=0,
+        effective_scheduled_shifts=4,
+        verified_worked_opportunities=4,
+        expected_reliability_pct_rounded=100.0,
+        expected_on_time_pct_rounded=100.0,
+        expected_on_time_pct_exact=100.0,
+        expected_on_time_eligible=False,  # 4 < default min_performance_shifts (5)
+        expected_on_time_skip_reason=MetricSkipReason.INSUFFICIENT_SAMPLE,
+        expected_total_minutes_late=0,
+        expected_known_tardy_minutes_n=0,
+    ),
+}
+
+
+def _make_driver(name: str, shift_type: str) -> DriverProfile:
+    return DriverProfile(
+        name=name,
+        shift_type=shift_type,
+        status="Active",
+        avail_days_per_wk=5,
+        min_wkly=3,
+        max_wkly=5,
+        target_2wk=8,
+        target_w1=4,
+        target_w2=4,
+        hard_min_wkly=2,
+    )
+
+
+async def _seed_five_source_db(session: AsyncSession) -> dict[str, int]:
+    """Seeds one synthetic SQLite DB spanning all 5 schedule sources and both ledgers."""
+    session.add_all(
+        [
+            VehicleSpecORM(vehicle_id="V1", status="Active", shifts_per_day=2),
+            VehicleSpecORM(vehicle_id="V2", status="Active", shifts_per_day=2),
+            VehicleSpecORM(vehicle_id="V3", status="Active", shifts_per_day=2),
+            DriverProfileORM(
+                name="Alex",
+                shift_type="Morning",
+                min_wkly=3,
+                max_wkly=5,
+                hard_min_wkly=2,
+            ),
+            DriverProfileORM(
+                name="Blair",
+                shift_type="Afternoon",
+                min_wkly=3,
+                max_wkly=5,
+                hard_min_wkly=2,
+            ),
+            DriverProfileORM(
+                name="Casey",
+                shift_type="Morning",
+                min_wkly=3,
+                max_wkly=5,
+                hard_min_wkly=2,
+            ),
+            CycleDateConfigORM(
+                id=1,
+                week1_start=_START_DATE,
+                cycle_length_days=_LOOKBACK_DAYS,
+            ),
+        ]
+    )
+    await session.flush()
+
+    # ------------------------------------------------------------------
+    # Source 1: Active AssignmentRecordORM
+    # ------------------------------------------------------------------
+    session.add_all(
+        [
+            # Outside start_date - 1 (must be excluded)
+            AssignmentRecordORM(
+                day_idx=-1,
+                week_num=1,
+                day_label="Tue 8th",
+                calendar_date="2026-12-08",
+                vehicle="V1",
+                shift="Morning",
+                driver="Alex",
+            ),
+            # Inclusive start_date, lowercase "alex" inserted first (mixed-case check)
+            AssignmentRecordORM(
+                day_idx=0,
+                week_num=1,
+                day_label="Wed 9th",
+                calendar_date="2026-12-09",
+                vehicle="V1",
+                shift="Morning",
+                driver="alex",
+            ),
+            # Same-day AM + PM double shift for Alex (capitalized "Alex")
+            AssignmentRecordORM(
+                day_idx=1,
+                week_num=1,
+                day_label="Thu 10th",
+                calendar_date="2026-12-10",
+                vehicle="V1",
+                shift="Morning",
+                driver="Alex",
+            ),
+            AssignmentRecordORM(
+                day_idx=1,
+                week_num=1,
+                day_label="Thu 10th",
+                calendar_date="2026-12-10",
+                vehicle="V2",
+                shift="Afternoon",
+                driver="Alex",
+            ),
+            # Synthetic open slots (must NEVER be counted as drivers)
+            AssignmentRecordORM(
+                day_idx=2,
+                week_num=1,
+                day_label="Fri 11th",
+                calendar_date="2026-12-11",
+                vehicle="V1",
+                shift="Morning",
+                driver="OPEN (Unfilled)",
+            ),
+            AssignmentRecordORM(
+                day_idx=2,
+                week_num=1,
+                day_label="Fri 11th",
+                calendar_date="2026-12-11",
+                vehicle="V2",
+                shift="Afternoon",
+                driver="OPEN SHIFT",
+            ),
+            # Blair covers Alex's vacated call-out slot on Dec 13 AM
+            AssignmentRecordORM(
+                day_idx=4,
+                week_num=1,
+                day_label="Sun 13th",
+                calendar_date="2026-12-13",
+                vehicle="V1",
+                shift="Morning",
+                driver="Blair",
+            ),
+            # Inclusive end_date boundary shifts
+            AssignmentRecordORM(
+                day_idx=13,
+                week_num=2,
+                day_label="Tue 22nd",
+                calendar_date="2026-12-22",
+                vehicle="V1",
+                shift="Morning",
+                driver="Alex",
+            ),
+            AssignmentRecordORM(
+                day_idx=13,
+                week_num=2,
+                day_label="Tue 22nd",
+                calendar_date="2026-12-22",
+                vehicle="V2",
+                shift="Afternoon",
+                driver="Casey",
+            ),
+            # Outside end_date + 1 (must be excluded)
+            AssignmentRecordORM(
+                day_idx=14,
+                week_num=2,
+                day_label="Wed 23rd",
+                calendar_date="2026-12-23",
+                vehicle="V1",
+                shift="Morning",
+                driver="Alex",
+            ),
+            AssignmentRecordORM(
+                day_idx=14,
+                week_num=2,
+                day_label="Wed 23rd",
+                calendar_date="2026-12-23",
+                vehicle="V2",
+                shift="Afternoon",
+                driver="Blair",
+            ),
+        ]
+    )
+
+    # ------------------------------------------------------------------
+    # Source 2: Primary ActiveScheduleMetadataORM(id=1)
+    # ------------------------------------------------------------------
+    session.add(
+        ActiveScheduleMetadataORM(
+            id=PRIMARY_ACTIVE_META_ID,
+            status="OPTIMAL",
+            grid_lookup_serialized={
+                # Duplicate of active Dec 09 AM (must NOT double-count)
+                "0|V1|Morning": "Alex",
+                # Blair inclusive start_date grid-only shift (Dec 09 PM)
+                "0|V2|Afternoon": "Blair",
+                # Synthetic cells (must be ignored)
+                "2|V1|Morning": "OPEN (Unfilled)",
+                "2|V2|Afternoon": "OPEN SHIFT",
+                "2|V3|Morning": "GROUNDED",
+                # Grid-only worked shift for Alex (Dec 11 PM)
+                "2|V3|Afternoon": "Alex",
+                # Grid-only canonical call-out cell for Alex (Dec 12 AM, no DB row)
+                "3|V1|Morning": _format_called_out_cell("Alex"),
+                # Parenthesis form without colon: `_extract_called_out_driver` yields ""
+                # so both readers currently skip it rather than crashing or double-counting.
+                "3|V2|Afternoon": "CALLED OUT (Alex)",
+                # Duplicate of Blair covering Alex's vacated Dec 13 AM slot
+                "4|V1|Morning": "Blair",
+                # Grid-only call-out cell for Alex (Dec 14 AM) overridden by excused DB row
+                "5|V2|Morning": _format_called_out_cell("Alex"),
+            },
+            driver_lookup_serialized={},
+        )
+    )
+
+    # ------------------------------------------------------------------
+    # Source 3: Stacked ActiveScheduleMetadataORM(id=3)
+    # ------------------------------------------------------------------
+    session.add(
+        ActiveScheduleMetadataORM(
+            id=STACKED_BLOCKS_META_ID,
+            status="STACKED_BLOCKS (1)",
+            grid_lookup_serialized={
+                PAYLOAD_JSON_KEY: json.dumps(
+                    {
+                        "blocks": [
+                            {
+                                "block_id": "2026-12-08",
+                                "cycle_dates": {
+                                    "week1_start": "2026-12-08",
+                                    "cycle_length_days": 16,
+                                },
+                                "grid_lookup_serialized": {
+                                    "0|V3|Morning": "Alex",  # Dec 08 (outside)
+                                    "7|V3|Morning": "Alex",  # Dec 15 AM (in)
+                                    "7|V3|Afternoon": "Blair",  # Dec 15 PM (in)
+                                    "8|V3|Morning": "OPEN SHIFT",  # synthetic
+                                    "15|V3|Morning": "Blair",  # Dec 23 (outside)
+                                },
+                            }
+                        ]
+                    }
+                )
+            },
+            driver_lookup_serialized={},
+        )
+    )
+
+    # ------------------------------------------------------------------
+    # Source 4: Archived ActiveScheduleMetadataORM(id=4) wrapped snapshots
+    # ------------------------------------------------------------------
+    session.add(
+        ActiveScheduleMetadataORM(
+            id=ARCHIVE_SNAPSHOTS_META_ID,
+            status="ARCHIVE_SNAPSHOTS",
+            grid_lookup_serialized={
+                PAYLOAD_JSON_KEY: json.dumps(
+                    {
+                        "snapshots": {
+                            "rec-1": {
+                                "cycle_dates": {
+                                    "week1_start": "2026-12-16",
+                                    "cycle_length_days": 14,
+                                },
+                                "grid_lookup_serialized": {
+                                    "0|V3|Morning": "Alex",  # Dec 16 AM (in)
+                                    "0|V3|Afternoon": "Casey",  # Dec 16 PM (in)
+                                    "7|V3|Morning": "Casey",  # Dec 23 (outside)
+                                },
+                            }
+                        }
+                    }
+                )
+            },
+            driver_lookup_serialized={},
+        )
+    )
+
+    # ------------------------------------------------------------------
+    # Source 5: HistoricalCycleRecordORM
+    # - rec-1: overlaps id=4 (MUST be skipped completely!)
+    # - rec-2: normalized grid_cell_rows (takes precedence over JSON fallback)
+    # - rec-3: grid_lookup_serialized ONLY (JSON-only history fallback)
+    # ------------------------------------------------------------------
+    session.add_all(
+        [
+            HistoricalCycleRecordORM(
+                record_id="rec-1",
+                cycle_label="Dec 16, 2026 - Dec 29, 2026",
+                saved_at="2026-12-22 18:00:00",
+                driver_shift_counts={},
+                driver_targets={},
+                grid_lookup_serialized={},
+                grid_cell_rows=[
+                    HistoricalGridCellORM(
+                        record_id="rec-1",
+                        day_idx=0,
+                        vehicle_id="V3",
+                        shift="Morning",
+                        assigned_value="Alex",
+                    ),
+                    # Sentinels on otherwise-empty slots: would inflate Alex (Dec 18 PM)
+                    # and Casey (Dec 17 PM) if rec-1 were not skipped!
+                    HistoricalGridCellORM(
+                        record_id="rec-1",
+                        day_idx=2,
+                        vehicle_id="V3",
+                        shift="Afternoon",
+                        assigned_value="Alex",
+                    ),
+                    HistoricalGridCellORM(
+                        record_id="rec-1",
+                        day_idx=1,
+                        vehicle_id="V3",
+                        shift="Afternoon",
+                        assigned_value="Casey",
+                    ),
+                ],
+            ),
+            HistoricalCycleRecordORM(
+                record_id="rec-2",
+                cycle_label="Dec 17, 2026 - Dec 30, 2026",
+                saved_at="2026-12-22 18:05:00",
+                driver_shift_counts={},
+                driver_targets={},
+                # Sentinel JSON cell: must be ignored when grid_cell_rows is non-empty
+                grid_lookup_serialized={"2|V3|Morning": "Casey"},
+                grid_cell_rows=[
+                    HistoricalGridCellORM(
+                        record_id="rec-2",
+                        day_idx=0,
+                        vehicle_id="V1",
+                        shift="Morning",
+                        assigned_value="Alex",  # Dec 17 AM
+                    ),
+                    HistoricalGridCellORM(
+                        record_id="rec-2",
+                        day_idx=0,
+                        vehicle_id="V2",
+                        shift="Afternoon",
+                        assigned_value="Blair",  # Dec 17 PM
+                    ),
+                    HistoricalGridCellORM(
+                        record_id="rec-2",
+                        day_idx=1,
+                        vehicle_id="V1",
+                        shift="Morning",
+                        assigned_value="Casey",  # Dec 18 AM
+                    ),
+                    HistoricalGridCellORM(
+                        record_id="rec-2",
+                        day_idx=1,
+                        vehicle_id="V2",
+                        shift="Afternoon",
+                        assigned_value="OPEN (Unfilled)",  # synthetic
+                    ),
+                ],
+            ),
+            HistoricalCycleRecordORM(
+                record_id="rec-3",
+                cycle_label="Cycle 2026-12-19 to 2027-01-01",
+                saved_at="2026-12-22 18:10:00",
+                driver_shift_counts={},
+                driver_targets={},
+                grid_lookup_serialized={
+                    "0|V1|Morning": "Alex",  # Dec 19 AM
+                    "1|V2|Afternoon": "Blair",  # Dec 20 PM
+                    "1|V1|Morning": "Casey",  # Dec 20 AM
+                    "2|V3|Morning": "OPEN SHIFT",  # synthetic
+                    "4|V1|Morning": "Casey",  # Dec 23 (outside)
+                },
+                grid_cell_rows=[],
+            ),
+        ]
+    )
+
+    # ------------------------------------------------------------------
+    # Attendance Ledger 1: CallOutRecordORM
+    # ------------------------------------------------------------------
+    co_outside_before = CallOutRecordORM(
+        week_of="2026-12-08",
+        day_idx=0,
+        day_label="Tue 8th",
+        calendar_date="2026-12-08",
+        vehicle="V1",
+        shift="Morning",
+        driver="Alex",
+        vacated_to_open=False,
+        is_excused=False,
+        incident_category="unexcused_callout",
+        created_at=datetime(2026, 12, 8, 12, 0, tzinfo=UTC),
+    )
+    co_outside_after = CallOutRecordORM(
+        week_of="2026-12-22",
+        day_idx=1,
+        day_label="Wed 23rd",
+        calendar_date="2026-12-23",
+        vehicle="V1",
+        shift="Morning",
+        driver="Alex",
+        vacated_to_open=False,
+        is_excused=False,
+        incident_category="unexcused_callout",
+        created_at=datetime(2026, 12, 23, 12, 0, tzinfo=UTC),
+    )
+    co_vacated_alex = CallOutRecordORM(
+        week_of="2026-12-09",
+        day_idx=4,
+        day_label="Sun 13th",
+        calendar_date="2026-12-13",
+        vehicle="V1",
+        shift="Morning",
+        driver="Alex",
+        vacated_to_open=True,
+        is_excused=False,
+        incident_category="unexcused_callout",
+        notice_minutes=45,
+        created_at=datetime(2026, 12, 13, 8, 0, tzinfo=UTC),
+    )
+    co_override_grid_excused = CallOutRecordORM(
+        week_of="2026-12-09",
+        day_idx=5,
+        day_label="Mon 14th",
+        calendar_date="2026-12-14",
+        vehicle="V2",
+        shift="Morning",
+        driver="Alex",
+        vacated_to_open=False,
+        is_excused=True,
+        incident_category="excused_sick",
+        notice_minutes=180,
+        created_at=datetime(2026, 12, 14, 7, 0, tzinfo=UTC),
+    )
+    # Latest created_at wins even with lower id: insert newer row FIRST, older row SECOND
+    co_newer_ts_lower_id = CallOutRecordORM(
+        week_of="2026-12-09",
+        day_idx=9,
+        day_label="Fri 18th",
+        calendar_date="2026-12-18",
+        vehicle="V1",
+        shift="Morning",
+        driver="Alex",
+        vacated_to_open=False,
+        is_excused=True,
+        incident_category="excused_pto",
+        created_at=datetime(2026, 12, 18, 14, 0, tzinfo=UTC),
+    )
+    co_older_ts_higher_id = CallOutRecordORM(
+        week_of="2026-12-09",
+        day_idx=9,
+        day_label="Fri 18th",
+        calendar_date="2026-12-18",
+        vehicle="V2",
+        shift="Morning Shift",
+        driver="Alex",
+        vacated_to_open=False,
+        is_excused=False,
+        incident_category="unexcused_callout",
+        created_at=datetime(2026, 12, 18, 9, 0, tzinfo=UTC),
+    )
+    # Same-timestamp higher-id tie-break: insert excused first, unexcused second
+    co_same_ts_lower_id = CallOutRecordORM(
+        week_of="2026-12-09",
+        day_idx=12,
+        day_label="Mon 21st",
+        calendar_date="2026-12-21",
+        vehicle="V1",
+        shift="Morning",
+        driver="Alex",
+        vacated_to_open=False,
+        is_excused=True,
+        incident_category="excused_other",
+        created_at=datetime(2026, 12, 21, 10, 0, tzinfo=UTC),
+    )
+    co_same_ts_higher_id = CallOutRecordORM(
+        week_of="2026-12-09",
+        day_idx=12,
+        day_label="Mon 21st",
+        calendar_date="2026-12-21",
+        vehicle="V2",
+        shift="Morning",
+        driver="Alex",
+        vacated_to_open=False,
+        is_excused=False,
+        incident_category="unexcused_callout",
+        created_at=datetime(2026, 12, 21, 10, 0, tzinfo=UTC),
+    )
+    co_blair_end_date = CallOutRecordORM(
+        week_of="2026-12-09",
+        day_idx=13,
+        day_label="Tue 22nd",
+        calendar_date="2026-12-22",
+        vehicle="V2",
+        shift="Afternoon",
+        driver="Blair",
+        vacated_to_open=False,
+        is_excused=True,
+        incident_category="excused_sick",
+        created_at=datetime(2026, 12, 22, 12, 0, tzinfo=UTC),
+    )
+
+    for co_row in (
+        co_outside_before,
+        co_outside_after,
+        co_vacated_alex,
+        co_override_grid_excused,
+        co_newer_ts_lower_id,
+        co_older_ts_higher_id,
+        co_same_ts_lower_id,
+        co_same_ts_higher_id,
+        co_blair_end_date,
+    ):
+        session.add(co_row)
+        await session.flush()
+
+    assert int(co_newer_ts_lower_id.id) < int(co_older_ts_higher_id.id)
+    assert int(co_same_ts_lower_id.id) < int(co_same_ts_higher_id.id)
+
+    # ------------------------------------------------------------------
+    # Attendance Ledger 2: TardinessRecordORM
+    # ------------------------------------------------------------------
+    td_outside_before = TardinessRecordORM(
+        week_of="2026-12-08",
+        day_idx=0,
+        day_label="Tue 8th",
+        calendar_date="2026-12-08",
+        vehicle="V1",
+        shift="Morning",
+        driver="Alex",
+        is_excused=False,
+        incident_category="unexcused_tardy",
+        minutes_late=25,
+        created_at=datetime(2026, 12, 8, 14, 25, tzinfo=UTC),
+    )
+    td_outside_after = TardinessRecordORM(
+        week_of="2026-12-22",
+        day_idx=1,
+        day_label="Wed 23rd",
+        calendar_date="2026-12-23",
+        vehicle="V2",
+        shift="Afternoon",
+        driver="Blair",
+        is_excused=False,
+        incident_category="unexcused_tardy",
+        minutes_late=15,
+        created_at=datetime(2026, 12, 23, 22, 45, tzinfo=UTC),
+    )
+    td_alex_start_date = TardinessRecordORM(
+        week_of="2026-12-09",
+        day_idx=0,
+        day_label="Wed 9th",
+        calendar_date="2026-12-09",
+        vehicle="V1",
+        shift="Morning",
+        driver="Alex",
+        is_excused=False,
+        incident_category="unexcused_tardy",
+        minutes_late=12,
+        created_at=datetime(2026, 12, 9, 14, 15, tzinfo=UTC),
+    )
+    # Latest created_at wins even with lower id (Alex Dec 10 PM of double shift)
+    td_alex_newer_ts_lower_id = TardinessRecordORM(
+        week_of="2026-12-09",
+        day_idx=1,
+        day_label="Thu 10th",
+        calendar_date="2026-12-10",
+        vehicle="V2",
+        shift="Afternoon",
+        driver="Alex",
+        is_excused=True,
+        incident_category="excused_tardy",
+        minutes_late=5,
+        created_at=datetime(2026, 12, 10, 23, 0, tzinfo=UTC),
+    )
+    td_alex_older_ts_higher_id = TardinessRecordORM(
+        week_of="2026-12-09",
+        day_idx=1,
+        day_label="Thu 10th",
+        calendar_date="2026-12-10",
+        vehicle="V3",
+        shift="Afternoon Shift",
+        driver="Alex",
+        is_excused=False,
+        incident_category="unexcused_tardy",
+        minutes_late=20,
+        created_at=datetime(2026, 12, 10, 22, 10, tzinfo=UTC),
+    )
+    # Same-timestamp higher-id tie-break for Blair on Dec 15 PM (0m excused wins)
+    td_blair_same_ts_lower_id = TardinessRecordORM(
+        week_of="2026-12-09",
+        day_idx=6,
+        day_label="Tue 15th",
+        calendar_date="2026-12-15",
+        vehicle="V3",
+        shift="Afternoon",
+        driver="Blair",
+        is_excused=False,
+        incident_category="unexcused_tardy",
+        minutes_late=18,
+        created_at=datetime(2026, 12, 15, 22, 30, tzinfo=UTC),
+    )
+    td_blair_same_ts_higher_id = TardinessRecordORM(
+        week_of="2026-12-09",
+        day_idx=6,
+        day_label="Tue 15th",
+        calendar_date="2026-12-15",
+        vehicle="V1",
+        shift="Afternoon",
+        driver="Blair",
+        is_excused=True,
+        incident_category="excused_tardy",
+        minutes_late=0,
+        created_at=datetime(2026, 12, 15, 22, 30, tzinfo=UTC),
+    )
+    # Unexcused tardy on Blair's coverage of Alex's vacated Dec 13 AM shift
+    td_blair_vacated_coverage = TardinessRecordORM(
+        week_of="2026-12-09",
+        day_idx=4,
+        day_label="Sun 13th",
+        calendar_date="2026-12-13",
+        vehicle="V1",
+        shift="Morning",
+        driver="Blair",
+        is_excused=False,
+        incident_category="unexcused_tardy",
+        minutes_late=10,
+        created_at=datetime(2026, 12, 13, 14, 15, tzinfo=UTC),
+    )
+
+    for td_row in (
+        td_outside_before,
+        td_outside_after,
+        td_alex_start_date,
+        td_alex_newer_ts_lower_id,
+        td_alex_older_ts_higher_id,
+        td_blair_same_ts_lower_id,
+        td_blair_same_ts_higher_id,
+        td_blair_vacated_coverage,
+    ):
+        session.add(td_row)
+        await session.flush()
+
+    assert int(td_alex_newer_ts_lower_id.id) < int(td_alex_older_ts_higher_id.id)
+    assert int(td_blair_same_ts_lower_id.id) < int(td_blair_same_ts_higher_id.id)
+
+    await session.commit()
+    return {
+        "co_override_grid_excused_id": int(co_override_grid_excused.id),
+        "co_vacated_alex_id": int(co_vacated_alex.id),
+        "co_newer_ts_lower_id": int(co_newer_ts_lower_id.id),
+        "co_same_ts_higher_id": int(co_same_ts_higher_id.id),
+        "td_alex_newer_ts_lower_id": int(td_alex_newer_ts_lower_id.id),
+        "td_blair_same_ts_higher_id": int(td_blair_same_ts_higher_id.id),
+    }
+
+
+@pytest.mark.asyncio
+async def test_both_db_readers_match_independent_oracle_across_five_sources(
+    async_db_engine: AsyncEngine,
+) -> None:
+    """Pins hand-calculated unadjusted counts across both DB readers on one SQLite DB."""
+    factory = async_sessionmaker(
+        bind=async_db_engine,
+        class_=AsyncSession,
+        expire_on_commit=False,
+        autoflush=False,
+    )
+    async with factory() as seed_db:
+        seeded_ids = await _seed_five_source_db(seed_db)
+
+    drivers = [
+        _make_driver("Alex", "Morning"),
+        _make_driver("Blair", "Afternoon"),
+        _make_driver("Casey", "Morning"),
+    ]
+
+    async with factory() as read_db:
+        ranking_private = await _load_db_attendance_summaries(
+            read_db,
+            lookback_days=_LOOKBACK_DAYS,
+            as_of_date=_END_DATE,
+        )
+        ranking_public = await load_db_attendance_summaries(
+            read_db,
+            lookback_days=_LOOKBACK_DAYS,
+            as_of_date=_END_DATE,
+            auth_context=_MGR,
+        )
+        bundle = await load_performance_data_bundle_in_session(
+            read_db,
+            window=_WINDOW,
+            auth_context=_MGR,
+            as_of_date=_END_DATE,
+            include_previous_window=False,
+            include_coaching_and_reviews=False,
+            seed_defaults=False,
+        )
+        _policy, ranking_inputs = await load_scorecard_ranking_inputs_in_session(
+            read_db,
+            drivers=drivers,
+            auth_context=_MGR,
+            as_of_date=_END_DATE,
+            lookback_days=_LOOKBACK_DAYS,
+            tardy_weight_override=_TARDY_WEIGHT,
+        )
+
+    # 1. Private and public ranking_store loaders return identical summaries.
+    assert ranking_private == ranking_public
+
+    # 2. Synthetic cells and parenthesis-only call-out tokens never leak as drivers;
+    #    casing differences between readers are pinned transparently.
+    assert set(ranking_public.keys()) == {"alex", "Blair", "Casey"}
+    assert set(bundle.scheduled_counts_by_driver.keys()) == {
+        "scheduler:alex",
+        "scheduler:blair",
+        "scheduler:casey",
+    }
+    assert set(ranking_inputs.keys()) == {"Alex", "Blair", "Casey"}
+
+    # Verify performance_store attendance_events resolve roster casing ("Alex")
+    # while ranking_store preserves first-seen slot casing ("alex").
+    alex_events = [
+        ev
+        for ev in bundle.attendance_events
+        if ev.driver_identity.canonical_key == "scheduler:alex"
+    ]
+    assert alex_events
+    assert all(ev.driver_identity.display_label == "Alex" for ev in alex_events)
+    assert ranking_public["alex"].driver_name == "alex"
+
+    # 3. Verify every driver's unadjusted shared facts match the independent oracle
+    #    AND agree like-for-like across both DB readers.
+    for canonical_key, expected in _EXPECTED_BY_CANONICAL_KEY.items():
+        rank_sum = ranking_public[expected.ranking_first_seen_key]
+        rank_rel, rank_ot, rank_eff = compute_reliability_metrics(
+            rank_sum, tardy_weight=_TARDY_WEIGHT
+        )
+
+        # Ranking store vs independent hand-calculated oracle
+        assert rank_sum.total_scheduled_shifts == expected.total_scheduled_shifts
+        assert rank_sum.unexcused_callouts == expected.unexcused_callouts
+        assert rank_sum.excused_callouts == expected.excused_callouts
+        assert rank_sum.unexcused_tardies == expected.unexcused_tardies
+        assert rank_sum.excused_tardies == expected.excused_tardies
+        assert (
+            rank_sum.effective_scheduled_shifts == expected.effective_scheduled_shifts
+        )
+        assert rank_eff == expected.effective_scheduled_shifts
+        assert rank_rel == pytest.approx(expected.expected_reliability_pct_rounded)
+        assert rank_ot == pytest.approx(expected.expected_on_time_pct_rounded)
+
+        # Performance store bundle + unadjusted reduce_attendance vs oracle & ranking_store
+        assert (
+            bundle.scheduled_counts_by_driver[canonical_key]
+            == expected.total_scheduled_shifts
+        )
+        perf_att = reduce_attendance(
+            CanonicalDriverIdentity.for_scheduler(expected.roster_display_name),
+            total_scheduled_shifts=bundle.scheduled_counts_by_driver[canonical_key],
+            attendance_events=bundle.attendance_events,
+            exceptions=(),
+            swap_cancellations=(),
+            window=_WINDOW,
+            tardy_weight=_TARDY_WEIGHT,
+        )
+        assert perf_att.total_scheduled_shifts == rank_sum.total_scheduled_shifts
+        assert perf_att.unexcused_absences == rank_sum.unexcused_callouts
+        assert perf_att.excused_absences == rank_sum.excused_callouts
+        assert perf_att.unexcused_tardies == rank_sum.unexcused_tardies
+        assert perf_att.excused_tardies == rank_sum.excused_tardies
+        assert (
+            perf_att.effective_scheduled_shifts == rank_sum.effective_scheduled_shifts
+        )
+        assert (
+            perf_att.verified_worked_opportunities
+            == expected.verified_worked_opportunities
+        )
+        assert perf_att.attendance_reliability_pct is not None
+        assert perf_att.on_time_pct is not None
+        assert round(perf_att.attendance_reliability_pct, 2) == pytest.approx(rank_rel)
+        assert round(perf_att.on_time_pct, 2) == pytest.approx(rank_ot)
+        assert perf_att.total_minutes_late == expected.expected_total_minutes_late
+        assert perf_att.known_tardy_minutes_n == expected.expected_known_tardy_minutes_n
+
+        # Scorecard ranking inputs adapter exposes matching unadjusted on-time inputs
+        sc_inputs = ranking_inputs[expected.roster_display_name]
+        assert sc_inputs.on_time_pct.raw_n == expected.total_scheduled_shifts
+        assert (
+            sc_inputs.on_time_pct.eligible_n == expected.verified_worked_opportunities
+        )
+        assert sc_inputs.on_time_pct.is_eligible is expected.expected_on_time_eligible
+        assert (
+            sc_inputs.on_time_pct.skipped_reason
+            is expected.expected_on_time_skip_reason
+        )
+        assert sc_inputs.on_time_pct.provenance == "verified_attendance"
+        assert sc_inputs.on_time_pct.raw_value == pytest.approx(
+            expected.expected_on_time_pct_exact
+        )
+        assert sc_inputs.on_time_pct.adjusted_value == pytest.approx(
+            expected.expected_on_time_pct_exact
+        )
+
+    # 4. Pin winning event provenance details in `performance_store` bundle:
+    #    grid-only call-out detail, excused override, vacated attribution, and tie-break winners.
+    events_by_key: dict[tuple[str, date, str], Any] = {
+        (ev.driver_identity.canonical_key, ev.shift_date, ev.event_kind): ev
+        for ev in bundle.attendance_events
+    }
+    # No out-of-window events leaked into bundle.attendance_events
+    assert all(_WINDOW.contains(ev.shift_date) for ev in bundle.attendance_events)
+
+    # Grid-only call-out (Dec 12 AM) preserves vehicle & shift metadata with record_id=None
+    grid_co = events_by_key[("scheduler:alex", date(2026, 12, 12), "callout")]
+    assert grid_co.record_id is None
+    assert grid_co.is_excused is False
+    assert grid_co.scheduled_vehicle_id == "V1"
+    assert grid_co.scheduled_shift_key == "Morning"
+
+    # Vacated call-out (Dec 13 AM) remains attributed to Alex even though Blair covered V1 AM
+    vacated_co = events_by_key[("scheduler:alex", date(2026, 12, 13), "callout")]
+    assert vacated_co.record_id == seeded_ids["co_vacated_alex_id"]
+    assert vacated_co.is_excused is False
+    assert vacated_co.notice_minutes == 45
+
+    # Excused DB row overrides grid-only "CALLED OUT: Alex" on Dec 14 AM
+    override_co = events_by_key[("scheduler:alex", date(2026, 12, 14), "callout")]
+    assert override_co.record_id == seeded_ids["co_override_grid_excused_id"]
+    assert override_co.is_excused is True
+    assert override_co.incident_category == "excused_sick"
+
+    # Newer created_at beats later-inserted older row (both call-out and tardiness)
+    newer_co = events_by_key[("scheduler:alex", date(2026, 12, 18), "callout")]
+    assert newer_co.record_id == seeded_ids["co_newer_ts_lower_id"]
+    assert newer_co.is_excused is True
+
+    newer_td = events_by_key[("scheduler:alex", date(2026, 12, 10), "tardiness")]
+    assert newer_td.record_id == seeded_ids["td_alex_newer_ts_lower_id"]
+    assert newer_td.is_excused is True
+    assert newer_td.minutes_late == 5
+
+    # Same-timestamp higher-id tie-break wins (both call-out and tardiness)
+    tie_co = events_by_key[("scheduler:alex", date(2026, 12, 21), "callout")]
+    assert tie_co.record_id == seeded_ids["co_same_ts_higher_id"]
+    assert tie_co.is_excused is False
+
+    tie_td = events_by_key[("scheduler:blair", date(2026, 12, 15), "tardiness")]
+    assert tie_td.record_id == seeded_ids["td_blair_same_ts_higher_id"]
+    assert tie_td.is_excused is True
+    assert tie_td.minutes_late == 0
+
+
+@pytest.mark.asyncio
+async def test_adjusted_scorecard_exclusion_preserves_unadjusted_shared_facts(
+    async_db_engine: AsyncEngine,
+) -> None:
+    """Per AUDIT.md adjustment #2, operational exclusions adjust scorecards without altering raw shared facts."""
+    factory = async_sessionmaker(
+        bind=async_db_engine,
+        class_=AsyncSession,
+        expire_on_commit=False,
+        autoflush=False,
+    )
+    async with factory() as seed_db:
+        await _seed_five_source_db(seed_db)
+        # Add an active punctuality-excluding exception for Blair's Dec 13 AM tardy
+        seed_db.add(
+            PerformanceExceptionORM(
+                canonical_driver_key="scheduler:blair",
+                shift_date=date(2026, 12, 13),
+                schedule_calendar_date="2026-12-13",
+                schedule_vehicle="V1",
+                schedule_shift_key="Morning",
+                category=PerformanceExceptionCategory.MANAGEMENT_DIRECTED.value,
+                notes="Hub yard dispatch hold",
+                is_excused=True,
+                exclude_from_attendance=False,
+                exclude_from_punctuality=True,
+                exclude_from_drive_time=False,
+                exclude_from_target_rate=False,
+                exclude_from_incomplete_rate=False,
+                is_active=True,
+                version=1,
+                created_by="fleet.manager@example.com",
+                updated_by="fleet.manager@example.com",
+            )
+        )
+        await seed_db.commit()
+
+    blair = _make_driver("Blair", "Afternoon")
+    async with factory() as read_db:
+        ranking_summaries = await load_db_attendance_summaries(
+            read_db,
+            lookback_days=_LOOKBACK_DAYS,
+            as_of_date=_END_DATE,
+            auth_context=_MGR,
+        )
+        bundle = await load_performance_data_bundle_in_session(
+            read_db,
+            window=_WINDOW,
+            auth_context=_MGR,
+            as_of_date=_END_DATE,
+            include_previous_window=False,
+            include_coaching_and_reviews=False,
+            seed_defaults=False,
+        )
+        _policy, ranking_inputs = await load_scorecard_ranking_inputs_in_session(
+            read_db,
+            drivers=[blair],
+            auth_context=_MGR,
+            as_of_date=_END_DATE,
+            lookback_days=_LOOKBACK_DAYS,
+            tardy_weight_override=_TARDY_WEIGHT,
+        )
+
+    # Raw shared facts stay identical across both readers despite the operational exception
+    assert ranking_summaries["Blair"].total_scheduled_shifts == 6
+    assert ranking_summaries["Blair"].unexcused_tardies == 1
+    assert bundle.scheduled_counts_by_driver["scheduler:blair"] == 6
+    blair_unexcused_tardies = [
+        ev
+        for ev in bundle.attendance_events
+        if ev.driver_identity.canonical_key == "scheduler:blair"
+        and ev.event_kind == "tardiness"
+        and not ev.is_excused
+    ]
+    assert len(blair_unexcused_tardies) == 1
+
+    # Adjusted scorecard policy legitimately differs: Blair's Dec 13 AM shift is excluded
+    # from punctuality (verified_worked_opportunities: 5 -> 4, on_time_pct: 80.0% -> 100.0%).
+    blair_sc = ranking_inputs["Blair"].on_time_pct
+    assert blair_sc.raw_n == 6
+    assert blair_sc.eligible_n == 4
+    assert blair_sc.is_eligible is False
+    assert blair_sc.skipped_reason is MetricSkipReason.INSUFFICIENT_SAMPLE
+    assert blair_sc.adjusted_value == pytest.approx(100.0)
+    assert len(blair_sc.applied_exception_reasons) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("denied_ctx", [None, _UNAUTH, _DRV_NO_PIN, _DRV_PIN])
+async def test_public_db_readers_fail_closed_for_non_managers(
+    async_db_engine: AsyncEngine,
+    denied_ctx: AuthContext | None,
+) -> None:
+    """All public DB schedule/attendance readers reject None, Unauthenticated, and Driver roles."""
+    factory = async_sessionmaker(
+        bind=async_db_engine,
+        class_=AsyncSession,
+        expire_on_commit=False,
+        autoflush=False,
+    )
+    async with factory() as db:
+        with pytest.raises(AuthorizationError):
+            await load_db_attendance_summaries(
+                db,
+                lookback_days=_LOOKBACK_DAYS,
+                as_of_date=_END_DATE,
+                auth_context=denied_ctx,
+            )
+        with pytest.raises(AuthorizationError):
+            await load_performance_data_bundle_in_session(
+                db,
+                window=_WINDOW,
+                auth_context=denied_ctx,
+                as_of_date=_END_DATE,
+            )
+        with pytest.raises(AuthorizationError):
+            await load_scorecard_ranking_inputs_in_session(
+                db,
+                drivers=[_make_driver("Alex", "Morning")],
+                auth_context=denied_ctx,
+                as_of_date=_END_DATE,
+                lookback_days=_LOOKBACK_DAYS,
+            )
