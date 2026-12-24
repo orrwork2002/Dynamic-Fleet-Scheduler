@@ -34,7 +34,8 @@ from typing import Any, cast
 import pytest
 import pytest_asyncio
 import streamlit as st
-from sqlalchemy import delete, event, select, update
+from sqlalchemy import delete, event, func, select, text, update
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -42,23 +43,51 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 
-from src import samsara_reversal
+from src import performance_service, samsara_reversal
 from src.auth import SESSION_MANAGER_EMAIL_KEY, AuthContext, AuthorizationError
 from src.database import (
+    ActiveScheduleMetadataORM,
+    AssignmentRecordORM,
     Base,
+    DriverCoachingRecordORM,
     DriverProfileORM,
+    PerformanceArchivedDriverORM,
+    PerformanceExceptionAuditLogORM,
+    PerformanceExceptionORM,
+    PerformanceReviewSnapshotORM,
     RankingPolicyConfigORM,
+    RankingSnapshotORM,
+    SamsaraDriverMappingORM,
+    SamsaraDriverSummaryORM,
+    SamsaraHubSummaryORM,
     SamsaraImportBatchORM,
     SamsaraShiftRecordORM,
     SamsaraShiftRevisionORM,
     SystemConstraintParamsORM,
+    VehicleSpecORM,
 )
-from src.performance_models import DateWindow
+from src.performance_models import (
+    CanonicalDriverIdentity,
+    DateWindow,
+    ExceptionExclusionFlags,
+    IdentityDecision,
+    IdentityResolutionAction,
+    PerformanceExceptionCategory,
+    SpeedingProvenance,
+)
+from src.ranking_history_store import (
+    CAUSE_SAMSARA_IMPORT,
+    CAUSE_SAMSARA_REVERSAL,
+    MAX_EVENT_ID_LEN,
+    list_ranking_snapshots,
+)
+from src.ranking_store import compute_live_ranking_snapshots_db
 from src.samsara_csv import RawCsvUpload
 from src.samsara_import_service import (
     SamsaraImportAcknowledgement,
     SamsaraImportCommitResult,
     commit_samsara_import,
+    get_samsara_import_cache_epoch,
 )
 from src.samsara_import_store import (
     ImportBatchStatus,
@@ -70,9 +99,12 @@ from src.samsara_reversal import (
     BatchReversalError,
     BatchReversalNotFoundError,
     BatchReversalPlan,
+    BatchReversalResult,
     ReversalConflictItem,
     evaluate_batch_reversal_safety,
     evaluate_batch_reversal_safety_in_session,
+    reverse_samsara_import_batch,
+    reverse_samsara_import_batch_in_session,
 )
 from tests.conftest import AttrDict
 
@@ -322,24 +354,22 @@ def test_samsara_reversal_has_zero_streamlit_imports() -> None:
             )
 
 
-def test_samsara_reversal_27a_exposes_only_read_only_surface() -> None:
-    """Verifies Row 27a exposes no batch-reversal mutation entry points yet."""
+def test_samsara_reversal_public_surface_contract() -> None:
+    """Verifies Task 27 public export contract on `src.samsara_reversal`."""
     public_names = set(samsara_reversal.__all__)
     expected_public = {
         "BatchReversalConflictError",
         "BatchReversalError",
         "BatchReversalNotFoundError",
         "BatchReversalPlan",
+        "BatchReversalResult",
         "ReversalConflictItem",
         "evaluate_batch_reversal_safety",
         "evaluate_batch_reversal_safety_in_session",
+        "reverse_samsara_import_batch",
+        "reverse_samsara_import_batch_in_session",
     }
     assert public_names == expected_public
-    for attr in dir(samsara_reversal):
-        low = attr.lower()
-        assert not low.startswith(("reverse_", "rollback_", "execute_reversal")), (
-            f"Unexpected mutation entrypoint in Row 27a: {attr}"
-        )
 
 
 def test_reversal_dtos_and_errors_are_frozen_and_validated() -> None:
@@ -1393,3 +1423,1050 @@ async def test_query_volume_is_bounded_for_many_shifts_and_zero_revision_batch(
         _assert_zero_write_sql(statements)
     finally:
         _detach_sql_tracer(db_engine, listener)
+
+
+# ==============================================================================
+# 9. ROW 27b — FAIL-CLOSED RBAC & INPUT VALIDATION BEFORE ANY SQL
+# ==============================================================================
+
+_CSV1_HEADERS: list[str] = [
+    "Driver name",
+    "Driver status",
+    "Total shifts worked",
+    "Total drive time (HH:MM)",
+    "Avg drive time per shift (HH:MM)",
+    "Avg on-duty time per shift (HH:MM)",
+    "Avg garage departure time",
+    "Avg garage return time",
+    "Avg total break time per shift (HH:MM)",
+    "Avg speeding percentage (pooled)",
+    "Total speeding duration (HH:MM)",
+    "Shifts with >=6:00 driving",
+    "% shifts meeting 6:30 target",
+    "Shifts with <6:00 driving",
+    "Shifts with <4:00 driving",
+    "Data notes",
+    "Samsara driver ID",
+]
+
+_CSV3_HEADERS: list[str] = [
+    "Metric",
+    "Value",
+    "Unit",
+    "Basis / note",
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad_auth",
+    [
+        None,
+        AuthContext.unauthenticated(),
+        AuthContext.driver(passcode_version=1),
+        AuthContext.driver(
+            passcode_version=1,
+            driver_name="Avery",
+            driver_pin_verified=True,
+            driver_pin_version=1,
+        ),
+        cast(Any, "fleet.manager@example.com"),
+    ],
+)
+async def test_reverse_batch_denies_unauthorized_callers_before_any_sql(
+    db_engine: AsyncEngine,
+    session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    bad_auth: AuthContext | None,
+) -> None:
+    """Unauthorized reversal calls (including None+ambient manager) fail closed with 0 SQL."""
+    await _seed_base_db(session_factory)
+    ambient_state = AttrDict({SESSION_MANAGER_EMAIL_KEY: "fleet.manager@example.com"})
+    monkeypatch.setattr(st, "session_state", ambient_state)
+
+    epoch_before = get_samsara_import_cache_epoch()
+    hook_calls: list[BatchReversalResult] = []
+    statements, listener = _attach_sql_tracer(db_engine)
+    try:
+        async with session_factory() as session:
+            with pytest.raises(AuthorizationError):
+                await reverse_samsara_import_batch_in_session(
+                    session,
+                    1,
+                    auth_context=bad_auth,
+                )
+        assert statements == [], (
+            f"Expected 0 SQL on denied in-session call: {statements}"
+        )
+
+        with pytest.raises(AuthorizationError):
+            await reverse_samsara_import_batch(
+                1,
+                auth_context=bad_auth,
+                session_factory=session_factory,
+                on_reversal_success=hook_calls.append,
+            )
+        assert statements == [], (
+            f"Expected 0 SQL on denied standalone call: {statements}"
+        )
+        assert get_samsara_import_cache_epoch() == epoch_before
+        assert hook_calls == []
+    finally:
+        _detach_sql_tracer(db_engine, listener)
+
+
+@pytest.mark.asyncio
+async def test_reverse_batch_rejects_malformed_inputs_before_any_sql(
+    db_engine: AsyncEngine,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Invalid batch_id, snapshot_event_id, as_of_date, and callback fail BEFORE SQL."""
+    await _seed_base_db(session_factory)
+    epoch_before = get_samsara_import_cache_epoch()
+    statements, listener = _attach_sql_tracer(db_engine)
+    try:
+        for bad_id in (0, -1, True, False, "1", None):
+            with pytest.raises(ValueError):
+                await reverse_samsara_import_batch(
+                    cast(Any, bad_id),
+                    auth_context=_MGR_A,
+                    session_factory=session_factory,
+                )
+            async with session_factory() as session:
+                with pytest.raises(ValueError):
+                    await reverse_samsara_import_batch_in_session(
+                        session,
+                        cast(Any, bad_id),
+                        auth_context=_MGR_A,
+                    )
+
+        for bad_event_id, expected_exc in (
+            ("", ValueError),
+            ("   ", ValueError),
+            ("x" * (MAX_EVENT_ID_LEN + 1), ValueError),
+            (123, TypeError),
+        ):
+            with pytest.raises(expected_exc):
+                await reverse_samsara_import_batch(
+                    1,
+                    auth_context=_MGR_A,
+                    snapshot_event_id=cast(Any, bad_event_id),
+                    session_factory=session_factory,
+                )
+
+        with pytest.raises(TypeError):
+            await reverse_samsara_import_batch(
+                1,
+                auth_context=_MGR_A,
+                as_of_date=cast(Any, datetime(2026, 12, 22, 12, 0, tzinfo=UTC)),
+                session_factory=session_factory,
+            )
+
+        with pytest.raises(TypeError):
+            await reverse_samsara_import_batch(
+                1,
+                auth_context=_MGR_A,
+                on_reversal_success=cast(Any, "not_callable"),
+                session_factory=session_factory,
+            )
+
+        assert statements == [], f"Expected 0 SQL on malformed inputs: {statements}"
+        assert get_samsara_import_cache_epoch() == epoch_before
+    finally:
+        _detach_sql_tracer(db_engine, listener)
+
+
+# ==============================================================================
+# 10. ROW 27b — FULL LIFECYCLE: CONFLICT A -> UNDO B -> UNDO A -> REPEAT -> RE-IMPORT
+# ==============================================================================
+
+
+async def _commit_uploads(
+    session_factory: async_sessionmaker[AsyncSession],
+    uploads: list[RawCsvUpload],
+    *,
+    identity_decisions: tuple[IdentityDecision, ...] = (),
+    auth_context: AuthContext = _MGR_A,
+    selected_window: DateWindow = _WINDOW,
+) -> SamsaraImportCommitResult:
+    async with session_factory() as session:
+        bundle = await build_samsara_import_preview_in_session(
+            session,
+            uploads,
+            auth_context=auth_context,
+            selected_window=selected_window,
+            identity_decisions=identity_decisions,
+            as_of_date=_AS_OF,
+        )
+    preview = bundle.preview
+    assert preview.red_count == 0, f"Unexpected RED preview issues: {preview.issues}"
+    ack = SamsaraImportAcknowledgement(
+        reviewed_preview_fingerprint=preview.preview_fingerprint,
+        explicitly_acknowledged=preview.yellow_count > 0,
+        acknowledged_yellow_issue_ids=preview.yellow_issue_ids,
+    )
+    res = await commit_samsara_import(
+        uploads,
+        acknowledgement=ack,
+        auth_context=auth_context,
+        selected_window=selected_window,
+        identity_decisions=identity_decisions,
+        as_of_date=_AS_OF,
+        session_factory=session_factory,
+    )
+    assert res.committed is True
+    assert res.batch_id is not None
+    return res
+
+
+@pytest.mark.asyncio
+async def test_conflict_reject_a_then_undo_b_then_undo_a_preserves_non_owned_data(
+    db_engine: AsyncEngine,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Full end-to-end reversal proof: reject A, undo B, undo A, repeat A, re-import A."""
+    await _seed_base_db(session_factory)
+
+    # Enable scorecard ranking inputs with min_performance_shifts=1 and seed a published schedule
+    async with session_factory() as session:
+        policy_row = await session.get(RankingPolicyConfigORM, 1)
+        assert policy_row is not None
+        policy_row.use_scorecard_ranking_inputs = True
+        policy_row.min_performance_shifts = 1
+        session.add(
+            VehicleSpecORM(
+                vehicle_id="VAN-1",
+                status="Active",
+                shifts_per_day=2,
+                display_order=0,
+            )
+        )
+        session.add(
+            AssignmentRecordORM(
+                day_idx=0,
+                week_num=1,
+                day_label="Wed 12/09",
+                calendar_date="2026-12-09",
+                vehicle="VAN-1",
+                shift="Morning",
+                driver="Avery",
+            )
+        )
+        session.add(
+            ActiveScheduleMetadataORM(
+                id=1,
+                status="OPTIMAL",
+                objective_value=100.0,
+                solve_time_seconds=0.5,
+                grid_lookup_serialized={"0|VAN-1|Morning": "Avery"},
+                driver_lookup_serialized={"Avery": ["0|VAN-1|Morning"]},
+            )
+        )
+        await session.commit()
+
+    async with session_factory() as session:
+        active_drivers = [
+            row.to_domain()
+            for row in (
+                await session.execute(
+                    select(DriverProfileORM).order_by(
+                        DriverProfileORM.roster_order.asc()
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        ]
+    pre_a_rankings = await compute_live_ranking_snapshots_db(
+        None,
+        active_drivers,
+        as_of_date=_AS_OF,
+        auth_context=_MGR_A,
+        session_factory=session_factory,
+    )
+
+    # Batch A: CSV 1 (validated summary for Avery w/ bridgeable speed %) + CSV 2 (Avery missing tracked, Jordan tracked, Archived D18) + CSV 3 hub summary
+    csv1_a = _make_csv_bytes(
+        _CSV1_HEADERS,
+        [
+            [
+                "Avery",
+                "Active",
+                "1",
+                "06:30",
+                "06:30",
+                "07:34",
+                "06:10",
+                "12:40",
+                "01:04",
+                "0.51%",
+                "00:02",
+                "1",
+                "100.0%",
+                "0",
+                "0",
+                "",
+                "DRV-A1",
+            ]
+        ],
+    )
+    csv2_a = _make_csv_bytes(
+        _CSV2_HEADERS,
+        [
+            _make_shift_row(
+                driver_name="Avery",
+                driver_id="DRV-A1",
+                shift_id="SH-LIFE-1",
+                shift_date="2026-12-10",
+                drive_hm="06:30",
+                speed_hm="00:02",
+                speed_pct="0.51%",
+                tracked_hm="",  # missing tracked -> bridges via validated CSV 1!
+            ),
+            _make_shift_row(
+                driver_name="Jordan",
+                driver_id="DRV-J1",
+                shift_id="SH-LIFE-2",
+                shift_date="2026-12-11",
+                on_duty_start="2026-12-11T14:30:00-08:00",
+                departure="2026-12-11T14:40:00-08:00",
+                ret="2026-12-11T21:10:00-08:00",
+                off_duty="2026-12-11T22:04:00-08:00",
+                drive_hm="06:30",
+                tracked_hm="06:30",
+            ),
+            _make_shift_row(
+                driver_name="Former Driver D18",
+                driver_id="DRV-D18",
+                shift_id="SH-LIFE-D18",
+                shift_date="2026-12-12",
+                on_duty_start="2026-12-12T06:00:00-08:00",
+                departure="2026-12-12T06:10:00-08:00",
+                ret="2026-12-12T12:40:00-08:00",
+                off_duty="2026-12-12T13:34:00-08:00",
+                drive_hm="06:30",
+                tracked_hm="06:30",
+            ),
+        ],
+    )
+    csv3_a = _make_csv_bytes(
+        _CSV3_HEADERS,
+        [
+            ["Total shifts worked", "3", "shifts", "CSV 2 total"],
+            ["Total drive time", "19:30", "HH:MM", "CSV 2 total"],
+        ],
+    )
+    uploads_a = [
+        RawCsvUpload(filename="drivers_a.csv", content=csv1_a),
+        RawCsvUpload(filename="shifts_a.csv", content=csv2_a),
+        RawCsvUpload(filename="hub_a.csv", content=csv3_a),
+    ]
+    d18_decision = IdentityDecision(
+        source_identity_key="id:DRV-D18",
+        action=IdentityResolutionAction.ARCHIVE,
+        archived_display_label="Former Driver D18",
+        external_samsara_id="DRV-D18",
+    )
+    res_a = await _commit_uploads(
+        session_factory,
+        uploads_a,
+        identity_decisions=(d18_decision,),
+    )
+    assert res_a.batch_id is not None
+    batch_a = res_a.batch_id
+
+    # Verify Avery's CSV 1 speed bridge is active after Batch A
+    avery_card_post_a = await performance_service.load_driver_scorecard(
+        CanonicalDriverIdentity.for_scheduler("Avery"),
+        window=_WINDOW,
+        as_of_date=_AS_OF,
+        auth_context=_MGR_A,
+        session_factory=session_factory,
+    )
+    assert (
+        avery_card_post_a.safety.provenance is SpeedingProvenance.VALIDATED_CSV1_BRIDGE
+    )
+
+    # Fetch S1 & S2 IDs and keys
+    async with session_factory() as session:
+        s1_row = (
+            (
+                await session.execute(
+                    select(SamsaraShiftRecordORM).where(
+                        SamsaraShiftRecordORM.samsara_shift_id == "SH-LIFE-1"
+                    )
+                )
+            )
+            .scalars()
+            .one()
+        )
+        s2_row = (
+            (
+                await session.execute(
+                    select(SamsaraShiftRecordORM).where(
+                        SamsaraShiftRecordORM.samsara_shift_id == "SH-LIFE-2"
+                    )
+                )
+            )
+            .scalars()
+            .one()
+        )
+        s1_id, s1_key = int(s1_row.id), str(s1_row.natural_shift_key)
+        s2_id, s2_key = int(s2_row.id), str(s2_row.natural_shift_key)
+        s1_post_a_snapshot = serialize_shift_record_snapshot(s1_row)
+
+    # Attach PerformanceExceptionORM (+ audit logs) to S1 & S2, plus Coaching + Review Snapshot
+    # Keep exclude_from_attendance=False & exclude_from_drive_time=False on S1 so S1's
+    # drive duration visibly moves live scorecard rankings on Batch B and recovers on Undo B/A.
+    exc_s1 = await performance_service.create_performance_exception(
+        driver_identity=CanonicalDriverIdentity.for_scheduler("Avery"),
+        shift_date=date(2026, 12, 10),
+        category=PerformanceExceptionCategory.VEHICLE_FAILURE,
+        exclusion_flags=ExceptionExclusionFlags(exclude_from_incomplete_rate=True),
+        linked_shift_record_id=s1_id,
+        linked_logical_shift_key=s1_key,
+        notes="Van alternator warning on S1",
+        auth_context=_MGR_A,
+        session_factory=session_factory,
+    )
+    exc_s2 = await performance_service.create_performance_exception(
+        driver_identity=CanonicalDriverIdentity.for_scheduler("Jordan"),
+        shift_date=date(2026, 12, 11),
+        category=PerformanceExceptionCategory.WEATHER_INTERRUPTION,
+        exclusion_flags=ExceptionExclusionFlags(exclude_from_incomplete_rate=True),
+        linked_shift_record_id=s2_id,
+        linked_logical_shift_key=s2_key,
+        notes="Heavy fog delay on S2",
+        auth_context=_MGR_A,
+        session_factory=session_factory,
+    )
+    coaching_dto, attached_review = await performance_service.create_coaching_record(
+        driver_identity=CanonicalDriverIdentity.for_scheduler("Avery"),
+        coaching_date=date(2026, 12, 15),
+        agreed_objectives="Maintain pre-trip inspection cadence",
+        manager_notes="Confidential coaching note",
+        attach_review_window=_WINDOW,
+        as_of_date=_AS_OF,
+        auth_context=_MGR_A,
+        session_factory=session_factory,
+    )
+    assert attached_review is not None
+
+    post_a_rankings = await compute_live_ranking_snapshots_db(
+        None,
+        active_drivers,
+        as_of_date=_AS_OF,
+        auth_context=_MGR_A,
+        session_factory=session_factory,
+    )
+
+    # Commit Batch B modifying S1 (06:30 -> 04:00, version 1 -> 2)
+    res_b = await _commit_shifts(
+        session_factory,
+        [
+            _make_shift_row(
+                driver_name="Avery",
+                driver_id="DRV-A1",
+                shift_id="SH-LIFE-1",
+                shift_date="2026-12-10",
+                drive_hm="04:00",
+                speed_hm="00:02",
+                speed_pct="0.83%",
+                tracked_hm="04:00",
+            )
+        ],
+        filename="shifts_b.csv",
+    )
+    assert res_b.batch_id is not None
+    batch_b = res_b.batch_id
+
+    # Prove Batch B visibly shifted Avery's live scorecard score (non-vacuous recovery check)
+    post_b_rankings = await compute_live_ranking_snapshots_db(
+        None,
+        active_drivers,
+        as_of_date=_AS_OF,
+        auth_context=_MGR_A,
+        session_factory=session_factory,
+    )
+    assert (
+        post_b_rankings["Avery"].performance_score
+        < post_a_rankings["Avery"].performance_score
+    )
+
+    # Step 1: Conflicting reverse(A) MUST fail with BatchReversalConflictError, 0 writes, 0 epoch bump
+    epoch_before_conflict = get_samsara_import_cache_epoch()
+    hook_calls: list[BatchReversalResult] = []
+    statements, listener = _attach_sql_tracer(db_engine)
+    try:
+        with pytest.raises(BatchReversalConflictError) as conflict_exc:
+            await reverse_samsara_import_batch(
+                batch_a,
+                auth_context=_MGR_A,
+                as_of_date=_AS_OF,
+                session_factory=session_factory,
+                on_reversal_success=hook_calls.append,
+            )
+        assert conflict_exc.value.plan.recommended_safe_order == (batch_b, batch_a)
+        assert conflict_exc.value.plan.blocking_batch_ids == (batch_b,)
+        _assert_zero_write_sql(statements)
+        assert get_samsara_import_cache_epoch() == epoch_before_conflict
+        assert hook_calls == []
+    finally:
+        _detach_sql_tracer(db_engine, listener)
+
+    # Step 2: Reverse Batch B -> restores S1 to Batch A values, keeps exception FK intact, recovers rankings
+    rev_b_res = await reverse_samsara_import_batch(
+        batch_b,
+        auth_context=_MGR_A,
+        as_of_date=_AS_OF,
+        session_factory=session_factory,
+        on_reversal_success=hook_calls.append,
+    )
+    assert rev_b_res.reversed is True
+    assert rev_b_res.committed is True
+    assert rev_b_res.is_already_rolled_back is False
+    assert rev_b_res.batch_id == batch_b
+    assert rev_b_res.batch_status == ImportBatchStatus.ROLLED_BACK.value
+    assert rev_b_res.restored_shift_ids == (s1_id,)
+    assert rev_b_res.deleted_shift_ids == ()
+    assert rev_b_res.unlinked_exception_count == 0
+    assert rev_b_res.ranking_snapshot is not None
+    assert rev_b_res.ranking_snapshot.cause == CAUSE_SAMSARA_REVERSAL
+    assert rev_b_res.ranking_snapshot.source_import_batch_id == batch_b
+    assert rev_b_res.cache_epoch == epoch_before_conflict + 1
+    assert get_samsara_import_cache_epoch() == epoch_before_conflict + 1
+    assert len(hook_calls) == 1 and hook_calls[0] == rev_b_res
+
+    async with session_factory() as session:
+        s1_after_b_undo = (
+            (
+                await session.execute(
+                    select(SamsaraShiftRecordORM).where(
+                        SamsaraShiftRecordORM.id == s1_id
+                    )
+                )
+            )
+            .scalars()
+            .one()
+        )
+        assert serialize_shift_record_snapshot(s1_after_b_undo) == s1_post_a_snapshot
+        assert s1_after_b_undo.version == 1
+        assert s1_after_b_undo.last_updated_batch_id == batch_a
+        assert s1_after_b_undo.source_import_batch_id == batch_a
+
+        b_orm = await session.get(SamsaraImportBatchORM, batch_b)
+        assert b_orm is not None
+        assert b_orm.status == ImportBatchStatus.ROLLED_BACK.value
+        assert b_orm.rolled_back_by == "fleet.manager@example.com"
+        assert b_orm.rolled_back_at is not None
+        assert b_orm.version == 2
+
+        exc_s1_row = await session.get(PerformanceExceptionORM, exc_s1.exception_id)
+        assert exc_s1_row is not None
+        assert exc_s1_row.samsara_shift_record_id == s1_id
+        assert exc_s1_row.logical_shift_key == s1_key
+
+    rankings_after_b_undo = await compute_live_ranking_snapshots_db(
+        None,
+        active_drivers,
+        as_of_date=_AS_OF,
+        auth_context=_MGR_A,
+        session_factory=session_factory,
+    )
+    for drv_name, post_a_snap in post_a_rankings.items():
+        rec_snap = rankings_after_b_undo[drv_name]
+        assert rec_snap.final_shift_rank == post_a_snap.final_shift_rank
+        assert rec_snap.performance_score == pytest.approx(
+            post_a_snap.performance_score
+        )
+
+    # Step 3: Reverse Batch A -> deletes S1, S2, D18 shift; preserves ALL non-owned records & schedule
+    epoch_before_a_undo = get_samsara_import_cache_epoch()
+    rev_a_res = await reverse_samsara_import_batch(
+        batch_a,
+        auth_context=_MGR_A,
+        as_of_date=_AS_OF,
+        session_factory=session_factory,
+        on_reversal_success=hook_calls.append,
+    )
+    assert rev_a_res.reversed is True
+    assert rev_a_res.committed is True
+    assert rev_a_res.is_already_rolled_back is False
+    assert rev_a_res.batch_status == ImportBatchStatus.ROLLED_BACK.value
+    assert len(rev_a_res.deleted_shift_ids) == 3
+    assert set(rev_a_res.deleted_shift_ids) >= {s1_id, s2_id}
+    assert rev_a_res.restored_shift_ids == ()
+    assert rev_a_res.unlinked_exception_count == 2
+    assert rev_a_res.ranking_snapshot is not None
+    assert rev_a_res.ranking_snapshot.cause == CAUSE_SAMSARA_REVERSAL
+    assert rev_a_res.ranking_snapshot.source_import_batch_id == batch_a
+    assert rev_a_res.cache_epoch == epoch_before_a_undo + 1
+    assert len(hook_calls) == 2
+
+    async with session_factory() as session:
+        # Owned shift rows removed
+        remaining_shifts = await session.scalar(
+            select(func.count()).select_from(SamsaraShiftRecordORM)
+        )
+        assert int(remaining_shifts or 0) == 0
+
+        # Performance exceptions preserved with logical_shift_key + notes + flags; FK nulled
+        e1 = await session.get(PerformanceExceptionORM, exc_s1.exception_id)
+        e2 = await session.get(PerformanceExceptionORM, exc_s2.exception_id)
+        assert e1 is not None and e2 is not None
+        assert e1.samsara_shift_record_id is None
+        assert e1.logical_shift_key == s1_key
+        assert e1.notes == "Van alternator warning on S1"
+        assert e1.exclude_from_incomplete_rate is True
+        assert e2.samsara_shift_record_id is None
+        assert e2.logical_shift_key == s2_key
+        assert e2.notes == "Heavy fog delay on S2"
+        assert e2.exclude_from_incomplete_rate is True
+
+        # Exception audit logs, mappings, archived drivers, coaching, reviews, revisions, snapshots preserved!
+        assert (
+            int(
+                (
+                    await session.scalar(
+                        select(func.count()).select_from(
+                            PerformanceExceptionAuditLogORM
+                        )
+                    )
+                )
+                or 0
+            )
+            == 2
+        )
+        assert (
+            int(
+                (
+                    await session.scalar(
+                        select(func.count()).select_from(SamsaraDriverMappingORM)
+                    )
+                )
+                or 0
+            )
+            >= 1
+        )
+        assert (
+            int(
+                (
+                    await session.scalar(
+                        select(func.count()).select_from(PerformanceArchivedDriverORM)
+                    )
+                )
+                or 0
+            )
+            == 1
+        )
+        assert (
+            await session.get(DriverCoachingRecordORM, coaching_dto.coaching_id)
+            is not None
+        )
+        assert (
+            await session.get(PerformanceReviewSnapshotORM, attached_review.snapshot_id)
+            is not None
+        )
+        assert (
+            int(
+                (
+                    await session.scalar(
+                        select(func.count()).select_from(SamsaraShiftRevisionORM)
+                    )
+                )
+                or 0
+            )
+            == 4
+        )  # 3 inserts in A + 1 update in B
+        # Rolled-back batch summaries remain as audit rows in DB (excluded by live views)
+        assert (
+            int(
+                (
+                    await session.scalar(
+                        select(func.count())
+                        .select_from(SamsaraDriverSummaryORM)
+                        .where(SamsaraDriverSummaryORM.batch_id == batch_a)
+                    )
+                )
+                or 0
+            )
+            == 1
+        )
+        assert (
+            int(
+                (
+                    await session.scalar(
+                        select(func.count())
+                        .select_from(SamsaraHubSummaryORM)
+                        .where(SamsaraHubSummaryORM.batch_id == batch_a)
+                    )
+                )
+                or 0
+            )
+            == 2
+        )
+        # Published schedule untouched byte-for-byte
+        sched_rows = (
+            (await session.execute(select(AssignmentRecordORM))).scalars().all()
+        )
+        assert len(sched_rows) == 1
+        assert sched_rows[0].driver == "Avery"
+        assert sched_rows[0].vehicle == "VAN-1"
+        meta = await session.get(ActiveScheduleMetadataORM, 1)
+        assert meta is not None
+        assert meta.grid_lookup_serialized == {"0|VAN-1|Morning": "Avery"}
+        assert meta.driver_lookup_serialized == {"Avery": ["0|VAN-1|Morning"]}
+
+    # Verify all 4 snapshots exist (2 imports + 2 reversals)
+    all_snaps = await list_ranking_snapshots(
+        auth_context=_MGR_A, session_factory=session_factory
+    )
+    causes = [s.cause for s in all_snaps]
+    assert causes.count(CAUSE_SAMSARA_IMPORT) == 2
+    assert causes.count(CAUSE_SAMSARA_REVERSAL) == 2
+
+    # Verify performance_service excludes rolled-back Batch A summaries (bridge invalidated!)
+    hub_after_undo = await performance_service.load_hub_overview(
+        window=_WINDOW,
+        as_of_date=_AS_OF,
+        auth_context=_MGR_A,
+        session_factory=session_factory,
+    )
+    assert hub_after_undo.total_shifts == 0
+    assert hub_after_undo.hub_total_driving_seconds == 0
+    assert hub_after_undo.hub_speeding_provenance is SpeedingProvenance.UNAVAILABLE
+    avery_card_after_undo = await performance_service.load_driver_scorecard(
+        CanonicalDriverIdentity.for_scheduler("Avery"),
+        window=_WINDOW,
+        as_of_date=_AS_OF,
+        auth_context=_MGR_A,
+        session_factory=session_factory,
+    )
+    assert avery_card_after_undo.safety.provenance is SpeedingProvenance.UNAVAILABLE
+
+    # Live rankings recover to pre-A state
+    rankings_after_a_undo = await compute_live_ranking_snapshots_db(
+        None,
+        active_drivers,
+        as_of_date=_AS_OF,
+        auth_context=_MGR_A,
+        session_factory=session_factory,
+    )
+    for drv_name, pre_snap in pre_a_rankings.items():
+        rec_snap = rankings_after_a_undo[drv_name]
+        assert rec_snap.final_shift_rank == pre_snap.final_shift_rank
+        assert rec_snap.performance_score == pytest.approx(pre_snap.performance_score)
+
+    # Step 4: Idempotent repeat undo A -> reversed=False, is_already_rolled_back=True, 0 writes, 0 snapshots, 0 epoch bump
+    epoch_before_repeat = get_samsara_import_cache_epoch()
+    snap_count_before_repeat = len(all_snaps)
+    statements_rep, listener_rep = _attach_sql_tracer(db_engine)
+    try:
+        repeat_res = await reverse_samsara_import_batch(
+            batch_a,
+            auth_context=_MGR_A,
+            as_of_date=_AS_OF,
+            session_factory=session_factory,
+            on_reversal_success=hook_calls.append,
+        )
+        assert repeat_res.reversed is False
+        assert repeat_res.committed is False
+        assert repeat_res.is_already_rolled_back is True
+        assert repeat_res.ranking_snapshot is None
+        assert repeat_res.cache_epoch == epoch_before_repeat
+        assert get_samsara_import_cache_epoch() == epoch_before_repeat
+        assert len(hook_calls) == 2
+        _assert_zero_write_sql(statements_rep)
+    finally:
+        _detach_sql_tracer(db_engine, listener_rep)
+
+    snaps_after_repeat = await list_ranking_snapshots(
+        auth_context=_MGR_A, session_factory=session_factory
+    )
+    assert len(snaps_after_repeat) == snap_count_before_repeat
+
+    # Step 5: Clean re-import of Batch A's exact bytes succeeds after rollback!
+    reimport_res = await _commit_uploads(
+        session_factory,
+        uploads_a,
+        identity_decisions=(),  # saved D18 mapping was preserved through rollback!
+    )
+    assert reimport_res.committed is True
+    assert reimport_res.is_noop_duplicate is False
+    assert reimport_res.batch_id is not None
+    assert reimport_res.batch_id != batch_a
+    assert reimport_res.inserted_shift_count == 3
+
+
+# ==============================================================================
+# 11. ROW 27b — INJECTED MIDWAY & LAST-WRITE FAILURE + INDEPENDENT CONNECTION + RETRY
+# ==============================================================================
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("trigger_name", "trigger_sql"),
+    [
+        (
+            "trg_abort_shift_delete",
+            """
+            CREATE TRIGGER trg_abort_shift_delete
+            BEFORE DELETE ON samsara_shift_records
+            BEGIN
+                SELECT RAISE(ABORT, 'injected_midway_delete_failure');
+            END;
+            """,
+        ),
+        (
+            "trg_abort_snapshot_insert",
+            """
+            CREATE TRIGGER trg_abort_snapshot_insert
+            BEFORE INSERT ON ranking_snapshots
+            WHEN NEW.cause = 'samsara_reversal'
+            BEGIN
+                SELECT RAISE(ABORT, 'injected_last_write_snapshot_failure');
+            END;
+            """,
+        ),
+    ],
+)
+async def test_injected_midway_and_last_write_failure_rolls_back_and_retries_cleanly(
+    tmp_path: Path,
+    trigger_name: str,
+    trigger_sql: str,
+) -> None:
+    """Midway DELETE abort & last-write snapshot abort roll back atomically on a new connection and retry cleanly."""
+    db_path = tmp_path / f"{trigger_name}.db"
+    db_url = f"sqlite+aiosqlite:///{db_path.as_posix()}"
+
+    engine = create_async_engine(db_url, future=True)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    sf = async_sessionmaker(engine, expire_on_commit=False)
+
+    try:
+        await _seed_base_db(sf)
+        res_a = await _commit_shifts(
+            sf,
+            [
+                _make_shift_row(driver_name="Avery", shift_id="SH-FAIL-1"),
+                _make_shift_row(
+                    driver_name="Jordan",
+                    driver_id="DRV-J1",
+                    shift_id="SH-FAIL-2",
+                    shift_date="2026-12-11",
+                    on_duty_start="2026-12-11T14:30:00-08:00",
+                    departure="2026-12-11T14:40:00-08:00",
+                    ret="2026-12-11T21:10:00-08:00",
+                    off_duty="2026-12-11T22:04:00-08:00",
+                ),
+            ],
+        )
+        assert res_a.batch_id is not None
+        batch_a = res_a.batch_id
+
+        async with sf() as session:
+            s1 = (
+                (
+                    await session.execute(
+                        select(SamsaraShiftRecordORM).where(
+                            SamsaraShiftRecordORM.samsara_shift_id == "SH-FAIL-1"
+                        )
+                    )
+                )
+                .scalars()
+                .one()
+            )
+            s1_id, s1_key = int(s1.id), str(s1.natural_shift_key)
+
+        exc_dto = await performance_service.create_performance_exception(
+            driver_identity=CanonicalDriverIdentity.for_scheduler("Avery"),
+            shift_date=date(2026, 12, 10),
+            category=PerformanceExceptionCategory.VEHICLE_FAILURE,
+            linked_shift_record_id=s1_id,
+            linked_logical_shift_key=s1_key,
+            notes="Must stay linked after aborted reversal",
+            auth_context=_MGR_A,
+            session_factory=sf,
+        )
+
+        # Install real SQLite trigger aborting either midway DELETE or final snapshot INSERT
+        async with engine.begin() as conn:
+            await conn.execute(text(trigger_sql))
+
+        epoch_before = get_samsara_import_cache_epoch()
+        hook_calls: list[BatchReversalResult] = []
+        with pytest.raises((IntegrityError, OperationalError)):
+            await reverse_samsara_import_batch(
+                batch_a,
+                auth_context=_MGR_A,
+                as_of_date=_AS_OF,
+                session_factory=sf,
+                on_reversal_success=hook_calls.append,
+            )
+
+        assert get_samsara_import_cache_epoch() == epoch_before
+        assert hook_calls == []
+
+        # Verify on a BRAND-NEW INDEPENDENT SQLite engine/connection that NOTHING changed!
+        verify_engine = create_async_engine(db_url, future=True)
+        verify_sf = async_sessionmaker(verify_engine, expire_on_commit=False)
+        try:
+            async with verify_sf() as vs:
+                batch_row = await vs.get(SamsaraImportBatchORM, batch_a)
+                assert batch_row is not None
+                assert batch_row.status == ImportBatchStatus.COMMITTED.value
+                assert batch_row.rolled_back_at is None
+                assert batch_row.rolled_back_by is None
+                assert batch_row.version == 1
+
+                shift_cnt = await vs.scalar(
+                    select(func.count()).select_from(SamsaraShiftRecordORM)
+                )
+                assert int(shift_cnt or 0) == 2
+
+                exc_row = await vs.get(PerformanceExceptionORM, exc_dto.exception_id)
+                assert exc_row is not None
+                assert exc_row.samsara_shift_record_id == s1_id
+                assert exc_row.logical_shift_key == s1_key
+
+                rev_snap_cnt = await vs.scalar(
+                    select(func.count())
+                    .select_from(RankingSnapshotORM)
+                    .where(RankingSnapshotORM.cause == CAUSE_SAMSARA_REVERSAL)
+                )
+                assert int(rev_snap_cnt or 0) == 0
+        finally:
+            await verify_engine.dispose()
+
+        # Drop trigger and retry -> MUST succeed cleanly!
+        async with engine.begin() as conn:
+            await conn.execute(text(f"DROP TRIGGER {trigger_name}"))
+
+        retry_res = await reverse_samsara_import_batch(
+            batch_a,
+            auth_context=_MGR_A,
+            as_of_date=_AS_OF,
+            session_factory=sf,
+            on_reversal_success=hook_calls.append,
+        )
+        assert retry_res.reversed is True
+        assert retry_res.committed is True
+        assert retry_res.batch_status == ImportBatchStatus.ROLLED_BACK.value
+        assert len(retry_res.deleted_shift_ids) == 2
+        assert retry_res.unlinked_exception_count == 1
+        assert retry_res.ranking_snapshot is not None
+        assert retry_res.ranking_snapshot.cause == CAUSE_SAMSARA_REVERSAL
+        assert get_samsara_import_cache_epoch() == epoch_before + 1
+        assert len(hook_calls) == 1
+
+        # Confirm durable success on brand-new independent connection
+        verify_engine2 = create_async_engine(db_url, future=True)
+        verify_sf2 = async_sessionmaker(verify_engine2, expire_on_commit=False)
+        try:
+            async with verify_sf2() as vs2:
+                batch_row2 = await vs2.get(SamsaraImportBatchORM, batch_a)
+                assert batch_row2 is not None
+                assert batch_row2.status == ImportBatchStatus.ROLLED_BACK.value
+                assert (
+                    int(
+                        (
+                            await vs2.scalar(
+                                select(func.count()).select_from(SamsaraShiftRecordORM)
+                            )
+                        )
+                        or 0
+                    )
+                    == 0
+                )
+                exc_row2 = await vs2.get(PerformanceExceptionORM, exc_dto.exception_id)
+                assert exc_row2 is not None
+                assert exc_row2.samsara_shift_record_id is None
+                assert exc_row2.logical_shift_key == s1_key
+                rev_snap_cnt2 = await vs2.scalar(
+                    select(func.count())
+                    .select_from(RankingSnapshotORM)
+                    .where(RankingSnapshotORM.cause == CAUSE_SAMSARA_REVERSAL)
+                )
+                assert int(rev_snap_cnt2 or 0) == 1
+        finally:
+            await verify_engine2.dispose()
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_reverse_in_session_never_self_commits_and_honors_caller_rollback(
+    tmp_path: Path,
+) -> None:
+    """`reverse_samsara_import_batch_in_session` flushes only; caller rollback leaves DB untouched."""
+    db_path = tmp_path / "caller_rollback.db"
+    db_url = f"sqlite+aiosqlite:///{db_path.as_posix()}"
+
+    engine = create_async_engine(db_url, future=True)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    sf = async_sessionmaker(engine, expire_on_commit=False)
+
+    try:
+        await _seed_base_db(sf)
+        res_a = await _commit_shifts(
+            sf,
+            [_make_shift_row(driver_name="Avery", shift_id="SH-NOCO-1")],
+        )
+        assert res_a.batch_id is not None
+        batch_a = res_a.batch_id
+        epoch_before = get_samsara_import_cache_epoch()
+
+        async with sf() as session:
+            in_sess_res = await reverse_samsara_import_batch_in_session(
+                session,
+                batch_a,
+                auth_context=_MGR_A,
+                as_of_date=_AS_OF,
+            )
+            assert in_sess_res.reversed is True
+            assert in_sess_res.committed is False
+            assert in_sess_res.cache_epoch is None
+            assert in_sess_res.ranking_snapshot is not None
+            await session.rollback()
+
+        assert get_samsara_import_cache_epoch() == epoch_before
+
+        verify_engine = create_async_engine(db_url, future=True)
+        verify_sf = async_sessionmaker(verify_engine, expire_on_commit=False)
+        try:
+            async with verify_sf() as vs:
+                batch_row = await vs.get(SamsaraImportBatchORM, batch_a)
+                assert batch_row is not None
+                assert batch_row.status == ImportBatchStatus.COMMITTED.value
+                assert (
+                    int(
+                        (
+                            await vs.scalar(
+                                select(func.count()).select_from(SamsaraShiftRecordORM)
+                            )
+                        )
+                        or 0
+                    )
+                    == 1
+                )
+                assert (
+                    int(
+                        (
+                            await vs.scalar(
+                                select(func.count())
+                                .select_from(RankingSnapshotORM)
+                                .where(
+                                    RankingSnapshotORM.cause == CAUSE_SAMSARA_REVERSAL
+                                )
+                            )
+                        )
+                        or 0
+                    )
+                    == 0
+                )
+        finally:
+            await verify_engine.dispose()
+    finally:
+        await engine.dispose()

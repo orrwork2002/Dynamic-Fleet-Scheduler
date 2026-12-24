@@ -23,13 +23,13 @@ import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from enum import StrEnum
 from types import MappingProxyType
 from typing import Any, TypeVar
 
-from sqlalchemy import select
+from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.attendance_time import coerce_db_utc_datetime
@@ -37,6 +37,7 @@ from src.auth import AuthContext, format_manager_actor, require_explicit_manager
 from src.database import (
     DriverProfileORM,
     PerformanceArchivedDriverORM,
+    PerformanceExceptionORM,
     SamsaraDriverMappingORM,
     SamsaraDriverSummaryORM,
     SamsaraHubSummaryORM,
@@ -98,20 +99,25 @@ class ImportBatchStatus(StrEnum):
 
 
 __all__ = [
+    "AppliedShiftReversalsResult",
     "CommittedBatchDigestRef",
     "FinalizedImportBatchResult",
     "IdentityWriteOperation",
     "IdentityWritePlan",
     "ImportBatchStatus",
     "ImportReferenceState",
+    "RolledBackImportBatchResult",
     "SessionFactory",
     "StagedIdentityWritesResult",
     "StagedShiftRevisionsWriteResult",
     "StagedSummariesWriteResult",
+    "apply_batch_shift_reversals_in_session",
+    "apply_shift_record_snapshot_to_row",
     "finalize_import_batch_in_session",
     "find_active_committed_batch_by_digest_in_session",
     "load_import_reference_state",
     "load_import_reference_state_in_session",
+    "mark_import_batch_rolled_back_in_session",
     "normalize_archived_driver_label",
     "plan_identity_decision_writes_in_session",
     "serialize_shift_record_snapshot",
@@ -1733,4 +1739,283 @@ async def finalize_import_batch_in_session(
         committed_at_utc=normalized_committed_at,
         version=int(batch_row.version),
         yellow_acknowledgements=MappingProxyType(dict(clean_yellow)),
+    )
+
+
+# ==============================================================================
+# ROW 27b — SESSION-BOUND SHIFT & BATCH REVERSAL PRIMITIVES (FLUSH ONLY)
+# ==============================================================================
+
+_REVERSAL_SQL_IN_CHUNK_SIZE: int = 500
+
+
+def _parse_optional_snapshot_utc(value: object, field_name: str) -> datetime | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(
+            f"Snapshot field {field_name!r} must be an ISO string or None."
+        )
+    parsed = datetime.fromisoformat(value.strip())
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        return parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
+
+
+def apply_shift_record_snapshot_to_row(
+    row: SamsaraShiftRecordORM,
+    snapshot: Mapping[str, Any],
+    *,
+    updated_at_utc: datetime,
+) -> None:
+    """Restores a `SamsaraShiftRecordORM` in-place from a canonical `before_json` snapshot.
+
+    Exact symmetric inverse of `serialize_shift_record_snapshot`: restores all shift
+    metrics, timestamps, `source_import_batch_id`, `last_updated_batch_id`, and `version`
+    while preserving `row.id` so linked `PerformanceExceptionORM` FKs remain intact.
+    """
+    if not isinstance(snapshot, Mapping) or not snapshot:
+        raise ValueError("snapshot must be a non-empty Mapping.")
+    if not isinstance(updated_at_utc, datetime) or (
+        updated_at_utc.tzinfo is None or updated_at_utc.utcoffset() is None
+    ):
+        raise ValueError("updated_at_utc must be a timezone-aware datetime.")
+
+    raw_disp = snapshot["displayed_speeding_pct"]
+    restored_disp = Decimal(str(raw_disp)) if raw_disp is not None else None
+    raw_on_duty = snapshot["on_duty_seconds"]
+    raw_tracked = snapshot["speed_tracked_seconds"]
+
+    row.canonical_driver_key = str(snapshot["canonical_driver_key"])
+    row.shift_date = date.fromisoformat(str(snapshot["shift_date"]))
+    row.on_duty_start_at = _parse_optional_snapshot_utc(
+        snapshot["on_duty_start_at"], "on_duty_start_at"
+    )
+    row.first_drive_departure_at = _parse_optional_snapshot_utc(
+        snapshot["first_drive_departure_at"], "first_drive_departure_at"
+    )
+    row.last_drive_return_at = _parse_optional_snapshot_utc(
+        snapshot["last_drive_return_at"], "last_drive_return_at"
+    )
+    row.off_duty_at = _parse_optional_snapshot_utc(
+        snapshot["off_duty_at"], "off_duty_at"
+    )
+    row.driving_seconds = int(snapshot["driving_seconds"])
+    row.break_seconds = int(snapshot["break_seconds"])
+    row.speeding_seconds = int(snapshot["speeding_seconds"])
+    row.on_duty_seconds = int(raw_on_duty) if raw_on_duty is not None else None
+    row.speed_tracked_seconds = int(raw_tracked) if raw_tracked is not None else None
+    row.displayed_speeding_pct = restored_disp
+    row.duty_record_incomplete = bool(snapshot["duty_record_incomplete"])
+    row.quality_codes_json = [str(c) for c in (snapshot["quality_codes_json"] or ())]
+    row.data_notes_sanitized = (
+        str(snapshot["data_notes_sanitized"])
+        if snapshot["data_notes_sanitized"] is not None
+        else None
+    )
+    row.samsara_shift_id = (
+        str(snapshot["samsara_shift_id"])
+        if snapshot["samsara_shift_id"] is not None
+        else None
+    )
+    row.natural_shift_key = str(snapshot["natural_shift_key"])
+    row.source_import_batch_id = int(snapshot["source_import_batch_id"])
+    row.last_updated_batch_id = int(snapshot["last_updated_batch_id"])
+    row.version = int(snapshot["version"])
+    row.updated_at = updated_at_utc.astimezone(UTC)
+
+
+@dataclass(frozen=True)
+class AppliedShiftReversalsResult:
+    """Flushed (uncommitted) shift restoration & deletion counts for Row `27b`."""
+
+    deleted_shift_ids: tuple[int, ...] = ()
+    restored_shift_ids: tuple[int, ...] = ()
+    unlinked_exception_count: int = 0
+
+
+@dataclass(frozen=True)
+class RolledBackImportBatchResult:
+    """Flushed (uncommitted) rolled-back batch metadata for Row `27b`."""
+
+    batch_id: int
+    status: str
+    rolled_back_at_utc: datetime
+    rolled_back_by: str
+    version: int
+
+
+async def apply_batch_shift_reversals_in_session(
+    session: AsyncSession,
+    *,
+    batch_id: int,
+    revisions: Sequence[SamsaraShiftRevisionORM],
+    auth_context: AuthContext | None,
+) -> AppliedShiftReversalsResult:
+    """Applies shift restorations and owned-insert deletions inside `session` (flush only).
+
+    - Enforces `require_explicit_manager(auth_context)` and `batch_id >= 1` BEFORE ANY SQL.
+    - Locks affected `SamsaraShiftRecordORM` rows via `.with_for_update()`.
+    - Processes `revisions` in reverse `(sequence_no DESC, id DESC)` order.
+    - Explicitly nulls `PerformanceExceptionORM.samsara_shift_record_id` BEFORE deleting
+      owned inserted shift rows (identical `SET NULL` preservation across SQLite & PG,
+      preserving every exception row, `logical_shift_key`, notes, flags, and audit log).
+    - NEVER commits on its own.
+    """
+    require_explicit_manager(auth_context)
+    valid_batch_id = _require_positive_batch_id(batch_id)
+    if not revisions:
+        return AppliedShiftReversalsResult()
+
+    ordered_revs = sorted(
+        revisions,
+        key=lambda r: (int(r.sequence_no), int(r.id)),
+        reverse=True,
+    )
+    unique_keys = list(
+        dict.fromkeys(str(rev.logical_shift_key) for rev in ordered_revs)
+    )
+
+    locked_by_key: dict[str, SamsaraShiftRecordORM] = {}
+    for idx in range(0, len(unique_keys), _REVERSAL_SQL_IN_CHUNK_SIZE):
+        key_chunk = unique_keys[idx : idx + _REVERSAL_SQL_IN_CHUNK_SIZE]
+        rows = (
+            (
+                await session.execute(
+                    select(SamsaraShiftRecordORM)
+                    .where(SamsaraShiftRecordORM.natural_shift_key.in_(key_chunk))
+                    .with_for_update()
+                )
+            )
+            .scalars()
+            .all()
+        )
+        for s_row in rows:
+            locked_by_key[str(s_row.natural_shift_key)] = s_row
+
+    now_utc = datetime.now(UTC)
+    restored_ids_ordered: list[int] = []
+    deleted_ids_ordered: list[int] = []
+    deleted_id_set: set[int] = set()
+
+    for rev in ordered_revs:
+        if int(rev.batch_id) != valid_batch_id:
+            raise ValueError(
+                f"Revision id={rev.id} belongs to batch_id={rev.batch_id}, "
+                f"expected batch_id={valid_batch_id}."
+            )
+        l_key = str(rev.logical_shift_key)
+        target_row = locked_by_key.get(l_key)
+        if target_row is None:
+            raise ValueError(
+                f"Target SamsaraShiftRecordORM missing during reversal for key={l_key!r}."
+            )
+        row_id = int(target_row.id)
+        if rev.operation == "update":
+            if not isinstance(rev.before_json, Mapping) or not rev.before_json:
+                raise ValueError(
+                    f"Update revision id={rev.id} is missing valid before_json."
+                )
+            apply_shift_record_snapshot_to_row(
+                target_row,
+                rev.before_json,
+                updated_at_utc=now_utc,
+            )
+            if row_id not in restored_ids_ordered:
+                restored_ids_ordered.append(row_id)
+        elif rev.operation == "insert":
+            if row_id not in deleted_id_set:
+                deleted_id_set.add(row_id)
+                deleted_ids_ordered.append(row_id)
+        else:
+            raise ValueError(
+                f"Unsupported revision operation {rev.operation!r} on revision id={rev.id}."
+            )
+
+    # Flush in-place update restorations before unlinking & deleting owned inserts.
+    if restored_ids_ordered:
+        await session.flush()
+
+    unlinked_exception_count = 0
+    if deleted_ids_ordered:
+        for idx in range(0, len(deleted_ids_ordered), _REVERSAL_SQL_IN_CHUNK_SIZE):
+            id_chunk = deleted_ids_ordered[idx : idx + _REVERSAL_SQL_IN_CHUNK_SIZE]
+            # Explicitly SET NULL on linked performance exceptions BEFORE deleting shifts
+            # so SQLite (even without PRAGMA foreign_keys=ON) and PG behave identically.
+            unlink_res = await session.execute(
+                update(PerformanceExceptionORM)
+                .where(PerformanceExceptionORM.samsara_shift_record_id.in_(id_chunk))
+                .values(samsara_shift_record_id=None)
+                .execution_options(synchronize_session="fetch")
+            )
+            unlinked_exception_count += int(getattr(unlink_res, "rowcount", 0) or 0)
+
+            await session.execute(
+                delete(SamsaraShiftRecordORM)
+                .where(SamsaraShiftRecordORM.id.in_(id_chunk))
+                .execution_options(synchronize_session="fetch")
+            )
+        await session.flush()
+
+    final_restored = tuple(
+        r_id for r_id in restored_ids_ordered if r_id not in deleted_id_set
+    )
+    return AppliedShiftReversalsResult(
+        deleted_shift_ids=tuple(deleted_ids_ordered),
+        restored_shift_ids=final_restored,
+        unlinked_exception_count=unlinked_exception_count,
+    )
+
+
+async def mark_import_batch_rolled_back_in_session(
+    session: AsyncSession,
+    *,
+    batch_id: int,
+    rolled_back_at_utc: datetime,
+    auth_context: AuthContext | None,
+) -> RolledBackImportBatchResult:
+    """Transitions a locked `committed` batch row to `rolled_back` inside `session` (flush only)."""
+    ctx = require_explicit_manager(auth_context)
+    valid_batch_id = _require_positive_batch_id(batch_id)
+    if not isinstance(rolled_back_at_utc, datetime):
+        raise TypeError(
+            "rolled_back_at_utc must be a timezone-aware datetime, "
+            f"got {type(rolled_back_at_utc).__name__}."
+        )
+    if rolled_back_at_utc.tzinfo is None or rolled_back_at_utc.utcoffset() is None:
+        raise ValueError("rolled_back_at_utc must be timezone-aware.")
+    normalized_rb_at = rolled_back_at_utc.astimezone(UTC)
+
+    batch_row = (
+        (
+            await session.execute(
+                select(SamsaraImportBatchORM)
+                .where(SamsaraImportBatchORM.id == valid_batch_id)
+                .with_for_update()
+            )
+        )
+        .scalars()
+        .first()
+    )
+    if batch_row is None:
+        raise ValueError(f"SamsaraImportBatchORM id={valid_batch_id} not found.")
+    if batch_row.status != ImportBatchStatus.COMMITTED.value:
+        raise ValueError(
+            f"Cannot mark SamsaraImportBatchORM id={valid_batch_id} rolled_back from "
+            f"status={batch_row.status!r}; expected 'committed'."
+        )
+
+    actor = format_manager_actor(ctx)
+    batch_row.status = ImportBatchStatus.ROLLED_BACK.value
+    batch_row.rolled_back_at = normalized_rb_at
+    batch_row.rolled_back_by = actor
+    batch_row.version = int(batch_row.version) + 1
+    await session.flush()
+
+    return RolledBackImportBatchResult(
+        batch_id=int(batch_row.id),
+        status=str(batch_row.status),
+        rolled_back_at_utc=normalized_rb_at,
+        rolled_back_by=actor,
+        version=int(batch_row.version),
     )

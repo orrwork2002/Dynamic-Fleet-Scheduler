@@ -1,17 +1,18 @@
-"""Read-only Samsara import batch reversal safety evaluation (`D-014i`, Row 27a).
+"""Samsara import batch reversal safety evaluation & atomic execution (`D-008`, `D-014i`, Task 27).
 
-Determines whether a committed Samsara CSV import batch can be reversed without
-overwriting later committed batches or out-of-band modifications:
-- Enforces `require_explicit_manager(auth_context)` and `batch_id` validation BEFORE
-  opening any database session or executing SQL.
-- Strictly READ-ONLY (zero DB writes; mutation execution belongs exclusively to Row 27b).
-- Reuses `serialize_shift_record_snapshot` from `src.samsara_import_store` directly to
-  compare each live `SamsaraShiftRecordORM` row against the batch's recorded `after_json`.
-- Verifies `version`, `last_updated_batch_id`, canonical after-image equality, and
-  restore-ready `before_json` for every `update` revision.
-- Builds direct and transitive dependent committed-batch graphs to compute
-  `blocking_batch_ids` and `recommended_safe_order` (newest dependent committed batch
-  first, ending with the target `batch_id`).
+Provides:
+- Read-only reversal safety verification (`evaluate_batch_reversal_safety_in_session` &
+  `evaluate_batch_reversal_safety`): validates live versions, owning batches, canonical
+  after-images (reusing `serialize_shift_record_snapshot`), restore-ready `before_json`,
+  and transitive committed-batch dependency graphs (`blocking_batch_ids`,
+  `recommended_safe_order`).
+- Atomic, D-008-locked reversal execution (`reverse_samsara_import_batch_in_session` &
+  `reverse_samsara_import_batch`): reverses ONLY the target batch's owned shift inserts
+  and updates in reverse `sequence_no` order while preserving all non-owned records
+  (mappings, archived drivers, performance exceptions + `logical_shift_key` + audit logs,
+  coaching, frozen reviews, prior ranking snapshots, shift revisions, and published
+  schedules), marks the batch `rolled_back`, appends ONE `CAUSE_SAMSARA_REVERSAL` ranking
+  snapshot in the SAME transaction, and invalidates cached views strictly post-commit.
 
 Zero `streamlit` imports.
 """
@@ -19,9 +20,9 @@ Zero `streamlit` imports.
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
-from datetime import UTC, datetime
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
+from datetime import UTC, date, datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
@@ -29,15 +30,31 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.attendance_time import coerce_db_utc_datetime
-from src.auth import AuthContext, require_explicit_manager
+from src.auth import AuthContext, format_manager_actor, require_explicit_manager
 from src.database import (
     SamsaraImportBatchORM,
     SamsaraShiftRecordORM,
     SamsaraShiftRevisionORM,
+    get_db_session,
+    init_db,
+)
+from src.models import DriverProfile
+from src.performance_models import RankingSnapshotDTO
+from src.ranking_history_store import (
+    CAUSE_SAMSARA_REVERSAL,
+    MAX_EVENT_ID_LEN,
+    append_ranking_snapshot_in_session,
+)
+from src.ranking_store import _acquire_d008_system_lock
+from src.samsara_import_service import (
+    _bump_samsara_import_cache_epoch,
+    get_samsara_import_cache_epoch,
 )
 from src.samsara_import_store import (
     ImportBatchStatus,
     SessionFactory,
+    apply_batch_shift_reversals_in_session,
+    mark_import_batch_rolled_back_in_session,
     run_import_read_session,
     serialize_shift_record_snapshot,
 )
@@ -47,9 +64,12 @@ __all__ = [
     "BatchReversalError",
     "BatchReversalNotFoundError",
     "BatchReversalPlan",
+    "BatchReversalResult",
     "ReversalConflictItem",
     "evaluate_batch_reversal_safety",
     "evaluate_batch_reversal_safety_in_session",
+    "reverse_samsara_import_batch",
+    "reverse_samsara_import_batch_in_session",
 ]
 
 _SQL_IN_CHUNK_SIZE: int = 500
@@ -945,3 +965,285 @@ async def evaluate_batch_reversal_safety(
         session=session,
         session_factory=session_factory,
     )
+
+
+def _validate_optional_snapshot_event_id(snapshot_event_id: str | None) -> str | None:
+    """Validates optional `snapshot_event_id` BEFORE ANY SQL executes."""
+    if snapshot_event_id is None:
+        return None
+    if not isinstance(snapshot_event_id, str):
+        raise TypeError(
+            "snapshot_event_id must be a str or None, "
+            f"got {type(snapshot_event_id).__name__}."
+        )
+    cleaned = snapshot_event_id.strip()
+    if not cleaned:
+        raise ValueError("snapshot_event_id must be non-empty when provided.")
+    if len(cleaned) > MAX_EVENT_ID_LEN:
+        raise ValueError(
+            f"snapshot_event_id must be at most {MAX_EVENT_ID_LEN} characters, "
+            f"got {len(cleaned)}."
+        )
+    return cleaned
+
+
+def _validate_optional_as_of_date(as_of_date: date | None) -> date | None:
+    if as_of_date is None:
+        return None
+    if not isinstance(as_of_date, date) or isinstance(as_of_date, datetime):
+        raise TypeError(
+            f"as_of_date must be datetime.date or None, got {type(as_of_date).__name__}."
+        )
+    return as_of_date
+
+
+@dataclass(frozen=True)
+class BatchReversalResult:
+    """Immutable result of reversing a committed Samsara CSV import batch (`D-014i`, Row 27b)."""
+
+    reversed: bool
+    committed: bool
+    is_already_rolled_back: bool
+    batch_id: int
+    batch_status: str
+    actor: str
+    rolled_back_at_utc: datetime | None
+    deleted_shift_ids: tuple[int, ...] = ()
+    restored_shift_ids: tuple[int, ...] = ()
+    unlinked_exception_count: int = 0
+    plan: BatchReversalPlan | None = None
+    ranking_snapshot: RankingSnapshotDTO | None = None
+    cache_epoch: int | None = None
+
+
+async def reverse_samsara_import_batch_in_session(
+    session: AsyncSession,
+    batch_id: int,
+    *,
+    auth_context: AuthContext | None,
+    drivers: Sequence[DriverProfile] | None = None,
+    as_of_date: date | None = None,
+    snapshot_event_id: str | None = None,
+) -> BatchReversalResult:
+    """Executes D-008 guarded batch reversal inside a caller-owned session (flush only).
+
+    - Enforces `require_explicit_manager(auth_context)` and input checks BEFORE ANY SQL.
+    - Acquires `_acquire_d008_system_lock(session)`, locks the target batch row via
+      `.with_for_update()`, and re-evaluates `evaluate_batch_reversal_safety_in_session`
+      inside the SAME locked transaction.
+    - Returns idempotently with 0 DB writes and `ranking_snapshot=None` if already rolled back.
+    - Raises `BatchReversalConflictError(plan=plan)` with 0 DB writes if unsafe.
+    - Reverses ONLY owned inserts/updates, marks batch `rolled_back`, and appends ONE
+      `CAUSE_SAMSARA_REVERSAL` ranking snapshot inside the same transaction.
+    - NEVER commits on its own (`committed=False`, `cache_epoch=None`).
+    """
+    # 1. Fail-closed RBAC & strict input validation BEFORE ANY SQL.
+    ctx = require_explicit_manager(auth_context)
+    valid_batch_id = _validate_positive_int(batch_id, "batch_id")
+    resolved_as_of = _validate_optional_as_of_date(as_of_date)
+    cleaned_event_id = _validate_optional_snapshot_event_id(snapshot_event_id)
+    actor = format_manager_actor(ctx)
+
+    # 2. Acquire canonical D-008 outer lock BEFORE locking batch row & re-evaluating safety.
+    await _acquire_d008_system_lock(session)
+
+    batch_row = (
+        (
+            await session.execute(
+                select(SamsaraImportBatchORM)
+                .where(SamsaraImportBatchORM.id == valid_batch_id)
+                .with_for_update()
+            )
+        )
+        .scalars()
+        .first()
+    )
+    if batch_row is None:
+        raise BatchReversalNotFoundError(
+            f"Samsara import batch id={valid_batch_id} was not found.",
+            batch_id=valid_batch_id,
+        )
+
+    # 3. Authoritative reversal safety check inside the SAME locked session.
+    plan = await evaluate_batch_reversal_safety_in_session(
+        session,
+        valid_batch_id,
+        auth_context=ctx,
+    )
+
+    # 4. Idempotent repeat undo -> 0 DB writes, 0 snapshots.
+    if plan.is_already_rolled_back:
+        return BatchReversalResult(
+            reversed=False,
+            committed=False,
+            is_already_rolled_back=True,
+            batch_id=valid_batch_id,
+            batch_status=plan.batch_status,
+            actor=actor,
+            rolled_back_at_utc=coerce_db_utc_datetime(batch_row.rolled_back_at),
+            deleted_shift_ids=(),
+            restored_shift_ids=(),
+            unlinked_exception_count=0,
+            plan=plan,
+            ranking_snapshot=None,
+            cache_epoch=None,
+        )
+
+    # 5. Refuse conflicting reversals atomically with 0 DB writes.
+    if not plan.can_reverse:
+        raise BatchReversalConflictError(
+            f"Cannot safely reverse Samsara import batch id={valid_batch_id}: "
+            f"{len(plan.conflicts)} conflict(s) detected.",
+            plan=plan,
+        )
+
+    # 6. Load batch revisions in reverse order and reverse ONLY owned shift mutations.
+    revisions = (
+        (
+            await session.execute(
+                select(SamsaraShiftRevisionORM)
+                .where(SamsaraShiftRevisionORM.batch_id == valid_batch_id)
+                .order_by(
+                    SamsaraShiftRevisionORM.sequence_no.desc(),
+                    SamsaraShiftRevisionORM.id.desc(),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+
+    shift_reversals = await apply_batch_shift_reversals_in_session(
+        session,
+        batch_id=valid_batch_id,
+        revisions=revisions,
+        auth_context=ctx,
+    )
+
+    # 7. Mark batch rolled_back (excludes summaries & frees digest/window for re-import).
+    rolled_back_at_utc = datetime.now(UTC)
+    rb_batch = await mark_import_batch_rolled_back_in_session(
+        session,
+        batch_id=valid_batch_id,
+        rolled_back_at_utc=rolled_back_at_utc,
+        auth_context=ctx,
+    )
+
+    # 8. Append ONE immutable CAUSE_SAMSARA_REVERSAL ranking snapshot inside SAME transaction.
+    resolved_event_id = (
+        cleaned_event_id
+        if cleaned_event_id is not None
+        else f"{CAUSE_SAMSARA_REVERSAL}:batch:{valid_batch_id}"
+    )
+    ranking_snapshot = await append_ranking_snapshot_in_session(
+        session,
+        cause=CAUSE_SAMSARA_REVERSAL,
+        auth_context=ctx,
+        drivers=drivers,
+        as_of_date=resolved_as_of,
+        event_id=resolved_event_id,
+        import_batch_id=valid_batch_id,
+        input_summary_extra={
+            "reversed_batch_id": valid_batch_id,
+            "deleted_shift_count": len(shift_reversals.deleted_shift_ids),
+            "restored_shift_count": len(shift_reversals.restored_shift_ids),
+            "unlinked_exception_count": shift_reversals.unlinked_exception_count,
+        },
+    )
+
+    return BatchReversalResult(
+        reversed=True,
+        committed=False,
+        is_already_rolled_back=False,
+        batch_id=valid_batch_id,
+        batch_status=rb_batch.status,
+        actor=rb_batch.rolled_back_by,
+        rolled_back_at_utc=rb_batch.rolled_back_at_utc,
+        deleted_shift_ids=shift_reversals.deleted_shift_ids,
+        restored_shift_ids=shift_reversals.restored_shift_ids,
+        unlinked_exception_count=shift_reversals.unlinked_exception_count,
+        plan=plan,
+        ranking_snapshot=ranking_snapshot,
+        cache_epoch=None,
+    )
+
+
+async def reverse_samsara_import_batch(
+    batch_id: int,
+    *,
+    auth_context: AuthContext | None,
+    drivers: Sequence[DriverProfile] | None = None,
+    as_of_date: date | None = None,
+    snapshot_event_id: str | None = None,
+    session_factory: SessionFactory | None = None,
+    on_reversal_success: Callable[[BatchReversalResult], None] | None = None,
+) -> BatchReversalResult:
+    """Atomically reverses a committed Samsara import batch with post-commit invalidation.
+
+    - Enforces `require_explicit_manager(auth_context)` and input checks BEFORE opening
+      any database session or executing SQL.
+    - Executes `reverse_samsara_import_batch_in_session` inside ONE transaction under
+      the D-008 outer lock and commits ONCE.
+    - On already-rolled-back batches, rolls back cleanly with 0 writes, 0 snapshots,
+      no cache epoch bump, and no `on_reversal_success` callback.
+    - On any conflict, validation, DB, or snapshot failure, rolls back the entire
+      transaction and leaves cache epoch & `on_reversal_success` untouched.
+    - Increments `get_samsara_import_cache_epoch()` and invokes `on_reversal_success`
+      STRICTLY AFTER `commit()` succeeds.
+    """
+    ctx = require_explicit_manager(auth_context)
+    valid_batch_id = _validate_positive_int(batch_id, "batch_id")
+    resolved_as_of = _validate_optional_as_of_date(as_of_date)
+    cleaned_event_id = _validate_optional_snapshot_event_id(snapshot_event_id)
+    if on_reversal_success is not None and not callable(on_reversal_success):
+        raise TypeError(
+            "on_reversal_success must be callable or None, "
+            f"got {type(on_reversal_success).__name__}."
+        )
+
+    async def _run_in_db(db: AsyncSession) -> BatchReversalResult:
+        try:
+            staged_result = await reverse_samsara_import_batch_in_session(
+                db,
+                valid_batch_id,
+                auth_context=ctx,
+                drivers=drivers,
+                as_of_date=resolved_as_of,
+                snapshot_event_id=cleaned_event_id,
+            )
+            if staged_result.is_already_rolled_back:
+                await db.rollback()
+                return staged_result
+            await db.commit()
+            return staged_result
+        except BaseException:
+            await db.rollback()
+            raise
+
+    if session_factory is not None:
+        async with session_factory() as db:
+            tx_result = await _run_in_db(db)
+    else:
+        await init_db()
+        async with get_db_session() as db:
+            tx_result = await _run_in_db(db)
+
+    if tx_result.is_already_rolled_back:
+        return replace(
+            tx_result,
+            reversed=False,
+            committed=False,
+            cache_epoch=get_samsara_import_cache_epoch(),
+        )
+
+    # Strictly post-commit: DB transaction is now durably committed.
+    new_epoch = _bump_samsara_import_cache_epoch()
+    final_result = replace(
+        tx_result,
+        reversed=True,
+        committed=True,
+        cache_epoch=new_epoch,
+    )
+    if on_reversal_success is not None:
+        on_reversal_success(final_result)
+    return final_result
