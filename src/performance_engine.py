@@ -8,6 +8,7 @@ and ZERO `src.samsara_csv` imports.
 from __future__ import annotations
 
 import hashlib
+import re
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -1028,9 +1029,24 @@ def compare_driver_summary(
     )
 
 
+_HUB_UNIT_SUFFIX_RE = re.compile(
+    r"\(\s*(?:hh:mm(?::ss)?|shift\s+began[^)]*)\s*\)",
+    re.IGNORECASE,
+)
+
+
 def _normalize_hub_metric_key(metric_name: str) -> str:
-    """Normalizes a CSV 3 hub summary metric label for deterministic matching."""
-    cleaned = "".join(ch if ch.isalnum() else " " for ch in metric_name.strip().lower())
+    """Normalizes a CSV 3 hub summary metric label while preserving comparison operators."""
+    text = _HUB_UNIT_SUFFIX_RE.sub(" ", metric_name.strip().lower())
+    text = (
+        text.replace(">=", " gte ")
+        .replace("≥", " gte ")
+        .replace("<=", " lte ")
+        .replace("≤", " lte ")
+        .replace("<", " lt ")
+        .replace(">", " gt ")
+    )
+    cleaned = "".join(ch if ch.isalnum() else " " for ch in text)
     return " ".join(cleaned.split())
 
 
@@ -1076,7 +1092,13 @@ def compare_hub_summaries(
                     computed_count=prod.total_shifts,
                 )
                 delta_dec = Decimal(prod.total_shifts - exp_int)
-        elif norm in ("drivers with activity", "active drivers with activity"):
+            else:
+                matched = False
+        elif norm in (
+            "drivers with activity",
+            "active drivers with activity",
+            "drivers with at least one shift in window",
+        ):
             if row.numeric_value is not None:
                 exp_int = int(row.numeric_value)
                 issue = _compare_integer_field(
@@ -1089,7 +1111,13 @@ def compare_hub_summaries(
                     computed_count=drivers_with_activity,
                 )
                 delta_dec = Decimal(drivers_with_activity - exp_int)
-        elif norm in ("shifts 6 00", "shifts gte 6h", "shifts with 6 00 driving"):
+            else:
+                matched = False
+        elif norm in (
+            "shifts gte 6 00",
+            "shifts gte 6h",
+            "shifts with gte 6 00 driving",
+        ):
             if row.numeric_value is not None:
                 exp_int = int(row.numeric_value)
                 issue = _compare_integer_field(
@@ -1102,10 +1130,13 @@ def compare_hub_summaries(
                     computed_count=prod.shifts_gte_6h,
                 )
                 delta_dec = Decimal(prod.shifts_gte_6h - exp_int)
+            else:
+                matched = False
         elif norm in (
             "shifts meeting 6 30 target",
-            "shifts 6 30",
+            "shifts gte 6 30",
             "shifts gte 6h30",
+            "shifts with gte 6 30 driving",
         ):
             if row.numeric_value is not None:
                 exp_int = int(row.numeric_value)
@@ -1119,10 +1150,13 @@ def compare_hub_summaries(
                     computed_count=prod.shifts_gte_6h30_fixed,
                 )
                 delta_dec = Decimal(prod.shifts_gte_6h30_fixed - exp_int)
+            else:
+                matched = False
         elif norm in (
             "shifts meeting 7 00 target",
-            "shifts 7 00",
+            "shifts gte 7 00",
             "shifts gte 7h",
+            "shifts with gte 7 00 driving",
         ):
             if row.numeric_value is not None:
                 exp_int = int(row.numeric_value)
@@ -1136,7 +1170,14 @@ def compare_hub_summaries(
                     computed_count=prod.shifts_gte_7h,
                 )
                 delta_dec = Decimal(prod.shifts_gte_7h - exp_int)
-        elif norm in ("shifts 6 00 driving", "shifts lt 6h", "shifts under 6 00"):
+            else:
+                matched = False
+        elif norm in (
+            "shifts lt 6 00",
+            "shifts lt 6h",
+            "shifts under 6 00",
+            "shifts with lt 6 00 driving",
+        ):
             if row.numeric_value is not None:
                 exp_int = int(row.numeric_value)
                 issue = _compare_integer_field(
@@ -1149,7 +1190,14 @@ def compare_hub_summaries(
                     computed_count=prod.shifts_lt_6h,
                 )
                 delta_dec = Decimal(prod.shifts_lt_6h - exp_int)
-        elif norm in ("shifts lt 4h", "shifts under 4 00"):
+            else:
+                matched = False
+        elif norm in (
+            "shifts lt 4 00",
+            "shifts lt 4h",
+            "shifts under 4 00",
+            "shifts with lt 4 00 driving",
+        ):
             if row.numeric_value is not None:
                 exp_int = int(row.numeric_value)
                 issue = _compare_integer_field(
@@ -1162,6 +1210,8 @@ def compare_hub_summaries(
                     computed_count=prod.shifts_lt_4h,
                 )
                 delta_dec = Decimal(prod.shifts_lt_4h - exp_int)
+            else:
+                matched = False
         # Duration metrics (±2 min inclusive).
         elif norm in ("total driving duration", "total drive time") and (
             row.duration_seconds is not None
@@ -1252,6 +1302,30 @@ def compare_hub_summaries(
                 round_half_up_minutes(safety.total_speeding_seconds)
                 - round_half_up_minutes(row.duration_seconds)
             )
+        elif norm in (
+            "speed tracked driving duration",
+            "applicable driving duration for speeding",
+            "total speed tracked driving duration",
+        ) and (row.duration_seconds is not None):
+            if (
+                safety.provenance is SpeedingProvenance.EXACT_SHIFT
+                and safety.total_speed_tracked_seconds is not None
+            ):
+                issue = _compare_duration_field(
+                    issue_prefix=prefix,
+                    filename=filename,
+                    source=CsvFileKind.HUB_SUMMARY,
+                    field_name=row.metric_name,
+                    alias="Hub Summary",
+                    expected_seconds=row.duration_seconds,
+                    computed_seconds=float(safety.total_speed_tracked_seconds),
+                )
+                delta_dec = Decimal(
+                    round_half_up_minutes(safety.total_speed_tracked_seconds)
+                    - round_half_up_minutes(row.duration_seconds)
+                )
+            else:
+                matched = False
         # Percentage metrics (±0.02 pp inclusive).
         elif norm in (
             "pooled speeding percentage",
@@ -1423,8 +1497,10 @@ def evaluate_shift_departure_delays(
                 excluded_n += 1
                 continue
 
-            dep_pt = shift.first_drive_departure_utc.astimezone(PT_TZ)
-            delay_sec = round((dep_pt - scheduled_pt).total_seconds())
+            scheduled_utc = scheduled_pt.astimezone(UTC)
+            delay_sec = round(
+                (shift.first_drive_departure_utc - scheduled_utc).total_seconds()
+            )
             if DEPARTURE_DELAY_MIN_SECONDS <= delay_sec <= DEPARTURE_DELAY_MAX_SECONDS:
                 found_first = True
                 qualifying_n += 1
@@ -1593,6 +1669,12 @@ def reduce_attendance(
     # Operational attendance/punctuality exclusions from active PerformanceExceptionDTOs.
     attendance_excluded_keys: set[tuple[date, str | None, str | None]] = set()
     punctuality_excluded_keys: set[tuple[date, str | None, str | None]] = set()
+    unexcused_tardy_events = [
+        ev
+        for ev in filtered_events
+        if ev.event_kind == "tardiness" and not ev.is_excused
+    ]
+    excluded_tardy_indices: set[int] = set()
     applied_reasons: list[str] = []
     seen_reason_keys: set[tuple[int | None, str]] = set()
 
@@ -1617,6 +1699,19 @@ def reduce_attendance(
             and exc_key not in attendance_excluded_keys
         ):
             punctuality_excluded_keys.add(exc_key)
+            # Also exclude any matching unexcused tardy from on_time_pct numerator.
+            for t_idx, t_ev in enumerate(unexcused_tardy_events):
+                t_key = (
+                    t_ev.shift_date,
+                    t_ev.scheduled_vehicle_id,
+                    t_ev.scheduled_shift_key,
+                )
+                if t_key == exc_key or (
+                    exc.scheduled_vehicle_id is None
+                    and exc.scheduled_shift_key is None
+                    and t_ev.shift_date == exc.shift_date
+                ):
+                    excluded_tardy_indices.add(t_idx)
 
         if affects:
             reason_text = format_exception_reason(exc)
@@ -1631,9 +1726,15 @@ def reduce_attendance(
     verified_worked_opportunities = max(
         0, effective_scheduled - unexcused_absences - len(punctuality_excluded_keys)
     )
+    effective_unexcused_tardies_for_on_time = max(
+        0, unexcused_tardies - len(excluded_tardy_indices)
+    )
 
     if verified_worked_opportunities > 0:
-        raw_ot = 100.0 * (1.0 - unexcused_tardies / verified_worked_opportunities)
+        raw_ot = 100.0 * (
+            1.0
+            - effective_unexcused_tardies_for_on_time / verified_worked_opportunities
+        )
         on_time_pct: float | None = max(0.0, min(100.0, raw_ot))
     else:
         on_time_pct = None
@@ -1829,7 +1930,7 @@ def compute_data_coverage(
 def classify_driver_shift_type(
     driver_identity: CanonicalDriverIdentity,
     shifts: Sequence[SamsaraShiftRecordDTO],
-    roster_shift_types: Mapping[str, str] = (),  # type: ignore[assignment]
+    roster_shift_types: Mapping[str, str] | None = None,
     policy: PerformancePolicyConfig = _DEFAULT_POLICY,
 ) -> str | None:
     """Determines `'Morning'` or `'Afternoon'` for active roster and archived drivers (`D-014f`).
@@ -1838,12 +1939,13 @@ def classify_driver_shift_type(
     - Archived performance-only drivers (or unlisted drivers) classify by the
       majority of their shifts' actual PT start times vs `shift_midpoint_cutoff_time` (`12:00`).
     """
+    roster_map = roster_shift_types or {}
     if (
         driver_identity.kind is DriverIdentityKind.SCHEDULER
         and driver_identity.scheduler_driver_name is not None
-        and driver_identity.scheduler_driver_name in roster_shift_types
+        and driver_identity.scheduler_driver_name in roster_map
     ):
-        return roster_shift_types[driver_identity.scheduler_driver_name]
+        return roster_map[driver_identity.scheduler_driver_name]
 
     morning_n = 0
     afternoon_n = 0
@@ -2227,12 +2329,25 @@ def build_hub_overview(
         identity_by_key[key] = s.driver_identity
 
     prev_shifts_by_driver: dict[str, list[SamsaraShiftRecordDTO]] = defaultdict(list)
+    prev_identity_by_key: dict[str, CanonicalDriverIdentity] = {}
     for s in prev_in_window:
-        prev_shifts_by_driver[s.driver_identity.canonical_key].append(s)
+        p_key = s.driver_identity.canonical_key
+        prev_shifts_by_driver[p_key].append(s)
+        prev_identity_by_key[p_key] = s.driver_identity
+
+    # Include ALL previous-period drivers matching shift_type_filter (even if absent in current window).
+    included_prev_shifts: list[SamsaraShiftRecordDTO] = []
+    for p_key, p_shifts in prev_shifts_by_driver.items():
+        p_ident = prev_identity_by_key[p_key]
+        p_shift_type = classify_driver_shift_type(
+            p_ident, p_shifts, roster_shift_types=roster_map, policy=policy
+        )
+        if shift_type_filter is not None and p_shift_type != shift_type_filter:
+            continue
+        included_prev_shifts.extend(p_shifts)
 
     rows: list[HubOverviewRowDTO] = []
     included_shifts: list[SamsaraShiftRecordDTO] = []
-    included_prev_shifts: list[SamsaraShiftRecordDTO] = []
     active_with_activity = 0
     archived_with_activity = 0
 
@@ -2259,7 +2374,6 @@ def build_hub_overview(
 
         included_shifts.extend(d_shifts)
         d_prev_shifts = prev_shifts_by_driver.get(driver_key, [])
-        included_prev_shifts.extend(d_prev_shifts)
 
         d_excs = tuple(
             e

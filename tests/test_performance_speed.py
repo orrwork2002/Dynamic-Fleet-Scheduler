@@ -62,21 +62,21 @@ def _shift(
 
 def test_exact_pooled_speed_040_vs_wrong_041_and_wrong_039() -> None:
     """Proves exact pooled 8,880 / 2,205,660 = 0.40260058...% (0.40%) vs 0.41% mean and 0.39% drive."""
-    # Construct two shifts whose totals match the canonical 104-shift oracle:
+    # Totals match the canonical 104-shift oracle:
     # total_drive = 2,272,200 s, total_speeding = 8,880 s, total_tracked = 2,205,660 s.
-    # Choose unequal tracked denominators so mean of shift % != pooled % (0.41% vs 0.40%).
+    # Unequal tracked denominators yield mean of shift % = 0.4076% -> 0.41% != pooled 0.40%.
     s1 = _shift(
         shift_date=date(2026, 12, 10),
-        driving_seconds=1_172_200,
-        speeding_seconds=4_880,
-        speed_tracked_seconds=1_105_660,  # 0.441365%
+        driving_seconds=900_000,
+        speeding_seconds=3_680,
+        speed_tracked_seconds=855_660,  # 0.430077%
         natural_shift_key="p1",
     )
     s2 = _shift(
         shift_date=date(2026, 12, 11),
-        driving_seconds=1_100_000,
-        speeding_seconds=4_000,
-        speed_tracked_seconds=1_100_000,  # 0.363636%
+        driving_seconds=1_372_200,
+        speeding_seconds=5_200,
+        speed_tracked_seconds=1_350_000,  # 0.385185%
         natural_shift_key="p2",
     )
     res = resolve_hub_speeding([s1, s2], window=WINDOW_14D)
@@ -86,7 +86,14 @@ def test_exact_pooled_speed_040_vs_wrong_041_and_wrong_039() -> None:
     assert res.pooled_speeding_pct == pytest.approx(8_880 / 2_205_660 * 100.0)
     assert round_half_up_pct(res.pooled_speeding_pct or 0.0, 2) == Decimal("0.40")
 
-    # Verify falsification: total drive denominator gives 0.39%, NOT 0.40%
+    # Verify falsification 1: mean of shift percentages gives 0.41%, NOT 0.40%
+    wrong_mean_pct = round_half_up_pct(
+        ((3_680 / 855_660 * 100.0) + (5_200 / 1_350_000 * 100.0)) / 2.0, 2
+    )
+    assert wrong_mean_pct == Decimal("0.41")
+    assert wrong_mean_pct != Decimal("0.40")
+
+    # Verify falsification 2: total drive denominator gives 0.39%, NOT 0.40%
     wrong_drive_pct = round_half_up_pct(8_880 / 2_272_200 * 100.0, 2)
     assert wrong_drive_pct == Decimal("0.39")
     assert wrong_drive_pct != Decimal("0.40")
@@ -425,3 +432,139 @@ def test_integer_count_mismatch_invalidates_bridge_and_csv3_isolation() -> None:
         is SummaryValidationResult.MISMATCHED
     )
     assert any(i.severity is PreviewSeverity.YELLOW for i in hub_comp.issues)
+
+
+def test_hub_summary_canonical_labels_preserve_operators_and_unit_suffixes() -> None:
+    """Reconciles canonical hub.csv labels including >=6:00 vs <6:00, (HH:MM), and speed-tracked duration."""
+    drv = _driver("Grace")
+    # 1 shift >= 7:00 (420m) and 1 shift < 4:00 (210m): total drive 630m (10:30), avg 315m (05:15)
+    shifts = [
+        _shift(
+            driver=drv,
+            shift_date=date(2026, 12, 10),
+            driving_seconds=420 * 60,
+            on_duty_seconds=480 * 60,
+            break_seconds=60 * 60,
+            speeding_seconds=60,
+            speed_tracked_seconds=24_000,
+            natural_shift_key="g1",
+        ),
+        _shift(
+            driver=drv,
+            shift_date=date(2026, 12, 11),
+            driving_seconds=210 * 60,
+            on_duty_seconds=270 * 60,
+            break_seconds=60 * 60,
+            speeding_seconds=60,
+            speed_tracked_seconds=12_000,
+            natural_shift_key="g2",
+        ),
+    ]
+    # Total speeding = 120s (00:02), total tracked = 36,000s (10:00), pooled = 0.33%
+    hub_rows = [
+        SamsaraHubSummaryDTO(
+            metric_name="Drivers with at least one shift in window",
+            value_text="1",
+            numeric_value=Decimal(1),
+        ),
+        SamsaraHubSummaryDTO(
+            metric_name="Total shifts (shift began Dec 9-22)",
+            value_text="2",
+            numeric_value=Decimal(2),
+        ),
+        SamsaraHubSummaryDTO(
+            metric_name="Total drive time (HH:MM)",
+            value_text="10:30",
+            duration_seconds=630 * 60,
+        ),
+        SamsaraHubSummaryDTO(
+            metric_name="Avg drive time per shift (HH:MM)",
+            value_text="05:15",
+            duration_seconds=315 * 60,
+        ),
+        SamsaraHubSummaryDTO(
+            metric_name="Avg on-duty time per shift (HH:MM)",
+            value_text="06:15",
+            duration_seconds=375 * 60,
+        ),
+        SamsaraHubSummaryDTO(
+            metric_name="Avg total break time per shift (HH:MM)",
+            value_text="01:00",
+            duration_seconds=60 * 60,
+        ),
+        SamsaraHubSummaryDTO(
+            metric_name="Shifts with >=6:00 driving",
+            value_text="1",
+            numeric_value=Decimal(1),
+        ),
+        SamsaraHubSummaryDTO(
+            metric_name="Shifts with >=6:30 driving",
+            value_text="1",
+            numeric_value=Decimal(1),
+        ),
+        SamsaraHubSummaryDTO(
+            metric_name="Shifts with >=7:00 driving",
+            value_text="1",
+            numeric_value=Decimal(1),
+        ),
+        SamsaraHubSummaryDTO(
+            metric_name="Shifts with <6:00 driving",
+            value_text="1",
+            numeric_value=Decimal(1),
+        ),
+        SamsaraHubSummaryDTO(
+            metric_name="Shifts with <4:00 driving",
+            value_text="1",
+            numeric_value=Decimal(1),
+        ),
+        SamsaraHubSummaryDTO(
+            metric_name="Total speeding duration (HH:MM)",
+            value_text="00:02",
+            duration_seconds=120,
+        ),
+        SamsaraHubSummaryDTO(
+            metric_name="Speed-tracked driving duration (HH:MM)",
+            value_text="10:00",
+            duration_seconds=36_000,
+        ),
+        SamsaraHubSummaryDTO(
+            metric_name="Avg speeding percentage (pooled)",
+            value_text="0.33%",
+            numeric_value=Decimal("0.33"),
+        ),
+    ]
+    comp = compare_hub_summaries(hub_rows, shifts, window=WINDOW_14D)
+    assert comp.issues == ()
+    assert all(
+        r.validation_result is SummaryValidationResult.VALIDATED
+        for r in comp.hub_summaries
+    )
+
+    # Verify >=6:00 and <6:00 do NOT collide when counts differ (2 >=6h and 0 <6h)
+    two_long = [
+        shifts[0],
+        _shift(
+            driver=drv,
+            shift_date=date(2026, 12, 12),
+            driving_seconds=400 * 60,
+            natural_shift_key="g3",
+        ),
+    ]
+    dist_rows = [
+        SamsaraHubSummaryDTO(
+            metric_name="Shifts with >=6:00 driving",
+            value_text="2",
+            numeric_value=Decimal(2),
+        ),
+        SamsaraHubSummaryDTO(
+            metric_name="Shifts with <6:00 driving",
+            value_text="0",
+            numeric_value=Decimal(0),
+        ),
+    ]
+    dist_comp = compare_hub_summaries(dist_rows, two_long, window=WINDOW_14D)
+    assert dist_comp.issues == ()
+    assert all(
+        r.validation_result is SummaryValidationResult.VALIDATED
+        for r in dist_comp.hub_summaries
+    )

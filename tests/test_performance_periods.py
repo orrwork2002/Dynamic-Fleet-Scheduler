@@ -443,3 +443,81 @@ def test_scorecard_projection_and_ranking_metric_inputs_sample_gating() -> None:
     assert empty_cov.total_shifts == 0
     assert empty_cov.is_stale is True
     assert empty_cov.is_incomplete is True
+
+
+def test_hub_previous_period_includes_drivers_absent_in_current_window() -> None:
+    """Drivers who worked in the previous window but not the current window still contribute to prev hub averages."""
+    active_cur = CanonicalDriverIdentity.for_scheduler("Alice")
+    absent_cur = CanonicalDriverIdentity.for_scheduler("Evan")
+    roster_types = {"Alice": "Morning", "Evan": "Morning"}
+
+    cur_shifts = [
+        _shift(
+            driver=active_cur,
+            shift_date=date(2026, 12, 10),
+            driving_seconds=24_000,
+            natural_shift_key="cur-a1",
+        )
+    ]
+    prev_shifts = [
+        _shift(
+            driver=active_cur,
+            shift_date=date(2026, 12, 1),
+            driving_seconds=20_000,
+            natural_shift_key="prev-a1",
+        ),
+        _shift(
+            driver=absent_cur,
+            shift_date=date(2026, 12, 2),
+            driving_seconds=26_000,
+            natural_shift_key="prev-e1",
+        ),
+    ]
+    hub = build_hub_overview(
+        window=WINDOW_CUR,
+        shifts=cur_shifts,
+        previous_shifts=prev_shifts,
+        roster_shift_types=roster_types,
+        shift_type_filter="Morning",
+    )
+    # Previous hub avg = (20_000 + 26_000) / 2 = 23_000s -> delta = 24_000 - 23_000 = +1_000s
+    delta = next(
+        d for d in hub.period_deltas if d.metric_key == "hub_avg_driving_seconds"
+    )
+    assert delta.previous_value == pytest.approx(23_000.0)
+    assert delta.delta_value == pytest.approx(1_000.0)
+
+
+def test_punctuality_exclusion_removes_matching_unexcused_tardy_from_on_time() -> None:
+    """An active exclude_from_punctuality exception removes the matching unexcused tardy from on_time_pct."""
+    drv = CanonicalDriverIdentity.for_scheduler("Frank")
+    tardy = VerifiedAttendanceEventDTO(
+        event_kind="tardiness",
+        driver_identity=drv,
+        shift_date=date(2026, 12, 10),
+        is_excused=False,
+        incident_category="unexcused_tardy",
+        scheduled_vehicle_id="V1",
+        scheduled_shift_key="AM",
+        minutes_late=15,
+        record_id=1,
+    )
+    exc = PerformanceExceptionDTO(
+        exception_id=2,
+        driver_identity=drv,
+        shift_date=date(2026, 12, 10),
+        category=PerformanceExceptionCategory.WEATHER_INTERRUPTION,
+        is_excused=True,
+        scheduled_vehicle_id="V1",
+        scheduled_shift_key="AM",
+        exclusion_flags=ExceptionExclusionFlags(exclude_from_punctuality=True),
+    )
+    att = reduce_attendance(
+        drv,
+        total_scheduled_shifts=5,
+        attendance_events=[tardy],
+        exceptions=[exc],
+        window=WINDOW_CUR,
+    )
+    assert att.verified_worked_opportunities == 4
+    assert att.on_time_pct == pytest.approx(100.0)
