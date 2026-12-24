@@ -1437,3 +1437,158 @@ async def test_callout_excused_mutations_and_driver_redaction_role_matrix(
                 assert drv_records[0].driver == "Alex"
                 assert drv_records[0].isExcused is None
                 assert drv_records[0].incidentCategory is None
+                assert drv_records[0].scheduledStartTime is None
+                assert drv_records[0].cancelledAt is None
+                assert drv_records[0].noticeMinutes is None
+
+
+@pytest.mark.asyncio
+async def test_callout_cancellation_details_redacted_for_non_managers_and_excluded_from_open_shift_broadcast(
+    async_db_engine: AsyncEngine,
+    fake_session_state: AttrDict,
+) -> None:
+    """
+    Task 14 (`D-003`/`D-014b`):
+    - Manager sees full `scheduledStartTime`, `cancelledAt`, `noticeMinutes`, `isExcused`, `incidentCategory`.
+    - PIN-verified Driver sees own record with ALL five private fields set to `None`.
+    - Passcode-only Driver (without PIN) sees `[]`; Unauthenticated raises `AuthorizationError`.
+    - Open-shift broadcast email after a vacated call-out NEVER includes timing/cancellation/excusal fields.
+    """
+    import src.email_service as email_mod
+    import src.swap_routes as sr_mod
+    from src.auth_store import ensure_app_passcode_seeded, set_driver_pin_if_unset
+
+    session_factory = async_sessionmaker(
+        bind=async_db_engine, class_=AsyncSession, expire_on_commit=False
+    )
+
+    @asynccontextmanager
+    async def _db_ctx():
+        async with session_factory() as sess:
+            yield sess
+
+    fleet, drivers, sys_params, cycle_dates, config, res = _make_baseline_bundle()
+    async with session_factory() as seed_sess:
+        await ensure_app_passcode_seeded("callout-redaction-gate", session=seed_sess)
+        await save_persistent_app_state(
+            fleet,
+            drivers,
+            sys_params,
+            cycle_dates,
+            config,
+            res,
+            session=seed_sess,
+            auth_context=_MGR_CTX,
+        )
+        await set_driver_pin_if_unset("Alex", "7391", session=seed_sess)
+        await seed_sess.commit()
+
+    sched_utc = datetime(2026, 10, 26, 13, 0, tzinfo=UTC)
+    canc_utc = datetime(2026, 10, 26, 12, 17, tzinfo=UTC)
+    drv_no_pin_ctx = AuthContext.driver(passcode_version=1)
+
+    with (
+        patch.object(st, "session_state", fake_session_state),
+        patch.object(sr_mod, "init_db", AsyncMock()),
+        patch.object(sr_mod, "get_db_session", _db_ctx),
+    ):
+        created = await sr_mod._execute_mark_slot_called_out(
+            1,
+            "102",
+            "Morning",
+            "Alex",
+            vacate_to_open=True,
+            is_excused=True,
+            incident_category="excused_sick",
+            notes="Confidential medical timing note",
+            scheduled_start_time=sched_utc,
+            cancelled_at=canc_utc,
+            notice_minutes=43,
+            auth_context=_MGR_CTX,
+        )
+        assert created.scheduledStartTime == sched_utc
+        assert created.cancelledAt == canc_utc
+        assert created.noticeMinutes == 43
+
+        # Manager sees all five private fields
+        mgr_rows = await sr_mod._execute_list_call_out_records(auth_context=_MGR_CTX)
+        assert len(mgr_rows) == 1
+        assert mgr_rows[0].isExcused is True
+        assert mgr_rows[0].incidentCategory == "excused_sick"
+        assert mgr_rows[0].scheduledStartTime == sched_utc
+        assert mgr_rows[0].cancelledAt == canc_utc
+        assert mgr_rows[0].noticeMinutes == 43
+
+        # Driver WITH own PIN: own record returned, ALL five private fields strictly None!
+        drv_pin_rows = await sr_mod._execute_list_call_out_records(
+            auth_context=_DRV_CTX
+        )
+        assert len(drv_pin_rows) == 1
+        assert drv_pin_rows[0].driver == "Alex"
+        assert drv_pin_rows[0].isExcused is None
+        assert drv_pin_rows[0].incidentCategory is None
+        assert drv_pin_rows[0].scheduledStartTime is None
+        assert drv_pin_rows[0].cancelledAt is None
+        assert drv_pin_rows[0].noticeMinutes is None
+
+        # Driver WITHOUT PIN: zero call-out records returned
+        assert (
+            await sr_mod._execute_list_call_out_records(auth_context=drv_no_pin_ctx)
+            == []
+        )
+
+        # Unauthenticated: AuthorizationError
+        with pytest.raises(AuthorizationError):
+            await sr_mod._execute_list_call_out_records(auth_context=_UNAUTH_CTX)
+
+    # Open-shift broadcast email must NEVER leak timing, notice_minutes, cancelled_at, or excusal details
+    captured_emails: list[dict[str, object]] = []
+
+    def _capture_send(
+        recipients: list[str],
+        subject: str,
+        body: str,
+        category: str = "Alert",
+        **_kwargs: object,
+    ) -> dict[str, object]:
+        captured_emails.append(
+            {"recipients": recipients, "subject": subject, "body": body}
+        )
+        return {
+            "sent": False,
+            "mode": "prepared",
+            "recipients": recipients,
+            "error": None,
+        }
+
+    with patch.object(
+        email_mod, "_send_hub_email_notification", side_effect=_capture_send
+    ):
+        email_mod._notify_eligible_drivers_of_open_shift(
+            res,
+            day_idx=1,
+            vehicle_id="102",
+            raw_shift="Morning",
+            reason_context="Driver Called Out — Shift Vacated to OPEN",
+            auth_context=_MGR_CTX,
+            active_roster=drivers,
+            driver_email_map={
+                d.name: f"{d.name.lower()}@fleet.example" for d in drivers
+            },
+            update_session_state=False,
+        )
+
+    assert len(captured_emails) == 1
+    combined_mail = f"{captured_emails[0]['subject']}\n{captured_emails[0]['body']}"
+    for forbidden in (
+        "excused_sick",
+        "isExcused",
+        "notice_minutes",
+        "noticeMinutes",
+        "43",
+        "12:17",
+        "cancelled_at",
+        "scheduled_start_time",
+        "Confidential medical timing note",
+    ):
+        assert forbidden not in combined_mail

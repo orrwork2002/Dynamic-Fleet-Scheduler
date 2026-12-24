@@ -3278,6 +3278,59 @@ class AttendanceConflictError(ValueError):
     """Raised when an attendance write conflicts with an existing or concurrently updated record."""
 
 
+def _normalize_aware_utc_datetime(
+    value: datetime | None, field_name: str
+) -> datetime | None:
+    """Validates an optional timezone-aware `datetime` and normalizes it to UTC."""
+    if value is None:
+        return None
+    if not isinstance(value, datetime):
+        raise TypeError(
+            f"{field_name} must be a timezone-aware datetime or None, "
+            f"got {type(value).__name__}."
+        )
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError(
+            f"{field_name} must be timezone-aware (naive datetime rejected)."
+        )
+    return value.astimezone(UTC)
+
+
+def _coerce_db_utc_datetime(value: datetime | None) -> datetime | None:
+    """Coerces a DB-returned `datetime` (naive UTC on SQLite or aware on PG) to UTC."""
+    if value is None:
+        return None
+    if value.tzinfo is None or value.utcoffset() is None:
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
+
+
+def _validate_callout_cancellation_details(
+    scheduled_start_time: datetime | None = None,
+    cancelled_at: datetime | None = None,
+    notice_minutes: int | None = None,
+) -> tuple[datetime | None, datetime | None, int | None]:
+    """Validates optional call-out timing fields (`notice_minutes >= 0`, tz-aware instants)."""
+    norm_sched = _normalize_aware_utc_datetime(
+        scheduled_start_time, "scheduled_start_time"
+    )
+    norm_canc = _normalize_aware_utc_datetime(cancelled_at, "cancelled_at")
+    if notice_minutes is not None:
+        if isinstance(notice_minutes, bool) or not isinstance(notice_minutes, int):
+            raise TypeError(
+                f"notice_minutes must be an int or None, got {type(notice_minutes).__name__}."
+            )
+        if notice_minutes < 0:
+            raise ValueError(f"notice_minutes must be >= 0, got {notice_minutes}.")
+        norm_notice: int | None = int(notice_minutes)
+    elif norm_sched is not None and norm_canc is not None:
+        delta_seconds = int((norm_sched - norm_canc).total_seconds())
+        norm_notice = max(0, delta_seconds // 60)
+    else:
+        norm_notice = None
+    return (norm_sched, norm_canc, norm_notice)
+
+
 class CallOutRecordResponse(BaseModel):
     """Serialized `CallOutRecordORM` representation for the UI and 60-Day Analytics tab."""
 
@@ -3292,8 +3345,33 @@ class CallOutRecordResponse(BaseModel):
     vacatedToOpen: bool
     isExcused: bool | None = None
     incidentCategory: str | None = None
+    scheduledStartTime: datetime | None = None
+    cancelledAt: datetime | None = None
+    noticeMinutes: int | None = None
     notes: str
     createdAt: str
+
+
+def _callout_orm_to_response(
+    co_orm: CallOutRecordORM, *, redacted: bool = False
+) -> CallOutRecordResponse:
+    """Converts `CallOutRecordORM` to `CallOutRecordResponse`, redacting manager-only fields when requested."""
+    payload = co_orm.to_dict()
+    if redacted:
+        payload["isExcused"] = None
+        payload["incidentCategory"] = None
+        payload["scheduledStartTime"] = None
+        payload["cancelledAt"] = None
+        payload["noticeMinutes"] = None
+    else:
+        payload["scheduledStartTime"] = _coerce_db_utc_datetime(
+            co_orm.scheduled_start_time
+        )
+        payload["cancelledAt"] = _coerce_db_utc_datetime(co_orm.cancelled_at)
+        payload["noticeMinutes"] = (
+            int(co_orm.notice_minutes) if co_orm.notice_minutes is not None else None
+        )
+    return CallOutRecordResponse(**payload)
 
 
 async def _execute_mark_slot_called_out(
@@ -3307,6 +3385,9 @@ async def _execute_mark_slot_called_out(
     *,
     is_excused: bool = False,
     incident_category: str | None = None,
+    scheduled_start_time: datetime | None = None,
+    cancelled_at: datetime | None = None,
+    notice_minutes: int | None = None,
     allow_overwrite_existing: bool = False,
     auth_context: AuthContext | None = None,
 ) -> CallOutRecordResponse:
@@ -3317,6 +3398,11 @@ async def _execute_mark_slot_called_out(
     _require_explicit_manager_callout(auth_context)
     validated_excused, validated_category = _validate_callout_excused_category(
         is_excused, incident_category
+    )
+    norm_sched, norm_canc, norm_notice = _validate_callout_cancellation_details(
+        scheduled_start_time=scheduled_start_time,
+        cancelled_at=cancelled_at,
+        notice_minutes=notice_minutes,
     )
     await init_db()
     norm_drv = normalize_driver_name(driver_name)
@@ -3404,6 +3490,12 @@ async def _execute_mark_slot_called_out(
             co_orm.vacated_to_open = bool(vacate_to_open)
             co_orm.is_excused = validated_excused
             co_orm.incident_category = validated_category
+            if norm_sched is not None:
+                co_orm.scheduled_start_time = norm_sched
+            if norm_canc is not None:
+                co_orm.cancelled_at = norm_canc
+            if norm_notice is not None:
+                co_orm.notice_minutes = norm_notice
             co_orm.notes = notes.strip() or co_orm.notes
             co_orm.created_at = now_utc
         else:
@@ -3418,6 +3510,9 @@ async def _execute_mark_slot_called_out(
                 vacated_to_open=bool(vacate_to_open),
                 is_excused=validated_excused,
                 incident_category=validated_category,
+                scheduled_start_time=norm_sched,
+                cancelled_at=norm_canc,
+                notice_minutes=norm_notice,
                 notes=notes.strip(),
                 created_at=now_utc,
             )
@@ -3455,7 +3550,7 @@ async def _execute_mark_slot_called_out(
             )
             await session.commit()
             await session.refresh(co_orm)
-            return CallOutRecordResponse(**co_orm.to_dict())
+            return _callout_orm_to_response(co_orm, redacted=False)
 
         existing_stmt = (
             select(AssignmentRecordORM)
@@ -3499,7 +3594,7 @@ async def _execute_mark_slot_called_out(
 
         await session.commit()
         await session.refresh(co_orm)
-        return CallOutRecordResponse(**co_orm.to_dict())
+        return _callout_orm_to_response(co_orm, redacted=False)
 
 
 async def _execute_list_call_out_records(
@@ -3540,14 +3635,8 @@ async def _execute_list_call_out_records(
             )
         rows = (await session.execute(stmt)).scalars().all()
         if ctx.is_manager:
-            return [CallOutRecordResponse(**r.to_dict()) for r in rows]
-        redacted_rows: list[CallOutRecordResponse] = []
-        for r in rows:
-            payload = r.to_dict()
-            payload["isExcused"] = None
-            payload["incidentCategory"] = None
-            redacted_rows.append(CallOutRecordResponse(**payload))
-        return redacted_rows
+            return [_callout_orm_to_response(r, redacted=False) for r in rows]
+        return [_callout_orm_to_response(r, redacted=True) for r in rows]
 
 
 async def _execute_update_call_out_excused(
@@ -3556,6 +3645,9 @@ async def _execute_update_call_out_excused(
     is_excused: bool,
     incident_category: str | None = None,
     notes: str | None = None,
+    scheduled_start_time: datetime | None = None,
+    cancelled_at: datetime | None = None,
+    notice_minutes: int | None = None,
     calendar_date: str | None = None,
     driver_name: str | None = None,
     vehicle_id: str | None = None,
@@ -3578,6 +3670,11 @@ async def _execute_update_call_out_excused(
     _require_explicit_manager_callout(auth_context)
     validated_excused, validated_category = _validate_callout_excused_category(
         is_excused, incident_category
+    )
+    norm_sched, norm_canc, norm_notice = _validate_callout_cancellation_details(
+        scheduled_start_time=scheduled_start_time,
+        cancelled_at=cancelled_at,
+        notice_minutes=notice_minutes,
     )
     if session is None:
         await init_db()
@@ -3603,6 +3700,12 @@ async def _execute_update_call_out_excused(
             co_orm.is_excused = validated_excused
             co_orm.incident_category = validated_category
             co_orm.created_at = now_utc
+            if norm_sched is not None:
+                co_orm.scheduled_start_time = norm_sched
+            if norm_canc is not None:
+                co_orm.cancelled_at = norm_canc
+            if norm_notice is not None:
+                co_orm.notice_minutes = norm_notice
             if notes is not None:
                 co_orm.notes = notes.strip()
         else:
@@ -3642,6 +3745,12 @@ async def _execute_update_call_out_excused(
                 co_orm.is_excused = validated_excused
                 co_orm.incident_category = validated_category
                 co_orm.created_at = now_utc
+                if norm_sched is not None:
+                    co_orm.scheduled_start_time = norm_sched
+                if norm_canc is not None:
+                    co_orm.cancelled_at = norm_canc
+                if norm_notice is not None:
+                    co_orm.notice_minutes = norm_notice
                 if notes is not None:
                     co_orm.notes = notes.strip()
             else:
@@ -3676,6 +3785,9 @@ async def _execute_update_call_out_excused(
                     vacated_to_open=bool(vacated_to_open),
                     is_excused=validated_excused,
                     incident_category=validated_category,
+                    scheduled_start_time=norm_sched,
+                    cancelled_at=norm_canc,
+                    notice_minutes=norm_notice,
                     notes=(notes or "").strip(),
                     created_at=now_utc,
                 )
@@ -3687,7 +3799,7 @@ async def _execute_update_call_out_excused(
         else:
             await db.flush()
             await db.refresh(co_orm)
-        return CallOutRecordResponse(**co_orm.to_dict())
+        return _callout_orm_to_response(co_orm, redacted=False)
 
     if session is not None:
         return await _run(session)
@@ -3701,6 +3813,9 @@ async def update_call_out_excused(
     is_excused: bool,
     incident_category: str | None = None,
     notes: str | None = None,
+    scheduled_start_time: datetime | None = None,
+    cancelled_at: datetime | None = None,
+    notice_minutes: int | None = None,
     calendar_date: str | None = None,
     driver_name: str | None = None,
     vehicle_id: str | None = None,
@@ -3719,6 +3834,9 @@ async def update_call_out_excused(
         is_excused=is_excused,
         incident_category=incident_category,
         notes=notes,
+        scheduled_start_time=scheduled_start_time,
+        cancelled_at=cancelled_at,
+        notice_minutes=notice_minutes,
         calendar_date=calendar_date,
         driver_name=driver_name,
         vehicle_id=vehicle_id,

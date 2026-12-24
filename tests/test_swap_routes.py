@@ -2695,3 +2695,203 @@ async def test_mark_slot_called_out_rejects_stale_overwrite_and_reclassify_guard
                 expected_is_excused=True,
                 auth_context=_MGR_CTX,
             )
+
+
+@pytest.mark.asyncio
+async def test_callout_optional_cancellation_details_validation_persistence_and_reclassify(
+    async_db_engine: AsyncEngine,
+) -> None:
+    """Task 14: Validates optional scheduled_start_time, cancelled_at, and notice_minutes on call-outs."""
+    from zoneinfo import ZoneInfo
+
+    pt_tz = ZoneInfo("America/Los_Angeles")
+    session_factory = async_sessionmaker(
+        bind=async_db_engine, class_=AsyncSession, expire_on_commit=False
+    )
+
+    @asynccontextmanager
+    async def _db_ctx():
+        async with session_factory() as sess:
+            yield sess
+
+    async with session_factory() as seed_sess:
+        await _seed_basic_roster(seed_sess)
+        seed_sess.add(
+            ActiveScheduleMetadataORM(
+                id=1,
+                status="OPTIMAL",
+                grid_lookup_serialized={
+                    "1|102|Morning": "Alex",
+                    "2|102|Morning": "Alex",
+                    "3|103|Afternoon": "Taylor",
+                    "4|103|Afternoon": "Taylor",
+                },
+                driver_lookup_serialized={},
+                saved_at=datetime.now(UTC),
+            )
+        )
+        await seed_sess.commit()
+
+    sched_pt = datetime(2026, 10, 27, 6, 0, tzinfo=pt_tz)
+    canc_pt = datetime(2026, 10, 27, 5, 15, tzinfo=pt_tz)
+    sched_utc = sched_pt.astimezone(UTC)
+    canc_utc = canc_pt.astimezone(UTC)
+
+    with (
+        patch.object(swap_routes_mod, "init_db", AsyncMock()),
+        patch.object(swap_routes_mod, "get_db_session", _db_ctx),
+    ):
+        # 1. Legacy positional call without details -> all optional timing fields remain None (unknown != 0)
+        legacy_co = await _execute_mark_slot_called_out(
+            1,
+            "102",
+            "Morning",
+            "Alex",
+            None,
+            False,
+            "Legacy quick log",
+            auth_context=_MGR_CTX,
+        )
+        assert legacy_co.scheduledStartTime is None
+        assert legacy_co.cancelledAt is None
+        assert legacy_co.noticeMinutes is None
+        assert legacy_co.vacatedToOpen is False
+
+        # 2. Explicit zero notice (0 != None) with retained attribution
+        zero_notice_co = await _execute_mark_slot_called_out(
+            2,
+            "102",
+            "Morning",
+            "Alex",
+            vacate_to_open=False,
+            notes="Called at shift start",
+            scheduled_start_time=sched_pt,
+            cancelled_at=sched_pt,
+            notice_minutes=0,
+            auth_context=_MGR_CTX,
+        )
+        assert zero_notice_co.noticeMinutes == 0
+        assert zero_notice_co.scheduledStartTime == sched_utc
+        assert zero_notice_co.cancelledAt == sched_utc
+        assert zero_notice_co.vacatedToOpen is False
+
+        # 3. Positive notice + PT-aware instants normalized to UTC with vacated attribution
+        vacated_co = await _execute_mark_slot_called_out(
+            3,
+            "103",
+            "Afternoon",
+            "Taylor",
+            vacate_to_open=True,
+            is_excused=True,
+            incident_category="excused_sick",
+            notes="Called 45m early",
+            scheduled_start_time=sched_pt,
+            cancelled_at=canc_pt,
+            notice_minutes=45,
+            auth_context=_MGR_CTX,
+        )
+        assert vacated_co.vacatedToOpen is True
+        assert vacated_co.scheduledStartTime == sched_utc
+        assert vacated_co.cancelledAt == canc_utc
+        assert vacated_co.noticeMinutes == 45
+        assert vacated_co.isExcused is True
+        assert vacated_co.incidentCategory == "excused_sick"
+
+        # 4. Auto-derive notice_minutes when both timestamps are provided and notice_minutes is omitted
+        derived_co = await _execute_mark_slot_called_out(
+            4,
+            "103",
+            "Afternoon",
+            "Taylor",
+            vacate_to_open=True,
+            scheduled_start_time=sched_pt,
+            cancelled_at=canc_pt,
+            auth_context=_MGR_CTX,
+        )
+        assert derived_co.noticeMinutes == 45
+        assert derived_co.scheduledStartTime == sched_utc
+        assert derived_co.cancelledAt == canc_utc
+
+        # 5. Reject negative notice_minutes and naive datetimes with ValueError
+        with pytest.raises(ValueError, match="notice_minutes"):
+            await _execute_mark_slot_called_out(
+                1,
+                "102",
+                "Morning",
+                "Alex",
+                notice_minutes=-5,
+                auth_context=_MGR_CTX,
+            )
+        with pytest.raises(ValueError, match="timezone-aware"):
+            await _execute_mark_slot_called_out(
+                1,
+                "102",
+                "Morning",
+                "Alex",
+                scheduled_start_time=datetime(2026, 10, 27, 6, 0),
+                auth_context=_MGR_CTX,
+            )
+        with pytest.raises(ValueError, match="timezone-aware"):
+            await _execute_mark_slot_called_out(
+                1,
+                "102",
+                "Morning",
+                "Alex",
+                cancelled_at=datetime(2026, 10, 27, 5, 30),
+                auth_context=_MGR_CTX,
+            )
+
+        # 6. 1-click reclassification without timing args MUST preserve existing timing details
+        reclassified = await swap_routes_mod.update_call_out_excused(
+            vacated_co.id,
+            is_excused=False,
+            expected_is_excused=True,
+            auth_context=_MGR_CTX,
+        )
+        assert reclassified.isExcused is False
+        assert reclassified.incidentCategory == "unexcused_callout"
+        assert reclassified.scheduledStartTime == sched_utc
+        assert reclassified.cancelledAt == canc_utc
+        assert reclassified.noticeMinutes == 45
+
+        # Reclassification with stale expected_is_excused still raises AttendanceConflictError
+        with pytest.raises(swap_routes_mod.AttendanceConflictError):
+            await swap_routes_mod.update_call_out_excused(
+                vacated_co.id,
+                is_excused=True,
+                incident_category="excused_pto",
+                expected_is_excused=True,
+                auth_context=_MGR_CTX,
+            )
+
+        # Updating optional timing details via update_call_out_excused works and validates negative values
+        with pytest.raises(ValueError, match="notice_minutes"):
+            await swap_routes_mod.update_call_out_excused(
+                legacy_co.id,
+                is_excused=False,
+                notice_minutes=-1,
+                auth_context=_MGR_CTX,
+            )
+        enriched = await swap_routes_mod.update_call_out_excused(
+            legacy_co.id,
+            is_excused=True,
+            incident_category="excused_other",
+            scheduled_start_time=sched_pt,
+            cancelled_at=canc_pt,
+            notice_minutes=30,
+            auth_context=_MGR_CTX,
+        )
+        assert enriched.scheduledStartTime == sched_utc
+        assert enriched.cancelledAt == canc_utc
+        assert enriched.noticeMinutes == 30
+
+        # 7. Manager listing round-trips all fields cleanly from DB
+        mgr_list = await swap_routes_mod._execute_list_call_out_records(
+            auth_context=_MGR_CTX
+        )
+        by_id = {r.id: r for r in mgr_list}
+        assert by_id[zero_notice_co.id].noticeMinutes == 0
+        assert by_id[vacated_co.id].noticeMinutes == 45
+        assert by_id[vacated_co.id].scheduledStartTime == sched_utc
+        assert by_id[vacated_co.id].cancelledAt == canc_utc
+        assert by_id[enriched.id].noticeMinutes == 30
