@@ -1,0 +1,1273 @@
+"""Async SQLite integration & unit tests for scorecard mode shadow comparison (Row 23a)."""
+
+from __future__ import annotations
+
+import ast
+from collections.abc import AsyncGenerator
+from dataclasses import replace
+from datetime import UTC, date, datetime, time, timedelta
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+
+import pytest
+import pytest_asyncio
+import streamlit as st
+from sqlalchemy import event, select
+from sqlalchemy.ext.asyncio import (
+    AsyncEngine,
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
+)
+
+import src.ranking_store as ranking_store_mod
+import src.scorecard_comparison as comparison_mod
+from src.auth import SESSION_MANAGER_EMAIL_KEY, AuthContext, AuthorizationError
+from src.database import (
+    PRIMARY_ACTIVE_META_ID,
+    ActiveScheduleMetadataORM,
+    AssignmentRecordORM,
+    Base,
+    CallOutRecordORM,
+    CycleDateConfigORM,
+    DriverProfileORM,
+    DriverRankingValueORM,
+    DriverRankOverrideORM,
+    PerformanceArchivedDriverORM,
+    PerformanceExceptionORM,
+    RankingMetricDefinitionORM,
+    RankingPolicyConfigORM,
+    SamsaraImportBatchORM,
+    SamsaraShiftRecordORM,
+    TardinessRecordORM,
+)
+from src.models import DriverProfile
+from src.performance_models import (
+    DateWindow,
+    MetricSkipReason,
+    RankingImpactEntry,
+    SpeedingProvenance,
+)
+from src.ranking_engine import (
+    BUILTIN_METRIC_ON_TIME,
+    DIRECTION_HIGHER_IS_BETTER,
+    NEUTRAL_NORMALIZED_SCORE,
+    NORM_MODE_PERCENT_0_100,
+    SCORECARD_METRIC_CREDITED_DRIVE,
+    SCORECARD_METRIC_ON_TIME,
+    SCORECARD_METRIC_POOLED_SPEEDING,
+    SCORECARD_METRIC_SHORT_SHIFT_RATE,
+    SCORECARD_METRIC_TARGET_ATTAINMENT,
+    RankingPolicyConfig,
+)
+from src.ranking_store import (
+    compute_live_ranking_snapshots_db,
+    update_ranking_policy,
+)
+from src.scorecard_comparison import (
+    ScorecardModeComparisonResult,
+    build_ranking_impact_entries,
+    build_scorecard_mode_comparison,
+    compute_scorecard_mode_comparison,
+    compute_scorecard_mode_comparison_in_session,
+)
+from tests.conftest import AttrDict
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+_MGR = AuthContext.manager("fleet.manager@example.com")
+_AS_OF = date(2026, 12, 22)
+_WINDOW_START = date(2026, 12, 9)
+_LOOKBACK_DAYS = 14
+
+_WRITE_SQL_PREFIXES: tuple[str, ...] = (
+    "INSERT",
+    "UPDATE",
+    "DELETE",
+    "REPLACE",
+    "CREATE",
+    "DROP",
+    "ALTER",
+)
+
+
+def _make_driver(
+    name: str,
+    *,
+    shift_type: str = "Morning",
+    status: str = "Active",
+    min_wkly: int = 3,
+    max_wkly: int = 5,
+    hard_min_wkly: int = 2,
+    avail_days: int = 5,
+    is_fill_in: bool = False,
+) -> DriverProfile:
+    return DriverProfile(
+        name=name,
+        shift_type=shift_type,
+        status=status,
+        avail_days_per_wk=avail_days,
+        min_wkly=min_wkly,
+        max_wkly=max_wkly,
+        target_2wk=min_wkly + max_wkly,
+        target_w1=min_wkly,
+        target_w2=max_wkly,
+        available_weekdays=list(range(avail_days)),
+        is_fill_in=is_fill_in,
+        hard_min_wkly=hard_min_wkly,
+    )
+
+
+def _capture_sql(engine: AsyncEngine) -> tuple[list[str], Any]:
+    statements: list[str] = []
+
+    def _listener(
+        _conn: Any,
+        _cursor: Any,
+        statement: str,
+        _params: Any,
+        _context: Any,
+        _executemany: bool,
+    ) -> None:
+        statements.append(statement)
+
+    event.listen(engine.sync_engine, "before_cursor_execute", _listener)
+    return statements, _listener
+
+
+def _assert_no_write_sql(statements: list[str]) -> None:
+    writes = [
+        stmt
+        for stmt in statements
+        if stmt.lstrip().upper().startswith(_WRITE_SQL_PREFIXES)
+    ]
+    assert writes == [], f"Unexpected write SQL during read-only comparison: {writes}"
+
+
+@pytest_asyncio.fixture
+async def sqlite_env(
+    tmp_path: Path,
+) -> AsyncGenerator[tuple[AsyncEngine, async_sessionmaker[AsyncSession]], None]:
+    db_file = tmp_path / "scorecard_comparison.sqlite"
+    engine = create_async_engine(f"sqlite+aiosqlite:///{db_file}", future=True)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    try:
+        yield engine, factory
+    finally:
+        await engine.dispose()
+
+
+async def _seed_comparison_db(
+    factory: async_sessionmaker[AsyncSession],
+    *,
+    use_scorecard_ranking_inputs: bool = False,
+    min_performance_shifts: int = 3,
+    driving_target_minutes: int = 390,
+    include_override_for: str | None = None,
+    override_rank: int = 1,
+) -> list[DriverProfile]:
+    """Seeds realistic multi-driver DB with exact independent math for legacy vs scorecard.
+
+    Active Morning drivers:
+    - Alex: Tier 1 (6 scheduled, 0 absences, 0 tardies -> 100% rel, 100% on-time)
+      - Legacy: legacy_quality=20 (wt 70), on_time=100 (wt 30) -> 0.7*20 + 0.3*100 = 44.0
+      - Scorecard: 3 shifts @ 390m drive (100% credited), 6/6 on-time (100%),
+        3 shifts speeding 60s / 18000s tracked = 0.3333% (lowest of eligible peers -> 100.0)
+        => 0.5*100 + 0.3*100 + 0.2*100 = 100.0 (Moves UP from #2 to #1!)
+    - Blair: Tier 1 (6 scheduled, 0 absences, 1 unexcused tardy -> 91.67%? Wait: use
+      10 scheduled, 0 absences, 1 unexcused tardy with tardy_weight=0.5 -> 95.0% rel,
+      90.0% on-time -> STILL Tier 1!)
+      - Legacy: legacy_quality=95 (wt 70), on_time=90 (wt 30) -> 0.7*95 + 0.3*90 = 93.5
+      - Scorecard: 3 shifts @ 260m drive (66.6667% credited), 9/10 on-time (90.0%),
+        3 shifts speeding 360s / 18000s tracked = 2.0% (highest of 2 peers -> 0.0)
+        => 0.5*66.6667 + 0.3*90.0 + 0.2*0.0 = 60.3333 (Moves DOWN from #1 to #2!)
+    - Cara: Tier 2 (6 scheduled, 1 unexcused absence -> 83.33% rel, 5/5 on-time 100.0%)
+      - Legacy: legacy_quality=100 (wt 70), on_time=100 (wt 30) -> 100.0, STILL Tier 2 (#3)!
+      - Scorecard: 2 shifts @ 390m drive (n=2 < min=3 -> insufficient_sample!),
+        speed_tracked=None (unavailable!), 5/5 on-time (100.0%, n=5 >= 3 -> eligible!)
+        => renormalized solely on on_time_pct: 100.0, STILL Tier 2 (#3)!
+    - Drew: Tier 1 Grace (2 scheduled, 0 absences, 0 tardies -> 100% rel, grace)
+      - Legacy: legacy_quality=60 (wt 70), on_time=100 (wt 30) -> 0.7*60 + 0.3*100 = 72.0
+      - Scorecard: 0 shifts (drive unavailable, speed unavailable), 2 worked (< min=3 ->
+        on_time insufficient_sample!) -> ALL active metrics skipped -> neutral 50.0,
+        is_insufficient_data=True!
+    Active Afternoon driver:
+    - Erin: Tier 1 (6 scheduled, 0 absences, 0 tardies -> 100% rel, 100% on-time)
+      - Legacy: legacy_quality=50, on_time=100 -> 65.0 (#1 Afternoon)
+      - Scorecard: 3 shifts @ 390m drive (100%), 6/6 on-time (100%),
+        missing speed_tracked_seconds (speed unavailable) -> (50*100 + 30*100)/80 = 100.0
+    Inactive & Archived drivers (must be excluded from both modes):
+    - Devon: status="Inactive" (Morning) with extreme speeding outlier 50%
+    - Archived Driver #1 ("Old Pete") with extreme speeding outlier 80%
+    """
+    drivers = [
+        _make_driver("Alex", shift_type="Morning", status="Active"),
+        _make_driver("Blair", shift_type="Morning", status="Active"),
+        _make_driver("Cara", shift_type="Morning", status="Active"),
+        _make_driver("Drew", shift_type="Morning", status="Active"),
+        _make_driver("Erin", shift_type="Afternoon", status="Active"),
+        _make_driver("Devon", shift_type="Morning", status="Inactive"),
+    ]
+    now_utc = datetime(2026, 12, 22, 18, 0, tzinfo=UTC)
+
+    async with factory() as db:
+        db.add(
+            RankingPolicyConfigORM(
+                id=1,
+                enabled=True,
+                tier1_reliability_threshold=95.0,
+                tier2_floor_reliability_pct=70.0,
+                tardy_weight=0.5,
+                lookback_days=_LOOKBACK_DAYS,
+                min_scheduled_shifts_for_tier2=5,
+                legacy_review_acknowledged=True,
+                use_scorecard_ranking_inputs=use_scorecard_ranking_inputs,
+                driving_target_minutes=driving_target_minutes,
+                min_performance_shifts=min_performance_shifts,
+                morning_shift_start_time=time(6, 0),
+                afternoon_shift_start_time=time(14, 30),
+                shift_midpoint_cutoff_time=time(12, 0),
+                short_shift_display_minutes=360,
+                scorecard_drive_weight=Decimal("50.0000"),
+                scorecard_on_time_weight=Decimal("30.0000"),
+                scorecard_speed_weight=Decimal("20.0000"),
+                scorecard_target_weight=Decimal("0.0000"),
+                scorecard_incomplete_weight=Decimal("0.0000"),
+                updated_by="fleet.manager@example.com",
+                updated_at=now_utc,
+            )
+        )
+
+        db.add_all(
+            [
+                RankingMetricDefinitionORM(
+                    metric_key="legacy_quality",
+                    display_name="Legacy Quality",
+                    is_builtin=False,
+                    is_active=True,
+                    weight=70.0,
+                    direction=DIRECTION_HIGHER_IS_BETTER,
+                    normalization_mode=NORM_MODE_PERCENT_0_100,
+                    display_order=1,
+                ),
+                RankingMetricDefinitionORM(
+                    metric_key=BUILTIN_METRIC_ON_TIME,
+                    display_name="On-Time Arrival %",
+                    is_builtin=True,
+                    is_active=True,
+                    weight=30.0,
+                    direction=DIRECTION_HIGHER_IS_BETTER,
+                    normalization_mode=NORM_MODE_PERCENT_0_100,
+                    display_order=2,
+                ),
+            ]
+        )
+        await db.flush()
+
+        for drv_name, val in [
+            ("Alex", 20.0),
+            ("Blair", 95.0),
+            ("Cara", 100.0),
+            ("Drew", 60.0),
+            ("Erin", 50.0),
+            ("Devon", 99.0),
+        ]:
+            db.add(
+                DriverRankingValueORM(
+                    driver_name=drv_name,
+                    metric_key="legacy_quality",
+                    numeric_value=val,
+                    updated_by="fleet.manager@example.com",
+                    updated_at=now_utc,
+                )
+            )
+
+        if include_override_for is not None:
+            db.add(
+                DriverRankOverrideORM(
+                    driver_name=include_override_for,
+                    manual_rank=override_rank,
+                    override_reason="Manager training pin",
+                    updated_by="fleet.manager@example.com",
+                    updated_at=now_utc,
+                )
+            )
+
+        # Roster rows for scheduler_display_names
+        for drv in drivers:
+            db.add(DriverProfileORM(name=drv.name, shift_type=drv.shift_type))
+
+        # Cycle & active assignments inside [2026-12-09, 2026-12-22]
+        db.add(
+            CycleDateConfigORM(
+                id=1,
+                week1_start=_WINDOW_START,
+                cycle_length_days=_LOOKBACK_DAYS,
+            )
+        )
+        db.add(
+            ActiveScheduleMetadataORM(
+                id=PRIMARY_ACTIVE_META_ID,
+                status="OPTIMAL",
+                grid_lookup_serialized={},
+                driver_lookup_serialized={},
+            )
+        )
+
+        def _add_assignments(
+            drv_name: str, vehicle: str, shift: str, count: int
+        ) -> None:
+            for day_idx in range(count):
+                cal_iso = (_WINDOW_START + timedelta(days=day_idx)).isoformat()
+                db.add(
+                    AssignmentRecordORM(
+                        day_idx=day_idx,
+                        week_num=1 if day_idx < 7 else 2,
+                        day_label=f"Day {day_idx + 1}",
+                        calendar_date=cal_iso,
+                        vehicle=vehicle,
+                        shift=shift,
+                        driver=drv_name,
+                    )
+                )
+
+        _add_assignments("Alex", "V1", "Morning", 6)
+        _add_assignments("Blair", "V2", "Morning", 10)
+        _add_assignments("Cara", "V3", "Morning", 6)
+        _add_assignments("Drew", "V4", "Morning", 2)
+        _add_assignments("Erin", "V5", "Afternoon", 6)
+        _add_assignments("Devon", "V6", "Morning", 6)
+
+        # Attendance ledgers:
+        # Blair: 1 unexcused tardy on 2026-12-10
+        db.add(
+            TardinessRecordORM(
+                week_of=_WINDOW_START.isoformat(),
+                day_idx=1,
+                day_label="Day 2",
+                calendar_date="2026-12-10",
+                driver="Blair",
+                vehicle="V2",
+                shift="Morning",
+                is_excused=False,
+                incident_category="unexcused_tardy",
+                minutes_late=15,
+                notes="Late arrival",
+                created_at=now_utc,
+            )
+        )
+        # Cara: 1 unexcused call-out on 2026-12-11
+        db.add(
+            CallOutRecordORM(
+                week_of=_WINDOW_START.isoformat(),
+                day_idx=2,
+                day_label="Day 3",
+                calendar_date="2026-12-11",
+                driver="Cara",
+                vehicle="V3",
+                shift="Morning",
+                is_excused=False,
+                incident_category="unexcused_callout",
+                notes="No-show",
+                created_at=now_utc,
+            )
+        )
+
+        # Archived performance-only driver
+        archived = PerformanceArchivedDriverORM(
+            display_label="Old Pete",
+            normalized_label="old pete",
+            samsara_driver_id="EXT-PETE",
+            created_by="fleet.manager@example.com",
+            created_at=now_utc,
+        )
+        db.add(archived)
+        await db.flush()
+
+        # Committed Samsara batch
+        batch = SamsaraImportBatchORM(
+            status="committed",
+            window_start_date=_WINDOW_START,
+            window_end_date=_AS_OF,
+            source_basenames_json=["shifts.csv"],
+            file_sha256_hashes_json={"shifts.csv": "a" * 64},
+            content_set_digest="b" * 64,
+            preview_digest="c" * 64,
+            inserted_shift_count=17,
+            updated_shift_count=0,
+            unchanged_shift_count=0,
+            skipped_shift_count=0,
+            actor="fleet.manager@example.com",
+            created_at=now_utc,
+            committed_at=now_utc,
+            version=1,
+        )
+        db.add(batch)
+        await db.flush()
+
+        def _shift_row(
+            *,
+            canon_key: str,
+            s_date: date,
+            drive_s: int,
+            speed_s: int,
+            tracked_s: int | None,
+            tag: str,
+        ) -> SamsaraShiftRecordORM:
+            return SamsaraShiftRecordORM(
+                canonical_driver_key=canon_key,
+                shift_date=s_date,
+                driving_seconds=drive_s,
+                break_seconds=1800,
+                speeding_seconds=speed_s,
+                on_duty_seconds=drive_s + 3600,
+                speed_tracked_seconds=tracked_s,
+                duty_record_incomplete=False,
+                quality_codes_json=[],
+                samsara_shift_id=f"SHF-{tag}",
+                natural_shift_key=f"{canon_key}|{s_date.isoformat()}|{tag}",
+                source_import_batch_id=batch.id,
+                last_updated_batch_id=batch.id,
+                version=1,
+            )
+
+        # Alex: 3 shifts @ 390m (23,400s), 60s speeding / 18,000s tracked (0.3333%)
+        for i in range(3):
+            db.add(
+                _shift_row(
+                    canon_key="scheduler:alex",
+                    s_date=_WINDOW_START + timedelta(days=i),
+                    drive_s=23400,
+                    speed_s=60,
+                    tracked_s=18000,
+                    tag=f"alex-{i}",
+                )
+            )
+        # Blair: 3 shifts @ 260m (15,600s), 360s speeding / 18,000s tracked (2.0%)
+        for i in range(3):
+            db.add(
+                _shift_row(
+                    canon_key="scheduler:blair",
+                    s_date=_WINDOW_START + timedelta(days=i),
+                    drive_s=15600,
+                    speed_s=360,
+                    tracked_s=18000,
+                    tag=f"blair-{i}",
+                )
+            )
+        # Cara: 2 shifts @ 390m (23,400s), speed_tracked=None (unavailable; drive n=2 < min=3)
+        for i in range(2):
+            db.add(
+                _shift_row(
+                    canon_key="scheduler:cara",
+                    s_date=_WINDOW_START + timedelta(days=i),
+                    drive_s=23400,
+                    speed_s=120,
+                    tracked_s=None,
+                    tag=f"cara-{i}",
+                )
+            )
+        # Erin: 3 shifts @ 390m (23,400s), speed_tracked=None (speed unavailable)
+        for i in range(3):
+            db.add(
+                _shift_row(
+                    canon_key="scheduler:erin",
+                    s_date=_WINDOW_START + timedelta(days=i),
+                    drive_s=23400,
+                    speed_s=30,
+                    tracked_s=None,
+                    tag=f"erin-{i}",
+                )
+            )
+        # Devon (Inactive) & Old Pete (Archived) extreme outliers (must NEVER skew fleet_minmax!)
+        for i in range(3):
+            db.add(
+                _shift_row(
+                    canon_key="scheduler:devon",
+                    s_date=_WINDOW_START + timedelta(days=i),
+                    drive_s=23400,
+                    speed_s=9000,
+                    tracked_s=18000,
+                    tag=f"devon-{i}",
+                )
+            )
+            db.add(
+                _shift_row(
+                    canon_key=f"archived:{archived.id}",
+                    s_date=_WINDOW_START + timedelta(days=i),
+                    drive_s=23400,
+                    speed_s=14400,
+                    tracked_s=18000,
+                    tag=f"pete-{i}",
+                )
+            )
+
+        await db.commit()
+    return drivers
+
+
+# ==============================================================================
+# 1. MODULE BOUNDARY & ACTIVATION INACCESSIBILITY CHECKS
+# ==============================================================================
+
+
+def test_zero_streamlit_imports_in_comparison_and_ranking_store() -> None:
+    """Zero `streamlit` imports in `src/scorecard_comparison.py` and `src/ranking_store.py`."""
+    for rel_path in ("src/scorecard_comparison.py", "src/ranking_store.py"):
+        source = (REPO_ROOT / rel_path).read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=rel_path)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert not alias.name.startswith("streamlit"), (
+                        f"Forbidden streamlit import in {rel_path}: {alias.name}"
+                    )
+            elif isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                assert not mod.startswith("streamlit"), (
+                    f"Forbidden streamlit import in {rel_path}: from {mod}"
+                )
+
+
+def test_no_public_activation_entrypoint_exists_in_row_23a() -> None:
+    """Activation (`off -> on`) must remain completely inaccessible in Row 23a."""
+    for mod in (comparison_mod, ranking_store_mod):
+        exported = [name for name in dir(mod) if not name.startswith("_")]
+        activation_names = [
+            name
+            for name in exported
+            if "activate" in name.lower() or "switch_mode" in name.lower()
+        ]
+        assert activation_names == [], (
+            f"Unexpected activation entrypoint in {mod.__name__} during Row 23a: "
+            f"{activation_names}"
+        )
+
+
+@pytest.mark.asyncio
+async def test_direct_activation_via_update_ranking_policy_remains_blocked(
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    """Direct off->on activation via `update_ranking_policy` raises ValueError with zero persistence."""
+    _, factory = sqlite_env
+    await _seed_comparison_db(factory, use_scorecard_ranking_inputs=False)
+
+    with pytest.raises(ValueError, match="use_scorecard_ranking_inputs"):
+        await update_ranking_policy(
+            RankingPolicyConfig(use_scorecard_ranking_inputs=True),
+            auth_context=_MGR,
+            session_factory=factory,
+        )
+
+    async with factory() as db:
+        row = await db.get(RankingPolicyConfigORM, 1)
+        assert row is not None
+        assert row.use_scorecard_ranking_inputs is False
+
+
+# ==============================================================================
+# 2. FAIL-CLOSED RBAC BEFORE ANY SQL
+# ==============================================================================
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad_ctx",
+    [
+        None,
+        AuthContext.unauthenticated(),
+        AuthContext.driver(passcode_version=1),
+        AuthContext.driver(
+            passcode_version=1,
+            driver_name="Alex",
+            driver_pin_verified=True,
+            driver_pin_version=1,
+        ),
+    ],
+    ids=["none_with_ambient_manager", "unauthenticated", "driver_no_pin", "driver_pin"],
+)
+async def test_comparison_denies_unauthorized_callers_before_any_sql(
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+    monkeypatch: pytest.MonkeyPatch,
+    bad_ctx: AuthContext | None,
+) -> None:
+    """Both session-bound and standalone comparison entrypoints fail closed BEFORE ANY SQL."""
+    engine, factory = sqlite_env
+    drivers = await _seed_comparison_db(factory)
+
+    # Plant an ambient manager session in st.session_state to prove None NEVER falls back.
+    fake_state = AttrDict(
+        {
+            "auth_role": "manager",
+            "manager_mode": True,
+            SESSION_MANAGER_EMAIL_KEY: "ambient.manager@example.com",
+        }
+    )
+    monkeypatch.setattr(st, "session_state", fake_state, raising=False)
+
+    stmts, listener = _capture_sql(engine)
+    try:
+        with pytest.raises(AuthorizationError):
+            await compute_scorecard_mode_comparison(
+                drivers,
+                auth_context=bad_ctx,
+                as_of_date=_AS_OF,
+                session_factory=factory,
+            )
+
+        async with factory() as db:
+            with pytest.raises(AuthorizationError):
+                await compute_scorecard_mode_comparison_in_session(
+                    db,
+                    drivers,
+                    auth_context=bad_ctx,
+                    as_of_date=_AS_OF,
+                )
+    finally:
+        event.remove(engine.sync_engine, "before_cursor_execute", listener)
+
+    assert stmts == [], f"Unauthorized comparison executed SQL: {stmts}"
+
+
+# ==============================================================================
+# 3. SINGLE READ-ONLY DATA CUT & EMPTY UNSEEDED DB ZERO-WRITES
+# ==============================================================================
+
+
+@pytest.mark.asyncio
+async def test_comparison_empty_unseeded_db_performs_zero_writes(
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    """Comparing on a completely empty unseeded DB executes 0 write SQL and leaves DB unseeded."""
+    engine, factory = sqlite_env
+    drivers = [
+        _make_driver("Alex", shift_type="Morning"),
+        _make_driver("Blair", shift_type="Morning"),
+    ]
+
+    stmts, listener = _capture_sql(engine)
+    try:
+        result = await compute_scorecard_mode_comparison(
+            drivers,
+            auth_context=_MGR,
+            as_of_date=_AS_OF,
+            session_factory=factory,
+        )
+    finally:
+        event.remove(engine.sync_engine, "before_cursor_execute", listener)
+
+    _assert_no_write_sql(stmts)
+    assert result.as_of_date == _AS_OF
+    assert result.window == DateWindow(
+        start_date=_AS_OF - timedelta(days=59), end_date=_AS_OF
+    )
+    assert result.current_policy.use_scorecard_ranking_inputs is False
+    assert result.proposed_policy.use_scorecard_ranking_inputs is True
+    assert result.insufficient_data_driver_count == 2
+    for row in result.driver_rows:
+        assert row.is_insufficient_data is True
+        assert row.scorecard_performance_score == pytest.approx(
+            NEUTRAL_NORMALIZED_SCORE
+        )
+
+    async with factory() as db:
+        assert await db.get(RankingPolicyConfigORM, 1) is None
+        metric_rows = (
+            (await db.execute(select(RankingMetricDefinitionORM))).scalars().all()
+        )
+        assert metric_rows == []
+
+
+@pytest.mark.asyncio
+async def test_comparison_exact_attribution_deltas_skipped_reasons_and_zero_writes(
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    """Proves exact legacy vs scorecard ranks, scores, identical tiers, skipped reasons, and 0 writes."""
+    engine, factory = sqlite_env
+    drivers = await _seed_comparison_db(factory, use_scorecard_ranking_inputs=False)
+
+    stmts, listener = _capture_sql(engine)
+    try:
+        result = await compute_scorecard_mode_comparison(
+            drivers,
+            auth_context=_MGR,
+            as_of_date=_AS_OF,
+            session_factory=factory,
+        )
+    finally:
+        event.remove(engine.sync_engine, "before_cursor_execute", listener)
+
+    _assert_no_write_sql(stmts)
+
+    assert isinstance(result, ScorecardModeComparisonResult)
+    assert result.as_of_date == _AS_OF
+    assert result.window == DateWindow(start_date=_WINDOW_START, end_date=_AS_OF)
+    assert result.current_policy.use_scorecard_ranking_inputs is False
+    assert result.proposed_policy.use_scorecard_ranking_inputs is True
+
+    # Inactive (Devon) and Archived (Old Pete) MUST be excluded from both modes.
+    expected_active = {"Alex", "Blair", "Cara", "Drew", "Erin"}
+    assert set(result.legacy_snapshots.keys()) == expected_active
+    assert set(result.scorecard_snapshots.keys()) == expected_active
+    assert {r.driver_name for r in result.driver_rows} == expected_active
+    assert {e.driver_name for e in result.impact_entries} == expected_active
+
+    # DB policy MUST remain False (shadow comparison never activates or persists).
+    async with factory() as db:
+        pol_row = await db.get(RankingPolicyConfigORM, 1)
+        assert pol_row is not None
+        assert pol_row.use_scorecard_ranking_inputs is False
+
+    # Legacy snapshots match live read-only loader bit-for-bit.
+    live_legacy = await compute_live_ranking_snapshots_db(
+        None,
+        drivers,
+        auth_context=_MGR,
+        as_of_date=_AS_OF,
+        session_factory=factory,
+    )
+    assert result.legacy_snapshots == live_legacy
+
+    # Scorecard snapshots match live read-only loader under shadow policy_override bit-for-bit.
+    live_shadow_sc = await compute_live_ranking_snapshots_db(
+        None,
+        drivers,
+        auth_context=_MGR,
+        as_of_date=_AS_OF,
+        policy_override=result.proposed_policy,
+        session_factory=factory,
+    )
+    assert result.scorecard_snapshots == live_shadow_sc
+
+    rows_by_name = {row.driver_name: row for row in result.driver_rows}
+    impacts_by_name = {entry.driver_name: entry for entry in result.impact_entries}
+
+    # --- Alex: Legacy #3 (44.0) -> Scorecard #1 (100.0), Tier 1 unchanged ---
+    # Morning Tier 1 order in legacy: Blair (93.5, #1), Drew (72.0, #2), Alex (44.0, #3), Cara Tier 2 (#4)
+    # Morning Tier 1 order in scorecard: Alex (100.0, #1), Blair (60.3333, #2), Drew (50.0, #3), Cara Tier 2 (#4)
+    alex = rows_by_name["Alex"]
+    assert alex.tier == 1
+    assert alex.attendance_reliability_pct == pytest.approx(100.0)
+    assert alex.legacy_final_shift_rank == 3
+    assert alex.scorecard_final_shift_rank == 1
+    assert alex.rank_delta == 2  # moved up 2 spots (#3 -> #1)
+    assert alex.legacy_performance_score == pytest.approx(44.0)
+    assert alex.scorecard_performance_score == pytest.approx(100.0)
+    assert alex.score_delta == pytest.approx(56.0)
+    assert alex.is_insufficient_data is False
+    assert (SCORECARD_METRIC_TARGET_ATTAINMENT, MetricSkipReason.ZERO_WEIGHT.value) in (
+        alex.scorecard_skipped_metrics
+    )
+    assert (SCORECARD_METRIC_SHORT_SHIFT_RATE, MetricSkipReason.ZERO_WEIGHT.value) in (
+        alex.scorecard_skipped_metrics
+    )
+    alex_sc_keys = {c.metric_key: c for c in alex.scorecard_contributions}
+    assert alex_sc_keys[SCORECARD_METRIC_CREDITED_DRIVE].status == "scored"
+    assert alex_sc_keys[
+        SCORECARD_METRIC_CREDITED_DRIVE
+    ].weighted_points == pytest.approx(50.0)
+    assert alex_sc_keys[SCORECARD_METRIC_ON_TIME].status == "scored"
+    assert alex_sc_keys[SCORECARD_METRIC_ON_TIME].weighted_points == pytest.approx(30.0)
+    assert alex_sc_keys[SCORECARD_METRIC_POOLED_SPEEDING].status == "scored"
+    assert alex_sc_keys[
+        SCORECARD_METRIC_POOLED_SPEEDING
+    ].weighted_points == pytest.approx(20.0)
+    assert alex_sc_keys[SCORECARD_METRIC_POOLED_SPEEDING].provenance == (
+        SpeedingProvenance.EXACT_SHIFT.value
+    )
+    assert "Moved up 2" in alex.attribution_summary
+    assert "Credited Drive Score %" in alex.attribution_summary
+
+    # --- Blair: Legacy #1 (93.5) -> Scorecard #2 (60.3333), Tier 1 unchanged ---
+    blair = rows_by_name["Blair"]
+    assert blair.tier == 1
+    assert blair.attendance_reliability_pct == pytest.approx(95.0)
+    assert blair.legacy_final_shift_rank == 1
+    assert blair.scorecard_final_shift_rank == 2
+    assert blair.rank_delta == -1  # moved down 1 spot (#1 -> #2)
+    assert blair.legacy_performance_score == pytest.approx(93.5)
+    expected_blair_sc = round(
+        (50.0 * (260.0 / 390.0 * 100.0) + 30.0 * 90.0 + 20.0 * 0.0) / 100.0, 4
+    )
+    assert blair.scorecard_performance_score == pytest.approx(
+        expected_blair_sc, abs=1e-4
+    )
+    assert blair.score_delta == pytest.approx(
+        round(expected_blair_sc - 93.5, 4), abs=1e-4
+    )
+    assert "Moved down 1" in blair.attribution_summary
+
+    # --- Cara: Tier 2 in BOTH modes (#4 -> #4); drive insufficient_sample, speed unavailable ---
+    cara = rows_by_name["Cara"]
+    assert cara.tier == 2
+    assert result.legacy_snapshots["Cara"].tier == 2
+    assert result.scorecard_snapshots["Cara"].tier == 2
+    assert cara.legacy_final_shift_rank == 4
+    assert cara.scorecard_final_shift_rank == 4
+    assert cara.rank_delta == 0
+    assert cara.legacy_performance_score == pytest.approx(100.0)
+    assert cara.scorecard_performance_score == pytest.approx(100.0)
+    assert cara.score_delta == pytest.approx(0.0)
+    assert cara.is_insufficient_data is False
+    cara_skipped = dict(cara.scorecard_skipped_metrics)
+    assert (
+        cara_skipped[SCORECARD_METRIC_CREDITED_DRIVE]
+        == MetricSkipReason.INSUFFICIENT_SAMPLE.value
+    )
+    assert (
+        cara_skipped[SCORECARD_METRIC_POOLED_SPEEDING]
+        == MetricSkipReason.UNAVAILABLE.value
+    )
+    assert "Unchanged at #4" in cara.attribution_summary
+    assert "insufficient sample" in cara.attribution_summary
+
+    # --- Drew: Tier 1 Grace; ALL scorecard metrics skipped -> Neutral 50.0 & is_insufficient_data ---
+    drew = rows_by_name["Drew"]
+    assert drew.tier == 1
+    assert drew.in_grace_period is True
+    assert drew.legacy_final_shift_rank == 2
+    assert drew.scorecard_final_shift_rank == 3
+    assert drew.rank_delta == -1
+    assert drew.legacy_performance_score == pytest.approx(72.0)
+    assert drew.scorecard_performance_score == pytest.approx(NEUTRAL_NORMALIZED_SCORE)
+    assert drew.is_insufficient_data is True
+    drew_skipped = dict(drew.scorecard_skipped_metrics)
+    assert (
+        drew_skipped[SCORECARD_METRIC_CREDITED_DRIVE]
+        == MetricSkipReason.UNAVAILABLE.value
+    )
+    assert (
+        drew_skipped[SCORECARD_METRIC_ON_TIME]
+        == MetricSkipReason.INSUFFICIENT_SAMPLE.value
+    )
+    assert (
+        drew_skipped[SCORECARD_METRIC_POOLED_SPEEDING]
+        == MetricSkipReason.UNAVAILABLE.value
+    )
+    assert "Insufficient Performance Data" in drew.attribution_summary
+
+    # --- Erin: Afternoon #1 -> #1; speed unavailable -> renormalized (50*100 + 30*100)/80 = 100.0 ---
+    erin = rows_by_name["Erin"]
+    assert erin.shift_type == "Afternoon"
+    assert erin.tier == 1
+    assert erin.legacy_final_shift_rank == 1
+    assert erin.scorecard_final_shift_rank == 1
+    assert erin.rank_delta == 0
+    assert erin.legacy_performance_score == pytest.approx(65.0)
+    assert erin.scorecard_performance_score == pytest.approx(100.0)
+    assert erin.score_delta == pytest.approx(35.0)
+    assert dict(erin.scorecard_skipped_metrics)[SCORECARD_METRIC_POOLED_SPEEDING] == (
+        MetricSkipReason.UNAVAILABLE.value
+    )
+
+    assert (
+        result.moved_driver_count == 3
+    )  # Alex, Blair, Drew moved; Cara & Erin unchanged
+    assert result.insufficient_data_driver_count == 1  # Drew
+
+    # Verify RankingImpactEntry fields match independent expectations & DriverModeComparisonRow
+    for drv_name, row in rows_by_name.items():
+        entry = impacts_by_name[drv_name]
+        assert entry == RankingImpactEntry(
+            driver_name=row.driver_name,
+            shift_type=row.shift_type,
+            mode="scorecard",
+            before_rank=row.legacy_final_shift_rank,
+            after_rank=row.scorecard_final_shift_rank,
+            before_score=row.legacy_performance_score,
+            after_score=row.scorecard_performance_score,
+            before_tier=row.tier,
+            after_tier=row.tier,
+        )
+
+
+@pytest.mark.asyncio
+async def test_comparison_insufficient_comparative_peers_and_manual_pin_attribution(
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    """Proves `insufficient_comparative_peers` when only 1 active driver has verified speed, plus manual pin attribution."""
+    engine, factory = sqlite_env
+    # Pin Alex to #1 so final rank stays #1 while computed rank moves #2 -> #1.
+    full_drivers = await _seed_comparison_db(
+        factory,
+        use_scorecard_ranking_inputs=False,
+        include_override_for="Alex",
+        override_rank=1,
+    )
+    # Roster with ONLY Alex (verified speed), Cara (missing speed), Erin (missing speed), Devon (Inactive)
+    # -> Only 1 active driver has verified speed => `insufficient_comparative_peers` for Alex!
+    subset_roster = [
+        d for d in full_drivers if d.name in {"Alex", "Cara", "Erin", "Devon"}
+    ]
+
+    stmts, listener = _capture_sql(engine)
+    try:
+        result = await compute_scorecard_mode_comparison(
+            subset_roster,
+            auth_context=_MGR,
+            as_of_date=_AS_OF,
+            session_factory=factory,
+        )
+    finally:
+        event.remove(engine.sync_engine, "before_cursor_execute", listener)
+
+    _assert_no_write_sql(stmts)
+
+    rows_by_name = {r.driver_name: r for r in result.driver_rows}
+    assert set(rows_by_name.keys()) == {"Alex", "Cara", "Erin"}
+
+    alex = rows_by_name["Alex"]
+    assert alex.is_manually_overridden is True
+    assert alex.manual_rank == 1
+    assert alex.legacy_final_shift_rank == 1
+    assert alex.scorecard_final_shift_rank == 1
+    assert alex.rank_delta == 0
+    assert dict(alex.scorecard_skipped_metrics)[SCORECARD_METRIC_POOLED_SPEEDING] == (
+        MetricSkipReason.INSUFFICIENT_COMPARATIVE_PEERS.value
+    )
+    assert "manual pin #1" in alex.attribution_summary
+    assert "<2 eligible drivers" in alex.attribution_summary
+
+
+# ==============================================================================
+# 4. REPEAT COMPARISON WITH DIFFERENT ROSTER (ZERO STALE CACHE, ZERO WRITES)
+# ==============================================================================
+
+
+@pytest.mark.asyncio
+async def test_repeat_comparison_with_different_roster_reflects_immediately_zero_writes(
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    """Repeating comparison with added, removed, and deactivated drivers updates both modes immediately with 0 writes."""
+    engine, factory = sqlite_env
+    roster_v1 = await _seed_comparison_db(factory, use_scorecard_ranking_inputs=False)
+
+    stmts, listener = _capture_sql(engine)
+    try:
+        comp_v1 = await compute_scorecard_mode_comparison(
+            roster_v1,
+            auth_context=_MGR,
+            as_of_date=_AS_OF,
+            session_factory=factory,
+        )
+
+        # Roster v2: deactivate Blair, remove Drew, add brand-new active driver "Fiona" (Morning)
+        roster_v2 = [
+            replace(d, status="Inactive") if d.name == "Blair" else d
+            for d in roster_v1
+            if d.name != "Drew"
+        ] + [_make_driver("Fiona", shift_type="Morning", status="Active")]
+
+        comp_v2 = await compute_scorecard_mode_comparison(
+            roster_v2,
+            auth_context=_MGR,
+            as_of_date=_AS_OF,
+            session_factory=factory,
+        )
+
+        # Roster v3: empty / all-inactive roster
+        roster_v3 = [replace(d, status="Inactive") for d in roster_v1]
+        comp_v3 = await compute_scorecard_mode_comparison(
+            roster_v3,
+            auth_context=_MGR,
+            as_of_date=_AS_OF,
+            session_factory=factory,
+        )
+    finally:
+        event.remove(engine.sync_engine, "before_cursor_execute", listener)
+
+    _assert_no_write_sql(stmts)
+
+    # v1 had Blair active -> Alex had 2 comparative speed peers (Alex + Blair)
+    v1_rows = {r.driver_name: r for r in comp_v1.driver_rows}
+    assert "Blair" in v1_rows
+    assert "Drew" in v1_rows
+    assert "Fiona" not in v1_rows
+    assert SCORECARD_METRIC_POOLED_SPEEDING not in dict(
+        v1_rows["Alex"].scorecard_skipped_metrics
+    )
+
+    # v2 deactivated Blair, removed Drew, added Fiona -> Blair & Drew & Devon excluded,
+    # Fiona included with neutral 50.0 / is_insufficient_data=True,
+    # and Alex now loses comparative speed peer -> insufficient_comparative_peers!
+    v2_rows = {r.driver_name: r for r in comp_v2.driver_rows}
+    assert set(v2_rows.keys()) == {"Alex", "Cara", "Erin", "Fiona"}
+    assert "Blair" not in comp_v2.legacy_snapshots
+    assert "Blair" not in comp_v2.scorecard_snapshots
+    assert "Devon" not in comp_v2.scorecard_snapshots
+    assert v2_rows["Fiona"].is_insufficient_data is True
+    assert v2_rows["Fiona"].scorecard_performance_score == pytest.approx(
+        NEUTRAL_NORMALIZED_SCORE
+    )
+    assert (
+        dict(v2_rows["Alex"].scorecard_skipped_metrics)[
+            SCORECARD_METRIC_POOLED_SPEEDING
+        ]
+        == MetricSkipReason.INSUFFICIENT_COMPARATIVE_PEERS.value
+    )
+
+    # v3 has zero active drivers
+    assert comp_v3.legacy_snapshots == {}
+    assert comp_v3.scorecard_snapshots == {}
+    assert comp_v3.driver_rows == ()
+    assert comp_v3.impact_entries == ()
+    assert comp_v3.moved_driver_count == 0
+    assert comp_v3.insufficient_data_driver_count == 0
+
+
+# ==============================================================================
+# 5. REUSABLE `build_ranking_impact_entries` CONTRACT (SHARED WITH WAVE 6A 25c)
+# ==============================================================================
+
+
+@pytest.mark.asyncio
+async def test_build_ranking_impact_entries_pure_contract_for_both_modes(
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    """`build_ranking_impact_entries` handles added/removed/changed drivers and rejects bad modes."""
+    _, factory = sqlite_env
+    drivers = await _seed_comparison_db(factory, use_scorecard_ranking_inputs=False)
+    comp = await compute_scorecard_mode_comparison(
+        drivers,
+        auth_context=_MGR,
+        as_of_date=_AS_OF,
+        session_factory=factory,
+    )
+
+    # Simulate before/after where one driver is added and one is removed.
+    before_subset = {k: v for k, v in comp.legacy_snapshots.items() if k != "Erin"}
+    after_subset = {k: v for k, v in comp.scorecard_snapshots.items() if k != "Drew"}
+
+    entries = build_ranking_impact_entries(before_subset, after_subset, mode="legacy")
+    by_name = {e.driver_name: e for e in entries}
+
+    assert by_name["Erin"].before_rank is None
+    assert by_name["Erin"].before_score is None
+    assert by_name["Erin"].before_tier is None
+    assert (
+        by_name["Erin"].after_rank == comp.scorecard_snapshots["Erin"].final_shift_rank
+    )
+    assert by_name["Erin"].mode == "legacy"
+
+    assert by_name["Drew"].after_rank is None
+    assert by_name["Drew"].after_score is None
+    assert by_name["Drew"].after_tier is None
+    assert by_name["Drew"].before_rank == comp.legacy_snapshots["Drew"].final_shift_rank
+
+    with pytest.raises(ValueError, match="mode"):
+        build_ranking_impact_entries({}, {}, mode="invalid_mode")
+
+
+@pytest.mark.asyncio
+async def test_comparison_in_session_matches_standalone_and_policy_override(
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    """Session-bound and standalone entrypoints return identical results and honor `policy_override`."""
+    engine, factory = sqlite_env
+    drivers = await _seed_comparison_db(factory, use_scorecard_ranking_inputs=False)
+
+    custom_override = RankingPolicyConfig(
+        lookback_days=_LOOKBACK_DAYS,
+        driving_target_minutes=390,
+        min_performance_shifts=2,  # Now Cara's 2 shifts become eligible for credited_drive_score!
+        scorecard_drive_weight=Decimal(50),
+        scorecard_on_time_weight=Decimal(30),
+        scorecard_speed_weight=Decimal(20),
+    )
+
+    stmts, listener = _capture_sql(engine)
+    try:
+        async with factory() as db:
+            in_sess = await compute_scorecard_mode_comparison_in_session(
+                db,
+                drivers,
+                auth_context=_MGR,
+                as_of_date=_AS_OF,
+                policy_override=custom_override,
+            )
+        standalone = await compute_scorecard_mode_comparison(
+            drivers,
+            auth_context=_MGR,
+            as_of_date=_AS_OF,
+            policy_override=custom_override,
+            session_factory=factory,
+        )
+    finally:
+        event.remove(engine.sync_engine, "before_cursor_execute", listener)
+
+    _assert_no_write_sql(stmts)
+    assert in_sess == standalone
+    assert in_sess.current_policy == custom_override
+    assert in_sess.proposed_policy == replace(
+        custom_override, use_scorecard_ranking_inputs=True
+    )
+
+    # With min_performance_shifts=2, Cara's 2 shifts @ 390m are now eligible!
+    cara_row = next(r for r in in_sess.driver_rows if r.driver_name == "Cara")
+    assert SCORECARD_METRIC_CREDITED_DRIVE not in dict(
+        cara_row.scorecard_skipped_metrics
+    )
+
+
+@pytest.mark.asyncio
+async def test_comparison_when_scorecard_already_enabled_still_compares_both_modes(
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    """When DB policy already has scorecard mode ON, legacy_snapshots still computes legacy mode."""
+    engine, factory = sqlite_env
+    drivers = await _seed_comparison_db(factory, use_scorecard_ranking_inputs=True)
+
+    stmts, listener = _capture_sql(engine)
+    try:
+        result = await compute_scorecard_mode_comparison(
+            drivers,
+            auth_context=_MGR,
+            as_of_date=_AS_OF,
+            session_factory=factory,
+        )
+    finally:
+        event.remove(engine.sync_engine, "before_cursor_execute", listener)
+
+    _assert_no_write_sql(stmts)
+    assert result.current_policy.use_scorecard_ranking_inputs is True
+    assert result.proposed_policy.use_scorecard_ranking_inputs is True
+    rows_by_name = {r.driver_name: r for r in result.driver_rows}
+    # Legacy score for Alex is still 44.0 while scorecard score is 100.0
+    assert rows_by_name["Alex"].legacy_performance_score == pytest.approx(44.0)
+    assert rows_by_name["Alex"].scorecard_performance_score == pytest.approx(100.0)
+    assert rows_by_name["Alex"].rank_delta == 2
+
+
+@pytest.mark.asyncio
+async def test_comparison_reflects_performance_exception_in_scorecard_mode_only(
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    """An operational drive-time exception affects scorecard attribution without changing legacy."""
+    engine, factory = sqlite_env
+    drivers = await _seed_comparison_db(
+        factory,
+        use_scorecard_ranking_inputs=False,
+        min_performance_shifts=2,
+    )
+    now_utc = datetime(2026, 12, 22, 18, 0, tzinfo=UTC)
+
+    # Add a 4th shift for Blair (60 min) excused via vehicle_failure (exclude_from_drive_time=True).
+    # Without exception, Blair's 4 shifts would average (3*260 + 60)/4 = 210m (53.8462%).
+    # With exception, eligible_n=3 @ 260m (66.6667%) — legacy score remains 93.5!
+    async with factory() as db:
+        batch_id = (
+            await db.execute(select(SamsaraImportBatchORM.id).limit(1))
+        ).scalar_one()
+        short_shift = SamsaraShiftRecordORM(
+            canonical_driver_key="scheduler:blair",
+            shift_date=_WINDOW_START + timedelta(days=4),
+            driving_seconds=3600,
+            break_seconds=600,
+            speeding_seconds=0,
+            on_duty_seconds=7200,
+            speed_tracked_seconds=3600,
+            duty_record_incomplete=False,
+            quality_codes_json=[],
+            samsara_shift_id="SHF-blair-short",
+            natural_shift_key="scheduler:blair|2026-12-13|blair-short",
+            source_import_batch_id=batch_id,
+            last_updated_batch_id=batch_id,
+            version=1,
+        )
+        db.add(short_shift)
+        await db.flush()
+        db.add(
+            PerformanceExceptionORM(
+                canonical_driver_key="scheduler:blair",
+                shift_date=_WINDOW_START + timedelta(days=4),
+                samsara_shift_record_id=short_shift.id,
+                logical_shift_key=short_shift.natural_shift_key,
+                category="vehicle_failure",
+                notes="Flat tire mid-route",
+                is_excused=True,
+                exclude_from_attendance=True,
+                exclude_from_punctuality=False,
+                exclude_from_drive_time=True,
+                exclude_from_target_rate=True,
+                exclude_from_incomplete_rate=True,
+                is_active=True,
+                version=1,
+                created_by="fleet.manager@example.com",
+                updated_by="fleet.manager@example.com",
+                created_at=now_utc,
+                updated_at=now_utc,
+            )
+        )
+        await db.commit()
+
+    stmts, listener = _capture_sql(engine)
+    try:
+        result = await compute_scorecard_mode_comparison(
+            drivers,
+            auth_context=_MGR,
+            as_of_date=_AS_OF,
+            session_factory=factory,
+        )
+    finally:
+        event.remove(engine.sync_engine, "before_cursor_execute", listener)
+
+    _assert_no_write_sql(stmts)
+    blair = next(r for r in result.driver_rows if r.driver_name == "Blair")
+    assert blair.legacy_performance_score == pytest.approx(93.5)
+    sc_by_key = {c.metric_key: c for c in blair.scorecard_contributions}
+    assert sc_by_key[SCORECARD_METRIC_CREDITED_DRIVE].eligible_n == 3
+    assert sc_by_key[SCORECARD_METRIC_CREDITED_DRIVE].raw_value == pytest.approx(
+        260.0 / 390.0 * 100.0, abs=1e-4
+    )
+
+
+@pytest.mark.asyncio
+async def test_build_scorecard_mode_comparison_rejects_invalid_invariants(
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    """`build_scorecard_mode_comparison` fails closed on mismatched keys, tier drift, or non-scorecard proposed_policy."""
+    _, factory = sqlite_env
+    drivers = await _seed_comparison_db(factory, use_scorecard_ranking_inputs=False)
+    comp = await compute_scorecard_mode_comparison(
+        drivers,
+        auth_context=_MGR,
+        as_of_date=_AS_OF,
+        session_factory=factory,
+    )
+
+    with pytest.raises(ValueError, match="use_scorecard_ranking_inputs=True"):
+        build_scorecard_mode_comparison(
+            as_of_date=comp.as_of_date,
+            window=comp.window,
+            current_policy=comp.current_policy,
+            proposed_policy=replace(
+                comp.proposed_policy, use_scorecard_ranking_inputs=False
+            ),
+            legacy_snapshots=comp.legacy_snapshots,
+            scorecard_snapshots=comp.scorecard_snapshots,
+        )
+
+    mismatched_tier_sc = dict(comp.scorecard_snapshots)
+    mismatched_tier_sc["Alex"] = replace(comp.scorecard_snapshots["Alex"], tier=2)
+    with pytest.raises(ValueError, match="Stage 1 tier mismatch"):
+        build_scorecard_mode_comparison(
+            as_of_date=comp.as_of_date,
+            window=comp.window,
+            current_policy=comp.current_policy,
+            proposed_policy=comp.proposed_policy,
+            legacy_snapshots=comp.legacy_snapshots,
+            scorecard_snapshots=mismatched_tier_sc,
+        )
+
+    dropped_key_sc = {k: v for k, v in comp.scorecard_snapshots.items() if k != "Erin"}
+    with pytest.raises(ValueError, match="identical driver keys"):
+        build_scorecard_mode_comparison(
+            as_of_date=comp.as_of_date,
+            window=comp.window,
+            current_policy=comp.current_policy,
+            proposed_policy=comp.proposed_policy,
+            legacy_snapshots=comp.legacy_snapshots,
+            scorecard_snapshots=dropped_key_sc,
+        )
