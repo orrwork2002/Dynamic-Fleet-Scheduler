@@ -29,10 +29,19 @@ from src.database import (
     SystemConstraintParamsORM,
     init_db,
 )
+from src.performance_engine import (
+    DailyTrendPointDTO,
+    build_driver_scorecard,
+    build_hub_overview,
+    classify_driver_shift_type,
+    compute_daily_trend_points,
+)
 from src.performance_models import (
     CanonicalDriverIdentity,
     DateWindow,
+    DriverScorecardProjection,
     ExceptionExclusionFlags,
+    HubOverviewProjection,
     PerformanceExceptionAuditDTO,
     PerformanceExceptionCategory,
     PerformanceExceptionDTO,
@@ -41,12 +50,19 @@ from src.performance_models import (
 from src.performance_store import (
     _UNSET,
     PerformanceConflictError,
+    PerformanceDataBundle,
     PerformanceImmutableError,
     PerformanceNotFoundError,
+    SamsaraImportBatchSummaryDTO,
+    UnifiedIncidentRecordDTO,
+    coerce_driver_identity,
     create_performance_exception_in_session,
     get_performance_exception_in_session,
     list_exception_audit_logs_in_session,
+    list_import_batches_in_session,
     list_performance_exceptions_in_session,
+    list_unified_incidents_in_session,
+    load_performance_data_bundle_in_session,
     soft_delete_performance_exception_in_session,
     update_performance_exception_in_session,
 )
@@ -447,15 +463,240 @@ async def reclassify_attendance_incident(
     return await _run_write(_op, session_factory=session_factory)
 
 
+# ==============================================================================
+# 3. SINGLE MANAGER READ MODEL (TASK 17)
+# ==============================================================================
+
+
+def _project_driver_scorecard_from_bundle(
+    bundle: PerformanceDataBundle,
+    driver_identity_or_key: CanonicalDriverIdentity | str,
+) -> DriverScorecardProjection:
+    """Projects one `DriverScorecardProjection` directly from a loaded `PerformanceDataBundle`."""
+    archived_labels = {
+        arch_id: (dto.display_label, dto.external_samsara_id)
+        for arch_id, dto in bundle.archived_drivers.items()
+    }
+    scheduler_display_names = {name.lower(): name for name in bundle.roster_shift_types}
+    identity = coerce_driver_identity(
+        driver_identity_or_key,
+        archived_labels=archived_labels,
+        scheduler_display_names=scheduler_display_names,
+    )
+    driver_key = identity.canonical_key
+    is_active_roster = driver_key in bundle.active_driver_keys
+
+    driver_coaching = tuple(
+        c
+        for c in bundle.coaching_records
+        if c.driver_identity.canonical_key == driver_key
+    )
+    driver_reviews = tuple(
+        r
+        for r in bundle.review_snapshots
+        if r.driver_identity.canonical_key == driver_key
+    )
+
+    return build_driver_scorecard(
+        identity,
+        window=bundle.window,
+        shifts=bundle.current_shifts,
+        exceptions=bundle.current_exceptions,
+        attendance_events=bundle.attendance_events,
+        swap_cancellations=bundle.swap_cancellations,
+        total_scheduled_shifts=bundle.scheduled_counts_by_driver.get(driver_key, 0),
+        driver_summary=bundle.current_driver_summaries.get(driver_key),
+        previous_shifts=bundle.previous_shifts,
+        previous_exceptions=bundle.previous_exceptions,
+        previous_driver_summary=bundle.previous_driver_summaries.get(driver_key),
+        roster_shift_types=bundle.roster_shift_types,
+        is_active_roster=is_active_roster,
+        policy=bundle.policy,
+        as_of_date=bundle.as_of_date,
+        coaching_records=driver_coaching,
+        review_snapshots=driver_reviews,
+        include_approx_vs_total_drive=True,
+    )
+
+
+async def load_hub_overview(
+    *,
+    window: DateWindow,
+    shift_type_filter: str | None = None,
+    as_of_date: date | None = None,
+    auth_context: AuthContext | None = None,
+    session_factory: SessionFactory | None = None,
+) -> HubOverviewProjection:
+    """Loads the Manager-only Hub Overview projection in bounded SQL queries (`seed_defaults=False`)."""
+    ctx = require_explicit_manager(auth_context)
+
+    async def _op(db: AsyncSession) -> HubOverviewProjection:
+        bundle = await load_performance_data_bundle_in_session(
+            db,
+            window=window,
+            auth_context=ctx,
+            as_of_date=as_of_date,
+            include_previous_window=True,
+            include_coaching_and_reviews=False,
+            seed_defaults=False,
+        )
+        return build_hub_overview(
+            window=bundle.window,
+            shifts=bundle.current_shifts,
+            exceptions=bundle.current_exceptions,
+            attendance_events=bundle.attendance_events,
+            scheduled_counts_by_driver=bundle.scheduled_counts_by_driver,
+            driver_summaries_by_key=bundle.current_driver_summaries,
+            previous_shifts=bundle.previous_shifts,
+            previous_exceptions=bundle.previous_exceptions,
+            roster_shift_types=bundle.roster_shift_types,
+            active_driver_keys=bundle.active_driver_keys,
+            shift_type_filter=shift_type_filter,
+            policy=bundle.policy,
+            as_of_date=bundle.as_of_date,
+        )
+
+    return await _run_read(_op, session_factory=session_factory)
+
+
+async def load_driver_scorecard(
+    driver_identity_or_key: CanonicalDriverIdentity | str,
+    *,
+    window: DateWindow,
+    as_of_date: date | None = None,
+    auth_context: AuthContext | None = None,
+    session_factory: SessionFactory | None = None,
+) -> DriverScorecardProjection:
+    """Loads one driver's full Manager-only scorecard projection in bounded SQL queries."""
+    ctx = require_explicit_manager(auth_context)
+
+    async def _op(db: AsyncSession) -> DriverScorecardProjection:
+        bundle = await load_performance_data_bundle_in_session(
+            db,
+            window=window,
+            auth_context=ctx,
+            as_of_date=as_of_date,
+            include_previous_window=True,
+            include_coaching_and_reviews=True,
+            seed_defaults=False,
+        )
+        return _project_driver_scorecard_from_bundle(bundle, driver_identity_or_key)
+
+    return await _run_read(_op, session_factory=session_factory)
+
+
+async def list_unified_incidents_and_exceptions(
+    *,
+    window: DateWindow | None = None,
+    driver_key: str | None = None,
+    include_inactive: bool = False,
+    auth_context: AuthContext | None = None,
+    session_factory: SessionFactory | None = None,
+) -> tuple[UnifiedIncidentRecordDTO, ...]:
+    """Lists call-outs, tardies, and manual performance exceptions in one unified read model."""
+    ctx = require_explicit_manager(auth_context)
+
+    async def _op(db: AsyncSession) -> tuple[UnifiedIncidentRecordDTO, ...]:
+        return await list_unified_incidents_in_session(
+            db,
+            auth_context=ctx,
+            window=window,
+            driver_key=driver_key,
+            include_inactive=include_inactive,
+        )
+
+    return await _run_read(_op, session_factory=session_factory)
+
+
+async def list_import_batches(
+    *,
+    status: str | None = None,
+    limit: int = 50,
+    auth_context: AuthContext | None = None,
+    session_factory: SessionFactory | None = None,
+) -> tuple[SamsaraImportBatchSummaryDTO, ...]:
+    """Lists sanitized Samsara import batch history (Dispatch Manager only)."""
+    ctx = require_explicit_manager(auth_context)
+
+    async def _op(db: AsyncSession) -> tuple[SamsaraImportBatchSummaryDTO, ...]:
+        return await list_import_batches_in_session(
+            db,
+            auth_context=ctx,
+            status=status,
+            limit=limit,
+        )
+
+    return await _run_read(_op, session_factory=session_factory)
+
+
+async def load_daily_trend_points(
+    *,
+    window: DateWindow,
+    driver_key: str | None = None,
+    shift_type_filter: str | None = None,
+    as_of_date: date | None = None,
+    auth_context: AuthContext | None = None,
+    session_factory: SessionFactory | None = None,
+) -> tuple[DailyTrendPointDTO, ...]:
+    """Loads weighted daily trend points for the hub or a filtered driver/shift subset."""
+    ctx = require_explicit_manager(auth_context)
+
+    async def _op(db: AsyncSession) -> tuple[DailyTrendPointDTO, ...]:
+        bundle = await load_performance_data_bundle_in_session(
+            db,
+            window=window,
+            auth_context=ctx,
+            as_of_date=as_of_date,
+            include_previous_window=False,
+            include_coaching_and_reviews=False,
+            seed_defaults=False,
+        )
+        shifts = bundle.current_shifts
+        if driver_key is not None and driver_key.strip():
+            target_key = driver_key.strip()
+            shifts = tuple(
+                s for s in shifts if s.driver_identity.canonical_key == target_key
+            )
+        if shift_type_filter is not None:
+            shifts_by_key: dict[str, list[Any]] = {}
+            for s in shifts:
+                shifts_by_key.setdefault(s.driver_identity.canonical_key, []).append(s)
+            allowed_keys = {
+                k
+                for k, drv_shifts in shifts_by_key.items()
+                if classify_driver_shift_type(
+                    drv_shifts[0].driver_identity,
+                    drv_shifts,
+                    roster_shift_types=bundle.roster_shift_types,
+                    policy=bundle.policy,
+                )
+                == shift_type_filter
+            }
+            shifts = tuple(
+                s for s in shifts if s.driver_identity.canonical_key in allowed_keys
+            )
+        return compute_daily_trend_points(shifts, bundle.window, policy=bundle.policy)
+
+    return await _run_read(_op, session_factory=session_factory)
+
+
 __all__ = [
+    "DailyTrendPointDTO",
     "PerformanceConflictError",
     "PerformanceImmutableError",
     "PerformanceNotFoundError",
+    "SamsaraImportBatchSummaryDTO",
     "SessionFactory",
+    "UnifiedIncidentRecordDTO",
     "create_performance_exception",
     "get_performance_exception",
     "get_performance_exception_audit_logs",
+    "list_import_batches",
     "list_performance_exceptions",
+    "list_unified_incidents_and_exceptions",
+    "load_daily_trend_points",
+    "load_driver_scorecard",
+    "load_hub_overview",
     "reclassify_attendance_incident",
     "reclassify_performance_exception",
     "soft_delete_performance_exception",

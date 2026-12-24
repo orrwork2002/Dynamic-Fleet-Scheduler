@@ -11,33 +11,83 @@ Strict layer contract (`docs/ROADMAP.md` §"Module contracts"):
 
 from __future__ import annotations
 
+import json
 import logging
-from collections.abc import Mapping
-from datetime import UTC, date, datetime
-from typing import Any
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import UTC, date, datetime, time, timedelta
+from decimal import Decimal
+from typing import Any, Literal
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from src.auth import AuthContext, require_explicit_manager
 from src.database import (
+    ARCHIVE_SNAPSHOTS_META_ID,
+    PAYLOAD_JSON_KEY,
+    PRIMARY_ACTIVE_META_ID,
+    STACKED_BLOCKS_META_ID,
+    ActiveScheduleMetadataORM,
+    AssignmentRecordORM,
+    CallOutRecordORM,
+    CycleDateConfigORM,
+    DriverCoachingRecordORM,
     DriverProfileORM,
+    HistoricalCycleRecordORM,
     PerformanceArchivedDriverORM,
     PerformanceExceptionAuditLogORM,
     PerformanceExceptionORM,
+    PerformanceReviewSnapshotORM,
+    RankingPolicyConfigORM,
+    SamsaraDriverMappingORM,
+    SamsaraDriverSummaryORM,
+    SamsaraHubSummaryORM,
+    SamsaraImportBatchORM,
     SamsaraShiftRecordORM,
+    SwapRequest,
+    TardinessRecordORM,
 )
-from src.models import normalize_driver_name
+from src.models import (
+    DriverProfile,
+    _extract_called_out_driver,
+    _is_called_out_cell,
+    get_hub_today,
+    is_synthetic_slot_status,
+    normalize_driver_name,
+    normalize_raw_shift,
+)
+from src.performance_engine import (
+    build_scorecard_metric_inputs,
+    previous_period_window,
+    reduce_attendance,
+    reduce_productivity,
+    resolve_driver_speeding,
+)
 from src.performance_models import (
     VALID_EXCEPTION_AUDIT_ACTIONS,
+    CancellationEventDTO,
     CanonicalDriverIdentity,
+    CoachingStatus,
     DateWindow,
+    DriverCoachingRecordDTO,
     DriverIdentityKind,
     ExceptionExclusionFlags,
     PerformanceExceptionAuditDTO,
     PerformanceExceptionCategory,
     PerformanceExceptionDTO,
+    PerformancePolicyConfig,
+    PerformanceReviewSnapshotDTO,
+    SamsaraDriverSummaryDTO,
+    SamsaraHubSummaryDTO,
+    SamsaraShiftRecordDTO,
+    ScorecardMetricInputsDTO,
+    ShiftQualityCode,
+    SummaryValidationResult,
+    VerifiedAttendanceEventDTO,
 )
+from src.serialization import _parse_start_date_from_cycle_label
 
 logger = logging.getLogger(__name__)
 
@@ -919,17 +969,1580 @@ async def soft_delete_performance_exception_in_session(
     )
 
 
+# ==============================================================================
+# 4. SHARED READ-MODEL DTOs & BOUNDED BATCH DATA BUNDLE (TASK 17)
+# ==============================================================================
+
+
+@dataclass(frozen=True)
+class PerformanceArchivedDriverDTO:
+    """Persisted archived performance-only driver decoupled from active roster."""
+
+    archived_driver_id: int
+    display_label: str
+    normalized_label: str
+    external_samsara_id: str | None = None
+
+
+@dataclass(frozen=True)
+class SamsaraDriverMappingDTO:
+    """Persisted Samsara source-key -> canonical driver mapping."""
+
+    mapping_id: int
+    source_key: str
+    source_label: str
+    samsara_driver_id: str | None
+    scheduler_driver_name: str | None
+    archived_driver_id: int | None
+    actor: str
+    version: int
+
+
+@dataclass(frozen=True)
+class SamsaraImportBatchSummaryDTO:
+    """Sanitized import batch metadata for batch history views."""
+
+    batch_id: int
+    status: str
+    window: DateWindow
+    source_basenames: tuple[str, ...]
+    content_set_digest: str
+    preview_digest: str
+    inserted_shift_count: int
+    updated_shift_count: int
+    unchanged_shift_count: int
+    skipped_shift_count: int
+    actor: str
+    created_at_utc: datetime | None
+    committed_at_utc: datetime | None
+    rolled_back_at_utc: datetime | None
+    rolled_back_by: str | None
+    version: int
+
+
+@dataclass(frozen=True)
+class UnifiedIncidentRecordDTO:
+    """Unified read-only projection across call-outs, tardiness, and performance exceptions."""
+
+    source_kind: Literal["callout", "tardiness", "performance_exception"]
+    record_id: int
+    driver_identity: CanonicalDriverIdentity
+    shift_date: date
+    category: str
+    is_excused: bool
+    is_active: bool
+    notes: str = ""
+    scheduled_vehicle_id: str | None = None
+    scheduled_shift_key: str | None = None
+    linked_shift_record_id: int | None = None
+    linked_logical_shift_key: str | None = None
+    minutes_late: int | None = None
+    notice_minutes: int | None = None
+    duration_minutes: int | None = None
+    custom_reason: str | None = None
+    exclusion_flags: ExceptionExclusionFlags | None = None
+    version: int | None = None
+    created_at_utc: datetime | None = None
+    updated_at_utc: datetime | None = None
+
+
+@dataclass(frozen=True)
+class PerformanceDataBundle:
+    """Single bounded-query data cut feeding Hub Overview, Scorecards, and Ranking inputs."""
+
+    window: DateWindow
+    previous_window: DateWindow
+    as_of_date: date
+    policy: PerformancePolicyConfig
+    lookback_days: int
+    tardy_weight: float
+    roster_shift_types: Mapping[str, str]
+    active_driver_keys: frozenset[str]
+    archived_drivers: Mapping[int, PerformanceArchivedDriverDTO]
+    mappings: tuple[SamsaraDriverMappingDTO, ...]
+    current_shifts: tuple[SamsaraShiftRecordDTO, ...]
+    previous_shifts: tuple[SamsaraShiftRecordDTO, ...]
+    current_driver_summaries: Mapping[str, SamsaraDriverSummaryDTO]
+    previous_driver_summaries: Mapping[str, SamsaraDriverSummaryDTO]
+    hub_summaries: tuple[SamsaraHubSummaryDTO, ...]
+    scheduled_counts_by_driver: Mapping[str, int]
+    attendance_events: tuple[VerifiedAttendanceEventDTO, ...]
+    swap_cancellations: tuple[CancellationEventDTO, ...]
+    current_exceptions: tuple[PerformanceExceptionDTO, ...]
+    previous_exceptions: tuple[PerformanceExceptionDTO, ...]
+    coaching_records: tuple[DriverCoachingRecordDTO, ...]
+    review_snapshots: tuple[PerformanceReviewSnapshotDTO, ...]
+
+
+def _policy_from_orm_row(
+    row: RankingPolicyConfigORM | None,
+) -> tuple[PerformancePolicyConfig, int, float]:
+    """Extracts `(PerformancePolicyConfig, lookback_days, tardy_weight)` read-only."""
+    if row is None:
+        return (PerformancePolicyConfig(), 60, 0.5)
+    policy = PerformancePolicyConfig(
+        use_scorecard_ranking_inputs=bool(row.use_scorecard_ranking_inputs),
+        driving_target_minutes=int(row.driving_target_minutes),
+        min_performance_shifts=int(row.min_performance_shifts),
+        morning_shift_start_time=(
+            row.morning_shift_start_time
+            if isinstance(row.morning_shift_start_time, time)
+            else time(6, 0)
+        ),
+        afternoon_shift_start_time=(
+            row.afternoon_shift_start_time
+            if isinstance(row.afternoon_shift_start_time, time)
+            else time(14, 30)
+        ),
+        shift_midpoint_cutoff_time=(
+            row.shift_midpoint_cutoff_time
+            if isinstance(row.shift_midpoint_cutoff_time, time)
+            else time(12, 0)
+        ),
+        short_shift_display_minutes=int(row.short_shift_display_minutes),
+        scorecard_drive_weight=Decimal(str(row.scorecard_drive_weight)),
+        scorecard_on_time_weight=Decimal(str(row.scorecard_on_time_weight)),
+        scorecard_speed_weight=Decimal(str(row.scorecard_speed_weight)),
+        scorecard_target_weight=Decimal(str(row.scorecard_target_weight)),
+        scorecard_incomplete_weight=Decimal(str(row.scorecard_incomplete_weight)),
+    )
+    return (policy, int(row.lookback_days), float(row.tardy_weight))
+
+
+async def get_performance_policy_in_session(
+    session: AsyncSession,
+    *,
+    auth_context: AuthContext | None,
+    seed_defaults: bool = False,
+) -> PerformancePolicyConfig:
+    """Reads `PerformancePolicyConfig` from `ranking_policy_configs(1)` (read-only default)."""
+    ctx = require_explicit_manager(auth_context)
+    row = await session.get(RankingPolicyConfigORM, 1)
+    if row is None and seed_defaults:
+        now_utc = datetime.now(UTC)
+        row = RankingPolicyConfigORM(
+            id=1,
+            updated_by=_actor_from_ctx(ctx),
+            updated_at=now_utc,
+        )
+        session.add(row)
+        await session.flush()
+    policy, _, _ = _policy_from_orm_row(row)
+    return policy
+
+
+def _shift_orm_to_dto(
+    row: SamsaraShiftRecordORM,
+    *,
+    archived_labels: Mapping[int, tuple[str, str | None]],
+    scheduler_display_names: Mapping[str, str],
+) -> SamsaraShiftRecordDTO:
+    identity = parse_canonical_driver_identity(
+        row.canonical_driver_key,
+        archived_labels=archived_labels,
+        scheduler_display_names=scheduler_display_names,
+    )
+    quality_codes: list[ShiftQualityCode] = []
+    for raw_code in row.quality_codes_json or ():
+        try:
+            quality_codes.append(ShiftQualityCode(str(raw_code)))
+        except ValueError:
+            logger.warning(
+                "Skipping unrecognized ShiftQualityCode %r on shift id=%s",
+                raw_code,
+                row.id,
+            )
+
+    return SamsaraShiftRecordDTO(
+        shift_record_id=int(row.id),
+        driver_identity=identity,
+        shift_date=row.shift_date,
+        driving_seconds=int(row.driving_seconds),
+        break_seconds=int(row.break_seconds),
+        speeding_seconds=int(row.speeding_seconds),
+        on_duty_seconds=(
+            int(row.on_duty_seconds) if row.on_duty_seconds is not None else None
+        ),
+        speed_tracked_seconds=(
+            int(row.speed_tracked_seconds)
+            if row.speed_tracked_seconds is not None
+            else None
+        ),
+        on_duty_start_utc=_coerce_db_utc_datetime(row.on_duty_start_at),
+        first_drive_departure_utc=_coerce_db_utc_datetime(row.first_drive_departure_at),
+        last_drive_return_utc=_coerce_db_utc_datetime(row.last_drive_return_at),
+        off_duty_utc=_coerce_db_utc_datetime(row.off_duty_at),
+        duty_record_incomplete=bool(row.duty_record_incomplete),
+        quality_codes=tuple(quality_codes),
+        samsara_shift_id=row.samsara_shift_id,
+        natural_shift_key=row.natural_shift_key,
+        source_import_batch_id=int(row.source_import_batch_id),
+        last_updated_batch_id=int(row.last_updated_batch_id),
+        version=int(row.version),
+        displayed_speeding_pct=(
+            Decimal(str(row.displayed_speeding_pct))
+            if row.displayed_speeding_pct is not None
+            else None
+        ),
+        data_notes_sanitized=row.data_notes_sanitized,
+    )
+
+
+def _driver_summary_orm_to_dto(
+    row: SamsaraDriverSummaryORM,
+    *,
+    archived_labels: Mapping[int, tuple[str, str | None]],
+    scheduler_display_names: Mapping[str, str],
+) -> SamsaraDriverSummaryDTO:
+    resolved_ident = (
+        parse_canonical_driver_identity(
+            row.resolved_driver_key,
+            archived_labels=archived_labels,
+            scheduler_display_names=scheduler_display_names,
+        )
+        if row.resolved_driver_key
+        else None
+    )
+    raw_meta = row.raw_summary_json if isinstance(row.raw_summary_json, Mapping) else {}
+    ext_id = raw_meta.get("external_samsara_id")
+    notes = raw_meta.get("data_notes_sanitized")
+    return SamsaraDriverSummaryDTO(
+        source_identity_key=row.source_identity_key,
+        source_driver_name=row.source_driver_name,
+        driver_status=row.driver_status,
+        reporting_window=DateWindow(
+            start_date=row.window_start_date,
+            end_date=row.window_end_date,
+        ),
+        total_shifts_worked=int(row.total_shifts_worked),
+        total_drive_seconds=int(row.total_drive_seconds),
+        avg_drive_seconds=(
+            int(row.avg_drive_seconds) if row.avg_drive_seconds is not None else None
+        ),
+        avg_on_duty_seconds=(
+            int(row.avg_on_duty_seconds)
+            if row.avg_on_duty_seconds is not None
+            else None
+        ),
+        avg_break_seconds=(
+            int(row.avg_break_seconds) if row.avg_break_seconds is not None else None
+        ),
+        total_speeding_seconds=(
+            int(row.total_speeding_seconds)
+            if row.total_speeding_seconds is not None
+            else None
+        ),
+        pooled_speeding_pct=(
+            Decimal(str(row.pooled_speeding_pct))
+            if row.pooled_speeding_pct is not None
+            else None
+        ),
+        pooled_speeding_precision=int(row.speeding_pct_precision),
+        shifts_gte_6h=(
+            int(row.shifts_gte_6h) if row.shifts_gte_6h is not None else None
+        ),
+        pct_meeting_6h30_target=(
+            Decimal(str(row.pct_meeting_6h30_target))
+            if row.pct_meeting_6h30_target is not None
+            else None
+        ),
+        shifts_lt_6h=(int(row.shifts_lt_6h) if row.shifts_lt_6h is not None else None),
+        shifts_lt_4h=(int(row.shifts_lt_4h) if row.shifts_lt_4h is not None else None),
+        resolved_identity=resolved_ident,
+        validation_result=SummaryValidationResult(row.validation_result),
+        covered_row_fingerprint=row.covered_row_fingerprint,
+        source_batch_id=int(row.batch_id),
+        external_samsara_id=str(ext_id) if ext_id else None,
+        data_notes_sanitized=str(notes) if notes else None,
+    )
+
+
+def _hub_summary_orm_to_dto(row: SamsaraHubSummaryORM) -> SamsaraHubSummaryDTO:
+    val_meta = (
+        row.validation_delta_json
+        if isinstance(row.validation_delta_json, Mapping)
+        else {}
+    )
+    raw_result = str(val_meta.get("validation_result") or "unvalidated").strip().lower()
+    try:
+        val_result = SummaryValidationResult(raw_result)
+    except ValueError:
+        val_result = SummaryValidationResult.UNVALIDATED
+    raw_delta = val_meta.get("validation_delta")
+    val_delta = Decimal(str(raw_delta)) if raw_delta is not None else None
+    raw_dur = val_meta.get("duration_seconds")
+    dur_s = (
+        int(raw_dur)
+        if isinstance(raw_dur, int) and not isinstance(raw_dur, bool)
+        else None
+    )
+    return SamsaraHubSummaryDTO(
+        metric_name=row.metric_name,
+        value_text=row.value_text,
+        unit=row.unit or "",
+        basis_note=row.basis_note or "",
+        numeric_value=(
+            Decimal(str(row.numeric_value)) if row.numeric_value is not None else None
+        ),
+        duration_seconds=dur_s,
+        validation_result=val_result,
+        validation_delta=val_delta,
+        source_batch_id=int(row.batch_id),
+    )
+
+
+def _coaching_orm_to_dto(
+    row: DriverCoachingRecordORM,
+    *,
+    archived_labels: Mapping[int, tuple[str, str | None]],
+    scheduler_display_names: Mapping[str, str],
+    attached_review_snapshot_id: int | None = None,
+) -> DriverCoachingRecordDTO:
+    identity = parse_canonical_driver_identity(
+        row.canonical_driver_key,
+        archived_labels=archived_labels,
+        scheduler_display_names=scheduler_display_names,
+    )
+    return DriverCoachingRecordDTO(
+        coaching_id=int(row.id),
+        driver_identity=identity,
+        coaching_date=row.coaching_date,
+        agreed_objectives=row.agreed_objectives,
+        manager_notes=row.manager_notes or "",
+        follow_up_date=row.follow_up_date,
+        status=CoachingStatus(row.completion_status),
+        attached_review_snapshot_id=attached_review_snapshot_id,
+        version=int(row.version),
+        created_by=row.created_by,
+        updated_by=row.updated_by,
+        created_at_utc=_coerce_db_utc_datetime(row.created_at),
+        updated_at_utc=_coerce_db_utc_datetime(row.updated_at),
+    )
+
+
+def _review_snapshot_orm_to_dto(
+    row: PerformanceReviewSnapshotORM,
+    *,
+    archived_labels: Mapping[int, tuple[str, str | None]],
+    scheduler_display_names: Mapping[str, str],
+) -> PerformanceReviewSnapshotDTO:
+    payload = (
+        row.snapshot_payload_json
+        if isinstance(row.snapshot_payload_json, Mapping)
+        else {}
+    )
+    kpi_payload = (
+        dict(payload.get("kpi_payload", {}))
+        if isinstance(payload.get("kpi_payload"), Mapping)
+        else dict(payload)
+    )
+    elig_payload = (
+        dict(payload.get("eligibility_payload", {}))
+        if isinstance(payload.get("eligibility_payload"), Mapping)
+        else {}
+    )
+    raw_batches = payload.get("source_batch_ids", ())
+    batch_ids: list[int] = []
+    if isinstance(raw_batches, (list, tuple)):
+        for b_id in raw_batches:
+            if isinstance(b_id, int) and not isinstance(b_id, bool) and b_id >= 1:
+                batch_ids.append(int(b_id))
+
+    raw_as_of_utc = payload.get("as_of_utc")
+    as_of_utc: datetime | None = None
+    if isinstance(raw_as_of_utc, str) and raw_as_of_utc.strip():
+        try:
+            parsed = datetime.fromisoformat(raw_as_of_utc.strip())
+            as_of_utc = _coerce_db_utc_datetime(parsed)
+        except ValueError:
+            as_of_utc = None
+    if as_of_utc is None:
+        as_of_utc = _coerce_db_utc_datetime(row.created_at) or datetime(
+            row.as_of_date.year,
+            row.as_of_date.month,
+            row.as_of_date.day,
+            tzinfo=UTC,
+        )
+
+    identity = parse_canonical_driver_identity(
+        row.canonical_driver_key,
+        archived_labels=archived_labels,
+        scheduler_display_names=scheduler_display_names,
+    )
+    return PerformanceReviewSnapshotDTO(
+        snapshot_id=int(row.id),
+        driver_identity=identity,
+        as_of_utc=as_of_utc,
+        window=DateWindow(
+            start_date=row.window_start_date,
+            end_date=row.window_end_date,
+        ),
+        actor=row.actor,
+        kpi_payload=kpi_payload,
+        eligibility_payload=elig_payload,
+        source_batch_ids=tuple(batch_ids),
+        coaching_record_id=(
+            int(row.coaching_record_id) if row.coaching_record_id is not None else None
+        ),
+    )
+
+
+def _decode_meta_json_payload(
+    meta_row: ActiveScheduleMetadataORM | None,
+) -> dict[str, Any] | None:
+    if meta_row is None or not meta_row.grid_lookup_serialized:
+        return None
+    raw_dict = dict(meta_row.grid_lookup_serialized)
+    if PAYLOAD_JSON_KEY in raw_dict:
+        try:
+            decoded = json.loads(raw_dict[PAYLOAD_JSON_KEY])
+            return decoded if isinstance(decoded, dict) else None
+        except (TypeError, ValueError) as exc:
+            logger.warning(
+                "Skipping corrupt JSON payload in active_schedule_metadata id=%s: %s",
+                meta_row.id,
+                exc,
+            )
+            return None
+    return raw_dict
+
+
+def _ingest_grid_slots_for_window(
+    grid_serialized: Mapping[str, Any],
+    week1_start: date,
+    *,
+    window: DateWindow,
+    scheduled_slots: dict[tuple[str, str, str], str],
+    grid_callout_slots: dict[tuple[str, str, str], tuple[str, str, str]],
+) -> None:
+    """Collects scheduled and grid-only called-out shift slots within `window`."""
+    for raw_key, raw_occ in grid_serialized.items():
+        parts = str(raw_key).split("|")
+        if len(parts) != 3 or not parts[0].strip().lstrip("-").isdigit():
+            continue
+        day_idx = int(parts[0].strip())
+        if day_idx < 0:
+            continue
+        cal_dt = week1_start + timedelta(days=day_idx)
+        if not window.contains(cal_dt):
+            continue
+
+        occ_str = str(raw_occ or "").strip()
+        if not occ_str or (
+            is_synthetic_slot_status(occ_str) and not _is_called_out_cell(occ_str)
+        ):
+            continue
+
+        cal_iso = cal_dt.isoformat()
+        veh_str = parts[1].strip()
+        raw_shift_str = parts[2].strip()
+        base_shift = normalize_raw_shift(raw_shift_str)
+        if _is_called_out_cell(occ_str):
+            co_drv = normalize_driver_name(_extract_called_out_driver(occ_str)).strip()
+            if not co_drv:
+                continue
+            slot_key = (cal_iso, co_drv.lower(), base_shift)
+            scheduled_slots.setdefault(slot_key, co_drv)
+            grid_callout_slots.setdefault(slot_key, (co_drv, veh_str, raw_shift_str))
+        else:
+            norm_drv = normalize_driver_name(occ_str).strip()
+            if not norm_drv:
+                continue
+            slot_key = (cal_iso, norm_drv.lower(), base_shift)
+            scheduled_slots.setdefault(slot_key, norm_drv)
+
+
+def _ingest_serialized_block_for_window(
+    block: Mapping[str, Any],
+    *,
+    window: DateWindow,
+    scheduled_slots: dict[tuple[str, str, str], str],
+    grid_callout_slots: dict[tuple[str, str, str], tuple[str, str, str]],
+) -> None:
+    cycle_raw = block.get("cycle_dates")
+    if not isinstance(cycle_raw, Mapping):
+        return
+    wk_start_raw = cycle_raw.get("week1_start")
+    if not isinstance(wk_start_raw, str) or len(wk_start_raw.strip()) < 10:
+        return
+    try:
+        wk_start = date.fromisoformat(wk_start_raw.strip()[:10])
+    except ValueError:
+        return
+
+    grid_raw = block.get("grid_lookup_serialized")
+    if isinstance(grid_raw, Mapping):
+        _ingest_grid_slots_for_window(
+            grid_raw,
+            wk_start,
+            window=window,
+            scheduled_slots=scheduled_slots,
+            grid_callout_slots=grid_callout_slots,
+        )
+
+
+def _extract_swap_cancellations_for_window(
+    swap_rows: Sequence[SwapRequest],
+    *,
+    window: DateWindow,
+    scheduler_display_names: Mapping[str, str],
+) -> tuple[CancellationEventDTO, ...]:
+    """Projects `time_off` and `giveaway` `SwapRequest` rows into `CancellationEventDTO`s.
+
+    Requests NEVER have `is_proven_absence=True`.
+    """
+    events: list[CancellationEventDTO] = []
+    for row in swap_rows:
+        d1_clean = normalize_driver_name(str(row.driver1 or "")).strip()
+        d2_raw = str(row.driver2 or "").strip()
+        d2_up = d2_raw.upper()
+
+        is_time_off = row.request_kind == "time_off" or (
+            row.request_kind is None
+            and (
+                d2_up.startswith("TIME OFF")
+                or d2_up in ("PTO", "DAY OFF", "DAYS OFF", "DROP SHIFT", "UNAVAILABLE")
+            )
+        )
+        is_non_human_partner = (
+            not d2_up or d2_up == "OPEN SHIFTS" or is_time_off or d2_up == "CALL OUT"
+        )
+        is_giveaway = (
+            row.request_kind == "giveaway"
+            or row.openShiftRequestMode == "giveaway"
+            or (
+                row.request_kind is None
+                and row.openShiftRequestMode == "swap"
+                and row.driver1DayIdx is not None
+                and row.driver2DayIdx is None
+                and bool(d1_clean)
+                and not is_non_human_partner
+            )
+        )
+        if not (is_time_off or is_giveaway):
+            continue
+
+        base_start_str = str(row.weekOf or "").strip()[:10]
+        if not base_start_str:
+            base_start_str = str(row.submittedAt or "").strip()[:10]
+        try:
+            wk_start = date.fromisoformat(base_start_str)
+        except ValueError:
+            continue
+
+        # Target driver for time_off / giveaway
+        d1_up = d1_clean.upper()
+        if is_time_off and (d1_up.startswith("TIME OFF") or d1_up == "PTO"):
+            target_drv = normalize_driver_name(d2_raw).strip()
+        else:
+            target_drv = d1_clean
+        if not target_drv:
+            continue
+        display_drv = scheduler_display_names.get(target_drv.lower(), target_drv)
+        driver_ident = CanonicalDriverIdentity.for_scheduler(display_drv)
+        status_label = str(row.status or "Pending").strip() or "Pending"
+        updated_utc = _coerce_db_utc_datetime(row.updatedAt)
+
+        if is_time_off:
+            day_indices: list[int] = []
+            if isinstance(row.pto_day_indices, list) and row.pto_day_indices:
+                day_indices = [
+                    int(idx)
+                    for idx in row.pto_day_indices
+                    if isinstance(idx, int) and not isinstance(idx, bool) and idx >= 0
+                ]
+            elif isinstance(row.vacated_slots, list) and row.vacated_slots:
+                for slot in row.vacated_slots:
+                    if isinstance(slot, Mapping):
+                        raw_idx = slot.get("day_idx")
+                        if (
+                            isinstance(raw_idx, int)
+                            and not isinstance(raw_idx, bool)
+                            and raw_idx >= 0
+                        ):
+                            day_indices.append(int(raw_idx))
+            else:
+                for cand in (row.driver1DayIdx, row.driver2DayIdx):
+                    if cand is not None and int(cand) >= 0:
+                        day_indices.append(int(cand))
+
+            target_dates = (
+                sorted({wk_start + timedelta(days=idx) for idx in day_indices})
+                if day_indices
+                else [wk_start]
+            )
+            for s_dt in target_dates:
+                if not window.contains(s_dt):
+                    continue
+                events.append(
+                    CancellationEventDTO(
+                        source_kind="time_off_request",
+                        driver_identity=driver_ident,
+                        shift_date=s_dt,
+                        status=status_label,
+                        is_proven_absence=False,
+                        is_excused=None,
+                        cancelled_at_utc=updated_utc,
+                        reason_summary=f"Time-Off Request ({status_label})",
+                        source_record_id=None,
+                    )
+                )
+        else:
+            s_dt = (
+                wk_start + timedelta(days=int(row.driver1DayIdx))
+                if row.driver1DayIdx is not None and int(row.driver1DayIdx) >= 0
+                else wk_start
+            )
+            if window.contains(s_dt):
+                events.append(
+                    CancellationEventDTO(
+                        source_kind="giveaway_request",
+                        driver_identity=driver_ident,
+                        shift_date=s_dt,
+                        status=status_label,
+                        is_proven_absence=False,
+                        is_excused=None,
+                        cancelled_at_utc=updated_utc,
+                        reason_summary=(
+                            f"Shift Giveaway to {normalize_driver_name(d2_raw)} ({status_label})"
+                        ),
+                        source_record_id=None,
+                    )
+                )
+
+    events.sort(
+        key=lambda c: (
+            c.shift_date,
+            c.driver_identity.canonical_key,
+            c.source_kind,
+            c.status,
+        )
+    )
+    return tuple(events)
+
+
+async def load_performance_data_bundle_in_session(
+    session: AsyncSession,
+    *,
+    window: DateWindow,
+    auth_context: AuthContext | None,
+    as_of_date: date | None = None,
+    include_previous_window: bool = True,
+    include_coaching_and_reviews: bool = True,
+    seed_defaults: bool = False,
+) -> PerformanceDataBundle:
+    """Batch-loads all scorecard inputs in a constant, bounded number of SQL queries.
+
+    - Enforces `require_explicit_manager(auth_context)` before any DB query.
+    - `seed_defaults=False` read-only default guarantees preview/read paths never mutate DB.
+    - ZERO N+1 per-driver fan-out, zero `st.session_state`, zero nested `run_async()`.
+    - Reuses canonical schedule aggregation across active, stacked, archived (`id=4`
+      unwrapping `archive_map.get("snapshots")`), and `HistoricalCycleRecordORM`, plus
+      latest `(created_at, id)` tie-break on per-shift attendance rows.
+    """
+    ctx = require_explicit_manager(auth_context)
+    if not isinstance(window, DateWindow):
+        raise TypeError(f"window must be DateWindow, got {type(window).__name__}")
+
+    effective_as_of = as_of_date if as_of_date is not None else get_hub_today()
+    prev_window = previous_period_window(window)
+    fetch_start = (
+        prev_window.start_date if include_previous_window else window.start_date
+    )
+    start_iso = window.start_date.isoformat()
+    end_iso = window.end_date.isoformat()
+
+    # 1. Ranking policy config (read-only unless seed_defaults=True).
+    policy_orm = await session.get(RankingPolicyConfigORM, 1)
+    if policy_orm is None and seed_defaults:
+        now_utc = datetime.now(UTC)
+        policy_orm = RankingPolicyConfigORM(
+            id=1,
+            updated_by=_actor_from_ctx(ctx),
+            updated_at=now_utc,
+        )
+        session.add(policy_orm)
+        await session.flush()
+    policy, lookback_days, tardy_weight = _policy_from_orm_row(policy_orm)
+
+    # 2. Active roster (scalar projection avoids 3 junction selectinloads!)
+    roster_rows = (
+        await session.execute(
+            select(DriverProfileORM.name, DriverProfileORM.shift_type)
+        )
+    ).all()
+    roster_shift_types: dict[str, str] = {}
+    scheduler_display_names: dict[str, str] = {}
+    active_keys: set[str] = set()
+    for r_name, r_shift in roster_rows:
+        clean_name = str(r_name or "").strip()
+        if not clean_name:
+            continue
+        roster_shift_types[clean_name] = str(r_shift or "").strip()
+        scheduler_display_names[clean_name.lower()] = clean_name
+        active_keys.add(f"scheduler:{clean_name.lower()}")
+
+    # 3. Archived performance-only drivers (strictly distinct from active roster).
+    archived_rows = (
+        (
+            await session.execute(
+                select(PerformanceArchivedDriverORM).order_by(
+                    PerformanceArchivedDriverORM.id.asc()
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    archived_drivers: dict[int, PerformanceArchivedDriverDTO] = {}
+    archived_labels: dict[int, tuple[str, str | None]] = {}
+    for arch in archived_rows:
+        arch_id = int(arch.id)
+        archived_drivers[arch_id] = PerformanceArchivedDriverDTO(
+            archived_driver_id=arch_id,
+            display_label=arch.display_label,
+            normalized_label=arch.normalized_label,
+            external_samsara_id=arch.samsara_driver_id,
+        )
+        archived_labels[arch_id] = (arch.display_label, arch.samsara_driver_id)
+
+    # 4. Saved Samsara driver mappings.
+    mapping_rows = (
+        (
+            await session.execute(
+                select(SamsaraDriverMappingORM).order_by(
+                    SamsaraDriverMappingORM.id.asc()
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    mappings = tuple(
+        SamsaraDriverMappingDTO(
+            mapping_id=int(m.id),
+            source_key=m.source_key,
+            source_label=m.source_label,
+            samsara_driver_id=m.samsara_driver_id,
+            scheduler_driver_name=m.scheduler_driver_name,
+            archived_driver_id=(
+                int(m.archived_driver_id) if m.archived_driver_id is not None else None
+            ),
+            actor=m.actor,
+            version=int(m.version),
+        )
+        for m in mapping_rows
+    )
+
+    # 5. Accepted Samsara shift records across [fetch_start, window.end_date].
+    shift_rows = (
+        (
+            await session.execute(
+                select(SamsaraShiftRecordORM)
+                .where(
+                    SamsaraShiftRecordORM.shift_date >= fetch_start,
+                    SamsaraShiftRecordORM.shift_date <= window.end_date,
+                )
+                .order_by(
+                    SamsaraShiftRecordORM.shift_date.asc(),
+                    SamsaraShiftRecordORM.id.asc(),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    current_shifts: list[SamsaraShiftRecordDTO] = []
+    previous_shifts: list[SamsaraShiftRecordDTO] = []
+    for s_row in shift_rows:
+        dto = _shift_orm_to_dto(
+            s_row,
+            archived_labels=archived_labels,
+            scheduler_display_names=scheduler_display_names,
+        )
+        if window.contains(dto.shift_date):
+            current_shifts.append(dto)
+        elif include_previous_window and prev_window.contains(dto.shift_date):
+            previous_shifts.append(dto)
+
+    # 6. Committed CSV 1 driver summaries (excludes preview & rolled_back batches).
+    drv_sum_stmt = (
+        select(SamsaraDriverSummaryORM)
+        .join(
+            SamsaraImportBatchORM,
+            SamsaraDriverSummaryORM.batch_id == SamsaraImportBatchORM.id,
+        )
+        .where(
+            SamsaraImportBatchORM.status == "committed",
+            SamsaraDriverSummaryORM.window_start_date >= fetch_start,
+            SamsaraDriverSummaryORM.window_end_date <= window.end_date,
+        )
+        .order_by(
+            SamsaraImportBatchORM.committed_at.desc(),
+            SamsaraImportBatchORM.id.desc(),
+            SamsaraDriverSummaryORM.id.desc(),
+        )
+    )
+    drv_sum_rows = (await session.execute(drv_sum_stmt)).scalars().all()
+    current_driver_summaries: dict[str, SamsaraDriverSummaryDTO] = {}
+    previous_driver_summaries: dict[str, SamsaraDriverSummaryDTO] = {}
+    for ds_row in drv_sum_rows:
+        ds_dto = _driver_summary_orm_to_dto(
+            ds_row,
+            archived_labels=archived_labels,
+            scheduler_display_names=scheduler_display_names,
+        )
+        if ds_dto.resolved_identity is None:
+            continue
+        key = ds_dto.resolved_identity.canonical_key
+        if ds_dto.reporting_window == window:
+            current_driver_summaries.setdefault(key, ds_dto)
+        elif include_previous_window and ds_dto.reporting_window == prev_window:
+            previous_driver_summaries.setdefault(key, ds_dto)
+
+    # 7. Committed CSV 3 hub summaries overlapping the window.
+    hub_sum_stmt = (
+        select(SamsaraHubSummaryORM)
+        .join(
+            SamsaraImportBatchORM,
+            SamsaraHubSummaryORM.batch_id == SamsaraImportBatchORM.id,
+        )
+        .where(
+            SamsaraImportBatchORM.status == "committed",
+            SamsaraImportBatchORM.window_start_date <= window.end_date,
+            SamsaraImportBatchORM.window_end_date >= window.start_date,
+        )
+        .order_by(
+            SamsaraImportBatchORM.committed_at.desc(),
+            SamsaraImportBatchORM.id.desc(),
+            SamsaraHubSummaryORM.id.asc(),
+        )
+    )
+    hub_sum_rows = (await session.execute(hub_sum_stmt)).scalars().all()
+    hub_summaries = tuple(_hub_summary_orm_to_dto(h) for h in hub_sum_rows)
+
+    # 8. Canonical schedule blocks (active assignments + primary/stacked/archived metadata + historical).
+    scheduled_slots: dict[tuple[str, str, str], str] = {}
+    grid_callout_slots: dict[tuple[str, str, str], tuple[str, str, str]] = {}
+
+    assign_rows = (
+        (
+            await session.execute(
+                select(AssignmentRecordORM).where(
+                    AssignmentRecordORM.calendar_date >= start_iso,
+                    AssignmentRecordORM.calendar_date <= end_iso,
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    for rec in assign_rows:
+        cal_iso = str(rec.calendar_date or "")[:10]
+        try:
+            cal_dt = date.fromisoformat(cal_iso)
+        except ValueError:
+            continue
+        if not window.contains(cal_dt):
+            continue
+        raw_drv = str(rec.driver or "").strip()
+        if not raw_drv or is_synthetic_slot_status(raw_drv):
+            continue
+        norm_drv = normalize_driver_name(raw_drv).strip()
+        if not norm_drv:
+            continue
+        slot_key = (cal_iso, norm_drv.lower(), normalize_raw_shift(rec.shift))
+        scheduled_slots.setdefault(slot_key, norm_drv)
+
+    cycle_cfg = await session.get(CycleDateConfigORM, 1)
+    meta_rows = (
+        (
+            await session.execute(
+                select(ActiveScheduleMetadataORM).where(
+                    ActiveScheduleMetadataORM.id.in_(
+                        (
+                            PRIMARY_ACTIVE_META_ID,
+                            STACKED_BLOCKS_META_ID,
+                            ARCHIVE_SNAPSHOTS_META_ID,
+                        )
+                    )
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    meta_by_id = {int(r.id): r for r in meta_rows}
+
+    primary_meta = meta_by_id.get(PRIMARY_ACTIVE_META_ID)
+    if (
+        primary_meta is not None
+        and cycle_cfg is not None
+        and isinstance(primary_meta.grid_lookup_serialized, Mapping)
+    ):
+        _ingest_grid_slots_for_window(
+            primary_meta.grid_lookup_serialized,
+            cycle_cfg.week1_start,
+            window=window,
+            scheduled_slots=scheduled_slots,
+            grid_callout_slots=grid_callout_slots,
+        )
+
+    stacked_wrapper = _decode_meta_json_payload(meta_by_id.get(STACKED_BLOCKS_META_ID))
+    if isinstance(stacked_wrapper, Mapping) and isinstance(
+        stacked_wrapper.get("blocks"), list
+    ):
+        for blk in stacked_wrapper["blocks"]:
+            if isinstance(blk, Mapping):
+                _ingest_serialized_block_for_window(
+                    blk,
+                    window=window,
+                    scheduled_slots=scheduled_slots,
+                    grid_callout_slots=grid_callout_slots,
+                )
+
+    ingested_archive_ids: set[str] = set()
+    archive_map = _decode_meta_json_payload(meta_by_id.get(ARCHIVE_SNAPSHOTS_META_ID))
+    if isinstance(archive_map, Mapping):
+        nested_snapshots = archive_map.get("snapshots")
+        snapshot_entries: Mapping[str, Any] = (
+            nested_snapshots if isinstance(nested_snapshots, Mapping) else archive_map
+        )
+        for rec_id, snap in snapshot_entries.items():
+            if isinstance(snap, Mapping):
+                ingested_archive_ids.add(str(rec_id))
+                _ingest_serialized_block_for_window(
+                    snap,
+                    window=window,
+                    scheduled_slots=scheduled_slots,
+                    grid_callout_slots=grid_callout_slots,
+                )
+
+    hist_rows = (
+        (
+            await session.execute(
+                select(HistoricalCycleRecordORM).options(
+                    selectinload(HistoricalCycleRecordORM.grid_cell_rows)
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    for hist in hist_rows:
+        if hist.record_id in ingested_archive_ids:
+            continue
+        hist_grid: dict[str, str] = (
+            {
+                f"{c.day_idx}|{c.vehicle_id}|{c.shift}": c.assigned_value
+                for c in hist.grid_cell_rows
+            }
+            if hist.grid_cell_rows
+            else dict(hist.grid_lookup_serialized or {})
+        )
+        if not hist_grid:
+            continue
+        hist_start = _parse_start_date_from_cycle_label(hist.cycle_label, hist.saved_at)
+        _ingest_grid_slots_for_window(
+            hist_grid,
+            hist_start,
+            window=window,
+            scheduled_slots=scheduled_slots,
+            grid_callout_slots=grid_callout_slots,
+        )
+
+    # 9. Authoritative DB call-outs (oldest -> newest so latest (created_at, id) wins).
+    callout_events_by_slot: dict[tuple[str, str, str], VerifiedAttendanceEventDTO] = {}
+    for slot_key, (drv_disp, veh_str, shift_str) in grid_callout_slots.items():
+        cal_iso = slot_key[0]
+        display_name = scheduler_display_names.get(drv_disp.lower(), drv_disp)
+        callout_events_by_slot[slot_key] = VerifiedAttendanceEventDTO(
+            event_kind="callout",
+            driver_identity=CanonicalDriverIdentity.for_scheduler(display_name),
+            shift_date=date.fromisoformat(cal_iso),
+            is_excused=False,
+            incident_category="unexcused_callout",
+            record_id=None,
+            scheduled_vehicle_id=veh_str or None,
+            scheduled_shift_key=shift_str or None,
+        )
+
+    co_rows = (
+        (
+            await session.execute(
+                select(CallOutRecordORM)
+                .where(
+                    CallOutRecordORM.calendar_date >= start_iso,
+                    CallOutRecordORM.calendar_date <= end_iso,
+                )
+                .order_by(
+                    CallOutRecordORM.created_at.asc(),
+                    CallOutRecordORM.id.asc(),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    for co in co_rows:
+        cal_iso = str(co.calendar_date or "")[:10]
+        try:
+            cal_dt = date.fromisoformat(cal_iso)
+        except ValueError:
+            continue
+        if not window.contains(cal_dt):
+            continue
+        norm_drv = normalize_driver_name(co.driver).strip()
+        if not norm_drv:
+            continue
+        display_name = scheduler_display_names.get(norm_drv.lower(), norm_drv)
+        slot_key = (cal_iso, norm_drv.lower(), normalize_raw_shift(co.shift))
+        scheduled_slots[slot_key] = display_name
+        callout_events_by_slot[slot_key] = VerifiedAttendanceEventDTO(
+            event_kind="callout",
+            driver_identity=CanonicalDriverIdentity.for_scheduler(display_name),
+            shift_date=cal_dt,
+            is_excused=bool(co.is_excused),
+            incident_category=str(
+                co.incident_category
+                or ("excused_other" if co.is_excused else "unexcused_callout")
+            ),
+            record_id=int(co.id),
+            scheduled_vehicle_id=co.vehicle or None,
+            scheduled_shift_key=co.shift or None,
+            scheduled_start_utc=_coerce_db_utc_datetime(co.scheduled_start_time),
+            cancelled_at_utc=_coerce_db_utc_datetime(co.cancelled_at),
+            notice_minutes=(
+                int(co.notice_minutes) if co.notice_minutes is not None else None
+            ),
+            notes=co.notes or None,
+        )
+
+    # 10. Authoritative DB tardiness records (oldest -> newest so latest (created_at, id) wins).
+    tardy_events_by_slot: dict[tuple[str, str, str], VerifiedAttendanceEventDTO] = {}
+    td_rows = (
+        (
+            await session.execute(
+                select(TardinessRecordORM)
+                .where(
+                    TardinessRecordORM.calendar_date >= start_iso,
+                    TardinessRecordORM.calendar_date <= end_iso,
+                )
+                .order_by(
+                    TardinessRecordORM.created_at.asc(),
+                    TardinessRecordORM.id.asc(),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    for td in td_rows:
+        cal_iso = str(td.calendar_date or "")[:10]
+        try:
+            cal_dt = date.fromisoformat(cal_iso)
+        except ValueError:
+            continue
+        if not window.contains(cal_dt):
+            continue
+        norm_drv = normalize_driver_name(td.driver).strip()
+        if not norm_drv:
+            continue
+        display_name = scheduler_display_names.get(norm_drv.lower(), norm_drv)
+        slot_key = (cal_iso, norm_drv.lower(), normalize_raw_shift(td.shift))
+        scheduled_slots.setdefault(slot_key, display_name)
+        tardy_events_by_slot[slot_key] = VerifiedAttendanceEventDTO(
+            event_kind="tardiness",
+            driver_identity=CanonicalDriverIdentity.for_scheduler(display_name),
+            shift_date=cal_dt,
+            is_excused=bool(td.is_excused),
+            incident_category=str(
+                td.incident_category
+                or ("excused_tardy" if td.is_excused else "unexcused_tardy")
+            ),
+            record_id=int(td.id),
+            scheduled_vehicle_id=td.vehicle or None,
+            scheduled_shift_key=td.shift or None,
+            scheduled_start_utc=_coerce_db_utc_datetime(td.scheduled_start_time),
+            actual_arrival_utc=_coerce_db_utc_datetime(td.actual_arrival_time),
+            minutes_late=(
+                int(td.minutes_late) if td.minutes_late is not None else None
+            ),
+            notes=td.notes or None,
+        )
+
+    scheduled_counts_by_driver: dict[str, int] = {}
+    for _cal_iso, drv_lower, _base_shift in scheduled_slots:
+        canon_key = f"scheduler:{drv_lower}"
+        scheduled_counts_by_driver[canon_key] = (
+            scheduled_counts_by_driver.get(canon_key, 0) + 1
+        )
+
+    attendance_events = tuple(
+        sorted(
+            [*callout_events_by_slot.values(), *tardy_events_by_slot.values()],
+            key=lambda e: (
+                e.shift_date,
+                e.driver_identity.canonical_key,
+                e.event_kind,
+                e.record_id or 0,
+            ),
+        )
+    )
+
+    # 11. Swap / PTO / giveaway requests (NEVER counted as proven absences).
+    swap_rows = (
+        (
+            await session.execute(
+                select(SwapRequest).order_by(
+                    SwapRequest.submittedAt.asc(), SwapRequest.id.asc()
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    swap_cancellations = _extract_swap_cancellations_for_window(
+        swap_rows,
+        window=window,
+        scheduler_display_names=scheduler_display_names,
+    )
+
+    # 12. Active performance exceptions across [fetch_start, window.end_date].
+    exc_rows = (
+        (
+            await session.execute(
+                select(PerformanceExceptionORM)
+                .where(
+                    PerformanceExceptionORM.is_active.is_(True),
+                    PerformanceExceptionORM.shift_date >= fetch_start,
+                    PerformanceExceptionORM.shift_date <= window.end_date,
+                )
+                .order_by(
+                    PerformanceExceptionORM.shift_date.asc(),
+                    PerformanceExceptionORM.id.asc(),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    current_exceptions: list[PerformanceExceptionDTO] = []
+    previous_exceptions: list[PerformanceExceptionDTO] = []
+    for e_row in exc_rows:
+        e_dto = _exception_orm_to_dto(
+            e_row,
+            archived_labels=archived_labels,
+            scheduler_display_names=scheduler_display_names,
+        )
+        if window.contains(e_dto.shift_date):
+            current_exceptions.append(e_dto)
+        elif include_previous_window and prev_window.contains(e_dto.shift_date):
+            previous_exceptions.append(e_dto)
+
+    # 13. Coaching records & immutable review snapshots (optional for ranking-only reads).
+    coaching_records: tuple[DriverCoachingRecordDTO, ...] = ()
+    review_snapshots: tuple[PerformanceReviewSnapshotDTO, ...] = ()
+    if include_coaching_and_reviews:
+        review_rows = (
+            (
+                await session.execute(
+                    select(PerformanceReviewSnapshotORM).order_by(
+                        PerformanceReviewSnapshotORM.as_of_date.desc(),
+                        PerformanceReviewSnapshotORM.id.desc(),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        attached_by_coaching_id: dict[int, int] = {}
+        review_dtos: list[PerformanceReviewSnapshotDTO] = []
+        for rev in review_rows:
+            rev_dto = _review_snapshot_orm_to_dto(
+                rev,
+                archived_labels=archived_labels,
+                scheduler_display_names=scheduler_display_names,
+            )
+            review_dtos.append(rev_dto)
+            if rev.coaching_record_id is not None:
+                attached_by_coaching_id.setdefault(
+                    int(rev.coaching_record_id), int(rev.id)
+                )
+        review_snapshots = tuple(review_dtos)
+
+        coaching_rows = (
+            (
+                await session.execute(
+                    select(DriverCoachingRecordORM).order_by(
+                        DriverCoachingRecordORM.coaching_date.desc(),
+                        DriverCoachingRecordORM.id.desc(),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        coaching_records = tuple(
+            _coaching_orm_to_dto(
+                c,
+                archived_labels=archived_labels,
+                scheduler_display_names=scheduler_display_names,
+                attached_review_snapshot_id=attached_by_coaching_id.get(int(c.id)),
+            )
+            for c in coaching_rows
+        )
+
+    return PerformanceDataBundle(
+        window=window,
+        previous_window=prev_window,
+        as_of_date=effective_as_of,
+        policy=policy,
+        lookback_days=lookback_days,
+        tardy_weight=tardy_weight,
+        roster_shift_types=roster_shift_types,
+        active_driver_keys=frozenset(active_keys),
+        archived_drivers=archived_drivers,
+        mappings=mappings,
+        current_shifts=tuple(current_shifts),
+        previous_shifts=tuple(previous_shifts),
+        current_driver_summaries=current_driver_summaries,
+        previous_driver_summaries=previous_driver_summaries,
+        hub_summaries=hub_summaries,
+        scheduled_counts_by_driver=scheduled_counts_by_driver,
+        attendance_events=attendance_events,
+        swap_cancellations=swap_cancellations,
+        current_exceptions=tuple(current_exceptions),
+        previous_exceptions=tuple(previous_exceptions),
+        coaching_records=coaching_records,
+        review_snapshots=review_snapshots,
+    )
+
+
+async def load_scorecard_ranking_inputs_in_session(
+    session: AsyncSession,
+    *,
+    drivers: Sequence[DriverProfile],
+    auth_context: AuthContext | None,
+    as_of_date: date | None = None,
+    lookback_days: int | None = None,
+    policy_override: PerformancePolicyConfig | None = None,
+    tardy_weight_override: float | None = None,
+) -> tuple[PerformancePolicyConfig, dict[str, ScorecardMetricInputsDTO]]:
+    """Same-session read-only adapter supplying `ScorecardMetricInputsDTO` for Wave 5 ranking.
+
+    - Enforces `require_explicit_manager(auth_context)` before any DB query.
+    - Uses `seed_defaults=False` read-only queries (never mutates DB).
+    - Evaluates ONLY the supplied active `drivers` (archived drivers are never ranked).
+    - Zero imports of `src.ranking_store`, `src.ranking_engine`, or `src.performance_service`.
+    """
+    ctx = require_explicit_manager(auth_context)
+    end_dt = as_of_date if as_of_date is not None else get_hub_today()
+
+    policy_orm = await session.get(RankingPolicyConfigORM, 1)
+    db_policy, db_lookback, db_tardy_weight = _policy_from_orm_row(policy_orm)
+    effective_policy = policy_override if policy_override is not None else db_policy
+    effective_lookback = (
+        max(1, int(lookback_days))
+        if lookback_days is not None
+        else max(1, int(db_lookback))
+    )
+    effective_tardy_weight = (
+        float(tardy_weight_override)
+        if tardy_weight_override is not None
+        else float(db_tardy_weight)
+    )
+
+    driver_list = list(drivers)
+    if not driver_list:
+        return (effective_policy, {})
+
+    window = DateWindow(
+        start_date=end_dt - timedelta(days=effective_lookback - 1),
+        end_date=end_dt,
+    )
+    bundle = await load_performance_data_bundle_in_session(
+        session,
+        window=window,
+        auth_context=ctx,
+        as_of_date=end_dt,
+        include_previous_window=False,
+        include_coaching_and_reviews=False,
+        seed_defaults=False,
+    )
+
+    shifts_by_key: dict[str, list[SamsaraShiftRecordDTO]] = {}
+    for shift in bundle.current_shifts:
+        shifts_by_key.setdefault(shift.driver_identity.canonical_key, []).append(shift)
+
+    excs_by_key: dict[str, list[PerformanceExceptionDTO]] = {}
+    for exc in bundle.current_exceptions:
+        excs_by_key.setdefault(exc.driver_identity.canonical_key, []).append(exc)
+
+    result: dict[str, ScorecardMetricInputsDTO] = {}
+    for drv in driver_list:
+        ident = CanonicalDriverIdentity.for_scheduler(drv.name)
+        c_key = ident.canonical_key
+        d_shifts = shifts_by_key.get(c_key, [])
+        d_excs = excs_by_key.get(c_key, [])
+        prod = reduce_productivity(
+            d_shifts,
+            exceptions=d_excs,
+            policy=effective_policy,
+            window=window,
+        )
+        att = reduce_attendance(
+            ident,
+            total_scheduled_shifts=bundle.scheduled_counts_by_driver.get(c_key, 0),
+            attendance_events=bundle.attendance_events,
+            exceptions=d_excs,
+            swap_cancellations=bundle.swap_cancellations,
+            window=window,
+            tardy_weight=effective_tardy_weight,
+        )
+        safety = resolve_driver_speeding(
+            d_shifts,
+            window=window,
+            driver_summary=bundle.current_driver_summaries.get(c_key),
+        )
+        result[drv.name] = build_scorecard_metric_inputs(
+            drv.name,
+            prod,
+            att,
+            safety,
+            policy=effective_policy,
+        )
+    return (effective_policy, result)
+
+
+async def list_import_batches_in_session(
+    session: AsyncSession,
+    *,
+    auth_context: AuthContext | None,
+    status: str | None = None,
+    limit: int = 50,
+) -> tuple[SamsaraImportBatchSummaryDTO, ...]:
+    """Lists sanitized Samsara import batch history rows (newest first)."""
+    require_explicit_manager(auth_context)
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+        raise ValueError(f"limit must be a positive int, got {limit!r}")
+
+    stmt = select(SamsaraImportBatchORM)
+    if status is not None and status.strip():
+        stmt = stmt.where(SamsaraImportBatchORM.status == status.strip().lower())
+    stmt = stmt.order_by(
+        SamsaraImportBatchORM.created_at.desc(),
+        SamsaraImportBatchORM.id.desc(),
+    ).limit(int(limit))
+
+    rows = (await session.execute(stmt)).scalars().all()
+    return tuple(
+        SamsaraImportBatchSummaryDTO(
+            batch_id=int(b.id),
+            status=b.status,
+            window=DateWindow(
+                start_date=b.window_start_date,
+                end_date=b.window_end_date,
+            ),
+            source_basenames=tuple(str(x) for x in (b.source_basenames_json or ())),
+            content_set_digest=b.content_set_digest,
+            preview_digest=b.preview_digest,
+            inserted_shift_count=int(b.inserted_shift_count),
+            updated_shift_count=int(b.updated_shift_count),
+            unchanged_shift_count=int(b.unchanged_shift_count),
+            skipped_shift_count=int(b.skipped_shift_count),
+            actor=b.actor,
+            created_at_utc=_coerce_db_utc_datetime(b.created_at),
+            committed_at_utc=_coerce_db_utc_datetime(b.committed_at),
+            rolled_back_at_utc=_coerce_db_utc_datetime(b.rolled_back_at),
+            rolled_back_by=b.rolled_back_by,
+            version=int(b.version),
+        )
+        for b in rows
+    )
+
+
+async def list_unified_incidents_in_session(
+    session: AsyncSession,
+    *,
+    auth_context: AuthContext | None,
+    window: DateWindow | None = None,
+    driver_key: str | None = None,
+    include_inactive: bool = False,
+) -> tuple[UnifiedIncidentRecordDTO, ...]:
+    """Lists verified call-outs, verified tardies, and manual performance exceptions together."""
+    require_explicit_manager(auth_context)
+    archived_labels, scheduler_display_names = await _load_identity_display_lookups(
+        session
+    )
+    clean_driver_key = driver_key.strip() if driver_key and driver_key.strip() else None
+
+    items: list[UnifiedIncidentRecordDTO] = []
+
+    # 1. Performance exceptions (all or active-only).
+    exc_stmt = select(PerformanceExceptionORM)
+    if not include_inactive:
+        exc_stmt = exc_stmt.where(PerformanceExceptionORM.is_active.is_(True))
+    if clean_driver_key is not None:
+        exc_stmt = exc_stmt.where(
+            PerformanceExceptionORM.canonical_driver_key == clean_driver_key
+        )
+    if window is not None:
+        exc_stmt = exc_stmt.where(
+            PerformanceExceptionORM.shift_date >= window.start_date,
+            PerformanceExceptionORM.shift_date <= window.end_date,
+        )
+    exc_rows = (await session.execute(exc_stmt)).scalars().all()
+    for row in exc_rows:
+        dto = _exception_orm_to_dto(
+            row,
+            archived_labels=archived_labels,
+            scheduler_display_names=scheduler_display_names,
+        )
+        assert dto.exception_id is not None
+        items.append(
+            UnifiedIncidentRecordDTO(
+                source_kind="performance_exception",
+                record_id=dto.exception_id,
+                driver_identity=dto.driver_identity,
+                shift_date=dto.shift_date,
+                category=dto.category.value,
+                is_excused=dto.is_excused,
+                is_active=dto.is_active,
+                notes=dto.notes or "",
+                scheduled_vehicle_id=dto.scheduled_vehicle_id,
+                scheduled_shift_key=dto.scheduled_shift_key,
+                linked_shift_record_id=dto.linked_shift_record_id,
+                linked_logical_shift_key=dto.linked_logical_shift_key,
+                duration_minutes=dto.duration_minutes,
+                custom_reason=dto.custom_reason,
+                exclusion_flags=dto.exclusion_flags,
+                version=dto.version,
+                created_at_utc=dto.created_at_utc,
+                updated_at_utc=dto.updated_at_utc,
+            )
+        )
+
+    # Attendance ledgers belong strictly to scheduler-identity drivers.
+    include_attendance = clean_driver_key is None or clean_driver_key.startswith(
+        "scheduler:"
+    )
+    if include_attendance:
+        co_stmt = select(CallOutRecordORM)
+        td_stmt = select(TardinessRecordORM)
+        if window is not None:
+            start_iso = window.start_date.isoformat()
+            end_iso = window.end_date.isoformat()
+            co_stmt = co_stmt.where(
+                CallOutRecordORM.calendar_date >= start_iso,
+                CallOutRecordORM.calendar_date <= end_iso,
+            )
+            td_stmt = td_stmt.where(
+                TardinessRecordORM.calendar_date >= start_iso,
+                TardinessRecordORM.calendar_date <= end_iso,
+            )
+
+        co_rows = (await session.execute(co_stmt)).scalars().all()
+        for co in co_rows:
+            norm_drv = normalize_driver_name(co.driver).strip()
+            if not norm_drv:
+                continue
+            display_name = scheduler_display_names.get(norm_drv.lower(), norm_drv)
+            ident = CanonicalDriverIdentity.for_scheduler(display_name)
+            if clean_driver_key is not None and ident.canonical_key != clean_driver_key:
+                continue
+            try:
+                s_dt = date.fromisoformat(str(co.calendar_date)[:10])
+            except ValueError:
+                continue
+            items.append(
+                UnifiedIncidentRecordDTO(
+                    source_kind="callout",
+                    record_id=int(co.id),
+                    driver_identity=ident,
+                    shift_date=s_dt,
+                    category=str(co.incident_category),
+                    is_excused=bool(co.is_excused),
+                    is_active=True,
+                    notes=co.notes or "",
+                    scheduled_vehicle_id=co.vehicle or None,
+                    scheduled_shift_key=co.shift or None,
+                    notice_minutes=(
+                        int(co.notice_minutes)
+                        if co.notice_minutes is not None
+                        else None
+                    ),
+                    created_at_utc=_coerce_db_utc_datetime(co.created_at),
+                    updated_at_utc=_coerce_db_utc_datetime(co.created_at),
+                )
+            )
+
+        td_rows = (await session.execute(td_stmt)).scalars().all()
+        for td in td_rows:
+            norm_drv = normalize_driver_name(td.driver).strip()
+            if not norm_drv:
+                continue
+            display_name = scheduler_display_names.get(norm_drv.lower(), norm_drv)
+            ident = CanonicalDriverIdentity.for_scheduler(display_name)
+            if clean_driver_key is not None and ident.canonical_key != clean_driver_key:
+                continue
+            try:
+                s_dt = date.fromisoformat(str(td.calendar_date)[:10])
+            except ValueError:
+                continue
+            items.append(
+                UnifiedIncidentRecordDTO(
+                    source_kind="tardiness",
+                    record_id=int(td.id),
+                    driver_identity=ident,
+                    shift_date=s_dt,
+                    category=str(td.incident_category),
+                    is_excused=bool(td.is_excused),
+                    is_active=True,
+                    notes=td.notes or "",
+                    scheduled_vehicle_id=td.vehicle or None,
+                    scheduled_shift_key=td.shift or None,
+                    minutes_late=(
+                        int(td.minutes_late) if td.minutes_late is not None else None
+                    ),
+                    created_at_utc=_coerce_db_utc_datetime(td.created_at),
+                    updated_at_utc=_coerce_db_utc_datetime(td.created_at),
+                )
+            )
+
+    items.sort(
+        key=lambda i: (
+            i.shift_date,
+            i.driver_identity.display_label.lower(),
+            i.source_kind,
+            i.record_id,
+        ),
+        reverse=True,
+    )
+    return tuple(items)
+
+
 __all__ = [
     "VALID_EXCEPTION_UPDATE_ACTIONS",
+    "PerformanceArchivedDriverDTO",
     "PerformanceConflictError",
+    "PerformanceDataBundle",
     "PerformanceImmutableError",
     "PerformanceNotFoundError",
+    "SamsaraDriverMappingDTO",
+    "SamsaraImportBatchSummaryDTO",
+    "UnifiedIncidentRecordDTO",
     "append_exception_audit_log_in_session",
     "coerce_driver_identity",
     "create_performance_exception_in_session",
     "get_performance_exception_in_session",
+    "get_performance_policy_in_session",
     "list_exception_audit_logs_in_session",
+    "list_import_batches_in_session",
     "list_performance_exceptions_in_session",
+    "list_unified_incidents_in_session",
+    "load_performance_data_bundle_in_session",
+    "load_scorecard_ranking_inputs_in_session",
     "parse_canonical_driver_identity",
     "soft_delete_performance_exception_in_session",
     "update_performance_exception_in_session",

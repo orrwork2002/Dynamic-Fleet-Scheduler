@@ -1,0 +1,1028 @@
+"""Async SQLite integration, query-count, background-thread, and RBAC tests for Task 17."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from collections.abc import AsyncGenerator
+from datetime import UTC, date, datetime
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+
+import pytest
+import pytest_asyncio
+import streamlit as st
+from sqlalchemy import event, func, select
+from sqlalchemy.ext.asyncio import (
+    AsyncEngine,
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
+)
+
+from src.auth import SESSION_MANAGER_EMAIL_KEY, AuthContext, AuthorizationError
+from src.database import (
+    ARCHIVE_SNAPSHOTS_META_ID,
+    PAYLOAD_JSON_KEY,
+    PRIMARY_ACTIVE_META_ID,
+    STACKED_BLOCKS_META_ID,
+    ActiveScheduleMetadataORM,
+    AssignmentRecordORM,
+    Base,
+    CallOutRecordORM,
+    CycleDateConfigORM,
+    DriverProfileORM,
+    HistoricalCycleRecordORM,
+    HistoricalGridCellORM,
+    PerformanceArchivedDriverORM,
+    RankingPolicyConfigORM,
+    SamsaraDriverMappingORM,
+    SamsaraDriverSummaryORM,
+    SamsaraHubSummaryORM,
+    SamsaraImportBatchORM,
+    SamsaraShiftRecordORM,
+    SwapRequest,
+    TardinessRecordORM,
+    VehicleSpecORM,
+)
+from src.models import DriverProfile, _format_called_out_cell
+from src.performance_engine import compute_covered_row_fingerprint
+from src.performance_models import (
+    CanonicalDriverIdentity,
+    DateWindow,
+    PerformanceExceptionCategory,
+    SamsaraShiftRecordDTO,
+    SpeedingProvenance,
+)
+from src.performance_service import (
+    create_performance_exception,
+    list_import_batches,
+    list_unified_incidents_and_exceptions,
+    load_daily_trend_points,
+    load_driver_scorecard,
+    load_hub_overview,
+)
+from src.performance_store import (
+    get_performance_policy_in_session,
+    list_import_batches_in_session,
+    list_unified_incidents_in_session,
+    load_performance_data_bundle_in_session,
+    load_scorecard_ranking_inputs_in_session,
+)
+from tests.conftest import AttrDict
+
+_MGR = AuthContext.manager("fleet.manager@example.com")
+_UNAUTH = AuthContext.unauthenticated()
+_DRV_NO_PIN = AuthContext.driver(passcode_version=1)
+_DRV_PIN = AuthContext.driver(
+    passcode_version=1,
+    driver_name="Alex",
+    driver_pin_verified=True,
+    driver_pin_version=1,
+)
+_WINDOW = DateWindow(date(2026, 12, 9), date(2026, 12, 22))
+
+
+def _make_driver(name: str, shift_type: str = "Morning") -> DriverProfile:
+    return DriverProfile(
+        name=name,
+        shift_type=shift_type,
+        status="Active",
+        avail_days_per_wk=5,
+        min_wkly=3,
+        max_wkly=5,
+        target_2wk=8,
+        target_w1=4,
+        target_w2=4,
+        hard_min_wkly=2,
+    )
+
+
+def _enable_sqlite_fks(engine: AsyncEngine) -> None:
+    @event.listens_for(engine.sync_engine, "connect")
+    def _on_connect(dbapi_connection: Any, _conn_record: Any) -> None:
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.close()
+
+
+@pytest_asyncio.fixture
+async def sqlite_env(
+    tmp_path: Path,
+) -> AsyncGenerator[tuple[AsyncEngine, async_sessionmaker[AsyncSession], str], None]:
+    db_file = tmp_path / "perf_service_test.db"
+    url = f"sqlite+aiosqlite:///{db_file.as_posix()}"
+    engine = create_async_engine(url)
+    _enable_sqlite_fks(engine)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    factory = async_sessionmaker(
+        bind=engine, class_=AsyncSession, expire_on_commit=False, autoflush=False
+    )
+    try:
+        yield engine, factory, url
+    finally:
+        await engine.dispose()
+
+
+class _ForbiddenSessionState:
+    """Raises AssertionError if ANY attribute/key access happens on st.session_state."""
+
+    def __getattr__(self, name: str) -> Any:
+        raise AssertionError(f"Forbidden st.session_state.{name} read on worker thread")
+
+    def __getitem__(self, key: str) -> Any:
+        raise AssertionError(
+            f"Forbidden st.session_state[{key!r}] read on worker thread"
+        )
+
+    def __contains__(self, key: object) -> bool:
+        raise AssertionError(f"Forbidden {key!r} in st.session_state on worker thread")
+
+    def get(self, key: str, default: Any = None) -> Any:
+        raise AssertionError(
+            f"Forbidden st.session_state.get({key!r}) on worker thread"
+        )
+
+
+async def _seed_rich_dataset(
+    factory: async_sessionmaker[AsyncSession],
+) -> tuple[int, int]:
+    """Seeds active/stacked/archived schedule blocks, shifts, summaries, attendance, swaps, and archived driver."""
+    async with factory() as db:
+        db.add(VehicleSpecORM(vehicle_id="V1", status="Active", shifts_per_day=2))
+        # Active roster: Alex (Morning) and Blair (Afternoon)
+        db.add_all(
+            [
+                DriverProfileORM(
+                    name="Alex",
+                    shift_type="Morning",
+                    min_wkly=3,
+                    max_wkly=5,
+                    hard_min_wkly=2,
+                ),
+                DriverProfileORM(
+                    name="Blair",
+                    shift_type="Afternoon",
+                    min_wkly=3,
+                    max_wkly=5,
+                    hard_min_wkly=2,
+                ),
+            ]
+        )
+
+        # Archived performance-only driver (NOT in active driver_profiles)
+        arch = PerformanceArchivedDriverORM(
+            display_label="Dana Former",
+            normalized_label="dana former",
+            samsara_driver_id="SAM-D18",
+            created_by="fleet.manager@example.com",
+        )
+        db.add(arch)
+        await db.flush()
+        arch_id = int(arch.id)
+
+        db.add_all(
+            [
+                SamsaraDriverMappingORM(
+                    source_key="name:alex",
+                    source_label="Alex",
+                    scheduler_driver_name="Alex",
+                    actor="fleet.manager@example.com",
+                ),
+                SamsaraDriverMappingORM(
+                    source_key="id:SAM-D18",
+                    source_label="Dana Former",
+                    samsara_driver_id="SAM-D18",
+                    archived_driver_id=arch_id,
+                    actor="fleet.manager@example.com",
+                ),
+            ]
+        )
+
+        # Committed batch + rolled-back batch (rolled-back summary MUST be ignored!)
+        committed_batch = SamsaraImportBatchORM(
+            status="committed",
+            window_start_date=date(2026, 12, 9),
+            window_end_date=date(2026, 12, 22),
+            source_basenames_json=["shifts.csv", "drivers.csv", "hub.csv"],
+            file_sha256_hashes_json={"shifts.csv": "sha-1"},
+            content_set_digest="digest-committed-1",
+            preview_digest="preview-committed-1",
+            inserted_shift_count=4,
+            actor="fleet.manager@example.com",
+            committed_at=datetime(2026, 12, 23, 18, 0, tzinfo=UTC),
+        )
+        rolled_back_batch = SamsaraImportBatchORM(
+            status="rolled_back",
+            window_start_date=date(2026, 12, 9),
+            window_end_date=date(2026, 12, 22),
+            source_basenames_json=["shifts_bad.csv"],
+            file_sha256_hashes_json={"shifts_bad.csv": "sha-bad"},
+            content_set_digest="digest-rolled-back-1",
+            preview_digest="preview-rolled-back-1",
+            actor="fleet.manager@example.com",
+            rolled_back_at=datetime(2026, 12, 23, 19, 0, tzinfo=UTC),
+            rolled_back_by="fleet.manager@example.com",
+        )
+        db.add_all([committed_batch, rolled_back_batch])
+        await db.flush()
+        batch_id = int(committed_batch.id)
+
+        # Shifts:
+        # - Alex: 2 current shifts (435m and 315m) + 1 previous-period shift (390m)
+        # - Blair: 1 current shift missing speed_tracked_seconds (to test CSV 1 bridge)
+        # - Dana Former (archived): 1 afternoon shift (PT 14:40 -> Afternoon)
+        alex_s1 = SamsaraShiftRecordORM(
+            canonical_driver_key="scheduler:alex",
+            shift_date=date(2026, 12, 10),
+            on_duty_start_at=datetime(2026, 12, 10, 14, 0, tzinfo=UTC),  # 06:00 PST
+            first_drive_departure_at=datetime(2026, 12, 10, 14, 15, tzinfo=UTC),
+            driving_seconds=435 * 60,
+            break_seconds=3600,
+            speeding_seconds=60,
+            on_duty_seconds=499 * 60,
+            speed_tracked_seconds=25000,
+            natural_shift_key="alex|2026-12-10|1",
+            source_import_batch_id=batch_id,
+            last_updated_batch_id=batch_id,
+        )
+        alex_s2 = SamsaraShiftRecordORM(
+            canonical_driver_key="scheduler:alex",
+            shift_date=date(2026, 12, 11),
+            on_duty_start_at=datetime(2026, 12, 11, 14, 0, tzinfo=UTC),
+            first_drive_departure_at=datetime(2026, 12, 11, 14, 5, tzinfo=UTC),
+            driving_seconds=315 * 60,
+            break_seconds=3600,
+            speeding_seconds=40,
+            on_duty_seconds=379 * 60,
+            speed_tracked_seconds=15000,
+            natural_shift_key="alex|2026-12-11|1",
+            source_import_batch_id=batch_id,
+            last_updated_batch_id=batch_id,
+        )
+        alex_prev = SamsaraShiftRecordORM(
+            canonical_driver_key="scheduler:alex",
+            shift_date=date(2026, 12, 1),  # in previous window Nov 25..Dec 8
+            on_duty_start_at=datetime(2026, 12, 1, 14, 0, tzinfo=UTC),
+            driving_seconds=390 * 60,
+            break_seconds=3600,
+            speeding_seconds=20,
+            on_duty_seconds=450 * 60,
+            speed_tracked_seconds=20000,
+            natural_shift_key="alex|2026-12-01|1",
+            source_import_batch_id=batch_id,
+            last_updated_batch_id=batch_id,
+        )
+        blair_s1 = SamsaraShiftRecordORM(
+            canonical_driver_key="scheduler:blair",
+            shift_date=date(2026, 12, 12),
+            on_duty_start_at=datetime(2026, 12, 12, 22, 30, tzinfo=UTC),  # 14:30 PST
+            driving_seconds=390 * 60,
+            break_seconds=3600,
+            speeding_seconds=90,
+            on_duty_seconds=450 * 60,
+            speed_tracked_seconds=None,  # triggers validated CSV 1 bridge!
+            natural_shift_key="blair|2026-12-12|1",
+            source_import_batch_id=batch_id,
+            last_updated_batch_id=batch_id,
+        )
+        dana_s1 = SamsaraShiftRecordORM(
+            canonical_driver_key=f"archived:{arch_id}",
+            shift_date=date(2026, 12, 14),
+            on_duty_start_at=datetime(
+                2026, 12, 14, 22, 40, tzinfo=UTC
+            ),  # 14:40 PST -> Afternoon
+            driving_seconds=400 * 60,
+            break_seconds=3600,
+            speeding_seconds=0,
+            on_duty_seconds=460 * 60,
+            speed_tracked_seconds=24000,
+            natural_shift_key="dana|2026-12-14|1",
+            source_import_batch_id=batch_id,
+            last_updated_batch_id=batch_id,
+        )
+        db.add_all([alex_s1, alex_s2, alex_prev, blair_s1, dana_s1])
+        await db.flush()
+        alex_s2_id = int(alex_s2.id)
+
+        # Validated CSV 1 bridge for Blair from committed batch, plus bogus summary from rolled_back batch
+        blair_dto_for_fp = SamsaraShiftRecordDTO(
+            shift_record_id=int(blair_s1.id),
+            driver_identity=CanonicalDriverIdentity.for_scheduler("Blair"),
+            shift_date=date(2026, 12, 12),
+            driving_seconds=390 * 60,
+            break_seconds=3600,
+            speeding_seconds=90,
+            on_duty_seconds=450 * 60,
+            speed_tracked_seconds=None,
+            natural_shift_key="blair|2026-12-12|1",
+            version=1,
+        )
+        blair_fp = compute_covered_row_fingerprint([blair_dto_for_fp], _WINDOW)
+        db.add_all(
+            [
+                SamsaraDriverSummaryORM(
+                    batch_id=batch_id,
+                    source_identity_key="name:blair",
+                    source_driver_name="Blair",
+                    resolved_driver_key="scheduler:blair",
+                    driver_status="Active",
+                    window_start_date=_WINDOW.start_date,
+                    window_end_date=_WINDOW.end_date,
+                    total_shifts_worked=1,
+                    total_drive_seconds=390 * 60,
+                    total_speeding_seconds=90,
+                    pooled_speeding_pct=Decimal("0.42"),
+                    speeding_pct_precision=2,
+                    validation_result="validated",
+                    covered_row_fingerprint=blair_fp,
+                ),
+                SamsaraDriverSummaryORM(
+                    batch_id=int(rolled_back_batch.id),
+                    source_identity_key="name:blair",
+                    source_driver_name="Blair",
+                    resolved_driver_key="scheduler:blair",
+                    driver_status="Active",
+                    window_start_date=_WINDOW.start_date,
+                    window_end_date=_WINDOW.end_date,
+                    total_shifts_worked=1,
+                    total_drive_seconds=390 * 60,
+                    total_speeding_seconds=90,
+                    pooled_speeding_pct=Decimal(
+                        "9.99"
+                    ),  # rolled-back batch MUST be ignored!
+                    speeding_pct_precision=2,
+                    validation_result="validated",
+                    covered_row_fingerprint=blair_fp,
+                ),
+                SamsaraHubSummaryORM(
+                    batch_id=batch_id,
+                    metric_name="Total Shifts",
+                    value_text="4",
+                    numeric_value=Decimal(4),
+                    unit="shifts",
+                    validation_delta_json={
+                        "validation_result": "validated",
+                        "validation_delta": "0",
+                    },
+                ),
+            ]
+        )
+
+        # Schedule blocks spanning ALL 4 storage paths for Alex in Dec 9..22:
+        # 1. Primary AssignmentRecordORM: Dec 10 Morning (slot #1)
+        # 2. Primary ActiveScheduleMetadataORM(1) grid-only: Dec 11 Morning (slot #2) + Dec 12 Morning Called Out (slot #3)
+        # 3. Stacked block (id=3): Dec 15 Morning (slot #4)
+        # 4. Archived snapshot (id=4) with nested archive_map["snapshots"]: Dec 17 Morning (slot #5)
+        # 5. HistoricalCycleRecordORM (not in id=4): Dec 19 Morning (slot #6)
+        db.add(
+            CycleDateConfigORM(
+                id=1, week1_start=date(2026, 12, 9), cycle_length_days=14
+            )
+        )
+        db.add(
+            AssignmentRecordORM(
+                day_idx=1,
+                week_num=1,
+                day_label="Thu 10th",
+                calendar_date="2026-12-10",
+                vehicle="V1",
+                shift="Morning",
+                driver="Alex",
+            )
+        )
+        db.add(
+            ActiveScheduleMetadataORM(
+                id=PRIMARY_ACTIVE_META_ID,
+                status="OPTIMAL",
+                grid_lookup_serialized={
+                    "1|V1|Morning": "Alex",  # duplicate of AssignmentRecordORM -> counted ONCE
+                    "2|V1|Morning": "Alex",  # Dec 11
+                    "3|V1|Morning": _format_called_out_cell(
+                        "Alex"
+                    ),  # Dec 12 grid call-out
+                },
+                driver_lookup_serialized={},
+            )
+        )
+        db.add(
+            ActiveScheduleMetadataORM(
+                id=STACKED_BLOCKS_META_ID,
+                status="STACKED_BLOCKS (1)",
+                grid_lookup_serialized={
+                    PAYLOAD_JSON_KEY: json.dumps(
+                        {
+                            "blocks": [
+                                {
+                                    "block_id": "2026-12-14",
+                                    "cycle_dates": {
+                                        "week1_start": "2026-12-14",
+                                        "cycle_length_days": 7,
+                                    },
+                                    "grid_lookup_serialized": {
+                                        "1|V2|Morning": "Alex",  # Dec 15
+                                    },
+                                }
+                            ]
+                        }
+                    )
+                },
+                driver_lookup_serialized={},
+            )
+        )
+        db.add(
+            ActiveScheduleMetadataORM(
+                id=ARCHIVE_SNAPSHOTS_META_ID,
+                status="ARCHIVE_SNAPSHOTS",
+                grid_lookup_serialized={
+                    PAYLOAD_JSON_KEY: json.dumps(
+                        {
+                            "snapshots": {
+                                "arch-rec-1": {
+                                    "cycle_dates": {
+                                        "week1_start": "2026-12-16",
+                                        "cycle_length_days": 7,
+                                    },
+                                    "grid_lookup_serialized": {
+                                        "1|V3|Morning": "Alex",  # Dec 17
+                                    },
+                                }
+                            }
+                        }
+                    )
+                },
+                driver_lookup_serialized={},
+            )
+        )
+        # HistoricalCycleRecordORM: one already in id=4 (skipped) and one fallback (Dec 19)
+        db.add_all(
+            [
+                HistoricalCycleRecordORM(
+                    record_id="arch-rec-1",
+                    cycle_label="Cycle 2026-12-16",
+                    saved_at="2026-12-20T00:00:00",
+                    grid_cell_rows=[
+                        HistoricalGridCellORM(
+                            record_id="arch-rec-1",
+                            day_idx=2,
+                            vehicle_id="V3",
+                            shift="Morning",
+                            assigned_value="Alex",  # skipped because arch-rec-1 is in id=4
+                        )
+                    ],
+                ),
+                HistoricalCycleRecordORM(
+                    record_id="hist-only-2",
+                    cycle_label="2026-12-18 to 2026-12-24",
+                    saved_at="2026-12-24T00:00:00",
+                    grid_cell_rows=[
+                        HistoricalGridCellORM(
+                            record_id="hist-only-2",
+                            day_idx=1,
+                            vehicle_id="V4",
+                            shift="Morning",
+                            assigned_value="Alex",  # Dec 19
+                        )
+                    ],
+                ),
+            ]
+        )
+
+        # Duplicate date-level attendance rows for Alex:
+        # - Dec 12 Morning call-out: older unexcused on V1, NEWER excused_sick on V2 -> latest wins!
+        # - Dec 15 Morning tardiness: older unexcused (10m) on V1, NEWER excused_tardy (0m) on V2 -> latest wins!
+        # - Dec 17 Morning tardiness: unexcused (14m)
+        db.add_all(
+            [
+                CallOutRecordORM(
+                    week_of="2026-12-09",
+                    day_idx=3,
+                    day_label="Sat 12th",
+                    calendar_date="2026-12-12",
+                    vehicle="V1",
+                    shift="Morning",
+                    driver="Alex",
+                    vacated_to_open=False,
+                    is_excused=False,
+                    incident_category="unexcused_callout",
+                    created_at=datetime(2026, 12, 12, 13, 0, tzinfo=UTC),
+                ),
+                CallOutRecordORM(
+                    week_of="2026-12-09",
+                    day_idx=3,
+                    day_label="Sat 12th",
+                    calendar_date="2026-12-12",
+                    vehicle="V2",
+                    shift="Morning",
+                    driver="Alex",
+                    vacated_to_open=True,
+                    is_excused=True,
+                    incident_category="excused_sick",
+                    notice_minutes=120,
+                    created_at=datetime(2026, 12, 12, 15, 0, tzinfo=UTC),
+                ),
+                TardinessRecordORM(
+                    week_of="2026-12-09",
+                    day_idx=6,
+                    day_label="Tue 15th",
+                    calendar_date="2026-12-15",
+                    vehicle="V1",
+                    shift="Morning",
+                    driver="Alex",
+                    is_excused=False,
+                    incident_category="unexcused_tardy",
+                    minutes_late=10,
+                    created_at=datetime(2026, 12, 15, 14, 15, tzinfo=UTC),
+                ),
+                TardinessRecordORM(
+                    week_of="2026-12-09",
+                    day_idx=6,
+                    day_label="Tue 15th",
+                    calendar_date="2026-12-15",
+                    vehicle="V2",
+                    shift="Morning",
+                    driver="Alex",
+                    is_excused=True,
+                    incident_category="excused_tardy",
+                    minutes_late=0,
+                    created_at=datetime(2026, 12, 15, 16, 0, tzinfo=UTC),
+                ),
+                TardinessRecordORM(
+                    week_of="2026-12-09",
+                    day_idx=8,
+                    day_label="Thu 17th",
+                    calendar_date="2026-12-17",
+                    vehicle="V3",
+                    shift="Morning",
+                    driver="Alex",
+                    is_excused=False,
+                    incident_category="unexcused_tardy",
+                    minutes_late=14,
+                    created_at=datetime(2026, 12, 17, 14, 20, tzinfo=UTC),
+                ),
+            ]
+        )
+
+        # Swap requests: 1 time_off + 1 giveaway for Alex (must NEVER count as proven absences!)
+        db.add_all(
+            [
+                SwapRequest(
+                    id="sw-pto-1",
+                    submittedAt="2026-12-09",
+                    weekOf="2026-12-09",
+                    driver1="Alex",
+                    driver2="TIME OFF (PTO)",
+                    driver1DayIdx=4,  # Dec 13
+                    driver1Shift="Morning",
+                    openShiftRequestMode="swap",
+                    request_kind="time_off",
+                    pto_day_indices=[4],
+                    status="Pending",
+                ),
+                SwapRequest(
+                    id="sw-give-1",
+                    submittedAt="2026-12-09",
+                    weekOf="2026-12-09",
+                    driver1="Alex",
+                    driver2="Blair",
+                    driver1DayIdx=9,  # Dec 18
+                    driver1Shift="Morning",
+                    openShiftRequestMode="giveaway",
+                    request_kind="giveaway",
+                    status="Approved",
+                ),
+            ]
+        )
+        await db.commit()
+
+    return arch_id, alex_s2_id
+
+
+@pytest.mark.asyncio
+async def test_single_read_model_blocks_duplicates_exceptions_requests_and_archives(
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession], str],
+) -> None:
+    """Verifies active/stacked/archived blocks, duplicate tie-breaks, requests vs absences, and archive isolation."""
+    _, factory, _ = sqlite_env
+    arch_id, alex_s2_id = await _seed_rich_dataset(factory)
+
+    # Excuse Alex's short 315m shift (Dec 11) via linked performance exception
+    await create_performance_exception(
+        driver_identity=CanonicalDriverIdentity.for_scheduler("Alex"),
+        shift_date=date(2026, 12, 11),
+        category=PerformanceExceptionCategory.VEHICLE_FAILURE,
+        linked_shift_record_id=alex_s2_id,
+        notes="Tow required",
+        auth_context=_MGR,
+        session_factory=factory,
+    )
+
+    # 1. Hub Overview projection
+    overview = await load_hub_overview(
+        window=_WINDOW,
+        as_of_date=date(2026, 12, 22),
+        auth_context=_MGR,
+        session_factory=factory,
+    )
+    assert overview.total_active_drivers_with_activity == 2  # Alex, Blair
+    assert overview.total_archived_drivers_with_activity == 1  # Dana Former
+    assert overview.total_shifts == 4
+    by_key = {row.driver_identity.canonical_key: row for row in overview.rows}
+    assert set(by_key.keys()) == {
+        "scheduler:alex",
+        "scheduler:blair",
+        f"archived:{arch_id}",
+    }
+    assert by_key["scheduler:alex"].is_active_roster is True
+    assert by_key["scheduler:alex"].shift_type == "Morning"
+    assert by_key["scheduler:blair"].is_active_roster is True
+    assert by_key["scheduler:blair"].shift_type == "Afternoon"
+    assert (
+        by_key["scheduler:blair"].speeding_provenance
+        is SpeedingProvenance.VALIDATED_CSV1_BRIDGE
+    )
+    assert by_key["scheduler:blair"].pooled_speeding_pct == pytest.approx(0.42)
+    assert by_key[f"archived:{arch_id}"].is_active_roster is False
+    assert by_key[f"archived:{arch_id}"].shift_type == "Afternoon"
+
+    # Shift-type filter keeps active roster by shift_type and archived by noon cutoff
+    afternoon_only = await load_hub_overview(
+        window=_WINDOW,
+        shift_type_filter="Afternoon",
+        as_of_date=date(2026, 12, 22),
+        auth_context=_MGR,
+        session_factory=factory,
+    )
+    assert {r.driver_identity.canonical_key for r in afternoon_only.rows} == {
+        "scheduler:blair",
+        f"archived:{arch_id}",
+    }
+
+    # 2. Driver Scorecard projection for Alex
+    scorecard = await load_driver_scorecard(
+        "scheduler:alex",
+        window=_WINDOW,
+        as_of_date=date(2026, 12, 22),
+        auth_context=_MGR,
+        session_factory=factory,
+    )
+    assert scorecard.is_active_roster is True
+    # 6 distinct scheduled slots across active + primary meta + stacked + archived(id=4) + historical!
+    assert scorecard.attendance.total_scheduled_shifts == 6
+    # Latest tie-break won on Dec 12 callout (excused_sick) and Dec 15 tardy (excused_tardy); Dec 17 unexcused tardy.
+    assert scorecard.attendance.excused_absences == 1
+    assert scorecard.attendance.unexcused_absences == 0
+    assert scorecard.attendance.excused_tardies == 1
+    assert scorecard.attendance.unexcused_tardies == 1
+    assert (
+        scorecard.attendance.known_tardy_minutes_n == 2
+    )  # 0m (excused) + 14m (unexcused)
+    assert scorecard.attendance.avg_minutes_late == pytest.approx(7.0)
+    # Linked vehicle_failure exception excludes Dec 11 from drive time & attendance
+    assert scorecard.productivity.total_shifts == 2
+    assert scorecard.productivity.adjusted_eligible_drive_n == 1
+    assert scorecard.productivity.adjusted_avg_driving_seconds == pytest.approx(
+        435 * 60
+    )
+    # Requests (time_off + giveaway) appear in cancellation history with is_proven_absence=False
+    kinds = {c.source_kind for c in scorecard.cancellations}
+    assert kinds == {"callout", "time_off_request", "giveaway_request"}
+    for req in scorecard.cancellations:
+        if req.source_kind in ("time_off_request", "giveaway_request"):
+            assert req.is_proven_absence is False
+
+    # 3. Unified incidents & import batches & daily trends
+    unified = await list_unified_incidents_and_exceptions(
+        window=_WINDOW, auth_context=_MGR, session_factory=factory
+    )
+    assert {u.source_kind for u in unified} == {
+        "callout",
+        "tardiness",
+        "performance_exception",
+    }
+    batches = await list_import_batches(auth_context=_MGR, session_factory=factory)
+    assert len(batches) == 2
+    committed_only = await list_import_batches(
+        status="committed", auth_context=_MGR, session_factory=factory
+    )
+    assert len(committed_only) == 1
+    assert committed_only[0].status == "committed"
+
+    trends = await load_daily_trend_points(
+        window=_WINDOW, auth_context=_MGR, session_factory=factory
+    )
+    assert len(trends) == 4
+
+    # 4. Wave 5 same-session ranking input adapter excludes archived drivers and stays read-only
+    active_profiles = [
+        _make_driver("Alex", "Morning"),
+        _make_driver("Blair", "Afternoon"),
+    ]
+    async with factory() as db:
+        policy, ranking_inputs = await load_scorecard_ranking_inputs_in_session(
+            db,
+            drivers=active_profiles,
+            auth_context=_MGR,
+            as_of_date=date(2026, 12, 22),
+            lookback_days=14,
+        )
+        assert policy.driving_target_minutes == 390
+        assert set(ranking_inputs.keys()) == {"Alex", "Blair"}
+        assert ranking_inputs["Alex"].credited_drive_score.eligible_n == 1
+        assert (
+            ranking_inputs["Blair"].pooled_speeding_pct.provenance
+            == "validated_csv1_bridge"
+        )
+        # Read-only guarantee: ranking_policy_configs was NOT seeded!
+        policy_cnt = (
+            await db.execute(select(func.count(RankingPolicyConfigORM.id)))
+        ).scalar_one()
+        assert policy_cnt == 0
+
+
+@pytest.mark.asyncio
+async def test_empty_window_is_read_only_and_handles_zero_data(
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession], str],
+) -> None:
+    """Empty date windows return clean zero projections without mutating/seeding DB."""
+    _, factory, _ = sqlite_env
+    empty_win = DateWindow(date(2025, 1, 1), date(2025, 1, 14))
+
+    overview = await load_hub_overview(
+        window=empty_win,
+        as_of_date=date(2025, 1, 14),
+        auth_context=_MGR,
+        session_factory=factory,
+    )
+    assert overview.total_shifts == 0
+    assert overview.rows == ()
+    assert overview.coverage.is_stale is True
+    assert overview.coverage.is_incomplete is True
+
+    scorecard = await load_driver_scorecard(
+        "scheduler:alex",
+        window=empty_win,
+        as_of_date=date(2025, 1, 14),
+        auth_context=_MGR,
+        session_factory=factory,
+    )
+    assert scorecard.productivity.total_shifts == 0
+    assert scorecard.attendance.total_scheduled_shifts == 0
+    assert scorecard.safety.provenance is SpeedingProvenance.UNAVAILABLE
+
+    async with factory() as db:
+        policy_cnt = (
+            await db.execute(select(func.count(RankingPolicyConfigORM.id)))
+        ).scalar_one()
+        assert policy_cnt == 0
+
+
+@pytest.mark.asyncio
+async def test_bounded_sql_query_count_has_zero_n_plus_1_fanout(
+    tmp_path: Path,
+) -> None:
+    """Proves SQL query count is constant and bounded as active driver count scales 2 -> 20."""
+
+    async def _measure(num_drivers: int) -> tuple[int, int, int]:
+        db_file = tmp_path / f"fanout_{num_drivers}.db"
+        engine = create_async_engine(f"sqlite+aiosqlite:///{db_file.as_posix()}")
+        _enable_sqlite_fks(engine)
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        factory = async_sessionmaker(
+            bind=engine, class_=AsyncSession, expire_on_commit=False, autoflush=False
+        )
+        drivers: list[DriverProfile] = []
+        async with factory() as db:
+            batch = SamsaraImportBatchORM(
+                status="committed",
+                window_start_date=_WINDOW.start_date,
+                window_end_date=_WINDOW.end_date,
+                content_set_digest=f"digest-{num_drivers}",
+                preview_digest=f"preview-{num_drivers}",
+                actor="fleet.manager@example.com",
+                committed_at=datetime(2026, 12, 23, 18, 0, tzinfo=UTC),
+            )
+            db.add(batch)
+            await db.flush()
+            for idx in range(num_drivers):
+                name = f"Driver{idx:02d}"
+                drivers.append(_make_driver(name, "Morning"))
+                db.add(
+                    DriverProfileORM(
+                        name=name,
+                        shift_type="Morning",
+                        min_wkly=3,
+                        max_wkly=5,
+                        hard_min_wkly=2,
+                    )
+                )
+                db.add(
+                    SamsaraShiftRecordORM(
+                        canonical_driver_key=f"scheduler:{name.lower()}",
+                        shift_date=date(2026, 12, 10),
+                        driving_seconds=390 * 60,
+                        break_seconds=3600,
+                        speeding_seconds=10,
+                        on_duty_seconds=450 * 60,
+                        speed_tracked_seconds=23400,
+                        natural_shift_key=f"{name.lower()}|2026-12-10|1",
+                        source_import_batch_id=int(batch.id),
+                        last_updated_batch_id=int(batch.id),
+                    )
+                )
+            await db.commit()
+
+        queries: list[str] = []
+
+        def _before_cursor_execute(
+            _conn: Any,
+            _cursor: Any,
+            statement: str,
+            _params: Any,
+            _context: Any,
+            _executemany: bool,
+        ) -> None:
+            queries.append(statement)
+
+        event.listen(
+            engine.sync_engine, "before_cursor_execute", _before_cursor_execute
+        )
+        try:
+            queries.clear()
+            ov = await load_hub_overview(
+                window=_WINDOW, auth_context=_MGR, session_factory=factory
+            )
+            assert len(ov.rows) == num_drivers
+            hub_q = len(queries)
+
+            queries.clear()
+            sc = await load_driver_scorecard(
+                "scheduler:driver00",
+                window=_WINDOW,
+                auth_context=_MGR,
+                session_factory=factory,
+            )
+            assert sc.productivity.total_shifts == 1
+            sc_q = len(queries)
+
+            queries.clear()
+            async with factory() as db:
+                _, rank_in = await load_scorecard_ranking_inputs_in_session(
+                    db,
+                    drivers=drivers,
+                    auth_context=_MGR,
+                    as_of_date=date(2026, 12, 22),
+                    lookback_days=14,
+                )
+            assert len(rank_in) == num_drivers
+            rank_q = len(queries)
+        finally:
+            event.remove(
+                engine.sync_engine, "before_cursor_execute", _before_cursor_execute
+            )
+            await engine.dispose()
+
+        return hub_q, sc_q, rank_q
+
+    hub_2, sc_2, rank_2 = await _measure(2)
+    hub_20, sc_20, rank_20 = await _measure(20)
+
+    # Constant query count independent of driver count (zero per-driver N+1!)
+    assert hub_2 == hub_20 <= 20
+    assert sc_2 == sc_20 <= 22
+    assert rank_2 == rank_20 <= 20
+
+
+@pytest.mark.asyncio
+async def test_background_thread_execution_reads_zero_streamlit_session_state(
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession], str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Runs all read-model entry points on a true worker thread with forbidden st.session_state."""
+    _, factory, db_url = sqlite_env
+    await _seed_rich_dataset(factory)
+
+    monkeypatch.setattr(st, "session_state", _ForbiddenSessionState())
+
+    def _run_on_worker_thread() -> tuple[int, int, int, int, int]:
+        async def _worker_coro() -> tuple[int, int, int, int, int]:
+            worker_engine = create_async_engine(db_url)
+            _enable_sqlite_fks(worker_engine)
+            worker_factory = async_sessionmaker(
+                bind=worker_engine,
+                class_=AsyncSession,
+                expire_on_commit=False,
+                autoflush=False,
+            )
+            try:
+                ov = await load_hub_overview(
+                    window=_WINDOW, auth_context=_MGR, session_factory=worker_factory
+                )
+                sc = await load_driver_scorecard(
+                    "scheduler:alex",
+                    window=_WINDOW,
+                    auth_context=_MGR,
+                    session_factory=worker_factory,
+                )
+                inc = await list_unified_incidents_and_exceptions(
+                    window=_WINDOW, auth_context=_MGR, session_factory=worker_factory
+                )
+                batches = await list_import_batches(
+                    auth_context=_MGR, session_factory=worker_factory
+                )
+                async with worker_factory() as db:
+                    _, rank_in = await load_scorecard_ranking_inputs_in_session(
+                        db,
+                        drivers=[_make_driver("Alex", "Morning")],
+                        auth_context=_MGR,
+                        as_of_date=date(2026, 12, 22),
+                        lookback_days=14,
+                    )
+                return (
+                    ov.total_shifts,
+                    sc.productivity.total_shifts,
+                    len(inc),
+                    len(batches),
+                    len(rank_in),
+                )
+            finally:
+                await worker_engine.dispose()
+
+        return asyncio.run(_worker_coro())
+
+    tot_shifts, alex_shifts, inc_cnt, batch_cnt, rank_cnt = await asyncio.to_thread(
+        _run_on_worker_thread
+    )
+    assert tot_shifts == 4
+    assert alex_shifts == 2
+    assert inc_cnt >= 4
+    assert batch_cnt == 2
+    assert rank_cnt == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad_ctx",
+    [None, _UNAUTH, _DRV_NO_PIN, _DRV_PIN],
+    ids=[
+        "none_with_ambient_manager",
+        "unauthenticated",
+        "driver_no_pin",
+        "driver_with_pin",
+    ],
+)
+async def test_read_model_rbac_denies_all_non_managers(
+    bad_ctx: AuthContext | None,
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession], str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Every Task 17 store and service read entry point fails closed for non-managers."""
+    _, factory, _ = sqlite_env
+    monkeypatch.setattr(
+        st,
+        "session_state",
+        AttrDict({SESSION_MANAGER_EMAIL_KEY: "fleet.manager@example.com"}),
+    )
+
+    with pytest.raises(AuthorizationError):
+        await load_hub_overview(
+            window=_WINDOW, auth_context=bad_ctx, session_factory=factory
+        )
+    with pytest.raises(AuthorizationError):
+        await load_driver_scorecard(
+            "scheduler:alex",
+            window=_WINDOW,
+            auth_context=bad_ctx,
+            session_factory=factory,
+        )
+    with pytest.raises(AuthorizationError):
+        await list_unified_incidents_and_exceptions(
+            window=_WINDOW, auth_context=bad_ctx, session_factory=factory
+        )
+    with pytest.raises(AuthorizationError):
+        await list_import_batches(auth_context=bad_ctx, session_factory=factory)
+    with pytest.raises(AuthorizationError):
+        await load_daily_trend_points(
+            window=_WINDOW, auth_context=bad_ctx, session_factory=factory
+        )
+
+    async with factory() as db:
+        with pytest.raises(AuthorizationError):
+            await get_performance_policy_in_session(db, auth_context=bad_ctx)
+        with pytest.raises(AuthorizationError):
+            await load_performance_data_bundle_in_session(
+                db, window=_WINDOW, auth_context=bad_ctx
+            )
+        with pytest.raises(AuthorizationError):
+            await load_scorecard_ranking_inputs_in_session(
+                db,
+                drivers=[_make_driver("Alex", "Morning")],
+                auth_context=bad_ctx,
+            )
+        with pytest.raises(AuthorizationError):
+            await list_import_batches_in_session(db, auth_context=bad_ctx)
+        with pytest.raises(AuthorizationError):
+            await list_unified_incidents_in_session(db, auth_context=bad_ctx)
