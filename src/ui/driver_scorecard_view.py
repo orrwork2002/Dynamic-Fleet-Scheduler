@@ -1,0 +1,986 @@
+"""Manager-only Driver Scorecard drill-down view (`src/ui/driver_scorecard_view.py`, Row 30a).
+
+Enforces fail-closed server-side `require_explicit_manager(auth_context)` before
+any DB query or UI render, delegates all metric computations to
+`src.performance_service` (`load_driver_scorecard`, `load_hub_overview`), reuses
+pure formatting/window helpers from `src.performance_engine` and
+`src.ui.performance_overview_view`, and owns `scorecard_*` widget/session keys
+exclusively.
+"""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Awaitable, Callable, MutableMapping, Sequence
+from dataclasses import dataclass, field
+from datetime import date, timedelta
+from typing import Any
+
+import pandas as pd
+import streamlit as st
+
+from src.auth import AuthContext, AuthorizationError, require_explicit_manager
+from src.history_store import run_async
+from src.models import get_hub_today
+from src.performance_engine import (
+    SPEEDING_UNAVAILABLE_LABEL,
+    format_seconds_hm,
+    format_speeding_provenance_label,
+    round_half_up_pct,
+)
+from src.performance_models import (
+    CancellationEventDTO,
+    DateWindow,
+    DriverScorecardProjection,
+    MetricSkipReason,
+    MetricValueWithEligibility,
+    SpeedingProvenance,
+)
+from src.performance_service import (
+    SessionFactory,
+    load_driver_scorecard,
+    load_hub_overview,
+)
+from src.ui.performance_overview_view import (
+    DEFAULT_OVERVIEW_PRESET,
+    OVERVIEW_PRESET_OPTIONS,
+    format_overview_row_label,
+    format_period_delta,
+    resolve_overview_date_window,
+)
+
+logger = logging.getLogger(__name__)
+
+_PRESET_DAYS_TO_LABEL: dict[int, str] = {
+    14: "Last 14 days",
+    30: "Last 30 days",
+    60: "Last 60 days",
+    90: "Last 90 days",
+}
+
+_SCORECARD_PERSISTENT_CONTROL_KEYS: frozenset[str] = frozenset(
+    {
+        "scorecard_driver_key",
+        "scorecard_date_preset",
+        "scorecard_custom_start",
+        "scorecard_custom_end",
+        "scorecard_active_driver_key",
+        "scorecard_active_window_start",
+        "scorecard_active_window_end",
+        "scorecard_last_requested_driver_key",
+    }
+)
+
+_CANCELLATION_KIND_LABELS: dict[str, str] = {
+    "callout": "Call-Out",
+    "time_off_request": "Time-Off Request",
+    "giveaway_request": "Shift Giveaway",
+    "late_cancellation_exception": "Late Cancellation Exception",
+}
+
+_ON_TIME_SOURCE_NOTE: str = (
+    "Verified attendance ledger only (never inferred from departure delay)."
+)
+_DEPARTURE_DELAY_DISCLAIMER: str = (
+    "Informational productivity indicator only — non-ranking and never used as "
+    "attendance or late-arrival proof."
+)
+
+
+@dataclass(frozen=True)
+class ScorecardDriverOptionDTO:
+    """Selectable active or archived driver entry for the scorecard dropdown."""
+
+    canonical_key: str
+    display_label: str
+    is_active_roster: bool
+    shift_type: str | None
+    formatted_label: str
+
+
+@dataclass(frozen=True)
+class ScorecardAttendanceViewDTO:
+    """Formatted verified attendance & chronological cancellation history section."""
+
+    total_scheduled_shifts: int
+    effective_scheduled_shifts: int
+    verified_worked_opportunities: int
+    unexcused_absences: int
+    excused_absences: int
+    unexcused_tardies: int
+    excused_tardies: int
+    on_time_pct_text: str
+    on_time_source_note: str
+    on_time_eligibility_badge: str
+    reliability_pct_text: str
+    avg_minutes_late_text: str
+    cancellation_count: int
+    cancellation_rows: tuple[dict[str, Any], ...] = ()
+    applied_exception_reasons: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class ScorecardProductivityViewDTO:
+    """Formatted raw/adjusted/credited productivity, duty completeness, and departure delay."""
+
+    total_shifts: int
+    raw_total_driving_hm: str
+    raw_avg_driving_hm: str
+    adjusted_eligible_drive_n: int
+    adjusted_avg_driving_hm: str
+    adjusted_avg_driving_delta: str
+    credited_avg_driving_hm: str
+    credited_drive_score_text: str
+    credited_drive_score_delta: str
+    credited_drive_eligibility_badge: str
+    driving_target_minutes: int
+    driving_target_hm: str
+    raw_target_attainment_text: str
+    adjusted_target_attainment_text: str
+    adjusted_target_eligible_n: int
+    shifts_gte_6h: int
+    shifts_gte_6h30_fixed: int
+    shifts_gte_7h: int
+    shifts_gte_target: int
+    shifts_lt_6h: int
+    shifts_lt_4h: int
+    raw_short_shift_rate_text: str
+    adjusted_short_shift_rate_text: str
+    adjusted_short_eligible_n: int
+    avg_on_duty_hm: str
+    avg_on_duty_delta: str
+    duty_eligible_n: int
+    duty_incomplete_n: int
+    duty_incomplete_badge: str | None
+    avg_break_hm: str
+    break_n: int
+    departure_delay_text: str
+    departure_delay_excluded_n: int
+    departure_delay_disclaimer: str
+    applied_exception_reasons: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class ScorecardSafetyViewDTO:
+    """Formatted pooled speeding safety summary with exact provenance & denominator."""
+
+    total_speeding_hm: str
+    total_speed_tracked_hm: str
+    eligible_n: int
+    pooled_speeding_text: str
+    provenance: SpeedingProvenance
+    provenance_label: str
+    pooled_speeding_delta: str
+    eligibility_badge: str
+    approx_vs_total_drive_text: str | None = None
+
+
+@dataclass(frozen=True)
+class DriverScorecardViewModel:
+    """Complete pure presentation model for Row 30a driver scorecard sections."""
+
+    driver_key: str
+    display_label: str
+    status_badge: str
+    shift_badge: str
+    window: DateWindow
+    window_label: str
+    latest_shift_date_text: str
+    days_with_data: int
+    total_shifts: int
+    coverage_warnings: tuple[str, ...]
+    attendance: ScorecardAttendanceViewDTO
+    productivity: ScorecardProductivityViewDTO
+    safety: ScorecardSafetyViewDTO
+    period_deltas: dict[str, str] = field(default_factory=dict)
+    metric_eligibility_badges: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class DriverScorecardViewResult:
+    """Result returned by `render_driver_scorecard_view` to the Wave 8 router."""
+
+    driver_key: str
+    window: DateWindow
+    view_model: DriverScorecardViewModel
+    projection: DriverScorecardProjection
+    state_was_reset: bool = False
+
+
+def _format_shift_badge(shift_type: str | None) -> str:
+    if shift_type == "Morning":
+        return "AM"
+    if shift_type == "Afternoon":
+        return "PM"
+    return "Unclassified"
+
+
+def _format_optional_hm(seconds: float | None) -> str:
+    if seconds is None:
+        return "Unavailable"
+    return format_seconds_hm(seconds)
+
+
+def _format_optional_pct(value: float | None, *, decimals: int = 1) -> str:
+    if value is None:
+        return "Unavailable"
+    return f"{round_half_up_pct(value, decimals=decimals)}%"
+
+
+def _format_eligibility_badge(metric: MetricValueWithEligibility | None) -> str:
+    if metric is None:
+        return "Unavailable"
+    if metric.is_eligible:
+        return "Eligible"
+    if metric.skipped_reason is MetricSkipReason.INSUFFICIENT_SAMPLE:
+        return "Insufficient sample"
+    if metric.skipped_reason is MetricSkipReason.ZERO_WEIGHT:
+        return "Informational (0 weight)"
+    if metric.skipped_reason is MetricSkipReason.INSUFFICIENT_COMPARATIVE_PEERS:
+        return "Insufficient peers"
+    return "Unavailable"
+
+
+def _fallback_driver_option(canonical_key: str) -> ScorecardDriverOptionDTO:
+    """Builds a safe dropdown option when a target key has 0 shifts in the current window."""
+    clean = canonical_key.strip()
+    if clean.startswith("scheduler:"):
+        raw_name = clean[len("scheduler:") :].strip()
+        label = raw_name.title() if raw_name == raw_name.lower() else raw_name
+        return ScorecardDriverOptionDTO(
+            canonical_key=clean,
+            display_label=label or clean,
+            is_active_roster=True,
+            shift_type=None,
+            formatted_label=f"{label or clean} (Active · No shifts in window)",
+        )
+    if clean.startswith("archived:"):
+        arch_id = clean[len("archived:") :].strip()
+        label = f"Archived #{arch_id}" if arch_id else clean
+        return ScorecardDriverOptionDTO(
+            canonical_key=clean,
+            display_label=label,
+            is_active_roster=False,
+            shift_type=None,
+            formatted_label=f"{label} (Archived · No shifts in window)",
+        )
+    return ScorecardDriverOptionDTO(
+        canonical_key=clean,
+        display_label=clean,
+        is_active_roster=False,
+        shift_type=None,
+        formatted_label=clean,
+    )
+
+
+def reset_transient_scorecard_state(
+    session_state: MutableMapping[Any, Any],
+    *,
+    driver_key: str,
+    window: DateWindow,
+) -> bool:
+    """Clears stale transient `scorecard_*` keys whenever driver identity or window changes."""
+    prev_driver = session_state.get("scorecard_active_driver_key")
+    prev_start = session_state.get("scorecard_active_window_start")
+    prev_end = session_state.get("scorecard_active_window_end")
+    next_start = window.start_date.isoformat()
+    next_end = window.end_date.isoformat()
+
+    changed = prev_driver is not None and (
+        prev_driver != driver_key or prev_start != next_start or prev_end != next_end
+    )
+    if changed:
+        stale_keys = [
+            key
+            for key in list(session_state.keys())
+            if str(key).startswith("scorecard_")
+            and str(key) not in _SCORECARD_PERSISTENT_CONTROL_KEYS
+        ]
+        for key in stale_keys:
+            session_state.pop(key, None)
+
+    session_state["scorecard_active_driver_key"] = driver_key
+    session_state["scorecard_active_window_start"] = next_start
+    session_state["scorecard_active_window_end"] = next_end
+    return changed
+
+
+def build_cancellation_history_df(
+    cancellations: Sequence[CancellationEventDTO],
+) -> pd.DataFrame:
+    """Builds the chronological cancellation/PTO/giveaway DataFrame (requests never proven absences)."""
+    rows: list[dict[str, Any]] = []
+    for ev in cancellations:
+        kind_label = _CANCELLATION_KIND_LABELS.get(ev.source_kind, ev.source_kind)
+        if ev.is_proven_absence:
+            impact = "Proven absence"
+        else:
+            impact = "Request only — not counted as absence"
+        if ev.is_excused is True:
+            excused_label = "Excused"
+        elif ev.is_excused is False:
+            excused_label = "Unexcused"
+        else:
+            excused_label = "N/A"
+        notice_label = (
+            f"{ev.notice_minutes} min" if ev.notice_minutes is not None else "—"
+        )
+        rows.append(
+            {
+                "Date": ev.shift_date.isoformat(),
+                "Type": kind_label,
+                "Status": ev.status,
+                "Absence Impact": impact,
+                "Excused": excused_label,
+                "Notice": notice_label,
+                "Details": ev.reason_summary or "—",
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def build_driver_scorecard_view_model(
+    projection: DriverScorecardProjection,
+) -> DriverScorecardViewModel:
+    """Transforms `DriverScorecardProjection` into formatted Row 30a presentation DTOs."""
+    prod = projection.productivity
+    att = projection.attendance
+    safety = projection.safety
+    cov = projection.coverage
+
+    delta_by_key = {d.metric_key: d for d in projection.period_deltas}
+    period_deltas = {
+        key: format_period_delta(delta_by_key.get(key))
+        for key in (
+            "avg_driving_seconds",
+            "credited_drive_score_pct",
+            "avg_on_duty_seconds",
+            "pooled_speeding_pct",
+        )
+    }
+
+    metric_by_key = {m.metric_key: m for m in projection.metrics}
+    eligibility_badges = {
+        key: _format_eligibility_badge(metric_by_key.get(key))
+        for key in (
+            "credited_drive_score",
+            "on_time_pct",
+            "pooled_speeding_pct",
+            "target_attainment_pct",
+            "short_shift_rate_pct",
+        )
+    }
+
+    # 1. Verified Attendance & Cancellation History
+    avg_late_text = (
+        f"{att.avg_minutes_late:.1f} min (n={att.known_tardy_minutes_n})"
+        if att.avg_minutes_late is not None and att.known_tardy_minutes_n > 0
+        else "Unavailable"
+    )
+    cancel_df = build_cancellation_history_df(projection.cancellations)
+    cancel_rows = tuple(cancel_df.to_dict(orient="records"))
+
+    attendance_vm = ScorecardAttendanceViewDTO(
+        total_scheduled_shifts=int(att.total_scheduled_shifts),
+        effective_scheduled_shifts=int(att.effective_scheduled_shifts),
+        verified_worked_opportunities=int(att.verified_worked_opportunities),
+        unexcused_absences=int(att.unexcused_absences),
+        excused_absences=int(att.excused_absences),
+        unexcused_tardies=int(att.unexcused_tardies),
+        excused_tardies=int(att.excused_tardies),
+        on_time_pct_text=_format_optional_pct(att.on_time_pct, decimals=1),
+        on_time_source_note=_ON_TIME_SOURCE_NOTE,
+        on_time_eligibility_badge=eligibility_badges["on_time_pct"],
+        reliability_pct_text=_format_optional_pct(
+            att.attendance_reliability_pct, decimals=1
+        ),
+        avg_minutes_late_text=avg_late_text,
+        cancellation_count=len(projection.cancellations),
+        cancellation_rows=cancel_rows,
+        applied_exception_reasons=tuple(att.applied_exception_reasons),
+    )
+
+    # 2. Productivity, Duty & Departure Delay
+    duty_incomplete_badge: str | None = None
+    if prod.duty_incomplete_n > 0:
+        duty_incomplete_badge = (
+            f"Duty log incomplete ({prod.duty_incomplete_n} shift(s) excluded from "
+            "mean on-duty only; drive rows kept)"
+        )
+
+    dep = prod.departure_delay
+    if dep.qualifying_n > 0 and dep.avg_delay_minutes is not None:
+        dep_text = (
+            f"{dep.avg_delay_minutes:+.1f} min "
+            f"(n={dep.qualifying_n} qualifying in [-90, +180] min)"
+        )
+    else:
+        dep_text = "N/A (no qualifying shifts in [-90, +180] min)"
+
+    productivity_vm = ScorecardProductivityViewDTO(
+        total_shifts=int(prod.total_shifts),
+        raw_total_driving_hm=format_seconds_hm(prod.raw_total_driving_seconds),
+        raw_avg_driving_hm=_format_optional_hm(prod.raw_avg_driving_seconds),
+        adjusted_eligible_drive_n=int(prod.adjusted_eligible_drive_n),
+        adjusted_avg_driving_hm=_format_optional_hm(prod.adjusted_avg_driving_seconds),
+        adjusted_avg_driving_delta=period_deltas["avg_driving_seconds"],
+        credited_avg_driving_hm=_format_optional_hm(prod.credited_avg_driving_seconds),
+        credited_drive_score_text=_format_optional_pct(
+            prod.credited_drive_score_pct, decimals=1
+        ),
+        credited_drive_score_delta=period_deltas["credited_drive_score_pct"],
+        credited_drive_eligibility_badge=eligibility_badges["credited_drive_score"],
+        driving_target_minutes=int(prod.driving_target_minutes),
+        driving_target_hm=format_seconds_hm(prod.driving_target_minutes * 60),
+        raw_target_attainment_text=_format_optional_pct(
+            prod.raw_target_attainment_pct, decimals=1
+        ),
+        adjusted_target_attainment_text=_format_optional_pct(
+            prod.adjusted_target_attainment_pct, decimals=1
+        ),
+        adjusted_target_eligible_n=int(prod.adjusted_target_eligible_n),
+        shifts_gte_6h=int(prod.shifts_gte_6h),
+        shifts_gte_6h30_fixed=int(prod.shifts_gte_6h30_fixed),
+        shifts_gte_7h=int(prod.shifts_gte_7h),
+        shifts_gte_target=int(prod.shifts_gte_target),
+        shifts_lt_6h=int(prod.shifts_lt_6h),
+        shifts_lt_4h=int(prod.shifts_lt_4h),
+        raw_short_shift_rate_text=_format_optional_pct(
+            prod.raw_short_shift_rate_pct, decimals=1
+        ),
+        adjusted_short_shift_rate_text=_format_optional_pct(
+            prod.adjusted_short_shift_rate_pct, decimals=1
+        ),
+        adjusted_short_eligible_n=int(prod.adjusted_short_eligible_n),
+        avg_on_duty_hm=_format_optional_hm(prod.avg_on_duty_seconds),
+        avg_on_duty_delta=period_deltas["avg_on_duty_seconds"],
+        duty_eligible_n=int(prod.duty_eligible_n),
+        duty_incomplete_n=int(prod.duty_incomplete_n),
+        duty_incomplete_badge=duty_incomplete_badge,
+        avg_break_hm=_format_optional_hm(prod.avg_break_seconds),
+        break_n=int(prod.break_n),
+        departure_delay_text=dep_text,
+        departure_delay_excluded_n=int(dep.excluded_secondary_or_outlier_n),
+        departure_delay_disclaimer=_DEPARTURE_DELAY_DISCLAIMER,
+        applied_exception_reasons=tuple(prod.applied_exception_reasons),
+    )
+
+    # 3. Safety (Speeding) with Provenance & Denominator
+    if (
+        safety.provenance
+        in (SpeedingProvenance.EXACT_SHIFT, SpeedingProvenance.VALIDATED_CSV1_BRIDGE)
+        and safety.pooled_speeding_pct is not None
+    ):
+        decimals = (
+            safety.bridge_precision
+            if (
+                safety.provenance is SpeedingProvenance.VALIDATED_CSV1_BRIDGE
+                and safety.bridge_precision is not None
+            )
+            else 2
+        )
+        pooled_speeding_text = _format_optional_pct(
+            safety.pooled_speeding_pct, decimals=decimals
+        )
+        provenance_label = format_speeding_provenance_label(safety)
+    else:
+        pooled_speeding_text = "Unavailable"
+        provenance_label = SPEEDING_UNAVAILABLE_LABEL
+
+    approx_text = (
+        f"Informational speeding vs total drive: "
+        f"{round_half_up_pct(safety.approx_vs_total_drive_pct, decimals=2)}% "
+        "(not a substitute for pooled speeding %)"
+        if safety.approx_vs_total_drive_pct is not None
+        else None
+    )
+
+    safety_vm = ScorecardSafetyViewDTO(
+        total_speeding_hm=format_seconds_hm(safety.total_speeding_seconds),
+        total_speed_tracked_hm=_format_optional_hm(safety.total_speed_tracked_seconds),
+        eligible_n=int(safety.eligible_n),
+        pooled_speeding_text=pooled_speeding_text,
+        provenance=safety.provenance,
+        provenance_label=provenance_label,
+        pooled_speeding_delta=period_deltas["pooled_speeding_pct"],
+        eligibility_badge=eligibility_badges["pooled_speeding_pct"],
+        approx_vs_total_drive_text=approx_text,
+    )
+
+    status_badge = "Active" if projection.is_active_roster else "Archived"
+    shift_badge = _format_shift_badge(projection.shift_type)
+    window_label = (
+        f"{projection.window.start_date.isoformat()} to "
+        f"{projection.window.end_date.isoformat()} "
+        f"({projection.window.num_days} days, PT)"
+    )
+    latest_text = (
+        cov.latest_shift_date.isoformat()
+        if cov.latest_shift_date is not None
+        else "None"
+    )
+
+    return DriverScorecardViewModel(
+        driver_key=projection.driver_identity.canonical_key,
+        display_label=projection.driver_identity.display_label,
+        status_badge=status_badge,
+        shift_badge=shift_badge,
+        window=projection.window,
+        window_label=window_label,
+        latest_shift_date_text=latest_text,
+        days_with_data=int(cov.days_with_data),
+        total_shifts=int(cov.total_shifts),
+        coverage_warnings=tuple(cov.warning_messages),
+        attendance=attendance_vm,
+        productivity=productivity_vm,
+        safety=safety_vm,
+        period_deltas=period_deltas,
+        metric_eligibility_badges=eligibility_badges,
+    )
+
+
+def load_scorecard_driver_options(
+    *,
+    window: DateWindow,
+    as_of_date: date | None = None,
+    auth_context: AuthContext | None = None,
+    session_factory: SessionFactory | None = None,
+    async_runner: Callable[[Awaitable[Any]], Any] | None = None,
+) -> tuple[ScorecardDriverOptionDTO, ...]:
+    """Enforces explicit manager auth and loads selectable active & archived drivers."""
+    ctx = require_explicit_manager(auth_context)
+    runner = async_runner if async_runner is not None else run_async
+    overview = runner(
+        load_hub_overview(
+            window=window,
+            as_of_date=as_of_date,
+            auth_context=ctx,
+            session_factory=session_factory,
+        )
+    )
+    options = [
+        ScorecardDriverOptionDTO(
+            canonical_key=row.driver_identity.canonical_key,
+            display_label=row.driver_identity.display_label,
+            is_active_roster=row.is_active_roster,
+            shift_type=row.shift_type,
+            formatted_label=format_overview_row_label(row),
+        )
+        for row in overview.rows
+    ]
+    return tuple(options)
+
+
+def load_driver_scorecard_projection(
+    driver_key: str,
+    *,
+    window: DateWindow,
+    as_of_date: date | None = None,
+    auth_context: AuthContext | None = None,
+    session_factory: SessionFactory | None = None,
+    async_runner: Callable[
+        [Awaitable[DriverScorecardProjection]], DriverScorecardProjection
+    ]
+    | None = None,
+) -> DriverScorecardProjection:
+    """Enforces explicit manager auth and loads `DriverScorecardProjection` via service."""
+    ctx = require_explicit_manager(auth_context)
+    runner = async_runner if async_runner is not None else run_async
+    return runner(
+        load_driver_scorecard(
+            driver_key,
+            window=window,
+            as_of_date=as_of_date,
+            auth_context=ctx,
+            session_factory=session_factory,
+        )
+    )
+
+
+def _render_attendance_section(att: ScorecardAttendanceViewDTO) -> None:
+    st.subheader("1. Verified Attendance & Cancellation History")
+    st.caption(
+        f"{att.on_time_source_note} · On-Time Eligibility: {att.on_time_eligibility_badge}"
+    )
+
+    c1, c2, c3, c4 = st.columns(4)
+    with c1:
+        st.metric(
+            f"Verified On-Time % (n={att.verified_worked_opportunities})",
+            att.on_time_pct_text,
+        )
+    with c2:
+        st.metric(
+            f"Reliability % (eff={att.effective_scheduled_shifts}/{att.total_scheduled_shifts})",
+            att.reliability_pct_text,
+        )
+    with c3:
+        st.metric(
+            "Absences (Unexcused / Excused)",
+            f"{att.unexcused_absences} / {att.excused_absences}",
+        )
+    with c4:
+        st.metric(
+            "Tardies (Unexcused / Excused)",
+            f"{att.unexcused_tardies} / {att.excused_tardies}",
+        )
+
+    st.caption(
+        f"Scheduled Shifts: {att.total_scheduled_shifts} · "
+        f"Verified Worked Opportunities: {att.verified_worked_opportunities} · "
+        f"Avg Minutes Late: {att.avg_minutes_late_text}"
+    )
+    if att.applied_exception_reasons:
+        st.caption(
+            "Applied attendance exceptions: " + "; ".join(att.applied_exception_reasons)
+        )
+
+    if att.cancellation_rows:
+        st.markdown(
+            f"**Cancellation, PTO & Giveaway History ({att.cancellation_count})** — "
+            "PTO and giveaway requests are never counted as proven absences."
+        )
+        st.dataframe(
+            pd.DataFrame(att.cancellation_rows),
+            width="stretch",
+            hide_index=True,
+        )
+    else:
+        st.info(
+            "No call-outs, PTO requests, or shift giveaways recorded in this window."
+        )
+
+
+def _render_productivity_section(prod: ScorecardProductivityViewDTO) -> None:
+    st.subheader("2. Productivity, Duty & Departure Delay")
+
+    if prod.duty_incomplete_badge:
+        st.info(prod.duty_incomplete_badge)
+
+    p1, p2, p3, p4 = st.columns(4)
+    with p1:
+        st.metric(
+            f"Raw Mean Drive (n={prod.total_shifts})",
+            prod.raw_avg_driving_hm,
+        )
+    with p2:
+        st.metric(
+            f"Adjusted Mean Drive (n={prod.adjusted_eligible_drive_n})",
+            prod.adjusted_avg_driving_hm,
+            delta=prod.adjusted_avg_driving_delta,
+            delta_color=(
+                "off"
+                if prod.adjusted_avg_driving_delta == "No prior data"
+                else "normal"
+            ),
+        )
+    with p3:
+        st.metric(
+            f"Credited Drive Score ({prod.credited_drive_eligibility_badge})",
+            prod.credited_drive_score_text,
+            delta=prod.credited_drive_score_delta,
+            delta_color=(
+                "off"
+                if prod.credited_drive_score_delta == "No prior data"
+                else "normal"
+            ),
+        )
+    with p4:
+        st.metric(
+            f"Total Drive ({prod.total_shifts} shifts)",
+            prod.raw_total_driving_hm,
+        )
+
+    d1, d2, d3, d4 = st.columns(4)
+    with d1:
+        st.metric(
+            f"Target Attainment ≥{prod.driving_target_hm} (Adj n={prod.adjusted_target_eligible_n})",
+            prod.adjusted_target_attainment_text,
+        )
+    with d2:
+        duty_label = f"Mean On-Duty (n={prod.duty_eligible_n}" + (
+            f", {prod.duty_incomplete_n} incomplete)"
+            if prod.duty_incomplete_n > 0
+            else ")"
+        )
+        st.metric(
+            duty_label,
+            prod.avg_on_duty_hm,
+            delta=prod.avg_on_duty_delta,
+            delta_color="off"
+            if prod.avg_on_duty_delta == "No prior data"
+            else "normal",
+        )
+    with d3:
+        st.metric(f"Mean Break (n={prod.break_n})", prod.avg_break_hm)
+    with d4:
+        st.metric("Departure Delay (Informational)", prod.departure_delay_text)
+
+    st.caption(
+        f"Credited Mean Drive: {prod.credited_avg_driving_hm} · "
+        f"Raw Target Attainment: {prod.raw_target_attainment_text} · "
+        f"Fixed Thresholds: ≥7h={prod.shifts_gte_7h} · ≥6h30={prod.shifts_gte_6h30_fixed} · "
+        f"≥6h={prod.shifts_gte_6h} · <6h={prod.shifts_lt_6h} · <4h={prod.shifts_lt_4h} · "
+        f"Short-Shift Rate (Raw / Adj): {prod.raw_short_shift_rate_text} / "
+        f"{prod.adjusted_short_shift_rate_text}"
+    )
+    st.caption(
+        f"Departure Delay Note: {prod.departure_delay_disclaimer}"
+        + (
+            f" ({prod.departure_delay_excluded_n} secondary/outlier segment(s) excluded.)"
+            if prod.departure_delay_excluded_n > 0
+            else ""
+        )
+    )
+    if prod.applied_exception_reasons:
+        st.caption(
+            "Applied productivity exceptions: "
+            + "; ".join(prod.applied_exception_reasons)
+        )
+
+
+def _render_safety_section(safety: ScorecardSafetyViewDTO) -> None:
+    st.subheader("3. Safety (Speeding) & Provenance")
+
+    s1, s2, s3 = st.columns(3)
+    with s1:
+        st.metric(
+            f"Pooled Speeding % ({safety.eligibility_badge})",
+            safety.pooled_speeding_text,
+            delta=safety.pooled_speeding_delta,
+            delta_color=(
+                "off" if safety.pooled_speeding_delta == "No prior data" else "inverse"
+            ),
+        )
+    with s2:
+        st.metric(f"Total Speeding (n={safety.eligible_n})", safety.total_speeding_hm)
+    with s3:
+        st.metric("Speed-Tracked Denominator", safety.total_speed_tracked_hm)
+
+    st.caption(f"Speeding Provenance: {safety.provenance_label}")
+    if safety.approx_vs_total_drive_text:
+        st.caption(safety.approx_vs_total_drive_text)
+
+
+def _seed_initial_window_state(
+    initial_window: DateWindow | None,
+    *,
+    ref_today: date,
+) -> None:
+    if initial_window is None or "scorecard_date_preset" in st.session_state:
+        return
+    if (
+        initial_window.end_date == ref_today
+        and initial_window.num_days in _PRESET_DAYS_TO_LABEL
+    ):
+        st.session_state["scorecard_date_preset"] = _PRESET_DAYS_TO_LABEL[
+            initial_window.num_days
+        ]
+    else:
+        st.session_state["scorecard_date_preset"] = "Custom range"
+        st.session_state["scorecard_custom_start"] = initial_window.start_date
+        st.session_state["scorecard_custom_end"] = initial_window.end_date
+
+
+def render_driver_scorecard_view(
+    *,
+    selected_driver_key: str | None = None,
+    initial_window: DateWindow | None = None,
+    driver_options: Sequence[ScorecardDriverOptionDTO] | None = None,
+    auth_context: AuthContext | None = None,
+    session_factory: SessionFactory | None = None,
+    as_of_date: date | None = None,
+    async_runner: Callable[[Awaitable[Any]], Any] | None = None,
+) -> DriverScorecardViewResult | None:
+    """Renders the Manager-only Driver Scorecard drill-down summary sections (Row 30a)."""
+    try:
+        ctx = require_explicit_manager(auth_context)
+    except AuthorizationError:
+        st.error("Dispatch Manager authorization is required to view Driver Scorecard.")
+        return None
+
+    if bool(st.session_state.get("db_read_error", False)):
+        st.warning(
+            "Database connection is currently degraded. Driver Scorecard is "
+            "temporarily unavailable until connectivity is restored."
+        )
+        return None
+
+    st.subheader("🪪 Driver Scorecard")
+    ref_today = as_of_date if as_of_date is not None else get_hub_today()
+    _seed_initial_window_state(initial_window, ref_today=ref_today)
+
+    preset = str(
+        st.selectbox(
+            "Reporting Period",
+            options=list(OVERVIEW_PRESET_OPTIONS),
+            index=OVERVIEW_PRESET_OPTIONS.index(DEFAULT_OVERVIEW_PRESET),
+            key="scorecard_date_preset",
+        )
+    )
+
+    custom_start: date | None = None
+    custom_end: date | None = None
+    if preset == "Custom range":
+        d_col1, d_col2 = st.columns(2)
+        with d_col1:
+            custom_start = st.date_input(
+                "Start Date (PT)",
+                value=ref_today - timedelta(days=59),
+                key="scorecard_custom_start",
+            )
+        with d_col2:
+            custom_end = st.date_input(
+                "End Date (PT)",
+                value=ref_today,
+                key="scorecard_custom_end",
+            )
+
+    try:
+        window = resolve_overview_date_window(
+            preset,
+            today=ref_today,
+            custom_start=custom_start,
+            custom_end=custom_end,
+        )
+    except ValueError:
+        st.error("Custom start date must be on or before end date.")
+        return None
+
+    try:
+        options_list = (
+            list(driver_options)
+            if driver_options is not None
+            else list(
+                load_scorecard_driver_options(
+                    window=window,
+                    as_of_date=ref_today,
+                    auth_context=ctx,
+                    session_factory=session_factory,
+                    async_runner=async_runner,
+                )
+            )
+        )
+    except AuthorizationError:
+        st.error("Dispatch Manager authorization is required to view Driver Scorecard.")
+        return None
+    except Exception:
+        logger.exception("Failed to load selectable drivers for Driver Scorecard.")
+        st.warning(
+            "Unable to load driver scorecard right now. Please try again shortly."
+        )
+        return None
+
+    options_by_key: dict[str, ScorecardDriverOptionDTO] = {
+        opt.canonical_key: opt for opt in options_list
+    }
+    requested_key = (
+        selected_driver_key.strip()
+        if isinstance(selected_driver_key, str) and selected_driver_key.strip()
+        else None
+    )
+    existing_key = st.session_state.get("scorecard_driver_key")
+    clean_existing_key = (
+        existing_key.strip()
+        if isinstance(existing_key, str) and existing_key.strip()
+        else None
+    )
+
+    for candidate_key in (requested_key, clean_existing_key):
+        if candidate_key is not None and candidate_key not in options_by_key:
+            fallback_opt = _fallback_driver_option(candidate_key)
+            options_by_key[candidate_key] = fallback_opt
+            options_list.append(fallback_opt)
+
+    if not options_list:
+        st.info("No drivers with recorded activity in the selected reporting window.")
+        return None
+
+    option_keys = [opt.canonical_key for opt in options_list]
+    last_requested = st.session_state.get("scorecard_last_requested_driver_key")
+    if requested_key is not None and requested_key != last_requested:
+        st.session_state["scorecard_driver_key"] = requested_key
+    elif st.session_state.get("scorecard_driver_key") not in options_by_key:
+        st.session_state["scorecard_driver_key"] = option_keys[0]
+    st.session_state["scorecard_last_requested_driver_key"] = requested_key
+
+    chosen_driver_key = str(
+        st.selectbox(
+            "Driver",
+            options=option_keys,
+            index=0,
+            format_func=lambda k: options_by_key[str(k)].formatted_label,
+            key="scorecard_driver_key",
+        )
+    )
+
+    state_was_reset = reset_transient_scorecard_state(
+        st.session_state,
+        driver_key=chosen_driver_key,
+        window=window,
+    )
+
+    try:
+        projection = load_driver_scorecard_projection(
+            chosen_driver_key,
+            window=window,
+            as_of_date=ref_today,
+            auth_context=ctx,
+            session_factory=session_factory,
+            async_runner=async_runner,
+        )
+    except AuthorizationError:
+        st.error("Dispatch Manager authorization is required to view Driver Scorecard.")
+        return None
+    except Exception:
+        logger.exception("Failed to load Driver Scorecard projection.")
+        st.warning(
+            "Unable to load driver scorecard right now. Please try again shortly."
+        )
+        return None
+
+    view_model = build_driver_scorecard_view_model(projection)
+
+    st.markdown(
+        f"**{view_model.display_label}** · "
+        f"`{view_model.status_badge}` · `{view_model.shift_badge}`"
+    )
+    st.caption(
+        f"Window: {view_model.window_label} · "
+        f"Days with data: {view_model.days_with_data} · "
+        f"Shifts: {view_model.total_shifts} · "
+        f"Latest shift: {view_model.latest_shift_date_text}"
+    )
+    if view_model.coverage_warnings:
+        st.warning(" ".join(view_model.coverage_warnings))
+
+    _render_attendance_section(view_model.attendance)
+    st.divider()
+    _render_productivity_section(view_model.productivity)
+    st.divider()
+    _render_safety_section(view_model.safety)
+
+    return DriverScorecardViewResult(
+        driver_key=view_model.driver_key,
+        window=window,
+        view_model=view_model,
+        projection=projection,
+        state_was_reset=state_was_reset,
+    )
+
+
+__all__ = [
+    "DriverScorecardViewModel",
+    "DriverScorecardViewResult",
+    "ScorecardAttendanceViewDTO",
+    "ScorecardDriverOptionDTO",
+    "ScorecardProductivityViewDTO",
+    "ScorecardSafetyViewDTO",
+    "build_cancellation_history_df",
+    "build_driver_scorecard_view_model",
+    "load_driver_scorecard_projection",
+    "load_scorecard_driver_options",
+    "render_driver_scorecard_view",
+    "reset_transient_scorecard_state",
+    "run_async",
+]
