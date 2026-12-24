@@ -21,3 +21,16 @@ Append only observed results per chat or joined wave. Give base/tip, actual rout
 - **Evidence:** `validate_roadmap.py --strict-done docs/ROADMAP.md` PASS (18 chat boundaries, 44 tasks); Task 1 perturbation `--expect-red` proved oracle detection (1 failed / 18 passed); Task 1 P1 PASS (42 passed, 0 skipped); Task 2 P1 PASS (3 passed, 0 skipped, 4 falsifications verified); independent verifier `@preflight` confirmed setup, derived independent canonical oracle (`#9`), and ran `pytest` (45 passed, 0 failed) + `ruff check` + `ruff format --check` PASS; `_receipt.py check --scoped` PASS.
 - **Unverified / Carry Forward:** Live Neon PG `0004->0005` migration & full P2 pending later waves (direct non-pooler `LOCAL_DEV_DATABASE_URL` reachability confirmed read-only as PG 18.7).
 - **Next Task:** Wave 1 / Chat 1B (Tasks 3–4: `src/performance_models.py` contracts & `src/auth.py`/`src/schedule_manager.py` fail-closed explicit manager auth + logout/demotion scrub).
+
+### Wave 1 / Chat 1B — Frozen Typed Contracts & Fail-Closed Explicit Manager Auth (Tasks 3–4)
+- **Branch / Range:** `ac28695f78734e7a88c2a4de5385c4c307378da2` -> `bd4fe7a48df7831c7cf43635b4723f4dd62e84da`.
+- **Actual Routing:** Author `w1b` (`gemini-4-neon-medium`, matches prescribed Chat 1B model), independent read-only verifier `preflight` (`gemini-4-neon-high`), coordinator `gemini-4-neon-xhigh`.
+- **Commits & Stats:**
+  - `2ea1a16` — Task 3 frozen cross-track contracts (`src/performance_models.py`, `tests/test_performance_models.py`; `2 files, +4049/-0`).
+  - `bd4fe7a` — Task 4 fail-closed `require_explicit_manager` & performance session purge on both exit paths (`src/auth.py`, `src/schedule_manager.py`, `tests/test_auth.py`, `tests/test_ui_auth_gate.py`; `4 files, +251/-2`).
+- **Contract Changes:**
+  - Created `src/performance_models.py` (53 frozen dataclasses/StrEnums, zero `streamlit`/`sqlalchemy`/`alembic`/`src` imports) freezing identity, policy/window, shift/quality, CSV summary, 3-tier preview, exception/audit/attendance/cancellation, coaching/review/ranking snapshots, metrics/projections, and strict allowlist `EmployeePrintScorecardDTO`.
+  - Added `require_explicit_manager()` (rejects `None` before ambient Streamlit session lookup) and `MANAGER_PERFORMANCE_SESSION_KEYS` / `MANAGER_PERFORMANCE_SESSION_KEY_PREFIXES` / `purge_manager_performance_session_keys()` wired into both `src/auth.py:logout_manager()` and `src/schedule_manager.py:_clear_manager_only_session_state()`.
+- **Evidence:** Task 3 P1 PASS (10 passed); Task 4 Red `--expect-red` PASS (3 failed / 97 passed) -> P1 PASS (100 passed); Chat 1B P2 (`run_checks.py --full-suite --security --format-check` across 10 changed `.py` files) PASS (`695 passed, 15 skipped`, total `691 -> 710`); `_evidence.py check` PASS; `_receipt.py check --scoped` PASS (`11 branch change(s) verified`); independent verifier `@preflight` confirmed PASS (`110 passed, 0 failed`, `ruff` + `mypy` clean on `src/`).
+- **Unverified / Carry Forward:** 15 opt-in live Neon PG tests skipped (`RUN_NEON_INTEGRATION_TESTS=0`; scheduled for Task 6 & final gate).
+- **Next Task:** Wave 2 / Chat 2A (Task 5: ORM schema expansion in `src/database.py` with P1 + independent inspection + diagnostic disposable-worktree P2; held open until Task 6 supplies Alembic `0005`).
