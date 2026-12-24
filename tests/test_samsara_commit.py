@@ -67,6 +67,7 @@ from src.database import (
     SamsaraShiftRevisionORM,
     SystemConstraintParamsORM,
 )
+from src.performance_engine import compute_covered_row_fingerprint
 from src.performance_models import (
     CanonicalDriverIdentity,
     DateWindow,
@@ -77,6 +78,7 @@ from src.performance_models import (
     SpeedingProvenance,
     SummaryValidationResult,
 )
+from src.performance_store import _hub_summary_orm_to_dto, _shift_orm_to_dto
 from src.samsara_csv import (
     RawCsvUpload,
     ShiftMatchDecision,
@@ -90,8 +92,10 @@ from src.samsara_import_service import (
     SamsaraImportCommitError,
     SamsaraImportStalePreviewError,
     StagedBatchIdentityResult,
+    StagedShiftSummaryResult,
     prepare_guarded_import_commit_in_session,
     stage_import_batch_and_identities_in_session,
+    stage_shift_and_summary_writes_in_session,
 )
 from src.samsara_preview import build_samsara_import_preview_in_session
 from tests.conftest import AttrDict
@@ -2508,5 +2512,769 @@ async def test_stage_first_write_and_mapping_write_failures_rollback_on_fresh_co
                 assert counts_c["driver_profiles"] == 2
         finally:
             await verify_engine_c.dispose()
+    finally:
+        await engine.dispose()
+
+
+# ==============================================================================
+# 9. ROW 26c — SHIFT RECORDS, REVISIONS & SUMMARY PROVENANCE (FLUSH ONLY)
+# ==============================================================================
+
+_FIXTURE_DIR = REPO_ROOT / "tests" / "fixtures" / "scorecards"
+_ACTIVE_FIXTURE_NAMES: tuple[str, ...] = tuple(
+    f"Fixture Driver {i:02d}" for i in range(1, 18)
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad_auth",
+    [
+        None,
+        AuthContext.unauthenticated(),
+        AuthContext.driver(passcode_version=1),
+        AuthContext.driver(
+            passcode_version=1,
+            driver_name="Avery",
+            driver_pin_verified=True,
+            driver_pin_version=1,
+        ),
+    ],
+)
+async def test_stage_shifts_and_summaries_denies_unauthorized_before_any_sql(
+    db_engine: AsyncEngine,
+    session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    bad_auth: AuthContext | None,
+) -> None:
+    """Row 26c fail-closed RBAC denies None+ambient mgr, unauth, and Drivers BEFORE ANY SQL."""
+    await _seed_base_db(session_factory)
+    fake_state = AttrDict({SESSION_MANAGER_EMAIL_KEY: "fleet.manager@example.com"})
+    monkeypatch.setattr(st, "session_state", fake_state)
+
+    upload = RawCsvUpload(
+        "shifts.csv",
+        _make_csv_bytes(_CSV2_HEADERS, [_make_shift_row(driver_name="Avery")]),
+    )
+    async with session_factory() as session:
+        guarded = await _prepare_valid_guarded_ctx(session, [upload])
+        staged_batch = await stage_import_batch_and_identities_in_session(
+            session, guarded, auth_context=_MGR_A
+        )
+        await session.commit()
+
+    executed_sql: list[str] = []
+
+    def _on_sql(
+        _conn: Any, _cursor: Any, statement: str, *_args: Any, **_kwargs: Any
+    ) -> None:
+        executed_sql.append(statement)
+
+    event.listen(db_engine.sync_engine, "before_cursor_execute", _on_sql)
+    try:
+        async with session_factory() as session:
+            with pytest.raises(AuthorizationError):
+                await stage_shift_and_summary_writes_in_session(
+                    session,
+                    guarded,
+                    staged_batch,
+                    auth_context=bad_auth,
+                )
+    finally:
+        event.remove(db_engine.sync_engine, "before_cursor_execute", _on_sql)
+
+    assert executed_sql == [], (
+        f"Expected 0 SQL on unauthorized 26c call, got: {executed_sql}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_stage_shifts_and_summaries_noop_duplicate_executes_zero_sql(
+    db_engine: AsyncEngine,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """When staged_batch.is_noop_duplicate is True, Row 26c executes 0 SQL and returns empty counts."""
+    await _seed_base_db(session_factory)
+    upload = RawCsvUpload(
+        "shifts.csv",
+        _make_csv_bytes(_CSV2_HEADERS, [_make_shift_row(driver_name="Avery")]),
+    )
+    async with session_factory() as session:
+        guarded = await _prepare_valid_guarded_ctx(session, [upload])
+        # Mark matching committed batch so 26b returns is_noop_duplicate=True
+        session.add(
+            SamsaraImportBatchORM(
+                status="committed",
+                window_start_date=_WINDOW.start_date,
+                window_end_date=_WINDOW.end_date,
+                source_basenames_json=["shifts.csv"],
+                file_sha256_hashes_json={
+                    "shifts.csv": guarded.reconciled.proposal.parsed_bundle.files[
+                        0
+                    ].sha256
+                },
+                content_set_digest=guarded.preview.source_digest,
+                reconciliation_json={},
+                preview_digest=guarded.preview.preview_fingerprint,
+                yellow_acknowledgements_json={},
+                actor="fleet.manager@example.com",
+                committed_at=datetime(2026, 12, 16, 12, 0, tzinfo=UTC),
+            )
+        )
+        await session.commit()
+
+    async with session_factory() as session:
+        guarded_dup = await _prepare_valid_guarded_ctx(session, [upload])
+        staged_dup = await stage_import_batch_and_identities_in_session(
+            session, guarded_dup, auth_context=_MGR_A
+        )
+        assert staged_dup.is_noop_duplicate is True
+
+        executed_sql: list[str] = []
+
+        def _on_sql(
+            _conn: Any, _cursor: Any, statement: str, *_args: Any, **_kwargs: Any
+        ) -> None:
+            executed_sql.append(statement)
+
+        event.listen(db_engine.sync_engine, "before_cursor_execute", _on_sql)
+        try:
+            res = await stage_shift_and_summary_writes_in_session(
+                session, guarded_dup, staged_dup, auth_context=_MGR_A
+            )
+        finally:
+            event.remove(db_engine.sync_engine, "before_cursor_execute", _on_sql)
+
+    assert executed_sql == []
+    assert res.is_noop_duplicate is True
+    assert res.batch_id is None
+    assert res.inserted_shift_ids == ()
+    assert res.updated_shift_ids == ()
+    assert res.revision_ids == ()
+    assert res.driver_summary_ids == ()
+    assert res.hub_summary_ids == ()
+
+
+@pytest.mark.asyncio
+async def test_stage_full_104_shift_fixture_with_real_archived_d18_and_zero_canaries(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """104-shift kit fixture stages 104 shifts, 104 insert revisions, 38 CSV1 + CSV3 rows, zero provisional/canaries."""
+    async with session_factory() as session:
+        session.add(SystemConstraintParamsORM(id=1))
+        session.add(RankingPolicyConfigORM(id=1))
+        for idx, name in enumerate(_ACTIVE_FIXTURE_NAMES):
+            session.add(
+                DriverProfileORM(
+                    name=name,
+                    shift_type="Morning" if idx % 2 == 0 else "Afternoon",
+                    status="Active",
+                    roster_order=idx,
+                )
+            )
+        await session.commit()
+
+    uploads = [
+        RawCsvUpload("drivers.csv", (_FIXTURE_DIR / "drivers.csv").read_bytes()),
+        RawCsvUpload("shifts.csv", (_FIXTURE_DIR / "shifts.csv").read_bytes()),
+        RawCsvUpload("hub.csv", (_FIXTURE_DIR / "hub.csv").read_bytes()),
+    ]
+    archive_d18 = (
+        IdentityDecision(
+            source_identity_key="id:D18",
+            action=IdentityResolutionAction.ARCHIVE,
+            archived_display_label="Fixture Driver 18",
+            external_samsara_id="D18",
+        ),
+    )
+
+    async with session_factory() as session:
+        guarded = await _prepare_valid_guarded_ctx(
+            session,
+            uploads,
+            selected_window=_WINDOW,
+            identity_decisions=archive_d18,
+            as_of_date=_AS_OF,
+        )
+        staged_batch = await stage_import_batch_and_identities_in_session(
+            session, guarded, auth_context=_MGR_A
+        )
+        assert staged_batch.batch_id is not None
+        assert len(staged_batch.created_archived_driver_ids) == 1
+        real_d18_id = staged_batch.created_archived_driver_ids[0]
+        real_d18_key = f"archived:{real_d18_id}"
+
+        staged_shifts = await stage_shift_and_summary_writes_in_session(
+            session, guarded, staged_batch, auth_context=_MGR_A
+        )
+        assert isinstance(staged_shifts, StagedShiftSummaryResult)
+        assert staged_shifts.is_noop_duplicate is False
+        assert staged_shifts.batch_id == staged_batch.batch_id
+        assert staged_shifts.inserted_shift_count == 104
+        assert staged_shifts.updated_shift_count == 0
+        assert len(staged_shifts.inserted_shift_ids) == 104
+        assert len(staged_shifts.revision_ids) == 104
+        assert len(staged_shifts.driver_summary_ids) == 38
+        assert len(staged_shifts.hub_summary_ids) >= 1
+
+        shift_rows = (
+            (await session.execute(select(SamsaraShiftRecordORM))).scalars().all()
+        )
+        rev_rows = (
+            (await session.execute(select(SamsaraShiftRevisionORM))).scalars().all()
+        )
+        drv_sum_rows = (
+            (await session.execute(select(SamsaraDriverSummaryORM))).scalars().all()
+        )
+        hub_sum_rows = (
+            (await session.execute(select(SamsaraHubSummaryORM))).scalars().all()
+        )
+        assert len(shift_rows) == 104
+        assert len(rev_rows) == 104
+        assert len(drv_sum_rows) == 38
+
+        # Verify D18 shifts use REAL archived:<id> key (never provisional)
+        d18_shifts = [s for s in shift_rows if s.canonical_driver_key == real_d18_key]
+        assert len(d18_shifts) > 0
+        for s in shift_rows:
+            assert "provisional" not in s.canonical_driver_key.lower()
+            assert "provisional" not in s.natural_shift_key.lower()
+            assert s.source_import_batch_id == staged_batch.batch_id
+            assert s.last_updated_batch_id == staged_batch.batch_id
+            assert s.version == 1
+
+        # Verify all 104 revisions have operation="insert", before_json=None, full after_json
+        for r in rev_rows:
+            assert r.batch_id == staged_batch.batch_id
+            assert r.operation == "insert"
+            assert r.before_json is None
+            assert r.resulting_version == 1
+            assert "provisional" not in r.logical_shift_key.lower()
+            assert isinstance(r.after_json, dict)
+            assert r.after_json["version"] == 1
+            assert r.after_json["source_import_batch_id"] == staged_batch.batch_id
+            assert r.after_json["last_updated_batch_id"] == staged_batch.batch_id
+            assert "provisional" not in json.dumps(r.after_json).lower()
+
+        # Verify D18 CSV 1 summary persisted with real resolved_driver_key and matching covered_row_fingerprint
+        d18_sum = next(s for s in drv_sum_rows if s.source_identity_key == "id:D18")
+        assert d18_sum.resolved_driver_key == real_d18_key
+        assert d18_sum.validation_result == "validated"
+        d18_dtos = [
+            _shift_orm_to_dto(
+                s,
+                archived_labels={real_d18_id: ("Fixture Driver 18", "D18")},
+                scheduler_display_names={},
+            )
+            for s in d18_shifts
+        ]
+        assert d18_sum.covered_row_fingerprint == compute_covered_row_fingerprint(
+            d18_dtos, _WINDOW
+        )
+
+        # Verify CSV 3 hub summaries round-trip cleanly via performance_store reader
+        for h_row in hub_sum_rows:
+            dto = _hub_summary_orm_to_dto(h_row)
+            assert dto.metric_name == h_row.metric_name
+
+        # Zero address canaries & zero "provisional" anywhere in persisted shift/rev/summary rows
+        all_persisted_blob = json.dumps(
+            {
+                "shifts": [
+                    (
+                        s.canonical_driver_key,
+                        s.natural_shift_key,
+                        s.data_notes_sanitized,
+                        s.quality_codes_json,
+                    )
+                    for s in shift_rows
+                ],
+                "revs": [
+                    (r.logical_shift_key, r.before_json, r.after_json) for r in rev_rows
+                ],
+                "drv_sums": [
+                    (
+                        d.source_identity_key,
+                        d.resolved_driver_key,
+                        d.raw_summary_json,
+                    )
+                    for d in drv_sum_rows
+                ],
+                "hub_sums": [
+                    (h.metric_name, h.value_text, h.basis_note, h.validation_delta_json)
+                    for h in hub_sum_rows
+                ],
+            }
+        )
+        assert "DROP_ORIGIN_CANARY" not in all_persisted_blob
+        assert "DROP_DESTINATION_CANARY" not in all_persisted_blob
+        assert "provisional" not in all_persisted_blob.lower()
+
+        # Zero active roster enrollment
+        roster_cnt = await session.scalar(
+            select(func.count()).select_from(DriverProfileORM)
+        )
+        assert int(roster_cnt or 0) == 17
+
+
+@pytest.mark.asyncio
+async def test_stage_historical_update_preserves_unchanged_overlap_and_exception_links(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Update modifies shift A in-place with before/after revision, keeps B & C untouched and exception linked."""
+    await _seed_base_db(session_factory)
+
+    # Batch 1: insert shifts A (Dec 10), B (Dec 11), C (Dec 12) for Avery
+    batch1_upload = RawCsvUpload(
+        "batch1.csv",
+        _make_csv_bytes(
+            _CSV2_HEADERS,
+            [
+                _make_shift_row(
+                    driver_name="Avery",
+                    shift_date="2026-12-10",
+                    drive_hm="06:30",
+                    shift_id="SH-A",
+                ),
+                _make_shift_row(
+                    driver_name="Avery",
+                    shift_date="2026-12-11",
+                    on_duty_start="2026-12-11T06:00:00-08:00",
+                    departure="2026-12-11T06:10:00-08:00",
+                    ret="2026-12-11T12:40:00-08:00",
+                    off_duty="2026-12-11T13:34:00-08:00",
+                    drive_hm="06:30",
+                    shift_id="SH-B",
+                ),
+                _make_shift_row(
+                    driver_name="Avery",
+                    shift_date="2026-12-12",
+                    on_duty_start="2026-12-12T06:00:00-08:00",
+                    departure="2026-12-12T06:10:00-08:00",
+                    ret="2026-12-12T12:40:00-08:00",
+                    off_duty="2026-12-12T13:34:00-08:00",
+                    drive_hm="06:30",
+                    shift_id="SH-C",
+                ),
+            ],
+        ),
+    )
+
+    async with session_factory() as session:
+        g1 = await _prepare_valid_guarded_ctx(session, [batch1_upload])
+        b1 = await stage_import_batch_and_identities_in_session(
+            session, g1, auth_context=_MGR_A
+        )
+        assert b1.batch_id is not None
+        s1 = await stage_shift_and_summary_writes_in_session(
+            session, g1, b1, auth_context=_MGR_A
+        )
+        assert s1.inserted_shift_count == 3
+
+        # Mark Batch 1 committed and attach a manual PerformanceExceptionORM to shift A
+        b1_orm = await session.get(SamsaraImportBatchORM, b1.batch_id)
+        assert b1_orm is not None
+        b1_orm.status = "committed"
+        b1_orm.committed_at = datetime(2026, 12, 13, 12, 0, tzinfo=UTC)
+
+        shift_a = (
+            (
+                await session.execute(
+                    select(SamsaraShiftRecordORM).where(
+                        SamsaraShiftRecordORM.samsara_shift_id == "SH-A"
+                    )
+                )
+            )
+            .scalars()
+            .one()
+        )
+        shift_b = (
+            (
+                await session.execute(
+                    select(SamsaraShiftRecordORM).where(
+                        SamsaraShiftRecordORM.samsara_shift_id == "SH-B"
+                    )
+                )
+            )
+            .scalars()
+            .one()
+        )
+        shift_c = (
+            (
+                await session.execute(
+                    select(SamsaraShiftRecordORM).where(
+                        SamsaraShiftRecordORM.samsara_shift_id == "SH-C"
+                    )
+                )
+            )
+            .scalars()
+            .one()
+        )
+        shift_a_id = int(shift_a.id)
+        shift_a_key = shift_a.natural_shift_key
+        shift_b_id = int(shift_b.id)
+        shift_c_id = int(shift_c.id)
+        batch1_id = b1.batch_id
+
+        exc = PerformanceExceptionORM(
+            canonical_driver_key=shift_a.canonical_driver_key,
+            shift_date=date(2026, 12, 10),
+            samsara_shift_record_id=shift_a_id,
+            logical_shift_key=shift_a_key,
+            category="vehicle_failure",
+            notes="Van breakdown confirmed by dispatch",
+            is_excused=True,
+            exclude_from_attendance=True,
+            exclude_from_punctuality=False,
+            exclude_from_drive_time=True,
+            exclude_from_target_rate=True,
+            exclude_from_incomplete_rate=True,
+            is_active=True,
+            version=1,
+            created_by="fleet.manager@example.com",
+            updated_by="fleet.manager@example.com",
+        )
+        session.add(exc)
+        await session.commit()
+        exc_id = int(exc.id)
+
+    # Batch 2: 1-minute edit on shift A (06:30 -> 06:29), B unchanged, C omitted
+    batch2_upload = RawCsvUpload(
+        "batch2.csv",
+        _make_csv_bytes(
+            _CSV2_HEADERS,
+            [
+                _make_shift_row(
+                    driver_name="Avery",
+                    shift_date="2026-12-10",
+                    drive_hm="06:29",
+                    shift_id="SH-A",
+                ),
+                _make_shift_row(
+                    driver_name="Avery",
+                    shift_date="2026-12-11",
+                    on_duty_start="2026-12-11T06:00:00-08:00",
+                    departure="2026-12-11T06:10:00-08:00",
+                    ret="2026-12-11T12:40:00-08:00",
+                    off_duty="2026-12-11T13:34:00-08:00",
+                    drive_hm="06:30",
+                    shift_id="SH-B",
+                ),
+            ],
+        ),
+    )
+
+    async with session_factory() as session:
+        g2 = await _prepare_valid_guarded_ctx(session, [batch2_upload])
+        assert g2.preview.yellow_count >= 1
+        b2 = await stage_import_batch_and_identities_in_session(
+            session, g2, auth_context=_MGR_A
+        )
+        assert b2.batch_id is not None
+        s2 = await stage_shift_and_summary_writes_in_session(
+            session, g2, b2, auth_context=_MGR_A
+        )
+        assert s2.inserted_shift_count == 0
+        assert s2.updated_shift_count == 1
+        assert s2.unchanged_shift_count == 1
+        assert s2.updated_shift_ids == (shift_a_id,)
+        assert len(s2.revision_ids) == 1
+
+        # Verify shift A updated in-place preserving id and original source_import_batch_id
+        a_after = await session.get(SamsaraShiftRecordORM, shift_a_id)
+        assert a_after is not None
+        assert a_after.driving_seconds == 6 * 3600 + 29 * 60
+        assert a_after.version == 2
+        assert a_after.source_import_batch_id == batch1_id
+        assert a_after.last_updated_batch_id == b2.batch_id
+        assert a_after.natural_shift_key == shift_a_key
+
+        # Verify update revision carries complete before_json & after_json
+        rev = await session.get(SamsaraShiftRevisionORM, s2.revision_ids[0])
+        assert rev is not None
+        assert rev.batch_id == b2.batch_id
+        assert rev.logical_shift_key == shift_a_key
+        assert rev.operation == "update"
+        assert rev.resulting_version == 2
+        assert rev.before_json is not None
+        assert rev.before_json["id"] == shift_a_id
+        assert rev.before_json["version"] == 1
+        assert rev.before_json["driving_seconds"] == 6 * 3600 + 30 * 60
+        assert rev.before_json["source_import_batch_id"] == batch1_id
+        assert rev.before_json["last_updated_batch_id"] == batch1_id
+        assert rev.after_json["version"] == 2
+        assert rev.after_json["driving_seconds"] == 6 * 3600 + 29 * 60
+        assert rev.after_json["source_import_batch_id"] == batch1_id
+        assert rev.after_json["last_updated_batch_id"] == b2.batch_id
+
+        # Verify shift B untouched (version=1, last_updated_batch_id=batch1_id) and shift C NOT deleted
+        b_after = await session.get(SamsaraShiftRecordORM, shift_b_id)
+        c_after = await session.get(SamsaraShiftRecordORM, shift_c_id)
+        assert b_after is not None
+        assert b_after.version == 1
+        assert b_after.last_updated_batch_id == batch1_id
+        assert c_after is not None
+        assert c_after.version == 1
+        assert c_after.last_updated_batch_id == batch1_id
+
+        # Verify PerformanceExceptionORM link, notes, and exclusion flags stay 100% intact
+        exc_after = await session.get(PerformanceExceptionORM, exc_id)
+        assert exc_after is not None
+        assert exc_after.samsara_shift_record_id == shift_a_id
+        assert exc_after.logical_shift_key == shift_a_key
+        assert exc_after.notes == "Van breakdown confirmed by dispatch"
+        assert exc_after.exclude_from_drive_time is True
+        assert exc_after.is_excused is True
+
+
+@pytest.mark.asyncio
+async def test_stage_yellow_mismatched_csv1_persists_mismatched_and_version_drift_fails(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Yellow ack persists mismatched CSV1 as 'mismatched' (never laundered); version drift fails closed."""
+    await _seed_base_db(session_factory)
+    csv1, csv2 = _build_yellow_mismatched_and_missing_tracked_uploads()
+
+    async with session_factory() as session:
+        guarded = await _prepare_valid_guarded_ctx(session, [csv1, csv2])
+        assert guarded.has_yellow_acknowledgement is True
+        staged_batch = await stage_import_batch_and_identities_in_session(
+            session, guarded, auth_context=_MGR_A
+        )
+        staged_shifts = await stage_shift_and_summary_writes_in_session(
+            session, guarded, staged_batch, auth_context=_MGR_A
+        )
+        assert len(staged_shifts.driver_summary_ids) == 1
+        ds = await session.get(
+            SamsaraDriverSummaryORM, staged_shifts.driver_summary_ids[0]
+        )
+        assert ds is not None
+        assert ds.validation_result == "mismatched"
+        assert ds.covered_row_fingerprint is None
+
+        # Commit shift to test optimistic version drift on a subsequent update
+        b_orm = await session.get(SamsaraImportBatchORM, staged_batch.batch_id)
+        assert b_orm is not None
+        b_orm.status = "committed"
+        b_orm.committed_at = datetime(2026, 12, 13, 12, 0, tzinfo=UTC)
+        shift_id = staged_shifts.inserted_shift_ids[0]
+        await session.commit()
+
+    # Prepare an update to the persisted shift, then bump its DB version before 26c runs
+    updated_csv2 = RawCsvUpload(
+        "shifts_v2.csv",
+        _make_csv_bytes(
+            _CSV2_HEADERS,
+            [
+                _make_shift_row(
+                    driver_name="Avery",
+                    shift_date="2026-12-10",
+                    drive_hm="06:35",
+                    driver_id="DRV-AVERY",
+                    shift_id="SH-YEL-1",
+                    tracked_hm="06:35",
+                )
+            ],
+        ),
+    )
+    async with session_factory() as session:
+        guarded_upd = await _prepare_valid_guarded_ctx(session, [updated_csv2])
+        staged_upd_batch = await stage_import_batch_and_identities_in_session(
+            session, guarded_upd, auth_context=_MGR_A
+        )
+        shift_orm = await session.get(SamsaraShiftRecordORM, shift_id)
+        assert shift_orm is not None
+        shift_orm.version = 99
+        await session.flush()
+
+        with pytest.raises(ValueError, match="version"):
+            await stage_shift_and_summary_writes_in_session(
+                session, guarded_upd, staged_upd_batch, auth_context=_MGR_A
+            )
+        await session.rollback()
+
+
+@pytest.mark.asyncio
+async def test_stage_middle_write_trigger_failures_rollback_on_fresh_connection(
+    tmp_path: Path,
+) -> None:
+    """Revision & summary trigger aborts plus caller rollback leave 0 partial rows on a brand-new connection."""
+    db_file = tmp_path / "test_26c_rollback.db"
+    db_url = f"sqlite+aiosqlite:///{db_file.as_posix()}"
+
+    engine = create_async_engine(db_url, future=True)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    sf = async_sessionmaker(engine, expire_on_commit=False)
+    await _seed_base_db(sf)
+
+    # Seed Batch 1 with one pre-existing shift so Batch 2 performs BOTH an update and an insert
+    seed_upload = RawCsvUpload(
+        "seed.csv",
+        _make_csv_bytes(
+            _CSV2_HEADERS,
+            [_make_shift_row(driver_name="Avery", drive_hm="06:30", shift_id="SH-PRE")],
+        ),
+    )
+    async with sf() as session:
+        g_seed = await _prepare_valid_guarded_ctx(session, [seed_upload])
+        b_seed = await stage_import_batch_and_identities_in_session(
+            session, g_seed, auth_context=_MGR_A
+        )
+        s_seed = await stage_shift_and_summary_writes_in_session(
+            session, g_seed, b_seed, auth_context=_MGR_A
+        )
+        b_orm = await session.get(SamsaraImportBatchORM, b_seed.batch_id)
+        assert b_orm is not None
+        b_orm.status = "committed"
+        b_orm.committed_at = datetime(2026, 12, 13, 12, 0, tzinfo=UTC)
+        pre_shift_id = s_seed.inserted_shift_ids[0]
+        await session.commit()
+
+    batch2_csv2 = RawCsvUpload(
+        "batch2_shifts.csv",
+        _make_csv_bytes(
+            _CSV2_HEADERS,
+            [
+                _make_shift_row(
+                    driver_name="Avery", drive_hm="06:25", shift_id="SH-PRE"
+                ),
+                _make_shift_row(
+                    driver_name="Archived Mid Driver",
+                    shift_date="2026-12-11",
+                    on_duty_start="2026-12-11T06:00:00-08:00",
+                    departure="2026-12-11T06:10:00-08:00",
+                    ret="2026-12-11T12:40:00-08:00",
+                    off_duty="2026-12-11T13:34:00-08:00",
+                    driver_id="D-MID",
+                    shift_id="SH-MID-NEW",
+                ),
+            ],
+        ),
+    )
+    batch2_csv1 = RawCsvUpload(
+        "batch2_drivers.csv",
+        _make_csv_bytes(
+            _CSV1_HEADERS,
+            [
+                [
+                    "Avery",
+                    "Active",
+                    "1",
+                    "06:25",
+                    "06:25",
+                    "07:34",
+                    "06:10",
+                    "12:40",
+                    "01:04",
+                    "0.51%",
+                    "00:02",
+                    "1",
+                    "0.00%",
+                    "0",
+                    "0",
+                    "",
+                    "DRV-A1",
+                ]
+            ],
+        ),
+    )
+    arch_mid = (
+        IdentityDecision(
+            source_identity_key="id:D-MID",
+            action=IdentityResolutionAction.ARCHIVE,
+            archived_display_label="Archived Mid Driver",
+            external_samsara_id="D-MID",
+        ),
+    )
+
+    async def _assert_fresh_baseline() -> None:
+        v_engine = create_async_engine(db_url, future=True)
+        try:
+            v_sf = async_sessionmaker(v_engine, expire_on_commit=False)
+            async with v_sf() as v_sess:
+                counts = await _table_counts(v_sess)
+                assert counts["samsara_import_batches"] == 1
+                assert counts["performance_archived_drivers"] == 0
+                assert counts["samsara_driver_mappings"] == 0
+                assert counts["samsara_shift_records"] == 1
+                assert counts["samsara_shift_revisions"] == 1
+                assert counts["samsara_driver_summaries"] == 0
+                assert counts["samsara_hub_summaries"] == 0
+                pre = await v_sess.get(SamsaraShiftRecordORM, pre_shift_id)
+                assert pre is not None
+                assert pre.version == 1
+                assert pre.driving_seconds == 6 * 3600 + 30 * 60
+        finally:
+            await v_engine.dispose()
+
+    try:
+        # Case A: BEFORE INSERT ON samsara_shift_revisions aborts AFTER batch/archive/mapping/shifts flushed
+        async with engine.begin() as conn:
+            await conn.execute(
+                text(
+                    "CREATE TRIGGER trg_abort_rev_insert "
+                    "BEFORE INSERT ON samsara_shift_revisions "
+                    "BEGIN SELECT RAISE(ABORT, 'injected revision failure'); END;"
+                )
+            )
+        async with sf() as session:
+            g_a = await _prepare_valid_guarded_ctx(
+                session, [batch2_csv1, batch2_csv2], identity_decisions=arch_mid
+            )
+            b_a = await stage_import_batch_and_identities_in_session(
+                session, g_a, auth_context=_MGR_A
+            )
+            with pytest.raises((IntegrityError, OperationalError)):
+                await stage_shift_and_summary_writes_in_session(
+                    session, g_a, b_a, auth_context=_MGR_A
+                )
+            await session.rollback()
+        async with engine.begin() as conn:
+            await conn.execute(text("DROP TRIGGER trg_abort_rev_insert"))
+        await _assert_fresh_baseline()
+
+        # Case B: BEFORE INSERT ON samsara_driver_summaries aborts AFTER shifts + revisions flushed
+        async with engine.begin() as conn:
+            await conn.execute(
+                text(
+                    "CREATE TRIGGER trg_abort_drv_sum_insert "
+                    "BEFORE INSERT ON samsara_driver_summaries "
+                    "BEGIN SELECT RAISE(ABORT, 'injected driver summary failure'); END;"
+                )
+            )
+        async with sf() as session:
+            g_b = await _prepare_valid_guarded_ctx(
+                session, [batch2_csv1, batch2_csv2], identity_decisions=arch_mid
+            )
+            b_b = await stage_import_batch_and_identities_in_session(
+                session, g_b, auth_context=_MGR_A
+            )
+            with pytest.raises((IntegrityError, OperationalError)):
+                await stage_shift_and_summary_writes_in_session(
+                    session, g_b, b_b, auth_context=_MGR_A
+                )
+            await session.rollback()
+        async with engine.begin() as conn:
+            await conn.execute(text("DROP TRIGGER trg_abort_drv_sum_insert"))
+        await _assert_fresh_baseline()
+
+        # Case C: Full clean 26a->26b->26c followed by caller rollback leaves baseline intact (NO self-commit!)
+        async with sf() as session:
+            g_c = await _prepare_valid_guarded_ctx(
+                session, [batch2_csv1, batch2_csv2], identity_decisions=arch_mid
+            )
+            b_c = await stage_import_batch_and_identities_in_session(
+                session, g_c, auth_context=_MGR_A
+            )
+            s_c = await stage_shift_and_summary_writes_in_session(
+                session, g_c, b_c, auth_context=_MGR_A
+            )
+            assert s_c.inserted_shift_count == 1
+            assert s_c.updated_shift_count == 1
+            assert len(s_c.revision_ids) == 2
+            assert len(s_c.driver_summary_ids) == 1
+            await session.rollback()
+        await _assert_fresh_baseline()
     finally:
         await engine.dispose()

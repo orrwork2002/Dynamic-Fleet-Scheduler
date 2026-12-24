@@ -36,8 +36,11 @@ from src.database import (
     DriverProfileORM,
     PerformanceArchivedDriverORM,
     SamsaraDriverMappingORM,
+    SamsaraDriverSummaryORM,
+    SamsaraHubSummaryORM,
     SamsaraImportBatchORM,
     SamsaraShiftRecordORM,
+    SamsaraShiftRevisionORM,
     get_db_session,
     init_db,
 )
@@ -48,13 +51,19 @@ from src.performance_models import (
     IdentityCandidate,
     IdentityDecision,
     IdentityResolutionAction,
+    SamsaraDriverSummaryDTO,
+    SamsaraHubSummaryDTO,
     SamsaraShiftRecordDTO,
+    ShiftDiffOperation,
+    ShiftDiffRecord,
+    SummaryValidationResult,
 )
 from src.performance_store import _shift_orm_to_dto
 from src.samsara_csv import (
     ArchivedDriverRef,
     IdentityReferenceData,
     SavedDriverMappingRef,
+    compute_natural_shift_key,
     sanitize_upload_filename,
 )
 
@@ -70,6 +79,12 @@ MAX_SAMSARA_ID_LEN: int = 128
 MAX_SCHEDULER_NAME_LEN: int = 64
 MAX_ARCHIVED_LABEL_LEN: int = 128
 MAX_DIGEST_LEN: int = 128
+MAX_NATURAL_SHIFT_KEY_LEN: int = 256
+MAX_SAMSARA_SHIFT_ID_LEN: int = 128
+MAX_DRIVER_STATUS_LEN: int = 32
+MAX_HUB_METRIC_LEN: int = 128
+MAX_HUB_VALUE_TEXT_LEN: int = 128
+MAX_HUB_UNIT_LEN: int = 32
 
 
 class ImportBatchStatus(StrEnum):
@@ -88,13 +103,18 @@ __all__ = [
     "ImportReferenceState",
     "SessionFactory",
     "StagedIdentityWritesResult",
+    "StagedShiftRevisionsWriteResult",
+    "StagedSummariesWriteResult",
     "find_active_committed_batch_by_digest_in_session",
     "load_import_reference_state",
     "load_import_reference_state_in_session",
     "normalize_archived_driver_label",
     "plan_identity_decision_writes_in_session",
+    "serialize_shift_record_snapshot",
     "stage_identity_write_plan_in_session",
     "stage_import_batch_row_in_session",
+    "stage_import_summaries_in_session",
+    "stage_shift_records_and_revisions_in_session",
 ]
 
 
@@ -1135,4 +1155,412 @@ async def stage_identity_write_plan_in_session(
         created_archived_driver_ids=tuple(created_archived_ids),
         reused_archived_driver_ids=tuple(reused_archived_ids),
         upserted_mapping_ids=tuple(upserted_mapping_ids),
+    )
+
+
+# ==============================================================================
+# ROW 26c — SESSION-BOUND SHIFT, REVISION & SUMMARY STAGING (FLUSH ONLY)
+# ==============================================================================
+
+
+def _require_positive_batch_id(batch_id: int) -> int:
+    if isinstance(batch_id, bool) or not isinstance(batch_id, int) or batch_id < 1:
+        raise ValueError(f"batch_id must be an int >= 1, got {batch_id!r}.")
+    return batch_id
+
+
+def _assert_no_provisional_token(value: str, field_name: str) -> None:
+    if "provisional" in value.lower():
+        raise ValueError(
+            f"{field_name} contains an unremapped provisional key: {value!r}."
+        )
+
+
+def serialize_shift_record_snapshot(row: SamsaraShiftRecordORM) -> dict[str, Any]:
+    """Serializes a `SamsaraShiftRecordORM` into a canonical JSON-safe revision snapshot."""
+
+    def _iso_utc(dt: datetime | None) -> str | None:
+        coerced = coerce_db_utc_datetime(dt)
+        return coerced.isoformat() if coerced is not None else None
+
+    return {
+        "id": int(row.id),
+        "canonical_driver_key": str(row.canonical_driver_key),
+        "shift_date": row.shift_date.isoformat(),
+        "on_duty_start_at": _iso_utc(row.on_duty_start_at),
+        "first_drive_departure_at": _iso_utc(row.first_drive_departure_at),
+        "last_drive_return_at": _iso_utc(row.last_drive_return_at),
+        "off_duty_at": _iso_utc(row.off_duty_at),
+        "driving_seconds": int(row.driving_seconds),
+        "break_seconds": int(row.break_seconds),
+        "speeding_seconds": int(row.speeding_seconds),
+        "on_duty_seconds": (
+            int(row.on_duty_seconds) if row.on_duty_seconds is not None else None
+        ),
+        "speed_tracked_seconds": (
+            int(row.speed_tracked_seconds)
+            if row.speed_tracked_seconds is not None
+            else None
+        ),
+        "displayed_speeding_pct": (
+            str(row.displayed_speeding_pct)
+            if row.displayed_speeding_pct is not None
+            else None
+        ),
+        "duty_record_incomplete": bool(row.duty_record_incomplete),
+        "quality_codes_json": [str(c) for c in (row.quality_codes_json or ())],
+        "data_notes_sanitized": row.data_notes_sanitized,
+        "samsara_shift_id": row.samsara_shift_id,
+        "natural_shift_key": str(row.natural_shift_key),
+        "source_import_batch_id": int(row.source_import_batch_id),
+        "last_updated_batch_id": int(row.last_updated_batch_id),
+        "version": int(row.version),
+    }
+
+
+@dataclass(frozen=True)
+class StagedShiftRevisionsWriteResult:
+    """Flushed (uncommitted) shift record and revision IDs for Row `26c`."""
+
+    inserted_shift_ids: tuple[int, ...] = ()
+    updated_shift_ids: tuple[int, ...] = ()
+    revision_ids: tuple[int, ...] = ()
+
+
+@dataclass(frozen=True)
+class StagedSummariesWriteResult:
+    """Flushed (uncommitted) CSV 1 driver & CSV 3 hub summary IDs for Row `26c`."""
+
+    driver_summary_ids: tuple[int, ...] = ()
+    hub_summary_ids: tuple[int, ...] = ()
+
+
+async def stage_shift_records_and_revisions_in_session(
+    session: AsyncSession,
+    *,
+    batch_id: int,
+    shift_diffs: Sequence[ShiftDiffRecord],
+    provisional_to_real_identity_map: Mapping[str, CanonicalDriverIdentity]
+    | None = None,
+    auth_context: AuthContext | None,
+) -> StagedShiftRevisionsWriteResult:
+    """Persists exact INSERT/UPDATE shift diffs and immutable revisions (flush only, NO commit).
+
+    - Enforces `require_explicit_manager(auth_context)` BEFORE ANY SQL.
+    - Remaps provisional archived identities to real persisted `archived:<id>` keys and
+      recomputes `natural_shift_key` via `compute_natural_shift_key`.
+    - Locks UPDATE targets (`with_for_update()`), verifies optimistic `version`, preserves
+      `id`, `natural_shift_key`, and original `source_import_batch_id` (keeping linked
+      `PerformanceExceptionORM` rows intact), and captures full `before_json` & `after_json`.
+    - Leaves UNCHANGED and absent pre-existing overlap rows completely untouched.
+    """
+    require_explicit_manager(auth_context)
+    valid_batch_id = _require_positive_batch_id(batch_id)
+    prov_map = provisional_to_real_identity_map or {}
+    now_utc = datetime.now(UTC)
+
+    inserted_rows: list[SamsaraShiftRecordORM] = []
+    updated_records: list[tuple[SamsaraShiftRecordORM, dict[str, Any]]] = []
+
+    for diff in shift_diffs:
+        if not isinstance(diff, ShiftDiffRecord):
+            raise TypeError(f"Expected ShiftDiffRecord, got {type(diff).__name__}.")
+        if diff.operation is ShiftDiffOperation.INSERT:
+            if diff.after is None:
+                raise ValueError("INSERT shift diff requires after payload.")
+            s_in = diff.after
+            real_ident = prov_map.get(
+                s_in.driver_identity.canonical_key, s_in.driver_identity
+            )
+            _assert_no_provisional_token(
+                real_ident.canonical_key, "canonical_driver_key"
+            )
+            real_natural_key = compute_natural_shift_key(
+                driver_identity=real_ident,
+                shift_date=s_in.shift_date,
+                on_duty_start_utc=s_in.on_duty_start_utc,
+                first_drive_departure_utc=s_in.first_drive_departure_utc,
+                last_drive_return_utc=s_in.last_drive_return_utc,
+                off_duty_utc=s_in.off_duty_utc,
+                samsara_shift_id=s_in.samsara_shift_id,
+            )
+            _assert_no_provisional_token(real_natural_key, "natural_shift_key")
+            clean_nat_key = _clean_bounded_text(
+                real_natural_key,
+                "natural_shift_key",
+                max_len=MAX_NATURAL_SHIFT_KEY_LEN,
+            )
+            clean_sid = _clean_optional_bounded_text(
+                s_in.samsara_shift_id,
+                "samsara_shift_id",
+                max_len=MAX_SAMSARA_SHIFT_ID_LEN,
+            )
+            shift_orm = SamsaraShiftRecordORM(
+                canonical_driver_key=real_ident.canonical_key,
+                shift_date=s_in.shift_date,
+                on_duty_start_at=s_in.on_duty_start_utc,
+                first_drive_departure_at=s_in.first_drive_departure_utc,
+                last_drive_return_at=s_in.last_drive_return_utc,
+                off_duty_at=s_in.off_duty_utc,
+                driving_seconds=s_in.driving_seconds,
+                break_seconds=s_in.break_seconds,
+                speeding_seconds=s_in.speeding_seconds,
+                on_duty_seconds=s_in.on_duty_seconds,
+                speed_tracked_seconds=s_in.speed_tracked_seconds,
+                displayed_speeding_pct=s_in.displayed_speeding_pct,
+                duty_record_incomplete=s_in.duty_record_incomplete,
+                quality_codes_json=[c.value for c in s_in.quality_codes],
+                data_notes_sanitized=s_in.data_notes_sanitized,
+                samsara_shift_id=clean_sid,
+                natural_shift_key=clean_nat_key,
+                source_import_batch_id=valid_batch_id,
+                last_updated_batch_id=valid_batch_id,
+                version=1,
+            )
+            session.add(shift_orm)
+            inserted_rows.append(shift_orm)
+            continue
+
+        if diff.operation is ShiftDiffOperation.UPDATE:
+            if diff.before is None or diff.after is None:
+                raise ValueError(
+                    "UPDATE shift diff requires both before and after payloads."
+                )
+            prior = diff.before
+            s_in = diff.after
+            if prior.shift_record_id is not None:
+                target_stmt = (
+                    select(SamsaraShiftRecordORM)
+                    .where(SamsaraShiftRecordORM.id == prior.shift_record_id)
+                    .with_for_update()
+                )
+            else:
+                target_stmt = (
+                    select(SamsaraShiftRecordORM)
+                    .where(
+                        SamsaraShiftRecordORM.natural_shift_key
+                        == prior.natural_shift_key
+                    )
+                    .with_for_update()
+                )
+            target_row = (await session.execute(target_stmt)).scalars().first()
+            if target_row is None:
+                raise ValueError(
+                    "Target SamsaraShiftRecordORM no longer exists for update "
+                    f"(key={prior.natural_shift_key!r})."
+                )
+            if int(target_row.version) != int(prior.version):
+                raise ValueError(
+                    f"Optimistic lock version mismatch on shift id={target_row.id}: "
+                    f"expected version={prior.version}, found version={target_row.version}."
+                )
+
+            before_snapshot = serialize_shift_record_snapshot(target_row)
+            real_ident = prov_map.get(
+                s_in.driver_identity.canonical_key, s_in.driver_identity
+            )
+            _assert_no_provisional_token(
+                real_ident.canonical_key, "canonical_driver_key"
+            )
+            clean_sid = _clean_optional_bounded_text(
+                s_in.samsara_shift_id,
+                "samsara_shift_id",
+                max_len=MAX_SAMSARA_SHIFT_ID_LEN,
+            )
+
+            # Update in-place while strictly preserving `id`, `natural_shift_key`,
+            # and original `source_import_batch_id`.
+            target_row.canonical_driver_key = real_ident.canonical_key
+            target_row.shift_date = s_in.shift_date
+            target_row.on_duty_start_at = s_in.on_duty_start_utc
+            target_row.first_drive_departure_at = s_in.first_drive_departure_utc
+            target_row.last_drive_return_at = s_in.last_drive_return_utc
+            target_row.off_duty_at = s_in.off_duty_utc
+            target_row.driving_seconds = s_in.driving_seconds
+            target_row.break_seconds = s_in.break_seconds
+            target_row.speeding_seconds = s_in.speeding_seconds
+            target_row.on_duty_seconds = s_in.on_duty_seconds
+            target_row.speed_tracked_seconds = s_in.speed_tracked_seconds
+            target_row.displayed_speeding_pct = s_in.displayed_speeding_pct
+            target_row.duty_record_incomplete = s_in.duty_record_incomplete
+            target_row.quality_codes_json = [c.value for c in s_in.quality_codes]
+            target_row.data_notes_sanitized = s_in.data_notes_sanitized
+            target_row.samsara_shift_id = clean_sid
+            target_row.last_updated_batch_id = valid_batch_id
+            target_row.version = int(target_row.version) + 1
+            target_row.updated_at = now_utc
+            updated_records.append((target_row, before_snapshot))
+
+    # Flush all shift inserts and updates first so DB IDs & new versions are materialized.
+    if inserted_rows or updated_records:
+        await session.flush()
+
+    seq_by_key: dict[str, int] = {}
+    revision_rows: list[SamsaraShiftRevisionORM] = []
+
+    for shift_row in inserted_rows:
+        logical_key = str(shift_row.natural_shift_key)
+        _assert_no_provisional_token(logical_key, "logical_shift_key")
+        seq_no = seq_by_key.get(logical_key, 0) + 1
+        seq_by_key[logical_key] = seq_no
+        rev = SamsaraShiftRevisionORM(
+            batch_id=valid_batch_id,
+            logical_shift_key=logical_key,
+            sequence_no=seq_no,
+            operation="insert",
+            before_json=None,
+            after_json=serialize_shift_record_snapshot(shift_row),
+            resulting_version=int(shift_row.version),
+        )
+        session.add(rev)
+        revision_rows.append(rev)
+
+    for target_row, before_snapshot in updated_records:
+        logical_key = str(target_row.natural_shift_key)
+        _assert_no_provisional_token(logical_key, "logical_shift_key")
+        seq_no = seq_by_key.get(logical_key, 0) + 1
+        seq_by_key[logical_key] = seq_no
+        rev = SamsaraShiftRevisionORM(
+            batch_id=valid_batch_id,
+            logical_shift_key=logical_key,
+            sequence_no=seq_no,
+            operation="update",
+            before_json=before_snapshot,
+            after_json=serialize_shift_record_snapshot(target_row),
+            resulting_version=int(target_row.version),
+        )
+        session.add(rev)
+        revision_rows.append(rev)
+
+    if revision_rows:
+        await session.flush()
+
+    return StagedShiftRevisionsWriteResult(
+        inserted_shift_ids=tuple(int(r.id) for r in inserted_rows),
+        updated_shift_ids=tuple(int(r.id) for r, _ in updated_records),
+        revision_ids=tuple(int(rev.id) for rev in revision_rows),
+    )
+
+
+async def stage_import_summaries_in_session(
+    session: AsyncSession,
+    *,
+    batch_id: int,
+    driver_summaries: Sequence[SamsaraDriverSummaryDTO],
+    hub_summaries: Sequence[SamsaraHubSummaryDTO],
+    auth_context: AuthContext | None,
+) -> StagedSummariesWriteResult:
+    """Persists sanitized CSV 1 driver summaries & CSV 3 hub summaries (flush only, NO commit).
+
+    Enforces `require_explicit_manager(auth_context)` BEFORE ANY SQL and preserves exact
+    `validation_result` verbatim (never launders `mismatched` to `validated`).
+    """
+    require_explicit_manager(auth_context)
+    valid_batch_id = _require_positive_batch_id(batch_id)
+
+    drv_rows: list[SamsaraDriverSummaryORM] = []
+    for summary in driver_summaries:
+        if not isinstance(summary, SamsaraDriverSummaryDTO):
+            raise TypeError(
+                f"Expected SamsaraDriverSummaryDTO, got {type(summary).__name__}."
+            )
+        resolved_key: str | None = None
+        if summary.resolved_identity is not None:
+            resolved_key = summary.resolved_identity.canonical_key
+            _assert_no_provisional_token(resolved_key, "resolved_driver_key")
+
+        covered_fp = (
+            _clean_optional_bounded_text(
+                summary.covered_row_fingerprint,
+                "covered_row_fingerprint",
+                max_len=MAX_DIGEST_LEN,
+            )
+            if summary.validation_result is SummaryValidationResult.VALIDATED
+            else None
+        )
+        raw_meta: dict[str, Any] = {}
+        if summary.external_samsara_id:
+            raw_meta["external_samsara_id"] = summary.external_samsara_id
+        if summary.data_notes_sanitized:
+            raw_meta["data_notes_sanitized"] = summary.data_notes_sanitized
+
+        drv_orm = SamsaraDriverSummaryORM(
+            batch_id=valid_batch_id,
+            source_identity_key=_clean_bounded_text(
+                summary.source_identity_key,
+                "source_identity_key",
+                max_len=MAX_SOURCE_KEY_LEN,
+            ),
+            source_driver_name=_clean_bounded_text(
+                summary.source_driver_name,
+                "source_driver_name",
+                max_len=MAX_SOURCE_LABEL_LEN,
+            ),
+            resolved_driver_key=resolved_key,
+            driver_status=_clean_bounded_text(
+                summary.driver_status,
+                "driver_status",
+                max_len=MAX_DRIVER_STATUS_LEN,
+            ),
+            window_start_date=summary.reporting_window.start_date,
+            window_end_date=summary.reporting_window.end_date,
+            total_shifts_worked=summary.total_shifts_worked,
+            total_drive_seconds=summary.total_drive_seconds,
+            avg_drive_seconds=summary.avg_drive_seconds,
+            avg_on_duty_seconds=summary.avg_on_duty_seconds,
+            avg_break_seconds=summary.avg_break_seconds,
+            total_speeding_seconds=summary.total_speeding_seconds,
+            pooled_speeding_pct=summary.pooled_speeding_pct,
+            speeding_pct_precision=summary.pooled_speeding_precision,
+            shifts_gte_6h=summary.shifts_gte_6h,
+            pct_meeting_6h30_target=summary.pct_meeting_6h30_target,
+            shifts_lt_6h=summary.shifts_lt_6h,
+            shifts_lt_4h=summary.shifts_lt_4h,
+            validation_result=summary.validation_result.value,
+            covered_row_fingerprint=covered_fp,
+            raw_summary_json=raw_meta,
+        )
+        session.add(drv_orm)
+        drv_rows.append(drv_orm)
+
+    if drv_rows:
+        await session.flush()
+
+    hub_rows: list[SamsaraHubSummaryORM] = []
+    for hub in hub_summaries:
+        if not isinstance(hub, SamsaraHubSummaryDTO):
+            raise TypeError(f"Expected SamsaraHubSummaryDTO, got {type(hub).__name__}.")
+        val_delta_meta: dict[str, Any] = {
+            "validation_result": hub.validation_result.value,
+            "validation_delta": (
+                str(hub.validation_delta) if hub.validation_delta is not None else None
+            ),
+            "duration_seconds": hub.duration_seconds,
+        }
+        hub_orm = SamsaraHubSummaryORM(
+            batch_id=valid_batch_id,
+            metric_name=_clean_bounded_text(
+                hub.metric_name,
+                "metric_name",
+                max_len=MAX_HUB_METRIC_LEN,
+            ),
+            value_text=_clean_bounded_text(
+                hub.value_text,
+                "value_text",
+                max_len=MAX_HUB_VALUE_TEXT_LEN,
+            ),
+            numeric_value=hub.numeric_value,
+            unit=hub.unit[:MAX_HUB_UNIT_LEN],
+            basis_note=hub.basis_note,
+            validation_delta_json=val_delta_meta,
+        )
+        session.add(hub_orm)
+        hub_rows.append(hub_orm)
+
+    if hub_rows:
+        await session.flush()
+
+    return StagedSummariesWriteResult(
+        driver_summary_ids=tuple(int(r.id) for r in drv_rows),
+        hub_summary_ids=tuple(int(r.id) for r in hub_rows),
     )

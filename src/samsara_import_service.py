@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import hmac
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime
 from types import MappingProxyType
 
@@ -35,17 +35,22 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.auth import AuthContext, format_manager_actor, require_explicit_manager
 from src.models import DriverProfile
+from src.performance_engine import compute_covered_row_fingerprint
 from src.performance_models import (
     CanonicalDriverIdentity,
     DateWindow,
     IdentityDecision,
     ImportPreviewResult,
+    SamsaraDriverSummaryDTO,
+    SamsaraShiftRecordDTO,
+    SummaryValidationResult,
 )
 from src.ranking_store import _acquire_d008_system_lock
 from src.samsara_csv import (
     CsvImportLimits,
     RawCsvUpload,
     ShiftMatchDecision,
+    compute_natural_shift_key,
     sanitize_upload_filename,
 )
 from src.samsara_import_store import (
@@ -53,6 +58,8 @@ from src.samsara_import_store import (
     plan_identity_decision_writes_in_session,
     stage_identity_write_plan_in_session,
     stage_import_batch_row_in_session,
+    stage_import_summaries_in_session,
+    stage_shift_records_and_revisions_in_session,
 )
 from src.samsara_preview import (
     ReconciledImportProposal,
@@ -69,8 +76,10 @@ __all__ = [
     "SamsaraImportCommitError",
     "SamsaraImportStalePreviewError",
     "StagedBatchIdentityResult",
+    "StagedShiftSummaryResult",
     "prepare_guarded_import_commit_in_session",
     "stage_import_batch_and_identities_in_session",
+    "stage_shift_and_summary_writes_in_session",
 ]
 
 _REQUIRED_ACK_RECORD_KEYS: frozenset[str] = frozenset(
@@ -676,4 +685,171 @@ async def stage_import_batch_and_identities_in_session(
         reused_archived_driver_ids=identity_writes.reused_archived_driver_ids,
         upserted_mapping_ids=identity_writes.upserted_mapping_ids,
         staged_basenames=tuple(sanitized_basenames),
+    )
+
+
+@dataclass(frozen=True)
+class StagedShiftSummaryResult:
+    """Session-bound result of staging shift records, revisions, and summaries (`26c`)."""
+
+    batch_id: int | None
+    is_noop_duplicate: bool
+    inserted_shift_ids: tuple[int, ...] = ()
+    updated_shift_ids: tuple[int, ...] = ()
+    revision_ids: tuple[int, ...] = ()
+    driver_summary_ids: tuple[int, ...] = ()
+    hub_summary_ids: tuple[int, ...] = ()
+    inserted_shift_count: int = 0
+    updated_shift_count: int = 0
+    unchanged_shift_count: int = 0
+    skipped_shift_count: int = 0
+
+
+def _remap_driver_summaries_for_storage(
+    driver_summaries: Sequence[SamsaraDriverSummaryDTO],
+    accepted_shifts_in_window: Sequence[SamsaraShiftRecordDTO],
+    provisional_to_real: Mapping[str, CanonicalDriverIdentity],
+) -> tuple[SamsaraDriverSummaryDTO, ...]:
+    """Remaps provisional archived keys on CSV 1 summaries and updates validated fingerprints."""
+    if not driver_summaries:
+        return ()
+
+    remapped_shifts_by_key: dict[str, list[SamsaraShiftRecordDTO]] = {}
+    if provisional_to_real:
+        for shift in accepted_shifts_in_window:
+            real_ident = provisional_to_real.get(
+                shift.driver_identity.canonical_key, shift.driver_identity
+            )
+            if real_ident.canonical_key != shift.driver_identity.canonical_key:
+                real_nat_key = compute_natural_shift_key(
+                    driver_identity=real_ident,
+                    shift_date=shift.shift_date,
+                    on_duty_start_utc=shift.on_duty_start_utc,
+                    first_drive_departure_utc=shift.first_drive_departure_utc,
+                    last_drive_return_utc=shift.last_drive_return_utc,
+                    off_duty_utc=shift.off_duty_utc,
+                    samsara_shift_id=shift.samsara_shift_id,
+                )
+                remapped_shift = replace(
+                    shift,
+                    driver_identity=real_ident,
+                    natural_shift_key=real_nat_key,
+                )
+            else:
+                remapped_shift = shift
+            remapped_shifts_by_key.setdefault(real_ident.canonical_key, []).append(
+                remapped_shift
+            )
+
+    remapped: list[SamsaraDriverSummaryDTO] = []
+    for summary in driver_summaries:
+        orig_ident = summary.resolved_identity
+        if orig_ident is None:
+            remapped.append(summary)
+            continue
+        real_ident = provisional_to_real.get(orig_ident.canonical_key, orig_ident)
+        if real_ident.canonical_key == orig_ident.canonical_key:
+            remapped.append(summary)
+            continue
+
+        new_fp = summary.covered_row_fingerprint
+        if summary.validation_result is SummaryValidationResult.VALIDATED:
+            driver_shifts = remapped_shifts_by_key.get(real_ident.canonical_key, [])
+            new_fp = compute_covered_row_fingerprint(
+                driver_shifts, summary.reporting_window
+            )
+        remapped.append(
+            replace(
+                summary,
+                resolved_identity=real_ident,
+                covered_row_fingerprint=new_fp,
+            )
+        )
+    return tuple(remapped)
+
+
+async def stage_shift_and_summary_writes_in_session(
+    session: AsyncSession,
+    guarded_ctx: GuardedImportCommitContext,
+    staged_batch: StagedBatchIdentityResult,
+    *,
+    auth_context: AuthContext | None,
+) -> StagedShiftSummaryResult:
+    """Stages exact shift inserts/updates, immutable revisions, and summaries (`26c`).
+
+    - Enforces `require_explicit_manager(auth_context)` BEFORE ANY SQL.
+    - Returns zero writes on `staged_batch.is_noop_duplicate`.
+    - Remaps every provisional archived identity to the real DB `archived:<id>` key and
+      recomputes `natural_shift_key` and validated summary fingerprints accordingly.
+    - Flushes strictly inside the caller's transaction (NEVER calls `session.commit()`).
+    """
+    ctx = require_explicit_manager(auth_context)
+    if not isinstance(guarded_ctx, GuardedImportCommitContext):
+        raise TypeError(
+            "guarded_ctx must be a GuardedImportCommitContext, "
+            f"got {type(guarded_ctx).__name__}."
+        )
+    if not isinstance(staged_batch, StagedBatchIdentityResult):
+        raise TypeError(
+            "staged_batch must be a StagedBatchIdentityResult, "
+            f"got {type(staged_batch).__name__}."
+        )
+    if staged_batch.guarded_context != guarded_ctx:
+        raise ValueError(
+            "staged_batch.guarded_context does not match the supplied guarded_ctx."
+        )
+    if format_manager_actor(ctx) != guarded_ctx.actor:
+        raise ValueError(
+            "Caller manager identity does not match the guarded commit context actor."
+        )
+
+    reconciled = guarded_ctx.reconciled
+    proposal = reconciled.proposal
+
+    if staged_batch.is_noop_duplicate:
+        return StagedShiftSummaryResult(
+            batch_id=None,
+            is_noop_duplicate=True,
+            unchanged_shift_count=proposal.shift_match.unchanged_count,
+            skipped_shift_count=proposal.shift_match.skipped_count,
+        )
+
+    if staged_batch.batch_id is None:
+        raise ValueError(
+            "staged_batch.batch_id must be set when is_noop_duplicate is False."
+        )
+
+    shift_writes = await stage_shift_records_and_revisions_in_session(
+        session,
+        batch_id=staged_batch.batch_id,
+        shift_diffs=proposal.shift_match.diffs,
+        provisional_to_real_identity_map=staged_batch.provisional_to_real_identity_map,
+        auth_context=ctx,
+    )
+
+    remapped_driver_summaries = _remap_driver_summaries_for_storage(
+        reconciled.driver_summaries,
+        reconciled.accepted_shifts_in_window,
+        staged_batch.provisional_to_real_identity_map,
+    )
+    summary_writes = await stage_import_summaries_in_session(
+        session,
+        batch_id=staged_batch.batch_id,
+        driver_summaries=remapped_driver_summaries,
+        hub_summaries=reconciled.hub_summaries,
+        auth_context=ctx,
+    )
+
+    return StagedShiftSummaryResult(
+        batch_id=staged_batch.batch_id,
+        is_noop_duplicate=False,
+        inserted_shift_ids=shift_writes.inserted_shift_ids,
+        updated_shift_ids=shift_writes.updated_shift_ids,
+        revision_ids=shift_writes.revision_ids,
+        driver_summary_ids=summary_writes.driver_summary_ids,
+        hub_summary_ids=summary_writes.hub_summary_ids,
+        inserted_shift_count=len(shift_writes.inserted_shift_ids),
+        updated_shift_count=len(shift_writes.updated_shift_ids),
+        unchanged_shift_count=proposal.shift_match.unchanged_count,
+        skipped_shift_count=proposal.shift_match.skipped_count,
     )
