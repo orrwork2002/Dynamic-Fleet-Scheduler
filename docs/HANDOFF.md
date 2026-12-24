@@ -60,3 +60,14 @@ Append the observed step IDs and accepted tips, change counts, actual models, re
 - **Group 4 P2 Gate (`bc931e419c6c`, 38 `.py` targets vs `62eecbbdfd`):** `run_checks.py --full-suite --security --format-check` **PASS** (**827 passed, 19 skipped**, `691 -> 846`, compile/import(13)/ruff/format/security/mypy PASS); `_evidence.py check` PASS; `_receipt.py check --scoped` PASS (`39 branch changes verified`).
 - **Open Risks / Hold Status:** Wave 4B remains HELD pending Groups 5–6 (`R10–R15`) and full `#58` finding-by-finding exit audit. 19 opt-in live Neon PG tests skipped during local P2.
 - **Next Row:** **R10** (Group 5: `R10–R12`, fresh author `r-diag` `gemini-4-neon-high` — reuse `parse_iso_ledger_date` in both unified incident paths in `src/performance_store.py` with safe PII-free diagnostics).
+
+### Wave 4B Recovery · Group 5 (`R10–R12`, Data Diagnostics — 4B Hold Active)
+- **Range:** `c726a710bbd9434a05a7a6b4ad21077199e7cf3e` -> `1ef94f020e6ad8b69001d0bf86327416540f9348`.
+- **Actual Routing:** Fresh author `r-diag` (`gemini-4-neon-high`, retired after Group 5), fresh independent read-only verifier `r-verifier-3` (`gemini-4-neon-high`), coordinator `gemini-4-neon-xhigh`.
+- **Accepted Commits & Fingerprints:**
+  - `2c6e8d5` (**R10**): reused `src.schedule_ledger_store.parse_iso_ledger_date` in both unified incident paths (`call_out_records`, `tardiness_records`) in `list_unified_incidents_in_session` with PII-free warnings (`app +20, test +180, removed=7`, `diff=70411ca2...`; Red proof + P1 30 passed).
+  - `1530103` (**R11**): safe structured `EVENT_INVALID_HUB_SUMMARY_VALIDATION` warning in `_hub_summary_orm_to_dto` for malformed persisted `validation_delta_json` / `validation_result` without inventing verified data (`app +36, test +214, removed=10`, `diff=fe245421...`; Red proof + P1 10 passed).
+  - `1ef94f0` (**R12**): safe structured `EVENT_INVALID_REVIEW_SNAPSHOT_TIMESTAMP` warning in `_review_snapshot_orm_to_dto` reusing `src.attendance_time.normalize_aware_utc_datetime`, documented fallback without mutating saved DB row, and immutable-history proof (`app +25, test +258, removed=6`, `diff=c238d96e...`; Red proof + P1 9 passed).
+- **Group 5 P2 Gate (`1ef94f020e6a`, 38 `.py` targets vs `62eecbbdfd`):** `run_checks.py --full-suite --security --format-check` **PASS** (**830 passed, 19 skipped**, `691 -> 849`, compile/import(13)/ruff/format/security/mypy PASS); `_evidence.py check` PASS; `_receipt.py check --scoped` PASS (`39 branch changes verified`).
+- **Open Risks / Hold Status:** Wave 4B remains HELD pending final Group 6 (`R13–R15`) and full `#58` finding-by-finding Wave 4B exit audit. 19 opt-in live Neon PG tests skipped during local P2.
+- **Next Row:** **R13** (Group 6: `R13–R15`, fresh author `r-vol` `gemini-4-neon-high` — skip irrelevant `swap_requests` reads for overview, trend, and ranking after proving identical outputs + 2-vs-20 driver SQL trace including worker thread).
