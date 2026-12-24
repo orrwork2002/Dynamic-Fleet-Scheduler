@@ -30,3 +30,13 @@ Append the observed step IDs and accepted tips, change counts, actual models, re
 - **Group 1 P2 Gate (`debeea02b3df`, 34 `.py` targets vs `62eecbbdfd`):** `run_checks.py --full-suite --security --format-check` **PASS** (**801 passed, 19 skipped**, `691 -> 820`, compile/import(10)/ruff/format/security/mypy PASS); `_evidence.py check` PASS; `_receipt.py check --scoped` PASS (`35 branch changes verified`).
 - **Open Risks / Hold Status:** Wave 4B remains HELD pending Groups 2–6 (`R04–R15`) and full `#58` finding-by-finding exit audit. 19 opt-in live Neon PG tests skipped during local P2.
 - **Next Row:** **R04** (Group 2: `R04–R05`, fresh author `r-helpers` `gemini-4-neon-high` — unify manager actor attribution in `src/auth.py` for `src/ranking_store.py` & `src/performance_store.py`).
+
+### Wave 4B Recovery · Group 2 (`R04–R05`, Shared Helpers — 4B Hold Active)
+- **Range:** `92082786d02bab5fcb9569c17f6d5283a3e51ec4` -> `79654fe4e7e151e13426f6bfb70e0f8139c34df1`.
+- **Actual Routing:** Fresh author `r-helpers` (`gemini-4-neon-high`, retired after Group 2), independent read-only verifier `r-verifier` (`gemini-4-neon-high`), coordinator `gemini-4-neon-xhigh`.
+- **Accepted Commits & Fingerprints:**
+  - `722c9bc` (**R04**): canonical `format_manager_actor` (`MAX_MANAGER_ACTOR_LEN=128`, `DEFAULT_MANAGER_ACTOR="manager"`) in `src/auth.py` reused across `src/ranking_store.py` and `src/performance_store.py` (0 remaining `_actor_from_ctx` copies; `app +33, test +307, removed=30`, `diff=047cb1da...`; Red proof + P1 88 passed).
+  - `79654fe` (**R05**): pure stdlib leaf `src/attendance_time.py` (`coerce_db_utc_datetime`, `normalize_aware_utc_datetime`) adopted across `src/attendance_service.py`, `src/swap_routes.py`, and `src/performance_store.py` (0 remaining duplicate copies; `app +86, test +299, removed=123`, `diff=c1532f64...`; Red proof + P1 123 passed incl. Task 14/15 suites).
+- **Group 2 P2 Gate (`79654fe4e7e1`, 36 `.py` targets vs `62eecbbdfd`):** `run_checks.py --full-suite --security --format-check` **PASS** (**806 passed, 19 skipped**, `691 -> 825`, compile/import(12)/ruff/format/security/mypy PASS); `_evidence.py check` PASS; `_receipt.py check --scoped` PASS (`37 branch changes verified`).
+- **Open Risks / Hold Status:** Wave 4B remains HELD pending Groups 3–6 (`R06–R15`) and full `#58` finding-by-finding exit audit. 19 opt-in live Neon PG tests skipped during local P2.
+- **Next Row:** **R06** (Group 3: `R06–R07`, fresh author `r-sched-a` `gemini-4-neon-high` — characterize both DB schedule/attendance readers in `tests/test_schedule_ledger_store.py` before unifying decoding in R07).
