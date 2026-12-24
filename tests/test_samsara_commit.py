@@ -39,8 +39,9 @@ from typing import Any, cast
 import pytest
 import pytest_asyncio
 import streamlit as st
-from sqlalchemy import event, func, select
+from sqlalchemy import event, func, select, text
 from sqlalchemy.dialects import postgresql
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -69,6 +70,7 @@ from src.database import (
 from src.performance_models import (
     CanonicalDriverIdentity,
     DateWindow,
+    DriverIdentityKind,
     IdentityDecision,
     IdentityResolutionAction,
     PreviewSeverity,
@@ -87,7 +89,9 @@ from src.samsara_import_service import (
     SamsaraImportBlockedError,
     SamsaraImportCommitError,
     SamsaraImportStalePreviewError,
+    StagedBatchIdentityResult,
     prepare_guarded_import_commit_in_session,
+    stage_import_batch_and_identities_in_session,
 )
 from src.samsara_preview import build_samsara_import_preview_in_session
 from tests.conftest import AttrDict
@@ -1562,3 +1566,947 @@ async def test_pure_zero_issue_green_upload_and_context_invariants(
             yellow_acknowledgement_record={"actor": "fleet.manager@example.com"},
             checked_at_utc=now_utc,
         )
+
+
+# ==============================================================================
+# 8. ROW 26b — BATCH & IDENTITY STAGING INSIDE CALLER TRANSACTION
+# ==============================================================================
+
+
+async def _prepare_valid_guarded_ctx(
+    session: AsyncSession,
+    uploads: list[RawCsvUpload],
+    *,
+    auth: AuthContext = _MGR_A,
+    selected_window: DateWindow | None = _WINDOW,
+    identity_decisions: tuple[IdentityDecision, ...] = (),
+    as_of_date: date = _AS_OF,
+) -> GuardedImportCommitContext:
+    bundle = await build_samsara_import_preview_in_session(
+        session,
+        uploads,
+        auth_context=auth,
+        selected_window=selected_window,
+        identity_decisions=identity_decisions,
+        as_of_date=as_of_date,
+    )
+    assert bundle.preview.red_count == 0
+    has_yellow = bundle.preview.yellow_count > 0
+    return await prepare_guarded_import_commit_in_session(
+        session,
+        uploads,
+        acknowledgement=SamsaraImportAcknowledgement(
+            reviewed_preview_fingerprint=bundle.preview.preview_fingerprint,
+            explicitly_acknowledged=has_yellow,
+            acknowledged_yellow_issue_ids=bundle.preview.yellow_issue_ids
+            if has_yellow
+            else (),
+        ),
+        auth_context=auth,
+        selected_window=selected_window,
+        identity_decisions=identity_decisions,
+        as_of_date=as_of_date,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad_auth",
+    [
+        None,
+        AuthContext.unauthenticated(),
+        AuthContext.driver(passcode_version=1),
+        AuthContext.driver(
+            passcode_version=1,
+            driver_name="Avery",
+            driver_pin_verified=True,
+            driver_pin_version=1,
+        ),
+    ],
+)
+async def test_stage_batch_and_identities_denies_unauthorized_before_any_sql(
+    db_engine: AsyncEngine,
+    session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    bad_auth: AuthContext | None,
+) -> None:
+    """Row 26b fail-closed RBAC denies None+ambient mgr, unauth, and Drivers BEFORE ANY SQL."""
+    await _seed_base_db(session_factory)
+    fake_state = AttrDict({SESSION_MANAGER_EMAIL_KEY: "fleet.manager@example.com"})
+    monkeypatch.setattr(st, "session_state", fake_state)
+
+    upload = RawCsvUpload(
+        "shifts.csv",
+        _make_csv_bytes(_CSV2_HEADERS, [_make_shift_row(driver_name="Avery")]),
+    )
+    async with session_factory() as session:
+        guarded = await _prepare_valid_guarded_ctx(session, [upload])
+
+    executed_sql: list[str] = []
+
+    def _on_sql(
+        _conn: Any, _cursor: Any, statement: str, *_args: Any, **_kwargs: Any
+    ) -> None:
+        executed_sql.append(statement)
+
+    event.listen(db_engine.sync_engine, "before_cursor_execute", _on_sql)
+    try:
+        async with session_factory() as session:
+            with pytest.raises(AuthorizationError):
+                await stage_import_batch_and_identities_in_session(
+                    session,
+                    guarded,
+                    auth_context=bad_auth,
+                )
+    finally:
+        event.remove(db_engine.sync_engine, "before_cursor_execute", _on_sql)
+
+    assert executed_sql == [], (
+        f"Expected 0 SQL on unauthorized 26b call, got: {executed_sql}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_stage_batch_sanitizes_filenames_and_strips_canaries_and_notes(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Stages preview batch with stripped path-traversal filenames and zero address/note canaries."""
+    await _seed_base_db(session_factory)
+    dirty_upload = RawCsvUpload(
+        r"..\..\secret\C:\Users\ops\2026\shifts_week1.csv",
+        _make_csv_bytes(
+            _CSV2_HEADERS,
+            [
+                _make_shift_row(
+                    driver_name="Avery",
+                    origin_addr="999 DROP_ORIGIN_CANARY Blvd",
+                    dest_addr="888 DROP_DESTINATION_CANARY St",
+                    notes="CANARY_MGR_NOTE confidential free text",
+                )
+            ],
+        ),
+    )
+
+    async with session_factory() as session:
+        guarded = await _prepare_valid_guarded_ctx(session, [dirty_upload])
+        staged = await stage_import_batch_and_identities_in_session(
+            session,
+            guarded,
+            auth_context=_MGR_A,
+        )
+        assert isinstance(staged, StagedBatchIdentityResult)
+        assert staged.is_noop_duplicate is False
+        assert staged.batch_id is not None
+        assert staged.existing_committed_batch_id is None
+        assert staged.staged_basenames == ("shifts_week1.csv",)
+
+        batch_row = await session.get(SamsaraImportBatchORM, staged.batch_id)
+        assert batch_row is not None
+        assert batch_row.status == "preview"
+        assert batch_row.committed_at is None
+        assert batch_row.window_start_date == _WINDOW.start_date
+        assert batch_row.window_end_date == _WINDOW.end_date
+        assert batch_row.source_basenames_json == ["shifts_week1.csv"]
+        assert list(batch_row.file_sha256_hashes_json.keys()) == ["shifts_week1.csv"]
+        assert batch_row.content_set_digest == guarded.preview.source_digest
+        assert batch_row.preview_digest == guarded.preview.preview_fingerprint
+        assert batch_row.inserted_shift_count == 1
+        assert batch_row.updated_shift_count == 0
+        assert batch_row.unchanged_shift_count == 0
+        assert batch_row.skipped_shift_count == 0
+        assert batch_row.actor == "fleet.manager@example.com"
+
+        dumped = json.dumps(
+            {
+                "basenames": batch_row.source_basenames_json,
+                "hashes": batch_row.file_sha256_hashes_json,
+                "reconciliation": batch_row.reconciliation_json,
+                "yellow_acks": batch_row.yellow_acknowledgements_json,
+                "actor": batch_row.actor,
+            }
+        )
+        for forbidden in (
+            "DROP_ORIGIN_CANARY",
+            "DROP_DESTINATION_CANARY",
+            "CANARY_MGR_NOTE",
+            "..",
+            "Users",
+        ):
+            assert forbidden not in dumped
+
+        # No shift/revision/summary rows written in Row 26b
+        counts = await _table_counts(session)
+        assert counts["samsara_shift_records"] == 0
+        assert counts["samsara_shift_revisions"] == 0
+        assert counts["samsara_driver_summaries"] == 0
+        assert counts["samsara_hub_summaries"] == 0
+        assert counts["ranking_snapshots"] == 0
+
+
+@pytest.mark.asyncio
+async def test_stage_archive_choice_resolves_provisional_id_reuses_and_zero_active_enrollment(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """ARCHIVE creates/reuses archived driver + mapping, maps provisional->real ID, never touches driver_profiles."""
+    await _seed_base_db(session_factory)
+    upload = RawCsvUpload(
+        "shifts.csv",
+        _make_csv_bytes(
+            _CSV2_HEADERS,
+            [
+                _make_shift_row(
+                    driver_name="Fixture Driver 18",
+                    driver_id="D18",
+                    shift_id="SH-D18-1",
+                )
+            ],
+        ),
+    )
+    archive_decision = (
+        IdentityDecision(
+            source_identity_key="id:D18",
+            action=IdentityResolutionAction.ARCHIVE,
+            archived_display_label="Fixture Driver 18",
+            external_samsara_id="D18",
+        ),
+    )
+
+    # First import: creates new PerformanceArchivedDriverORM + SamsaraDriverMappingORM
+    async with session_factory() as session:
+        before_profiles = list(
+            (
+                await session.execute(
+                    select(DriverProfileORM.name, DriverProfileORM.status)
+                )
+            ).all()
+        )
+        guarded = await _prepare_valid_guarded_ctx(
+            session, [upload], identity_decisions=archive_decision
+        )
+        prov_ident = (
+            guarded.reconciled.proposal.provisional_archived_identities_by_source_key[
+                "id:D18"
+            ]
+        )
+        staged = await stage_import_batch_and_identities_in_session(
+            session, guarded, auth_context=_MGR_A
+        )
+        assert staged.is_noop_duplicate is False
+        assert staged.batch_id is not None
+        assert len(staged.created_archived_driver_ids) == 1
+        assert staged.reused_archived_driver_ids == ()
+        assert len(staged.upserted_mapping_ids) == 1
+
+        real_arch_id = staged.created_archived_driver_ids[0]
+        real_ident = staged.resolved_identities_by_source_key["id:D18"]
+        assert real_ident.kind is DriverIdentityKind.ARCHIVED
+        assert real_ident.archived_driver_id == real_arch_id
+        assert real_ident.canonical_key == f"archived:{real_arch_id}"
+        assert (
+            staged.provisional_to_real_identity_map[prov_ident.canonical_key]
+            == real_ident
+        )
+
+        arch_row = await session.get(PerformanceArchivedDriverORM, real_arch_id)
+        assert arch_row is not None
+        assert arch_row.display_label == "Fixture Driver 18"
+        assert arch_row.normalized_label == "fixture driver 18"
+        assert arch_row.samsara_driver_id == "D18"
+        assert arch_row.created_by == "fleet.manager@example.com"
+
+        map_row = await session.get(
+            SamsaraDriverMappingORM, staged.upserted_mapping_ids[0]
+        )
+        assert map_row is not None
+        assert map_row.source_key == "id:D18"
+        assert map_row.scheduler_driver_name is None
+        assert map_row.archived_driver_id == real_arch_id
+        assert map_row.version == 1
+
+        # Zero active enrollment: driver_profiles strictly identical
+        after_profiles = list(
+            (
+                await session.execute(
+                    select(DriverProfileORM.name, DriverProfileORM.status)
+                )
+            ).all()
+        )
+        assert after_profiles == before_profiles
+        await session.commit()
+
+    # Second import with a second shift for D18: reuses existing archived driver (no duplicate!)
+    upload2 = RawCsvUpload(
+        "shifts_w2.csv",
+        _make_csv_bytes(
+            _CSV2_HEADERS,
+            [
+                _make_shift_row(
+                    driver_name="Fixture Driver 18",
+                    shift_date="2026-12-11",
+                    on_duty_start="2026-12-11T06:00:00-08:00",
+                    departure="2026-12-11T06:10:00-08:00",
+                    ret="2026-12-11T12:40:00-08:00",
+                    off_duty="2026-12-11T13:34:00-08:00",
+                    driver_id="D18",
+                    shift_id="SH-D18-2",
+                )
+            ],
+        ),
+    )
+    async with session_factory() as session:
+        guarded2 = await _prepare_valid_guarded_ctx(
+            session, [upload2], identity_decisions=archive_decision
+        )
+        staged2 = await stage_import_batch_and_identities_in_session(
+            session, guarded2, auth_context=_MGR_A
+        )
+        assert staged2.created_archived_driver_ids == ()
+        assert staged2.reused_archived_driver_ids == (real_arch_id,)
+        assert (
+            staged2.resolved_identities_by_source_key["id:D18"].archived_driver_id
+            == real_arch_id
+        )
+        total_arch = await session.scalar(
+            select(func.count()).select_from(PerformanceArchivedDriverORM)
+        )
+        assert int(total_arch or 0) == 1
+
+
+@pytest.mark.asyncio
+async def test_stage_archive_never_merges_distinct_samsara_ids_or_idless_same_name(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Same-name archived drivers with distinct IDs or ID-less entries never silently merge."""
+    await _seed_base_db(session_factory)
+    async with session_factory() as session:
+        idless_seed = PerformanceArchivedDriverORM(
+            display_label="John Smith",
+            normalized_label="john smith",
+            samsara_driver_id=None,
+            created_by="fleet.manager@example.com",
+        )
+        session.add(idless_seed)
+        await session.commit()
+        idless_seed_id = int(idless_seed.id)
+
+    # Counterexample A: two distinct Samsara IDs ("D-200" and "D-300") both named "John Smith"
+    # must NEVER merge onto the pre-existing ID-less "John Smith" or onto each other.
+    upload_a = RawCsvUpload(
+        "shifts_john_ids.csv",
+        _make_csv_bytes(
+            _CSV2_HEADERS,
+            [
+                _make_shift_row(
+                    driver_name="John Smith",
+                    driver_id="D-200",
+                    shift_id="SH-JS-200",
+                ),
+                _make_shift_row(
+                    driver_name="John Smith",
+                    driver_id="D-300",
+                    shift_id="SH-JS-300",
+                ),
+            ],
+        ),
+    )
+    decisions_a = (
+        IdentityDecision(
+            source_identity_key="id:D-200",
+            action=IdentityResolutionAction.ARCHIVE,
+            archived_display_label="John Smith",
+            external_samsara_id="D-200",
+        ),
+        IdentityDecision(
+            source_identity_key="id:D-300",
+            action=IdentityResolutionAction.ARCHIVE,
+            archived_display_label="John Smith",
+            external_samsara_id="D-300",
+        ),
+    )
+    async with session_factory() as session:
+        guarded_a = await _prepare_valid_guarded_ctx(
+            session, [upload_a], identity_decisions=decisions_a
+        )
+        staged_a = await stage_import_batch_and_identities_in_session(
+            session, guarded_a, auth_context=_MGR_A
+        )
+        id_200 = staged_a.resolved_identities_by_source_key[
+            "id:D-200"
+        ].archived_driver_id
+        id_300 = staged_a.resolved_identities_by_source_key[
+            "id:D-300"
+        ].archived_driver_id
+        assert id_200 is not None
+        assert id_300 is not None
+        assert len({idless_seed_id, id_200, id_300}) == 3
+        assert staged_a.reused_archived_driver_ids == ()
+        await session.commit()
+
+    # Counterexample B (unambiguous single ID-less reuse): archiving ID-less "John Smith"
+    # alongside existing ID-bearing D-200/D-300 reuses the single ID-less row cleanly.
+    upload_idless = RawCsvUpload(
+        "shifts_john_idless.csv",
+        _make_csv_bytes(
+            _CSV2_HEADERS,
+            [
+                _make_shift_row(
+                    driver_name="John Smith",
+                    driver_id="",
+                    shift_id="SH-JS-IDLESS",
+                )
+            ],
+        ),
+    )
+    decision_idless = (
+        IdentityDecision(
+            source_identity_key="name:john smith",
+            action=IdentityResolutionAction.ARCHIVE,
+            archived_display_label="John Smith",
+        ),
+    )
+    async with session_factory() as session:
+        guarded_b = await _prepare_valid_guarded_ctx(
+            session, [upload_idless], identity_decisions=decision_idless
+        )
+        staged_b = await stage_import_batch_and_identities_in_session(
+            session, guarded_b, auth_context=_MGR_A
+        )
+        assert (
+            staged_b.resolved_identities_by_source_key[
+                "name:john smith"
+            ].archived_driver_id
+            == idless_seed_id
+        )
+        assert staged_b.reused_archived_driver_ids == (idless_seed_id,)
+        assert staged_b.created_archived_driver_ids == ()
+        await session.commit()
+
+    # Same-batch isolation: ID-bearing "Jane Doe" (id:D-400) + ID-less "Jane Doe" in ONE batch
+    # must create two separate PerformanceArchivedDriverORM rows (never merge ID-less onto D-400).
+    upload_same_batch = RawCsvUpload(
+        "shifts_jane_same_batch.csv",
+        _make_csv_bytes(
+            _CSV2_HEADERS,
+            [
+                _make_shift_row(
+                    driver_name="Jane Doe",
+                    driver_id="D-400",
+                    shift_id="SH-JD-400",
+                ),
+                _make_shift_row(
+                    driver_name="Jane Doe",
+                    driver_id="",
+                    shift_id="SH-JD-IDLESS",
+                ),
+            ],
+        ),
+    )
+    decisions_same_batch = (
+        IdentityDecision(
+            source_identity_key="id:D-400",
+            action=IdentityResolutionAction.ARCHIVE,
+            archived_display_label="Jane Doe",
+            external_samsara_id="D-400",
+        ),
+        IdentityDecision(
+            source_identity_key="name:jane doe",
+            action=IdentityResolutionAction.ARCHIVE,
+            archived_display_label="Jane Doe",
+        ),
+    )
+    async with session_factory() as session:
+        guarded_c = await _prepare_valid_guarded_ctx(
+            session, [upload_same_batch], identity_decisions=decisions_same_batch
+        )
+        staged_c = await stage_import_batch_and_identities_in_session(
+            session, guarded_c, auth_context=_MGR_A
+        )
+        jane_id_400 = staged_c.resolved_identities_by_source_key[
+            "id:D-400"
+        ].archived_driver_id
+        jane_idless = staged_c.resolved_identities_by_source_key[
+            "name:jane doe"
+        ].archived_driver_id
+        assert jane_id_400 is not None
+        assert jane_idless is not None
+        assert jane_id_400 != jane_idless
+        assert len(staged_c.created_archived_driver_ids) == 2
+        await session.commit()
+
+    # Counterexample B2: two ID-bearing same-name rows ("Bob Vance" D-500, D-600) and NO ID-less row;
+    # archiving ID-less "Bob Vance" creates a distinct archived row instead of merging onto D-500.
+    async with session_factory() as session:
+        b1 = PerformanceArchivedDriverORM(
+            display_label="Bob Vance",
+            normalized_label="bob vance",
+            samsara_driver_id="D-500",
+            created_by="fleet.manager@example.com",
+        )
+        b2 = PerformanceArchivedDriverORM(
+            display_label="Bob Vance",
+            normalized_label="bob vance",
+            samsara_driver_id="D-600",
+            created_by="fleet.manager@example.com",
+        )
+        session.add_all([b1, b2])
+        await session.commit()
+        b1_id, b2_id = int(b1.id), int(b2.id)
+
+    upload_bob = RawCsvUpload(
+        "shifts_bob_idless.csv",
+        _make_csv_bytes(
+            _CSV2_HEADERS,
+            [
+                _make_shift_row(
+                    driver_name="Bob Vance", driver_id="", shift_id="SH-BV-1"
+                )
+            ],
+        ),
+    )
+    decision_bob = (
+        IdentityDecision(
+            source_identity_key="name:bob vance",
+            action=IdentityResolutionAction.ARCHIVE,
+            archived_display_label="Bob Vance",
+        ),
+    )
+    async with session_factory() as session:
+        guarded_d = await _prepare_valid_guarded_ctx(
+            session, [upload_bob], identity_decisions=decision_bob
+        )
+        staged_d = await stage_import_batch_and_identities_in_session(
+            session, guarded_d, auth_context=_MGR_A
+        )
+        bob_idless_id = staged_d.resolved_identities_by_source_key[
+            "name:bob vance"
+        ].archived_driver_id
+        assert bob_idless_id is not None
+        assert bob_idless_id not in {b1_id, b2_id}
+        assert staged_d.reused_archived_driver_ids == ()
+        assert staged_d.created_archived_driver_ids == (bob_idless_id,)
+
+
+@pytest.mark.asyncio
+async def test_stage_map_and_skip_choices_and_inactive_target_rejection(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """MAP creates/updates mapping with version bump, rejects inactive/missing target; SKIP writes 0."""
+    await _seed_base_db(session_factory)
+    async with session_factory() as session:
+        session.add(
+            DriverProfileORM(
+                name="Inactive Sam",
+                shift_type="Morning",
+                status="Inactive",
+                roster_order=99,
+            )
+        )
+        await session.commit()
+
+    upload = RawCsvUpload(
+        "shifts.csv",
+        _make_csv_bytes(
+            _CSV2_HEADERS,
+            [
+                _make_shift_row(
+                    driver_name="Avery Alias",
+                    driver_id="DRV-ALIAS",
+                    shift_id="SH-MAP-1",
+                ),
+                _make_shift_row(
+                    driver_name="Skipped Ghost",
+                    driver_id="DRV-SKIP",
+                    shift_id="SH-SKIP-1",
+                ),
+            ],
+        ),
+    )
+    decisions_map_avery = (
+        IdentityDecision(
+            source_identity_key="id:DRV-ALIAS",
+            action=IdentityResolutionAction.MAP,
+            target_scheduler_driver_name="  avery  ",
+            external_samsara_id="DRV-ALIAS",
+        ),
+        IdentityDecision(
+            source_identity_key="id:DRV-SKIP",
+            action=IdentityResolutionAction.SKIP,
+        ),
+    )
+
+    # 1. MAP to Avery + SKIP Ghost
+    async with session_factory() as session:
+        before_profiles = list(
+            (
+                await session.execute(
+                    select(DriverProfileORM.name, DriverProfileORM.status)
+                )
+            ).all()
+        )
+        guarded = await _prepare_valid_guarded_ctx(
+            session, [upload], identity_decisions=decisions_map_avery
+        )
+        staged = await stage_import_batch_and_identities_in_session(
+            session, guarded, auth_context=_MGR_A
+        )
+        assert staged.is_noop_duplicate is False
+        assert staged.created_archived_driver_ids == ()
+        assert len(staged.upserted_mapping_ids) == 1
+        assert "id:DRV-SKIP" not in staged.resolved_identities_by_source_key
+        assert (
+            staged.resolved_identities_by_source_key[
+                "id:DRV-ALIAS"
+            ].scheduler_driver_name
+            == "Avery"
+        )
+
+        mp = await session.get(SamsaraDriverMappingORM, staged.upserted_mapping_ids[0])
+        assert mp is not None
+        assert mp.source_key == "id:DRV-ALIAS"
+        assert mp.scheduler_driver_name == "Avery"
+        assert mp.archived_driver_id is None
+        assert mp.version == 1
+
+        # Zero rows for SKIP, zero active enrollment
+        total_arch = await session.scalar(
+            select(func.count()).select_from(PerformanceArchivedDriverORM)
+        )
+        assert int(total_arch or 0) == 0
+        after_profiles = list(
+            (
+                await session.execute(
+                    select(DriverProfileORM.name, DriverProfileORM.status)
+                )
+            ).all()
+        )
+        assert after_profiles == before_profiles
+        await session.commit()
+
+    # 2. Re-MAP DRV-ALIAS from Avery to Jordan -> bumps mapping version to 2
+    decisions_map_jordan = (
+        IdentityDecision(
+            source_identity_key="id:DRV-ALIAS",
+            action=IdentityResolutionAction.MAP,
+            target_scheduler_driver_name="Jordan",
+            external_samsara_id="DRV-ALIAS",
+        ),
+        IdentityDecision(
+            source_identity_key="id:DRV-SKIP",
+            action=IdentityResolutionAction.SKIP,
+        ),
+    )
+    async with session_factory() as session:
+        guarded2 = await _prepare_valid_guarded_ctx(
+            session, [upload], identity_decisions=decisions_map_jordan
+        )
+        staged2 = await stage_import_batch_and_identities_in_session(
+            session, guarded2, auth_context=_MGR_A
+        )
+        mp2 = await session.get(
+            SamsaraDriverMappingORM, staged2.upserted_mapping_ids[0]
+        )
+        assert mp2 is not None
+        assert mp2.scheduler_driver_name == "Jordan"
+        assert mp2.archived_driver_id is None
+        assert mp2.version == 2
+        await session.commit()
+
+    # 3. Fail-closed if a MAP target became Inactive before staging
+    async with session_factory() as session:
+        guarded_pre = await _prepare_valid_guarded_ctx(
+            session, [upload], identity_decisions=decisions_map_jordan
+        )
+        jordan_row = await session.get(DriverProfileORM, "Jordan")
+        assert jordan_row is not None
+        jordan_row.status = "Inactive"
+        await session.flush()
+
+        with pytest.raises(ValueError, match="Active"):
+            await stage_import_batch_and_identities_in_session(
+                session, guarded_pre, auth_context=_MGR_A
+            )
+        await session.rollback()
+
+
+@pytest.mark.asyncio
+async def test_stage_duplicate_committed_digest_is_noop_but_wider_window_stages(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Renamed duplicate committed digest returns is_noop_duplicate=True (0 writes); wider window stages."""
+    await _seed_base_db(session_factory)
+    csv_bytes = _make_csv_bytes(
+        _CSV2_HEADERS,
+        [
+            _make_shift_row(
+                driver_name="Avery", shift_date="2026-12-10", shift_id="SH-DUP-1"
+            ),
+            _make_shift_row(
+                driver_name="Avery",
+                shift_date="2026-12-18",
+                on_duty_start="2026-12-18T06:00:00-08:00",
+                departure="2026-12-18T06:10:00-08:00",
+                ret="2026-12-18T12:40:00-08:00",
+                off_duty="2026-12-18T13:34:00-08:00",
+                shift_id="SH-DUP-2",
+            ),
+        ],
+    )
+    narrow_win = DateWindow(start_date=date(2026, 12, 9), end_date=date(2026, 12, 15))
+    wider_win = DateWindow(start_date=date(2026, 12, 9), end_date=date(2026, 12, 22))
+    orig_upload = RawCsvUpload("original.csv", csv_bytes)
+    renamed_upload = RawCsvUpload("completely_renamed_export.csv", csv_bytes)
+
+    # Seed an already-committed batch matching (content_set_digest, narrow_win)
+    async with session_factory() as session:
+        guarded_seed = await _prepare_valid_guarded_ctx(
+            session, [orig_upload], selected_window=narrow_win
+        )
+        committed_batch = SamsaraImportBatchORM(
+            status="committed",
+            window_start_date=narrow_win.start_date,
+            window_end_date=narrow_win.end_date,
+            source_basenames_json=["original.csv"],
+            file_sha256_hashes_json={
+                "original.csv": guarded_seed.reconciled.proposal.parsed_bundle.files[
+                    0
+                ].sha256
+            },
+            content_set_digest=guarded_seed.preview.source_digest,
+            reconciliation_json={},
+            preview_digest=guarded_seed.preview.preview_fingerprint,
+            yellow_acknowledgements_json={},
+            actor="fleet.manager@example.com",
+            committed_at=datetime(2026, 12, 16, 12, 0, tzinfo=UTC),
+        )
+        session.add(committed_batch)
+        await session.commit()
+        existing_batch_id = int(committed_batch.id)
+
+    # 1. Re-uploading same bytes with RENAMED filename under SAME narrow_win -> no-op duplicate (0 writes)
+    async with session_factory() as session:
+        before_counts = await _table_counts(session)
+        guarded_dup = await _prepare_valid_guarded_ctx(
+            session, [renamed_upload], selected_window=narrow_win
+        )
+        staged_dup = await stage_import_batch_and_identities_in_session(
+            session, guarded_dup, auth_context=_MGR_A
+        )
+        after_counts = await _table_counts(session)
+        assert staged_dup.is_noop_duplicate is True
+        assert staged_dup.batch_id is None
+        assert staged_dup.existing_committed_batch_id == existing_batch_id
+        assert after_counts == before_counts
+
+    # 2. Same bytes under WIDER window -> NOT a duplicate, stages normally!
+    async with session_factory() as session:
+        guarded_wide = await _prepare_valid_guarded_ctx(
+            session, [renamed_upload], selected_window=wider_win
+        )
+        staged_wide = await stage_import_batch_and_identities_in_session(
+            session, guarded_wide, auth_context=_MGR_A
+        )
+        assert staged_wide.is_noop_duplicate is False
+        assert staged_wide.batch_id is not None
+        assert staged_wide.batch_id != existing_batch_id
+        assert staged_wide.existing_committed_batch_id is None
+        assert staged_wide.effective_window == wider_win
+
+    # 3. All-unchanged upload (different file digest, shift already persisted identically) -> no-op
+    ident_avery = CanonicalDriverIdentity.for_scheduler("Avery")
+    async with session_factory() as session:
+        existing_shift = SamsaraShiftRecordORM(
+            canonical_driver_key=ident_avery.canonical_key,
+            shift_date=date(2026, 12, 10),
+            on_duty_start_at=datetime(2026, 12, 10, 14, 0, tzinfo=UTC),
+            first_drive_departure_at=datetime(2026, 12, 10, 14, 10, tzinfo=UTC),
+            last_drive_return_at=datetime(2026, 12, 10, 20, 40, tzinfo=UTC),
+            off_duty_at=datetime(2026, 12, 10, 21, 34, tzinfo=UTC),
+            driving_seconds=23400,
+            break_seconds=3840,
+            speeding_seconds=120,
+            on_duty_seconds=27240,
+            speed_tracked_seconds=23400,
+            displayed_speeding_pct=Decimal("0.51"),
+            duty_record_incomplete=False,
+            quality_codes_json=[],
+            samsara_shift_id="SH-DUP-1",
+            natural_shift_key=compute_natural_shift_key(
+                driver_identity=ident_avery,
+                shift_date=date(2026, 12, 10),
+                on_duty_start_utc=datetime(2026, 12, 10, 14, 0, tzinfo=UTC),
+                first_drive_departure_utc=datetime(2026, 12, 10, 14, 10, tzinfo=UTC),
+                last_drive_return_utc=datetime(2026, 12, 10, 20, 40, tzinfo=UTC),
+                off_duty_utc=datetime(2026, 12, 10, 21, 34, tzinfo=UTC),
+                samsara_shift_id="SH-DUP-1",
+            ),
+            source_import_batch_id=existing_batch_id,
+            last_updated_batch_id=existing_batch_id,
+            version=1,
+        )
+        session.add(existing_shift)
+        await session.commit()
+
+    single_unchanged = RawCsvUpload(
+        "single_unchanged.csv",
+        _make_csv_bytes(
+            _CSV2_HEADERS,
+            [
+                _make_shift_row(
+                    driver_name="Avery", shift_date="2026-12-10", shift_id="SH-DUP-1"
+                )
+            ],
+        ),
+    )
+    async with session_factory() as session:
+        before_counts = await _table_counts(session)
+        guarded_noop = await _prepare_valid_guarded_ctx(
+            session, [single_unchanged], selected_window=wider_win
+        )
+        assert guarded_noop.is_noop is True
+        # Cross-actor mismatch rejected before writes
+        with pytest.raises(ValueError, match="actor"):
+            await stage_import_batch_and_identities_in_session(
+                session, guarded_noop, auth_context=_MGR_B
+            )
+        staged_noop = await stage_import_batch_and_identities_in_session(
+            session, guarded_noop, auth_context=_MGR_A
+        )
+        after_counts = await _table_counts(session)
+        assert staged_noop.is_noop_duplicate is True
+        assert staged_noop.batch_id is None
+        assert staged_noop.existing_committed_batch_id is None
+        assert after_counts == before_counts
+
+
+@pytest.mark.asyncio
+async def test_stage_first_write_and_mapping_write_failures_rollback_on_fresh_connection(
+    tmp_path: Path,
+) -> None:
+    """Trigger aborts on batch insert AND mapping insert leave 0 durable rows on a brand-new connection."""
+    db_file = tmp_path / "test_26b_rollback.db"
+    db_url = f"sqlite+aiosqlite:///{db_file.as_posix()}"
+
+    engine = create_async_engine(db_url, future=True)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    sf = async_sessionmaker(engine, expire_on_commit=False)
+    await _seed_base_db(sf)
+
+    upload = RawCsvUpload(
+        "shifts.csv",
+        _make_csv_bytes(
+            _CSV2_HEADERS,
+            [
+                _make_shift_row(
+                    driver_name="Archived Fail Driver",
+                    driver_id="D-FAIL",
+                    shift_id="SH-FAIL-1",
+                )
+            ],
+        ),
+    )
+    archive_dec = (
+        IdentityDecision(
+            source_identity_key="id:D-FAIL",
+            action=IdentityResolutionAction.ARCHIVE,
+            archived_display_label="Archived Fail Driver",
+            external_samsara_id="D-FAIL",
+        ),
+    )
+
+    try:
+        # Case A: BEFORE INSERT ON samsara_import_batches aborts on the very first write
+        async with engine.begin() as conn:
+            await conn.execute(
+                text(
+                    "CREATE TRIGGER trg_abort_batch_insert "
+                    "BEFORE INSERT ON samsara_import_batches "
+                    "BEGIN SELECT RAISE(ABORT, 'injected batch insert failure'); END;"
+                )
+            )
+        async with sf() as session:
+            guarded = await _prepare_valid_guarded_ctx(
+                session, [upload], identity_decisions=archive_dec
+            )
+            with pytest.raises((IntegrityError, OperationalError)):
+                await stage_import_batch_and_identities_in_session(
+                    session, guarded, auth_context=_MGR_A
+                )
+            await session.rollback()
+
+        async with engine.begin() as conn:
+            await conn.execute(text("DROP TRIGGER trg_abort_batch_insert"))
+
+        # Verify on a BRAND-NEW independent SQLite engine/connection: 0 batches/archives/mappings
+        verify_engine_a = create_async_engine(db_url, future=True)
+        try:
+            verify_sf_a = async_sessionmaker(verify_engine_a, expire_on_commit=False)
+            async with verify_sf_a() as v_sess:
+                counts_a = await _table_counts(v_sess)
+                assert counts_a["samsara_import_batches"] == 0
+                assert counts_a["performance_archived_drivers"] == 0
+                assert counts_a["samsara_driver_mappings"] == 0
+                assert counts_a["driver_profiles"] == 2
+        finally:
+            await verify_engine_a.dispose()
+
+        # Case B: BEFORE INSERT ON samsara_driver_mappings aborts AFTER batch + archived driver flush
+        async with engine.begin() as conn:
+            await conn.execute(
+                text(
+                    "CREATE TRIGGER trg_abort_mapping_insert "
+                    "BEFORE INSERT ON samsara_driver_mappings "
+                    "BEGIN SELECT RAISE(ABORT, 'injected mapping insert failure'); END;"
+                )
+            )
+        async with sf() as session:
+            guarded_b = await _prepare_valid_guarded_ctx(
+                session, [upload], identity_decisions=archive_dec
+            )
+            with pytest.raises((IntegrityError, OperationalError)):
+                await stage_import_batch_and_identities_in_session(
+                    session, guarded_b, auth_context=_MGR_A
+                )
+            await session.rollback()
+
+        async with engine.begin() as conn:
+            await conn.execute(text("DROP TRIGGER trg_abort_mapping_insert"))
+
+        verify_engine_b = create_async_engine(db_url, future=True)
+        try:
+            verify_sf_b = async_sessionmaker(verify_engine_b, expire_on_commit=False)
+            async with verify_sf_b() as v_sess:
+                counts_b = await _table_counts(v_sess)
+                assert counts_b["samsara_import_batches"] == 0
+                assert counts_b["performance_archived_drivers"] == 0
+                assert counts_b["samsara_driver_mappings"] == 0
+                assert counts_b["driver_profiles"] == 2
+        finally:
+            await verify_engine_b.dispose()
+
+        # Case C: Successful stage followed by caller rollback leaves 0 rows (proves NO self-commit!)
+        async with sf() as session:
+            guarded_c = await _prepare_valid_guarded_ctx(
+                session, [upload], identity_decisions=archive_dec
+            )
+            staged_c = await stage_import_batch_and_identities_in_session(
+                session, guarded_c, auth_context=_MGR_A
+            )
+            assert staged_c.batch_id is not None
+            assert len(staged_c.created_archived_driver_ids) == 1
+            assert len(staged_c.upserted_mapping_ids) == 1
+            await session.rollback()
+
+        verify_engine_c = create_async_engine(db_url, future=True)
+        try:
+            verify_sf_c = async_sessionmaker(verify_engine_c, expire_on_commit=False)
+            async with verify_sf_c() as v_sess:
+                counts_c = await _table_counts(v_sess)
+                assert counts_c["samsara_import_batches"] == 0
+                assert counts_c["performance_archived_drivers"] == 0
+                assert counts_c["samsara_driver_mappings"] == 0
+                assert counts_c["driver_profiles"] == 2
+        finally:
+            await verify_engine_c.dispose()
+    finally:
+        await engine.dispose()

@@ -35,9 +35,25 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.auth import AuthContext, format_manager_actor, require_explicit_manager
 from src.models import DriverProfile
-from src.performance_models import DateWindow, IdentityDecision, ImportPreviewResult
+from src.performance_models import (
+    CanonicalDriverIdentity,
+    DateWindow,
+    IdentityDecision,
+    ImportPreviewResult,
+)
 from src.ranking_store import _acquire_d008_system_lock
-from src.samsara_csv import CsvImportLimits, RawCsvUpload, ShiftMatchDecision
+from src.samsara_csv import (
+    CsvImportLimits,
+    RawCsvUpload,
+    ShiftMatchDecision,
+    sanitize_upload_filename,
+)
+from src.samsara_import_store import (
+    find_active_committed_batch_by_digest_in_session,
+    plan_identity_decision_writes_in_session,
+    stage_identity_write_plan_in_session,
+    stage_import_batch_row_in_session,
+)
 from src.samsara_preview import (
     ReconciledImportProposal,
     SamsaraImportPreviewBundle,
@@ -52,7 +68,9 @@ __all__ = [
     "SamsaraImportBlockedError",
     "SamsaraImportCommitError",
     "SamsaraImportStalePreviewError",
+    "StagedBatchIdentityResult",
     "prepare_guarded_import_commit_in_session",
+    "stage_import_batch_and_identities_in_session",
 ]
 
 _REQUIRED_ACK_RECORD_KEYS: frozenset[str] = frozenset(
@@ -449,4 +467,213 @@ async def prepare_guarded_import_commit_in_session(
         acknowledged_yellow_issue_ids=effective_ack_ids,
         yellow_acknowledgement_record=yellow_ack_record,
         checked_at_utc=checked_at_utc,
+    )
+
+
+def _build_sanitized_reconciliation_payload(
+    guarded_ctx: GuardedImportCommitContext,
+) -> dict[str, object]:
+    """Builds a strictly sanitized JSON-safe reconciliation summary (ZERO notes/addresses/PII)."""
+    preview = guarded_ctx.preview
+    reconciled = guarded_ctx.reconciled
+    proposal = reconciled.proposal
+
+    driver_val_counts: dict[str, int] = {}
+    for item in preview.driver_validations:
+        key = item.validation_result.value
+        driver_val_counts[key] = driver_val_counts.get(key, 0) + 1
+
+    hub_val_counts: dict[str, int] = {}
+    for hub_item in preview.hub_summaries:
+        key = hub_item.validation_result.value
+        hub_val_counts[key] = hub_val_counts.get(key, 0) + 1
+
+    return {
+        "rule_version": preview.rule_version,
+        "file_kinds_present": [k.value for k in preview.file_kinds_present],
+        "has_explicit_reporting_window": proposal.has_explicit_reporting_window,
+        "red_count": preview.red_count,
+        "yellow_count": preview.yellow_count,
+        "green_blue_count": preview.green_blue_count,
+        "highest_severity": (
+            preview.highest_severity.value
+            if preview.highest_severity is not None
+            else None
+        ),
+        "issue_codes": sorted({issue.code for issue in preview.issues}),
+        "driver_validation_counts": dict(sorted(driver_val_counts.items())),
+        "hub_summary_validation_counts": dict(sorted(hub_val_counts.items())),
+    }
+
+
+@dataclass(frozen=True)
+class StagedBatchIdentityResult:
+    """Session-bound result of staging a Samsara import batch and identity rows (`26b`)."""
+
+    guarded_context: GuardedImportCommitContext
+    is_noop_duplicate: bool
+    batch_id: int | None
+    existing_committed_batch_id: int | None
+    effective_window: DateWindow
+    resolved_identities_by_source_key: Mapping[str, CanonicalDriverIdentity]
+    provisional_to_real_identity_map: Mapping[str, CanonicalDriverIdentity]
+    created_archived_driver_ids: tuple[int, ...] = ()
+    reused_archived_driver_ids: tuple[int, ...] = ()
+    upserted_mapping_ids: tuple[int, ...] = ()
+    staged_basenames: tuple[str, ...] = ()
+
+
+async def stage_import_batch_and_identities_in_session(
+    session: AsyncSession,
+    guarded_ctx: GuardedImportCommitContext,
+    *,
+    auth_context: AuthContext | None,
+) -> StagedBatchIdentityResult:
+    """Stages sanitized batch provenance and identity rows inside the caller's transaction (`26b`).
+
+    - Enforces `require_explicit_manager(auth_context)` BEFORE ANY SQL.
+    - Returns `is_noop_duplicate=True` with ZERO writes on exact committed `(digest, window)`
+      duplicates or all-unchanged no-ops with zero new/changed identity writes.
+    - Stages `SamsaraImportBatchORM(status='preview')`, `PerformanceArchivedDriverORM`, and
+      `SamsaraDriverMappingORM` via `src.samsara_import_store` (flush only, NEVER commits).
+    - NEVER inserts, updates, or promotes any row in `driver_profiles`.
+    - Maps provisional archived identities to real DB `archived:<id>` identities for `26c`.
+    """
+    # 1. Fail-closed Dispatch Manager authorization & input validation BEFORE ANY SQL.
+    ctx = require_explicit_manager(auth_context)
+    if not isinstance(guarded_ctx, GuardedImportCommitContext):
+        raise TypeError(
+            "guarded_ctx must be a GuardedImportCommitContext, "
+            f"got {type(guarded_ctx).__name__}."
+        )
+    caller_actor = format_manager_actor(ctx)
+    if caller_actor != guarded_ctx.actor:
+        raise ValueError(
+            "Caller manager identity does not match the guarded commit context actor."
+        )
+
+    reconciled = guarded_ctx.reconciled
+    proposal = reconciled.proposal
+    effective_window = (
+        proposal.covered_window
+        or proposal.selected_window
+        or DateWindow(
+            start_date=guarded_ctx.preview_bundle.as_of_date,
+            end_date=guarded_ctx.preview_bundle.as_of_date,
+        )
+    )
+
+    # 2. Exact committed `(content_set_digest, window)` duplicate guard (live DB re-check).
+    existing_dup_batch_id = await find_active_committed_batch_by_digest_in_session(
+        session,
+        content_set_digest=proposal.source_digest,
+        window=effective_window,
+        auth_context=ctx,
+    )
+    if existing_dup_batch_id is not None:
+        return StagedBatchIdentityResult(
+            guarded_context=guarded_ctx,
+            is_noop_duplicate=True,
+            batch_id=None,
+            existing_committed_batch_id=existing_dup_batch_id,
+            effective_window=effective_window,
+            resolved_identities_by_source_key=MappingProxyType(
+                dict(proposal.resolved_identities_by_source_key)
+            ),
+            provisional_to_real_identity_map=MappingProxyType({}),
+        )
+
+    # 3. Validate & plan identity writes read-only BEFORE staging any batch/archive/mapping row.
+    candidates_by_key = {
+        cand.source_identity_key: cand
+        for cand in proposal.identity_classification.candidates
+    }
+    identity_plan = await plan_identity_decision_writes_in_session(
+        session,
+        decisions=proposal.identity_decisions,
+        candidates_by_source_key=candidates_by_key,
+        auth_context=ctx,
+    )
+
+    # 4. All-unchanged no-op guard (zero shift inserts/updates AND zero identity writes).
+    if (
+        proposal.shift_match.insert_count == 0
+        and proposal.shift_match.update_count == 0
+        and not identity_plan.has_effective_writes
+    ):
+        return StagedBatchIdentityResult(
+            guarded_context=guarded_ctx,
+            is_noop_duplicate=True,
+            batch_id=None,
+            existing_committed_batch_id=None,
+            effective_window=effective_window,
+            resolved_identities_by_source_key=MappingProxyType(
+                dict(proposal.resolved_identities_by_source_key)
+            ),
+            provisional_to_real_identity_map=MappingProxyType({}),
+        )
+
+    # 5. Stage sanitized `SamsaraImportBatchORM(status='preview')` (flush only, NO commit).
+    sanitized_basenames: list[str] = []
+    file_hashes: dict[str, str] = {}
+    for parsed_file in proposal.parsed_bundle.files:
+        safe_name = sanitize_upload_filename(parsed_file.filename)
+        sanitized_basenames.append(safe_name)
+        key_name = safe_name
+        suffix = 2
+        while key_name in file_hashes:
+            key_name = f"{safe_name}#{suffix}"
+            suffix += 1
+        file_hashes[key_name] = parsed_file.sha256
+
+    reconciliation_payload = _build_sanitized_reconciliation_payload(guarded_ctx)
+    batch_id = await stage_import_batch_row_in_session(
+        session,
+        window=effective_window,
+        source_basenames=sanitized_basenames,
+        file_sha256_hashes=file_hashes,
+        content_set_digest=proposal.source_digest,
+        reconciliation_payload=reconciliation_payload,
+        inserted_shift_count=proposal.shift_match.insert_count,
+        updated_shift_count=proposal.shift_match.update_count,
+        unchanged_shift_count=proposal.shift_match.unchanged_count,
+        skipped_shift_count=proposal.shift_match.skipped_count,
+        preview_digest=guarded_ctx.preview.preview_fingerprint,
+        auth_context=ctx,
+    )
+
+    # 6. Apply validated archived-driver & mapping writes inside the SAME transaction.
+    identity_writes = await stage_identity_write_plan_in_session(
+        session,
+        identity_plan,
+        auth_context=ctx,
+    )
+
+    # 7. Merge real persisted identities & map provisional archived keys -> real `archived:<id>`.
+    merged_resolved: dict[str, CanonicalDriverIdentity] = dict(
+        proposal.resolved_identities_by_source_key
+    )
+    merged_resolved.update(identity_writes.resolved_by_source_key)
+
+    provisional_to_real: dict[str, CanonicalDriverIdentity] = {}
+    for (
+        skey,
+        prov_ident,
+    ) in proposal.provisional_archived_identities_by_source_key.items():
+        real_ident = merged_resolved.get(skey)
+        if real_ident is not None:
+            provisional_to_real[prov_ident.canonical_key] = real_ident
+
+    return StagedBatchIdentityResult(
+        guarded_context=guarded_ctx,
+        is_noop_duplicate=False,
+        batch_id=batch_id,
+        existing_committed_batch_id=None,
+        effective_window=effective_window,
+        resolved_identities_by_source_key=MappingProxyType(merged_resolved),
+        provisional_to_real_identity_map=MappingProxyType(provisional_to_real),
+        created_archived_driver_ids=identity_writes.created_archived_driver_ids,
+        reused_archived_driver_ids=identity_writes.reused_archived_driver_ids,
+        upserted_mapping_ids=identity_writes.upserted_mapping_ids,
+        staged_basenames=tuple(sanitized_basenames),
     )
