@@ -2522,6 +2522,481 @@ async def list_unified_incidents_in_session(
     return tuple(items)
 
 
+# ==============================================================================
+# 5. COACHING RECORDS & IMMUTABLE PERFORMANCE REVIEW SNAPSHOTS (TASK 18)
+# ==============================================================================
+
+
+def _coerce_coaching_status(status: CoachingStatus | str) -> CoachingStatus:
+    if isinstance(status, CoachingStatus):
+        return status
+    if isinstance(status, str):
+        cleaned = status.strip()
+        try:
+            return CoachingStatus(cleaned)
+        except ValueError as exc:
+            raise ValueError(
+                f"Invalid coaching completion status {status!r}; expected one of "
+                f"{[s.value for s in CoachingStatus]}."
+            ) from exc
+    raise TypeError(
+        f"status must be CoachingStatus or str, got {type(status).__name__}"
+    )
+
+
+def _validate_coaching_dates(
+    coaching_date: date,
+    follow_up_date: date | None,
+) -> tuple[date, date | None]:
+    if not isinstance(coaching_date, date) or isinstance(coaching_date, datetime):
+        raise TypeError(
+            f"coaching_date must be datetime.date, got {type(coaching_date).__name__}"
+        )
+    if follow_up_date is not None:
+        if not isinstance(follow_up_date, date) or isinstance(follow_up_date, datetime):
+            raise TypeError(
+                "follow_up_date must be datetime.date or None, "
+                f"got {type(follow_up_date).__name__}"
+            )
+        if follow_up_date < coaching_date:
+            raise ValueError(
+                f"follow_up_date ({follow_up_date.isoformat()}) cannot precede "
+                f"coaching_date ({coaching_date.isoformat()})."
+            )
+    return coaching_date, follow_up_date
+
+
+async def create_coaching_record_in_session(
+    session: AsyncSession,
+    *,
+    driver_identity: CanonicalDriverIdentity | str,
+    coaching_date: date,
+    agreed_objectives: str,
+    auth_context: AuthContext | None,
+    manager_notes: str = "",
+    follow_up_date: date | None = None,
+    status: CoachingStatus | str = CoachingStatus.OPEN,
+) -> DriverCoachingRecordDTO:
+    """Creates a Manager-only dated 1-on-1 coaching record (flushes only)."""
+    ctx = require_explicit_manager(auth_context)
+    c_date, f_date = _validate_coaching_dates(coaching_date, follow_up_date)
+    clean_objectives = _clean_optional_str(agreed_objectives, "agreed_objectives")
+    if clean_objectives is None:
+        raise ValueError("agreed_objectives must be non-empty.")
+    if not isinstance(manager_notes, str):
+        raise TypeError(
+            f"manager_notes must be str, got {type(manager_notes).__name__}"
+        )
+    clean_notes = manager_notes.strip()
+    coerced_status = _coerce_coaching_status(status)
+
+    archived_labels, scheduler_display_names = await _load_identity_display_lookups(
+        session
+    )
+    identity = coerce_driver_identity(
+        driver_identity,
+        archived_labels=archived_labels,
+        scheduler_display_names=scheduler_display_names,
+    )
+    if (
+        identity.kind is DriverIdentityKind.ARCHIVED
+        and identity.archived_driver_id is not None
+        and identity.archived_driver_id not in archived_labels
+    ):
+        archived_labels[identity.archived_driver_id] = (
+            identity.display_label,
+            identity.external_samsara_id,
+        )
+
+    actor = _actor_from_ctx(ctx)
+    now_utc = datetime.now(UTC)
+
+    row = DriverCoachingRecordORM(
+        canonical_driver_key=identity.canonical_key,
+        coaching_date=c_date,
+        agreed_objectives=clean_objectives,
+        manager_notes=clean_notes,
+        follow_up_date=f_date,
+        completion_status=coerced_status.value,
+        created_by=actor,
+        updated_by=actor,
+        created_at=now_utc,
+        updated_at=now_utc,
+        version=1,
+    )
+    session.add(row)
+    await session.flush()
+
+    return _coaching_orm_to_dto(
+        row,
+        archived_labels=archived_labels,
+        scheduler_display_names=scheduler_display_names,
+        attached_review_snapshot_id=None,
+    )
+
+
+async def get_coaching_record_in_session(
+    session: AsyncSession,
+    coaching_id: int,
+    *,
+    auth_context: AuthContext | None,
+) -> DriverCoachingRecordDTO | None:
+    """Reads a single Manager-only coaching record by ID with any attached review ID."""
+    require_explicit_manager(auth_context)
+    if (
+        isinstance(coaching_id, bool)
+        or not isinstance(coaching_id, int)
+        or coaching_id < 1
+    ):
+        raise ValueError(f"coaching_id must be a positive int, got {coaching_id!r}")
+
+    row = await session.get(DriverCoachingRecordORM, int(coaching_id))
+    if row is None:
+        return None
+
+    attached_rev_id = (
+        await session.execute(
+            select(PerformanceReviewSnapshotORM.id)
+            .where(PerformanceReviewSnapshotORM.coaching_record_id == int(coaching_id))
+            .order_by(PerformanceReviewSnapshotORM.id.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    archived_labels, scheduler_display_names = await _load_identity_display_lookups(
+        session
+    )
+    return _coaching_orm_to_dto(
+        row,
+        archived_labels=archived_labels,
+        scheduler_display_names=scheduler_display_names,
+        attached_review_snapshot_id=(
+            int(attached_rev_id) if attached_rev_id is not None else None
+        ),
+    )
+
+
+async def list_coaching_records_in_session(
+    session: AsyncSession,
+    *,
+    auth_context: AuthContext | None,
+    driver_key: str | None = None,
+) -> tuple[DriverCoachingRecordDTO, ...]:
+    """Lists Manager-only coaching records newest-first, annotated with attached review IDs."""
+    require_explicit_manager(auth_context)
+
+    stmt = select(DriverCoachingRecordORM)
+    if driver_key is not None and driver_key.strip():
+        stmt = stmt.where(
+            DriverCoachingRecordORM.canonical_driver_key == driver_key.strip()
+        )
+    stmt = stmt.order_by(
+        DriverCoachingRecordORM.coaching_date.desc(),
+        DriverCoachingRecordORM.id.desc(),
+    )
+    rows = (await session.execute(stmt)).scalars().all()
+    if not rows:
+        return ()
+
+    coaching_ids = [int(r.id) for r in rows]
+    rev_links = (
+        await session.execute(
+            select(
+                PerformanceReviewSnapshotORM.coaching_record_id,
+                PerformanceReviewSnapshotORM.id,
+            )
+            .where(PerformanceReviewSnapshotORM.coaching_record_id.in_(coaching_ids))
+            .order_by(PerformanceReviewSnapshotORM.id.desc())
+        )
+    ).all()
+    attached_map: dict[int, int] = {}
+    for c_id, r_id in rev_links:
+        if c_id is not None:
+            attached_map.setdefault(int(c_id), int(r_id))
+
+    archived_labels, scheduler_display_names = await _load_identity_display_lookups(
+        session
+    )
+    return tuple(
+        _coaching_orm_to_dto(
+            r,
+            archived_labels=archived_labels,
+            scheduler_display_names=scheduler_display_names,
+            attached_review_snapshot_id=attached_map.get(int(r.id)),
+        )
+        for r in rows
+    )
+
+
+async def update_coaching_record_in_session(
+    session: AsyncSession,
+    coaching_id: int,
+    *,
+    expected_version: int,
+    auth_context: AuthContext | None,
+    coaching_date: date | None = None,
+    agreed_objectives: str | None = None,
+    manager_notes: Any = _UNSET,
+    follow_up_date: Any = _UNSET,
+    status: CoachingStatus | str | None = None,
+) -> DriverCoachingRecordDTO:
+    """Optimistically locked update of a Manager-only coaching record (flushes only)."""
+    ctx = require_explicit_manager(auth_context)
+    exp_ver = _validate_expected_version(expected_version)
+    if (
+        isinstance(coaching_id, bool)
+        or not isinstance(coaching_id, int)
+        or coaching_id < 1
+    ):
+        raise ValueError(f"coaching_id must be a positive int, got {coaching_id!r}")
+
+    stmt = (
+        select(DriverCoachingRecordORM)
+        .where(DriverCoachingRecordORM.id == int(coaching_id))
+        .with_for_update()
+    )
+    row = (await session.execute(stmt)).scalars().first()
+    if row is None:
+        raise PerformanceNotFoundError(f"Coaching record id={coaching_id} not found.")
+    if int(row.version) != exp_ver:
+        raise PerformanceConflictError(
+            f"Stale version for coaching record id={coaching_id}: "
+            f"expected version {exp_ver}, current version is {row.version}."
+        )
+
+    new_c_date = coaching_date if coaching_date is not None else row.coaching_date
+    new_f_date = follow_up_date if follow_up_date is not _UNSET else row.follow_up_date
+    validated_c_date, validated_f_date = _validate_coaching_dates(
+        new_c_date, new_f_date
+    )
+
+    if agreed_objectives is not None:
+        clean_obj = _clean_optional_str(agreed_objectives, "agreed_objectives")
+        if clean_obj is None:
+            raise ValueError("agreed_objectives must be non-empty.")
+        row.agreed_objectives = clean_obj
+
+    if manager_notes is not _UNSET:
+        if not isinstance(manager_notes, str):
+            raise TypeError(
+                f"manager_notes must be str, got {type(manager_notes).__name__}"
+            )
+        row.manager_notes = manager_notes.strip()
+
+    if status is not None:
+        row.completion_status = _coerce_coaching_status(status).value
+
+    actor = _actor_from_ctx(ctx)
+    now_utc = datetime.now(UTC)
+
+    row.coaching_date = validated_c_date
+    row.follow_up_date = validated_f_date
+    row.version = int(row.version) + 1
+    row.updated_by = actor
+    row.updated_at = now_utc
+
+    await session.flush()
+
+    attached_rev_id = (
+        await session.execute(
+            select(PerformanceReviewSnapshotORM.id)
+            .where(PerformanceReviewSnapshotORM.coaching_record_id == int(coaching_id))
+            .order_by(PerformanceReviewSnapshotORM.id.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    archived_labels, scheduler_display_names = await _load_identity_display_lookups(
+        session
+    )
+    return _coaching_orm_to_dto(
+        row,
+        archived_labels=archived_labels,
+        scheduler_display_names=scheduler_display_names,
+        attached_review_snapshot_id=(
+            int(attached_rev_id) if attached_rev_id is not None else None
+        ),
+    )
+
+
+async def create_review_snapshot_in_session(
+    session: AsyncSession,
+    *,
+    driver_identity: CanonicalDriverIdentity | str,
+    as_of_date: date,
+    window: DateWindow,
+    kpi_payload: Mapping[str, Any],
+    eligibility_payload: Mapping[str, Any],
+    auth_context: AuthContext | None,
+    source_batch_ids: Sequence[int] = (),
+    coaching_record_id: int | None = None,
+    as_of_utc: datetime | None = None,
+) -> PerformanceReviewSnapshotDTO:
+    """Appends one strictly immutable `performance_review_snapshots` row (flushes only).
+
+    Historical review snapshots have NO update or overwrite operation.
+    """
+    ctx = require_explicit_manager(auth_context)
+    if not isinstance(as_of_date, date) or isinstance(as_of_date, datetime):
+        raise TypeError(
+            f"as_of_date must be datetime.date, got {type(as_of_date).__name__}"
+        )
+    if not isinstance(window, DateWindow):
+        raise TypeError(f"window must be DateWindow, got {type(window).__name__}")
+    if not isinstance(kpi_payload, Mapping):
+        raise TypeError("kpi_payload must be a Mapping.")
+    if not isinstance(eligibility_payload, Mapping):
+        raise TypeError("eligibility_payload must be a Mapping.")
+
+    clean_batch_ids: list[int] = []
+    for b_id in source_batch_ids:
+        if isinstance(b_id, bool) or not isinstance(b_id, int) or b_id < 1:
+            raise ValueError(
+                f"source_batch_ids entries must be positive ints, got {b_id!r}"
+            )
+        if b_id not in clean_batch_ids:
+            clean_batch_ids.append(int(b_id))
+    clean_batch_ids.sort()
+
+    archived_labels, scheduler_display_names = await _load_identity_display_lookups(
+        session
+    )
+    identity = coerce_driver_identity(
+        driver_identity,
+        archived_labels=archived_labels,
+        scheduler_display_names=scheduler_display_names,
+    )
+    if (
+        identity.kind is DriverIdentityKind.ARCHIVED
+        and identity.archived_driver_id is not None
+        and identity.archived_driver_id not in archived_labels
+    ):
+        archived_labels[identity.archived_driver_id] = (
+            identity.display_label,
+            identity.external_samsara_id,
+        )
+
+    resolved_coaching_id: int | None = None
+    if coaching_record_id is not None:
+        if (
+            isinstance(coaching_record_id, bool)
+            or not isinstance(coaching_record_id, int)
+            or coaching_record_id < 1
+        ):
+            raise ValueError(
+                f"coaching_record_id must be a positive int, got {coaching_record_id!r}"
+            )
+        coaching_row = await session.get(
+            DriverCoachingRecordORM, int(coaching_record_id)
+        )
+        if coaching_row is None:
+            raise PerformanceNotFoundError(
+                f"Coaching record id={coaching_record_id} not found."
+            )
+        if coaching_row.canonical_driver_key != identity.canonical_key:
+            raise ValueError(
+                f"Coaching record id={coaching_record_id} belongs to "
+                f"{coaching_row.canonical_driver_key!r}, not {identity.canonical_key!r}."
+            )
+        resolved_coaching_id = int(coaching_record_id)
+
+    now_utc = (
+        _normalize_aware_utc_datetime(as_of_utc, "as_of_utc")
+        if as_of_utc is not None
+        else datetime.now(UTC)
+    )
+    assert now_utc is not None
+    actor = _actor_from_ctx(ctx)
+
+    payload_json: dict[str, Any] = {
+        "driver_display_label": identity.display_label,
+        "as_of_utc": now_utc.isoformat(),
+        "source_batch_ids": clean_batch_ids,
+        "kpi_payload": dict(kpi_payload),
+        "eligibility_payload": dict(eligibility_payload),
+    }
+
+    snap_orm = PerformanceReviewSnapshotORM(
+        canonical_driver_key=identity.canonical_key,
+        as_of_date=as_of_date,
+        window_start_date=window.start_date,
+        window_end_date=window.end_date,
+        actor=actor,
+        snapshot_payload_json=payload_json,
+        coaching_record_id=resolved_coaching_id,
+        created_at=now_utc,
+    )
+    session.add(snap_orm)
+    await session.flush()
+
+    return _review_snapshot_orm_to_dto(
+        snap_orm,
+        archived_labels=archived_labels,
+        scheduler_display_names=scheduler_display_names,
+    )
+
+
+async def get_review_snapshot_in_session(
+    session: AsyncSession,
+    snapshot_id: int,
+    *,
+    auth_context: AuthContext | None,
+) -> PerformanceReviewSnapshotDTO | None:
+    """Reads a single frozen historical `PerformanceReviewSnapshotDTO` by ID."""
+    require_explicit_manager(auth_context)
+    if (
+        isinstance(snapshot_id, bool)
+        or not isinstance(snapshot_id, int)
+        or snapshot_id < 1
+    ):
+        raise ValueError(f"snapshot_id must be a positive int, got {snapshot_id!r}")
+
+    row = await session.get(PerformanceReviewSnapshotORM, int(snapshot_id))
+    if row is None:
+        return None
+    archived_labels, scheduler_display_names = await _load_identity_display_lookups(
+        session
+    )
+    return _review_snapshot_orm_to_dto(
+        row,
+        archived_labels=archived_labels,
+        scheduler_display_names=scheduler_display_names,
+    )
+
+
+async def list_review_snapshots_in_session(
+    session: AsyncSession,
+    *,
+    auth_context: AuthContext | None,
+    driver_key: str | None = None,
+) -> tuple[PerformanceReviewSnapshotDTO, ...]:
+    """Lists frozen historical `PerformanceReviewSnapshotDTO` rows newest-first."""
+    require_explicit_manager(auth_context)
+
+    stmt = select(PerformanceReviewSnapshotORM)
+    if driver_key is not None and driver_key.strip():
+        stmt = stmt.where(
+            PerformanceReviewSnapshotORM.canonical_driver_key == driver_key.strip()
+        )
+    stmt = stmt.order_by(
+        PerformanceReviewSnapshotORM.as_of_date.desc(),
+        PerformanceReviewSnapshotORM.id.desc(),
+    )
+    rows = (await session.execute(stmt)).scalars().all()
+    if not rows:
+        return ()
+
+    archived_labels, scheduler_display_names = await _load_identity_display_lookups(
+        session
+    )
+    return tuple(
+        _review_snapshot_orm_to_dto(
+            r,
+            archived_labels=archived_labels,
+            scheduler_display_names=scheduler_display_names,
+        )
+        for r in rows
+    )
+
+
 __all__ = [
     "VALID_EXCEPTION_UPDATE_ACTIONS",
     "PerformanceArchivedDriverDTO",
@@ -2534,16 +3009,23 @@ __all__ = [
     "UnifiedIncidentRecordDTO",
     "append_exception_audit_log_in_session",
     "coerce_driver_identity",
+    "create_coaching_record_in_session",
     "create_performance_exception_in_session",
+    "create_review_snapshot_in_session",
+    "get_coaching_record_in_session",
     "get_performance_exception_in_session",
     "get_performance_policy_in_session",
+    "get_review_snapshot_in_session",
+    "list_coaching_records_in_session",
     "list_exception_audit_logs_in_session",
     "list_import_batches_in_session",
     "list_performance_exceptions_in_session",
+    "list_review_snapshots_in_session",
     "list_unified_incidents_in_session",
     "load_performance_data_bundle_in_session",
     "load_scorecard_ranking_inputs_in_session",
     "parse_canonical_driver_identity",
     "soft_delete_performance_exception_in_session",
+    "update_coaching_record_in_session",
     "update_performance_exception_in_session",
 ]

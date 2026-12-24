@@ -16,7 +16,8 @@ from __future__ import annotations
 import logging
 from collections.abc import Awaitable, Callable
 from contextlib import AbstractAsyncContextManager
-from datetime import date, datetime
+from dataclasses import replace
+from datetime import UTC, date, datetime
 from typing import Any, Literal, TypeVar
 
 from sqlalchemy import select
@@ -29,6 +30,7 @@ from src.database import (
     SystemConstraintParamsORM,
     init_db,
 )
+from src.models import get_hub_today
 from src.performance_engine import (
     DailyTrendPointDTO,
     build_driver_scorecard,
@@ -38,13 +40,17 @@ from src.performance_engine import (
 )
 from src.performance_models import (
     CanonicalDriverIdentity,
+    CoachingStatus,
     DateWindow,
+    DriverCoachingRecordDTO,
     DriverScorecardProjection,
     ExceptionExclusionFlags,
     HubOverviewProjection,
     PerformanceExceptionAuditDTO,
     PerformanceExceptionCategory,
     PerformanceExceptionDTO,
+    PerformancePolicyConfig,
+    PerformanceReviewSnapshotDTO,
     VerifiedAttendanceEventDTO,
 )
 from src.performance_store import (
@@ -56,14 +62,21 @@ from src.performance_store import (
     SamsaraImportBatchSummaryDTO,
     UnifiedIncidentRecordDTO,
     coerce_driver_identity,
+    create_coaching_record_in_session,
     create_performance_exception_in_session,
+    create_review_snapshot_in_session,
+    get_coaching_record_in_session,
     get_performance_exception_in_session,
+    get_review_snapshot_in_session,
+    list_coaching_records_in_session,
     list_exception_audit_logs_in_session,
     list_import_batches_in_session,
     list_performance_exceptions_in_session,
+    list_review_snapshots_in_session,
     list_unified_incidents_in_session,
     load_performance_data_bundle_in_session,
     soft_delete_performance_exception_in_session,
+    update_coaching_record_in_session,
     update_performance_exception_in_session,
 )
 from src.swap_routes import AttendanceConflictError, update_call_out_excused
@@ -680,6 +693,372 @@ async def load_daily_trend_points(
     return await _run_read(_op, session_factory=session_factory)
 
 
+# ==============================================================================
+# 4. COACHING RECORDS & IMMUTABLE FROZEN PERFORMANCE REVIEWS (TASK 18)
+# ==============================================================================
+
+
+def _serialize_scorecard_for_review_snapshot(
+    scorecard: DriverScorecardProjection,
+    policy: PerformancePolicyConfig,
+) -> tuple[dict[str, Any], dict[str, Any], tuple[int, ...]]:
+    """Freezes point-in-time scorecard KPIs, eligibility, policy, and batch provenance."""
+    prod = scorecard.productivity
+    att = scorecard.attendance
+    safety = scorecard.safety
+    cov = scorecard.coverage
+
+    kpi_payload: dict[str, Any] = {
+        "driver_key": scorecard.driver_identity.canonical_key,
+        "driver_label": scorecard.driver_identity.display_label,
+        "shift_type": scorecard.shift_type,
+        "is_active_roster": scorecard.is_active_roster,
+        "window_start": scorecard.window.start_date.isoformat(),
+        "window_end": scorecard.window.end_date.isoformat(),
+        "policy": {
+            "driving_target_minutes": policy.driving_target_minutes,
+            "min_performance_shifts": policy.min_performance_shifts,
+            "short_shift_display_minutes": policy.short_shift_display_minutes,
+            "morning_shift_start_time": policy.morning_shift_start_time.isoformat(),
+            "afternoon_shift_start_time": policy.afternoon_shift_start_time.isoformat(),
+            "shift_midpoint_cutoff_time": policy.shift_midpoint_cutoff_time.isoformat(),
+            "use_scorecard_ranking_inputs": policy.use_scorecard_ranking_inputs,
+        },
+        "productivity": {
+            "total_shifts": prod.total_shifts,
+            "raw_total_driving_seconds": prod.raw_total_driving_seconds,
+            "raw_avg_driving_seconds": prod.raw_avg_driving_seconds,
+            "adjusted_eligible_drive_n": prod.adjusted_eligible_drive_n,
+            "adjusted_total_driving_seconds": prod.adjusted_total_driving_seconds,
+            "adjusted_avg_driving_seconds": prod.adjusted_avg_driving_seconds,
+            "credited_avg_driving_seconds": prod.credited_avg_driving_seconds,
+            "credited_drive_score_pct": prod.credited_drive_score_pct,
+            "duty_eligible_n": prod.duty_eligible_n,
+            "duty_incomplete_n": prod.duty_incomplete_n,
+            "total_on_duty_seconds": prod.total_on_duty_seconds,
+            "avg_on_duty_seconds": prod.avg_on_duty_seconds,
+            "break_n": prod.break_n,
+            "total_break_seconds": prod.total_break_seconds,
+            "avg_break_seconds": prod.avg_break_seconds,
+            "shifts_gte_6h": prod.shifts_gte_6h,
+            "shifts_gte_target": prod.shifts_gte_target,
+            "shifts_gte_6h30_fixed": prod.shifts_gte_6h30_fixed,
+            "shifts_gte_7h": prod.shifts_gte_7h,
+            "shifts_lt_6h": prod.shifts_lt_6h,
+            "shifts_lt_4h": prod.shifts_lt_4h,
+            "shifts_lt_short_threshold": prod.shifts_lt_short_threshold,
+            "driving_target_minutes": prod.driving_target_minutes,
+            "short_shift_threshold_minutes": prod.short_shift_threshold_minutes,
+            "raw_target_attainment_pct": prod.raw_target_attainment_pct,
+            "adjusted_target_attainment_pct": prod.adjusted_target_attainment_pct,
+            "adjusted_target_eligible_n": prod.adjusted_target_eligible_n,
+            "raw_short_shift_rate_pct": prod.raw_short_shift_rate_pct,
+            "adjusted_short_shift_rate_pct": prod.adjusted_short_shift_rate_pct,
+            "adjusted_short_eligible_n": prod.adjusted_short_eligible_n,
+            "departure_delay_qualifying_n": prod.departure_delay.qualifying_n,
+            "departure_delay_avg_minutes": prod.departure_delay.avg_delay_minutes,
+            "applied_exception_reasons": list(prod.applied_exception_reasons),
+        },
+        "attendance": {
+            "total_scheduled_shifts": att.total_scheduled_shifts,
+            "effective_scheduled_shifts": att.effective_scheduled_shifts,
+            "unexcused_absences": att.unexcused_absences,
+            "excused_absences": att.excused_absences,
+            "unexcused_tardies": att.unexcused_tardies,
+            "excused_tardies": att.excused_tardies,
+            "verified_worked_opportunities": att.verified_worked_opportunities,
+            "on_time_pct": att.on_time_pct,
+            "attendance_reliability_pct": att.attendance_reliability_pct,
+            "total_minutes_late": att.total_minutes_late,
+            "known_tardy_minutes_n": att.known_tardy_minutes_n,
+            "avg_minutes_late": att.avg_minutes_late,
+            "cancellation_count": att.cancellation_count,
+            "applied_exception_reasons": list(att.applied_exception_reasons),
+        },
+        "safety": {
+            "total_speeding_seconds": safety.total_speeding_seconds,
+            "total_speed_tracked_seconds": safety.total_speed_tracked_seconds,
+            "pooled_speeding_pct": safety.pooled_speeding_pct,
+            "provenance": safety.provenance.value,
+            "eligible_n": safety.eligible_n,
+            "source_batch_id": safety.source_batch_id,
+            "bridge_precision": safety.bridge_precision,
+            "approx_vs_total_drive_pct": safety.approx_vs_total_drive_pct,
+        },
+        "coverage": {
+            "latest_shift_date": (
+                cov.latest_shift_date.isoformat()
+                if cov.latest_shift_date is not None
+                else None
+            ),
+            "days_with_data": cov.days_with_data,
+            "total_shifts": cov.total_shifts,
+            "complete_duty_shifts": cov.complete_duty_shifts,
+            "incomplete_duty_shifts": cov.incomplete_duty_shifts,
+            "speed_tracked_shifts": cov.speed_tracked_shifts,
+            "is_stale": cov.is_stale,
+            "is_incomplete": cov.is_incomplete,
+            "warning_messages": list(cov.warning_messages),
+        },
+        "period_deltas": [
+            {
+                "metric_key": d.metric_key,
+                "current_value": d.current_value,
+                "previous_value": d.previous_value,
+                "delta_value": d.delta_value,
+                "unit": d.unit,
+            }
+            for d in scorecard.period_deltas
+        ],
+    }
+
+    eligibility_payload: dict[str, Any] = {
+        m.metric_key: {
+            "raw_value": m.raw_value,
+            "adjusted_value": m.adjusted_value,
+            "credited_value": m.credited_value,
+            "eligible_n": m.eligible_n,
+            "raw_n": m.raw_n,
+            "is_eligible": m.is_eligible,
+            "provenance": m.provenance,
+            "skipped_reason": (
+                m.skipped_reason.value if m.skipped_reason is not None else None
+            ),
+            "source_batch_id": m.source_batch_id,
+            "applied_exception_reasons": list(m.applied_exception_reasons),
+        }
+        for m in scorecard.metrics
+    }
+
+    batch_ids: set[int] = set()
+    for shift in scorecard.shifts:
+        if shift.source_import_batch_id is not None:
+            batch_ids.add(int(shift.source_import_batch_id))
+        if shift.last_updated_batch_id is not None:
+            batch_ids.add(int(shift.last_updated_batch_id))
+    if safety.source_batch_id is not None:
+        batch_ids.add(int(safety.source_batch_id))
+
+    return (kpi_payload, eligibility_payload, tuple(sorted(batch_ids)))
+
+
+async def create_coaching_record(
+    *,
+    driver_identity: CanonicalDriverIdentity | str,
+    coaching_date: date,
+    agreed_objectives: str,
+    manager_notes: str = "",
+    follow_up_date: date | None = None,
+    status: CoachingStatus | str = CoachingStatus.OPEN,
+    attach_review_window: DateWindow | None = None,
+    as_of_date: date | None = None,
+    auth_context: AuthContext | None = None,
+    session_factory: SessionFactory | None = None,
+) -> tuple[DriverCoachingRecordDTO, PerformanceReviewSnapshotDTO | None]:
+    """Creates a Manager-only coaching record and optional attached frozen review atomically.
+
+    When `attach_review_window` is provided, both the `driver_coaching_records` row and
+    the frozen `performance_review_snapshots` row (projected from the exact same
+    `load_driver_scorecard` data cut) are written in ONE atomic transaction; if the
+    review snapshot insert fails, the coaching record rolls back cleanly.
+    """
+    ctx = require_explicit_manager(auth_context)
+
+    async def _op(
+        db: AsyncSession,
+    ) -> tuple[DriverCoachingRecordDTO, PerformanceReviewSnapshotDTO | None]:
+        coaching_dto = await create_coaching_record_in_session(
+            db,
+            driver_identity=driver_identity,
+            coaching_date=coaching_date,
+            agreed_objectives=agreed_objectives,
+            manager_notes=manager_notes,
+            follow_up_date=follow_up_date,
+            status=status,
+            auth_context=ctx,
+        )
+        if attach_review_window is None:
+            return (coaching_dto, None)
+
+        effective_as_of = as_of_date if as_of_date is not None else get_hub_today()
+        bundle = await load_performance_data_bundle_in_session(
+            db,
+            window=attach_review_window,
+            auth_context=ctx,
+            as_of_date=effective_as_of,
+            include_previous_window=True,
+            include_coaching_and_reviews=False,
+            seed_defaults=False,
+        )
+        scorecard = _project_driver_scorecard_from_bundle(
+            bundle, coaching_dto.driver_identity
+        )
+        kpi_payload, elig_payload, source_batches = (
+            _serialize_scorecard_for_review_snapshot(scorecard, bundle.policy)
+        )
+        snapshot_dto = await create_review_snapshot_in_session(
+            db,
+            driver_identity=scorecard.driver_identity,
+            as_of_date=effective_as_of,
+            window=attach_review_window,
+            kpi_payload=kpi_payload,
+            eligibility_payload=elig_payload,
+            source_batch_ids=source_batches,
+            coaching_record_id=coaching_dto.coaching_id,
+            as_of_utc=datetime.now(UTC),
+            auth_context=ctx,
+        )
+        linked_coaching = replace(
+            coaching_dto, attached_review_snapshot_id=snapshot_dto.snapshot_id
+        )
+        return (linked_coaching, snapshot_dto)
+
+    return await _run_write(_op, session_factory=session_factory)
+
+
+async def update_coaching_record(
+    coaching_id: int,
+    *,
+    expected_version: int,
+    coaching_date: date | None = None,
+    agreed_objectives: str | None = None,
+    manager_notes: Any = _UNSET,
+    follow_up_date: Any = _UNSET,
+    status: CoachingStatus | str | None = None,
+    auth_context: AuthContext | None = None,
+    session_factory: SessionFactory | None = None,
+) -> DriverCoachingRecordDTO:
+    """Updates an existing Manager-only coaching record under optimistic version locking."""
+    ctx = require_explicit_manager(auth_context)
+
+    async def _op(db: AsyncSession) -> DriverCoachingRecordDTO:
+        return await update_coaching_record_in_session(
+            db,
+            coaching_id,
+            expected_version=expected_version,
+            coaching_date=coaching_date,
+            agreed_objectives=agreed_objectives,
+            manager_notes=manager_notes,
+            follow_up_date=follow_up_date,
+            status=status,
+            auth_context=ctx,
+        )
+
+    return await _run_write(_op, session_factory=session_factory)
+
+
+async def get_coaching_record(
+    coaching_id: int,
+    *,
+    auth_context: AuthContext | None = None,
+    session_factory: SessionFactory | None = None,
+) -> DriverCoachingRecordDTO | None:
+    """Reads a single Manager-only coaching record by ID."""
+    ctx = require_explicit_manager(auth_context)
+
+    async def _op(db: AsyncSession) -> DriverCoachingRecordDTO | None:
+        return await get_coaching_record_in_session(db, coaching_id, auth_context=ctx)
+
+    return await _run_read(_op, session_factory=session_factory)
+
+
+async def list_coaching_records(
+    *,
+    driver_key: str | None = None,
+    auth_context: AuthContext | None = None,
+    session_factory: SessionFactory | None = None,
+) -> tuple[DriverCoachingRecordDTO, ...]:
+    """Lists Manager-only coaching records newest-first."""
+    ctx = require_explicit_manager(auth_context)
+
+    async def _op(db: AsyncSession) -> tuple[DriverCoachingRecordDTO, ...]:
+        return await list_coaching_records_in_session(
+            db, auth_context=ctx, driver_key=driver_key
+        )
+
+    return await _run_read(_op, session_factory=session_factory)
+
+
+async def save_performance_review_snapshot(
+    driver_identity_or_key: CanonicalDriverIdentity | str,
+    *,
+    window: DateWindow,
+    as_of_date: date | None = None,
+    coaching_record_id: int | None = None,
+    auth_context: AuthContext | None = None,
+    session_factory: SessionFactory | None = None,
+) -> PerformanceReviewSnapshotDTO:
+    """Standalone 1-click frozen review snapshot using the exact `load_driver_scorecard` cut.
+
+    Persisted review snapshots are strictly immutable: no update/overwrite endpoint exists.
+    """
+    ctx = require_explicit_manager(auth_context)
+
+    async def _op(db: AsyncSession) -> PerformanceReviewSnapshotDTO:
+        effective_as_of = as_of_date if as_of_date is not None else get_hub_today()
+        bundle = await load_performance_data_bundle_in_session(
+            db,
+            window=window,
+            auth_context=ctx,
+            as_of_date=effective_as_of,
+            include_previous_window=True,
+            include_coaching_and_reviews=False,
+            seed_defaults=False,
+        )
+        scorecard = _project_driver_scorecard_from_bundle(
+            bundle, driver_identity_or_key
+        )
+        kpi_payload, elig_payload, source_batches = (
+            _serialize_scorecard_for_review_snapshot(scorecard, bundle.policy)
+        )
+        return await create_review_snapshot_in_session(
+            db,
+            driver_identity=scorecard.driver_identity,
+            as_of_date=effective_as_of,
+            window=window,
+            kpi_payload=kpi_payload,
+            eligibility_payload=elig_payload,
+            source_batch_ids=source_batches,
+            coaching_record_id=coaching_record_id,
+            as_of_utc=datetime.now(UTC),
+            auth_context=ctx,
+        )
+
+    return await _run_write(_op, session_factory=session_factory)
+
+
+async def get_performance_review_snapshot(
+    snapshot_id: int,
+    *,
+    auth_context: AuthContext | None = None,
+    session_factory: SessionFactory | None = None,
+) -> PerformanceReviewSnapshotDTO | None:
+    """Reads a single frozen historical `PerformanceReviewSnapshotDTO` by ID."""
+    ctx = require_explicit_manager(auth_context)
+
+    async def _op(db: AsyncSession) -> PerformanceReviewSnapshotDTO | None:
+        return await get_review_snapshot_in_session(db, snapshot_id, auth_context=ctx)
+
+    return await _run_read(_op, session_factory=session_factory)
+
+
+async def list_performance_review_snapshots(
+    *,
+    driver_key: str | None = None,
+    auth_context: AuthContext | None = None,
+    session_factory: SessionFactory | None = None,
+) -> tuple[PerformanceReviewSnapshotDTO, ...]:
+    """Lists frozen historical `PerformanceReviewSnapshotDTO` rows newest-first."""
+    ctx = require_explicit_manager(auth_context)
+
+    async def _op(db: AsyncSession) -> tuple[PerformanceReviewSnapshotDTO, ...]:
+        return await list_review_snapshots_in_session(
+            db, auth_context=ctx, driver_key=driver_key
+        )
+
+    return await _run_read(_op, session_factory=session_factory)
+
+
 __all__ = [
     "DailyTrendPointDTO",
     "PerformanceConflictError",
@@ -688,17 +1067,24 @@ __all__ = [
     "SamsaraImportBatchSummaryDTO",
     "SessionFactory",
     "UnifiedIncidentRecordDTO",
+    "create_coaching_record",
     "create_performance_exception",
+    "get_coaching_record",
     "get_performance_exception",
     "get_performance_exception_audit_logs",
+    "get_performance_review_snapshot",
+    "list_coaching_records",
     "list_import_batches",
     "list_performance_exceptions",
+    "list_performance_review_snapshots",
     "list_unified_incidents_and_exceptions",
     "load_daily_trend_points",
     "load_driver_scorecard",
     "load_hub_overview",
     "reclassify_attendance_incident",
     "reclassify_performance_exception",
+    "save_performance_review_snapshot",
     "soft_delete_performance_exception",
+    "update_coaching_record",
     "update_performance_exception",
 ]
