@@ -21,6 +21,7 @@ from src.auth import (
     _get_manager_auth_config,
     get_current_auth_context,
     purge_manager_only_session_keys,
+    purge_manager_performance_session_keys,
     require_manager,
 )
 from src.database import (
@@ -181,8 +182,9 @@ async def _save_json_meta_row_locked(
 
 
 def _clear_manager_only_session_state() -> None:
-    """Purges manager-only datasets and legacy secret keys from non-manager sessions."""
+    """Purges manager-only datasets, performance/scorecard state, and legacy secret keys from non-manager sessions."""
     purge_manager_only_session_keys()
+    purge_manager_performance_session_keys()
 
 
 def _resolve_grounded_from_day_idx(

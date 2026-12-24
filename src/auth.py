@@ -115,6 +115,39 @@ MANAGER_RANKING_SESSION_KEY_PREFIXES: tuple[str, ...] = (
     "callout_stats_",
 )
 
+# Canonical manager-only performance, Samsara import, scorecard, coaching & exception keys (`D-014b`)
+MANAGER_PERFORMANCE_SESSION_KEYS: tuple[str, ...] = (
+    "performance_overview_cache",
+    "performance_scorecard_cache",
+    "performance_nav_target_driver",
+    "performance_nav_target_view",
+    "performance_active_subview",
+    "performance_selected_driver",
+    "samsara_uploaded_files",
+    "samsara_preview_result",
+    "samsara_preview_fingerprint",
+    "samsara_yellow_ack",
+    "scorecard_print_html_bytes",
+    "scorecard_print_preview_html",
+    "coaching_form_state",
+    "perf_exc_form_state",
+)
+
+MANAGER_PERFORMANCE_SESSION_KEY_PREFIXES: tuple[str, ...] = (
+    "perf_",
+    "_perf_",
+    "performance_",
+    "_performance_",
+    "samsara_",
+    "_samsara_",
+    "scorecard_",
+    "_scorecard_",
+    "coaching_",
+    "_coaching_",
+    "perf_exc_",
+    "_perf_exc_",
+)
+
 MANAGER_RESIDUAL_SESSION_KEYS: tuple[str, ...] = (
     "custom_driver_emails",
     "persisted_smtp_config",
@@ -634,6 +667,48 @@ def require_manager(
     return ctx
 
 
+def require_explicit_manager(
+    auth_context: AuthContext | None,
+    *,
+    current_passcode_version: int | None = None,
+    verify_allowlist: bool = False,
+) -> AuthContext:
+    """
+    Fail-closed server-side RBAC guard requiring an explicit Dispatch Manager `AuthContext`.
+
+    Rejects `auth_context is None` (or non-`AuthContext`) BEFORE any ambient Streamlit
+    session lookup so background tasks and new services can never inherit implicit UI state
+    (`D-014b`). Delegates role validation to `require_manager(auth_context)` and optionally
+    enforces passcode-version freshness and live allowlist membership.
+    """
+    if auth_context is None or not isinstance(auth_context, AuthContext):
+        raise AuthorizationError(
+            "Explicit Dispatch Manager auth_context is required for this action."
+        )
+    ctx = require_manager(auth_context)
+    if current_passcode_version is not None and (
+        ctx.passcode_version is None
+        or ctx.passcode_version != int(current_passcode_version)
+    ):
+        raise AuthorizationError(
+            "Dispatch Manager session has expired or been revoked. Please re-authenticate."
+        )
+    if verify_allowlist:
+        allowed_emails, expected_pin = _get_manager_auth_config()
+        if (
+            not allowed_emails
+            or not expected_pin
+            or not ctx.manager_email
+            or not _constant_time_email_in_allowlist(
+                ctx.manager_email.strip().lower(), allowed_emails
+            )
+        ):
+            raise AuthorizationError(
+                "Dispatch Manager credentials are no longer authorized for this action."
+            )
+    return ctx
+
+
 def authenticate_manager(
     email: str,
     pin: str,
@@ -700,10 +775,25 @@ def purge_manager_ranking_session_keys(
         state.pop(dynamic_key, None)
 
 
+def purge_manager_performance_session_keys(
+    session_state: MutableMapping[str, Any] | None = None,
+) -> None:
+    """Purges all manager-only performance, Samsara, scorecard, coaching & exception keys (`D-014b`)."""
+    state = _resolve_session_state(session_state)
+    for key in MANAGER_PERFORMANCE_SESSION_KEYS:
+        state.pop(key, None)
+    for dynamic_key in [
+        k
+        for k in list(state.keys())
+        if isinstance(k, str) and k.startswith(MANAGER_PERFORMANCE_SESSION_KEY_PREFIXES)
+    ]:
+        state.pop(dynamic_key, None)
+
+
 def purge_manager_only_session_keys(
     session_state: MutableMapping[str, Any] | None = None,
 ) -> None:
-    """Purges all manager-only datasets, secrets, widgets, flash notices, and ranking keys (`D-003`)."""
+    """Purges all manager-only datasets, secrets, widgets, flash notices, ranking, and performance keys (`D-003`, `D-014b`)."""
     state = _resolve_session_state(session_state)
     for key in MANAGER_RESIDUAL_SESSION_KEYS:
         state.pop(key, None)
@@ -716,6 +806,7 @@ def purge_manager_only_session_keys(
     ]:
         state.pop(dynamic_key, None)
     purge_manager_ranking_session_keys(state)
+    purge_manager_performance_session_keys(state)
     state["draft_payload"] = None
     state["archive_snapshots_map"] = {}
     state["history_records"] = []

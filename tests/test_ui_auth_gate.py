@@ -1966,3 +1966,35 @@ def test_individual_schedule_unverified_driver_pin_redacts_callout_on_today_high
     assert "cal-card-today" in html_verified
     assert "🚨 CALLED OUT" in html_verified
     assert "Bob" not in html_verified
+
+
+def test_role_demotion_scrubs_seeded_performance_uploader_download_and_navigation_state() -> (
+    None
+):
+    """Task 4 (D-014b): Demoting a manager session to Driver scrubs uploader bytes, print bytes, previews, and deep-link navigation."""
+    st.session_state[SESSION_MANAGER_EMAIL_KEY] = "mgr@example.com"
+    st.session_state[SESSION_PASSCODE_VERIFIED_KEY] = True
+    st.session_state[SESSION_PASSCODE_VERSION_KEY] = 2
+
+    seeded_private: dict[str, Any] = {
+        "samsara_uploader_raw_bytes": b"Driver name,Shift date\nAlice,2026-12-09\n",
+        "scorecard_print_html_bytes": b"<html>Alice 1-on-1</html>",
+        "perf_nav_target_driver": "Alice",
+        "_perf_nav_target_subview": "Driver Scorecards",
+        "coaching_notes_draft": "Private manager note",
+        "perf_exc_custom_reason": "Route detour",
+        "ranking_policy_config": {"enabled": True},
+    }
+    st.session_state.update(seeded_private)
+
+    # Demote to Driver: clear manager email and invoke schedule_manager demotion scrub
+    st.session_state[SESSION_MANAGER_EMAIL_KEY] = None
+    sm_mod._clear_manager_only_session_state()
+
+    ctx = get_current_auth_context()
+    assert ctx.is_driver is True
+    assert ctx.is_manager is False
+    for key in seeded_private:
+        assert key not in st.session_state, (
+            f"Private performance key {key!r} leaked after manager-to-driver demotion"
+        )

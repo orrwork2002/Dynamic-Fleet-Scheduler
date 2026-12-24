@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 from contextlib import asynccontextmanager
+from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -43,6 +44,7 @@ from src.auth import (
     manager_reset_driver_pin,
     register_driver_pin,
     require_driver_pin,
+    require_explicit_manager,
     require_manager,
     require_passcode,
     rotate_shared_app_passcode,
@@ -1512,3 +1514,125 @@ def test_logout_and_clear_manager_state_purge_residual_flash_smtp_and_editor_key
         )
     for key, val in driver_safe_keys.items():
         assert clear_state[key] == val
+
+
+def test_require_explicit_manager_fails_closed_even_with_ambient_manager_session(
+    fake_session_state: AttrDict,
+) -> None:
+    """Task 4 (D-014b): `require_explicit_manager` rejects None/unauth/driver/revoked even with ambient manager session."""
+    with (
+        patch.object(st, "session_state", fake_session_state),
+        patch.object(st, "secrets", {}),
+        patch.dict(
+            os.environ,
+            {
+                "DESIGNATED_MANAGER_EMAILS": "ops.lead@example.com",
+                "MANAGER_PIN": "424242",
+                "DEV_DEMO_AUTH": "false",
+            },
+            clear=False,
+        ),
+    ):
+        # Ambient session has an active Dispatch Manager!
+        fake_session_state[SESSION_MANAGER_EMAIL_KEY] = "ops.lead@example.com"
+        fake_session_state[SESSION_PASSCODE_VERIFIED_KEY] = True
+        fake_session_state[SESSION_PASSCODE_VERSION_KEY] = 3
+        assert get_current_auth_context().is_manager is True
+
+        # 1. Explicit None MUST fail closed despite ambient manager session
+        with pytest.raises(AuthorizationError):
+            require_explicit_manager(None)
+
+        # 2. Unauthenticated fails
+        with pytest.raises(AuthorizationError):
+            require_explicit_manager(AuthContext.unauthenticated())
+
+        # 3. Driver without PIN fails
+        with pytest.raises(AuthorizationError):
+            require_explicit_manager(AuthContext.driver(passcode_version=3))
+
+        # 4. Driver with verified personal PIN fails
+        with pytest.raises(AuthorizationError):
+            require_explicit_manager(
+                AuthContext.driver(
+                    passcode_version=3,
+                    driver_name="Alex",
+                    driver_pin_verified=True,
+                    driver_pin_version=1,
+                )
+            )
+
+        # 5. Revoked / expired manager contexts fail
+        with pytest.raises(AuthorizationError):
+            require_explicit_manager(AuthContext(role="manager", manager_email=None))
+        with pytest.raises(AuthorizationError):
+            require_explicit_manager(
+                AuthContext.manager("ops.lead@example.com", passcode_version=2),
+                current_passcode_version=3,
+            )
+        with pytest.raises(AuthorizationError):
+            require_explicit_manager(
+                AuthContext.manager("former.mgr@example.com", passcode_version=3),
+                verify_allowlist=True,
+            )
+
+        # 6. Valid Dispatch Manager passes
+        valid_mgr = AuthContext.manager("ops.lead@example.com", passcode_version=3)
+        returned = require_explicit_manager(
+            valid_mgr,
+            current_passcode_version=3,
+            verify_allowlist=True,
+        )
+        assert returned == valid_mgr
+
+
+def test_logout_and_demotion_purge_all_performance_and_scorecard_session_keys(
+    fake_session_state: AttrDict,
+) -> None:
+    """Task 4 (D-014b): Both `logout_manager` and `_clear_manager_only_session_state` scrub all performance/Samsara/scorecard/coaching/exception keys."""
+    from src.schedule_manager import _clear_manager_only_session_state
+
+    private_performance_keys: dict[str, Any] = {
+        "perf_overview_date_preset": "14d",
+        "_perf_nav_target_driver": "Alex",
+        "performance_nav_target_view": "Driver Scorecards",
+        "samsara_uploaded_csv_bytes": b"Driver name,Total shifts worked\nAlex,5\n",
+        "samsara_preview_payload": {"fingerprint": "fp-1", "issues": []},
+        "scorecard_print_download_bytes": b"<html><body>Private 1-on-1</body></html>",
+        "scorecard_selected_driver": "Alex",
+        "coaching_manager_notes_input": "CONFIDENTIAL_COACHING_NOTE",
+        "perf_exc_selected_category": "vehicle_failure",
+        "ranking_snapshots_cache": {"Alex": "snapshot"},
+        "mgr_callout_notes_input": "legacy manager note",
+    }
+    driver_safe_keys: dict[str, Any] = {
+        "fleet": ["101"],
+        "driver_master_master_hl_driver": "ALL",
+        SESSION_PASSCODE_VERIFIED_KEY: True,
+        SESSION_PASSCODE_VERSION_KEY: 1,
+    }
+
+    # Path 1: logout_manager()
+    fake_session_state[SESSION_MANAGER_EMAIL_KEY] = "ops.lead@example.com"
+    fake_session_state.update(private_performance_keys)
+    fake_session_state.update(driver_safe_keys)
+
+    logout_manager(session_state=fake_session_state)
+
+    assert fake_session_state[SESSION_MANAGER_EMAIL_KEY] is None
+    for key in private_performance_keys:
+        assert key not in fake_session_state, f"{key} survived logout_manager()"
+    for key, val in driver_safe_keys.items():
+        assert fake_session_state[key] == val
+
+    # Path 2: demotion to Driver via _clear_manager_only_session_state()
+    demote_state = AttrDict({**private_performance_keys, **driver_safe_keys})
+    with patch.object(st, "session_state", demote_state):
+        _clear_manager_only_session_state()
+
+    for key in private_performance_keys:
+        assert key not in demote_state, (
+            f"{key} survived _clear_manager_only_session_state()"
+        )
+    for key, val in driver_safe_keys.items():
+        assert demote_state[key] == val
