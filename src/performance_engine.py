@@ -8,29 +8,57 @@ and ZERO `src.samsara_csv` imports.
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Sequence
+from collections import defaultdict
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
+from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
+from zoneinfo import ZoneInfo
 
 from src.performance_models import (
+    CancellationEventDTO,
+    CanonicalDriverIdentity,
     CsvFileKind,
+    DataCoverageDTO,
     DateWindow,
     DepartureDelaySummaryDTO,
+    DriverAttendanceSummaryDTO,
+    DriverCoachingRecordDTO,
+    DriverIdentityKind,
     DriverProductivitySummaryDTO,
     DriverSafetySummaryDTO,
+    DriverScorecardProjection,
     DriverValidationStatus,
+    HubOverviewProjection,
+    HubOverviewRowDTO,
+    MetricSkipReason,
+    MetricValueWithEligibility,
     PerformanceExceptionCategory,
     PerformanceExceptionDTO,
     PerformancePolicyConfig,
+    PerformanceReviewSnapshotDTO,
+    PeriodDeltaDTO,
     PreviewIssue,
     PreviewSeverity,
     SamsaraDriverSummaryDTO,
     SamsaraHubSummaryDTO,
     SamsaraShiftRecordDTO,
+    ScorecardMetricInputsDTO,
     ShiftQualityCode,
     SpeedingProvenance,
     SummaryValidationResult,
+    VerifiedAttendanceEventDTO,
 )
+
+# Hub timezone (`America/Los_Angeles`).
+PT_TZ = ZoneInfo("America/Los_Angeles")
+
+# Departure delay guard bounds (`D-014f`): [-90, +180] minutes inclusive.
+DEPARTURE_DELAY_MIN_SECONDS: int = -90 * 60  # -5,400 s
+DEPARTURE_DELAY_MAX_SECONDS: int = 180 * 60  # +10,800 s
+
+DEPARTURE_SEGMENT_LABEL: str = "First drive segment"
+RETURN_SEGMENT_LABEL: str = "Last drive segment"
 
 # Fixed duration thresholds in integer seconds (`D-014e`).
 SECONDS_4H: int = 4 * 3600  # 14,400 s
@@ -418,7 +446,9 @@ def compute_covered_row_fingerprint(
         for s in in_window
     )
     hasher = hashlib.sha256()
-    hasher.update(f"{window.start_date.isoformat()}..{window.end_date.isoformat()}\n".encode())
+    hasher.update(
+        f"{window.start_date.isoformat()}..{window.end_date.isoformat()}\n".encode()
+    )
     for row in canonical_rows:
         hasher.update(("|".join(row) + "\n").encode())
     return hasher.hexdigest()
@@ -514,7 +544,9 @@ def resolve_driver_speeding(
     if include_approx_vs_total_drive and total_drive_s > 0:
         approx_pct = (100.0 * total_speeding_s) / total_drive_s
 
-    if eligible_n > 0 and all(s.speed_tracked_seconds is not None for s in filtered_shifts):
+    if eligible_n > 0 and all(
+        s.speed_tracked_seconds is not None for s in filtered_shifts
+    ):
         total_tracked_s = sum(
             s.speed_tracked_seconds
             for s in filtered_shifts
@@ -998,9 +1030,7 @@ def compare_driver_summary(
 
 def _normalize_hub_metric_key(metric_name: str) -> str:
     """Normalizes a CSV 3 hub summary metric label for deterministic matching."""
-    cleaned = "".join(
-        ch if ch.isalnum() else " " for ch in metric_name.strip().lower()
-    )
+    cleaned = "".join(ch if ch.isalnum() else " " for ch in metric_name.strip().lower())
     return " ".join(cleaned.split())
 
 
@@ -1149,9 +1179,11 @@ def compare_hub_summaries(
                 round_half_up_minutes(prod.raw_total_driving_seconds)
                 - round_half_up_minutes(row.duration_seconds)
             )
-        elif norm in ("avg driving duration", "avg drive time", "avg drive time per shift") and (
-            row.duration_seconds is not None
-        ):
+        elif norm in (
+            "avg driving duration",
+            "avg drive time",
+            "avg drive time per shift",
+        ) and (row.duration_seconds is not None):
             issue = _compare_duration_field(
                 issue_prefix=prefix,
                 filename=filename,
@@ -1282,9 +1314,1078 @@ def compare_hub_summaries(
     )
 
 
+# ==============================================================================
+# 5. TASK 12 — DEPARTURE DELAY, ATTENDANCE, DRILL-DOWNS, PERIODS & HUB OVERVIEW
+# ==============================================================================
+
+
+@dataclass(frozen=True)
+class ShiftDrilldownRowDTO:
+    """Chronological driver shift drill-down row with exception & delay annotations."""
+
+    shift: SamsaraShiftRecordDTO
+    applied_exceptions: tuple[PerformanceExceptionDTO, ...]
+    exception_reasons: tuple[str, ...]
+    is_short_shift: bool
+    needs_reason_prompt: bool
+    duty_incomplete: bool
+    departure_delay_minutes: float | None = None
+    departure_label: str = DEPARTURE_SEGMENT_LABEL
+    return_label: str = RETURN_SEGMENT_LABEL
+
+
+@dataclass(frozen=True)
+class DailyTrendPointDTO:
+    """Weighted daily hub/driver trend point for one PT calendar date."""
+
+    shift_date: date
+    total_shifts: int
+    total_driving_seconds: int
+    avg_driving_seconds: float | None
+    duty_eligible_n: int
+    avg_on_duty_seconds: float | None
+    total_speeding_seconds: int
+    pooled_speeding_pct: float | None
+    speeding_provenance: SpeedingProvenance
+
+
+def _shift_start_pt_class(
+    shift: SamsaraShiftRecordDTO,
+    policy: PerformancePolicyConfig,
+) -> str | None:
+    """Classifies a shift as `'Morning'` or `'Afternoon'` from its actual PT start vs cutoff."""
+    anchor_utc = shift.on_duty_start_utc or shift.first_drive_departure_utc
+    if anchor_utc is None:
+        return None
+    local_time = anchor_utc.astimezone(PT_TZ).time()
+    return "Morning" if local_time < policy.shift_midpoint_cutoff_time else "Afternoon"
+
+
+def evaluate_shift_departure_delays(
+    shifts: Sequence[SamsaraShiftRecordDTO],
+    policy: PerformancePolicyConfig = _DEFAULT_POLICY,
+    *,
+    window: DateWindow | None = None,
+) -> tuple[dict[str, float | None], DepartureDelaySummaryDTO]:
+    """Computes first qualifying departure delay (`D-014f`) per shift and summary.
+
+    Rules:
+    - Compare `first_drive_departure_utc` (in PT) against `morning_shift_start_time`
+      (`06:00`) or `afternoon_shift_start_time` (`14:30`), classified by the shift's
+      actual PT start vs `shift_midpoint_cutoff_time` (`12:00`).
+    - Within each `(canonical_driver_key, shift_date, shift_class)`, include ONLY
+      the first qualifying departure within `[-90, +180]` minutes inclusive.
+    - Secondary same-day segments, missing departures, and outliers (`-91`, `+181`)
+      return `None` (`N/A`) and are excluded from the average.
+    - Strictly a productivity indicator: NEVER infers tardiness or feeds rankings.
+    """
+    filtered = filter_shifts_in_window(shifts, window)
+    per_shift_delay: dict[str, float | None] = {}
+    grouped: dict[tuple[str, date, str], list[SamsaraShiftRecordDTO]] = defaultdict(
+        list
+    )
+
+    excluded_n = 0
+    for shift in filtered:
+        per_shift_delay[shift.natural_shift_key] = None
+        if shift.first_drive_departure_utc is None:
+            excluded_n += 1
+            continue
+        shift_class = _shift_start_pt_class(shift, policy)
+        if shift_class is None:
+            excluded_n += 1
+            continue
+        grouped[
+            (shift.driver_identity.canonical_key, shift.shift_date, shift_class)
+        ].append(shift)
+
+    qualifying_n = 0
+    total_delay_seconds = 0
+
+    for (_driver_key, s_date, shift_class), group_shifts in sorted(grouped.items()):
+        group_shifts.sort(
+            key=lambda s: (
+                s.first_drive_departure_utc or datetime.max.replace(tzinfo=UTC),
+                s.natural_shift_key,
+            )
+        )
+        target_time = (
+            policy.morning_shift_start_time
+            if shift_class == "Morning"
+            else policy.afternoon_shift_start_time
+        )
+        scheduled_pt = datetime.combine(s_date, target_time, tzinfo=PT_TZ)
+        found_first = False
+
+        for shift in group_shifts:
+            assert shift.first_drive_departure_utc is not None
+            if found_first:
+                excluded_n += 1
+                continue
+
+            dep_pt = shift.first_drive_departure_utc.astimezone(PT_TZ)
+            delay_sec = round((dep_pt - scheduled_pt).total_seconds())
+            if DEPARTURE_DELAY_MIN_SECONDS <= delay_sec <= DEPARTURE_DELAY_MAX_SECONDS:
+                found_first = True
+                qualifying_n += 1
+                total_delay_seconds += delay_sec
+                per_shift_delay[shift.natural_shift_key] = delay_sec / 60.0
+            else:
+                excluded_n += 1
+
+    avg_delay_min = (
+        (total_delay_seconds / qualifying_n) / 60.0 if qualifying_n > 0 else None
+    )
+    summary = DepartureDelaySummaryDTO(
+        qualifying_n=qualifying_n,
+        excluded_secondary_or_outlier_n=excluded_n,
+        avg_delay_minutes=avg_delay_min,
+        total_delay_seconds=total_delay_seconds,
+    )
+    return per_shift_delay, summary
+
+
+def compute_departure_delay(
+    shifts: Sequence[SamsaraShiftRecordDTO],
+    policy: PerformancePolicyConfig = _DEFAULT_POLICY,
+    *,
+    window: DateWindow | None = None,
+) -> DepartureDelaySummaryDTO:
+    """Returns the `DepartureDelaySummaryDTO` for `shifts` in `window` (`D-014f`)."""
+    _, summary = evaluate_shift_departure_delays(shifts, policy=policy, window=window)
+    return summary
+
+
+def build_cancellation_history(
+    driver_identity: CanonicalDriverIdentity,
+    attendance_events: Sequence[VerifiedAttendanceEventDTO] = (),
+    swap_cancellations: Sequence[CancellationEventDTO] = (),
+    exceptions: Sequence[PerformanceExceptionDTO] = (),
+    *,
+    window: DateWindow | None = None,
+) -> tuple[CancellationEventDTO, ...]:
+    """Combines call-outs, swap/PTO requests, and late-cancellation exceptions chronologically.
+
+    Requests (`time_off_request`, `giveaway_request`) NEVER have `is_proven_absence=True`.
+    """
+    driver_key = driver_identity.canonical_key
+    items: list[CancellationEventDTO] = []
+
+    for ev in attendance_events:
+        if ev.driver_identity.canonical_key != driver_key:
+            continue
+        if ev.event_kind != "callout":
+            continue
+        if window is not None and not window.contains(ev.shift_date):
+            continue
+        items.append(
+            CancellationEventDTO(
+                source_kind="callout",
+                driver_identity=ev.driver_identity,
+                shift_date=ev.shift_date,
+                status="excused" if ev.is_excused else "unexcused",
+                is_proven_absence=True,
+                is_excused=ev.is_excused,
+                notice_minutes=ev.notice_minutes,
+                cancelled_at_utc=ev.cancelled_at_utc,
+                reason_summary=ev.incident_category,
+                source_record_id=ev.record_id,
+            )
+        )
+
+    for req in swap_cancellations:
+        if req.driver_identity.canonical_key != driver_key:
+            continue
+        if window is not None and not window.contains(req.shift_date):
+            continue
+        items.append(req)
+
+    for exc in exceptions:
+        if not exc.is_active:
+            continue
+        if exc.driver_identity.canonical_key != driver_key:
+            continue
+        if exc.category is not PerformanceExceptionCategory.LATE_CANCELLATION:
+            continue
+        if window is not None and not window.contains(exc.shift_date):
+            continue
+        items.append(
+            CancellationEventDTO(
+                source_kind="late_cancellation_exception",
+                driver_identity=exc.driver_identity,
+                shift_date=exc.shift_date,
+                status="excused" if exc.is_excused else "unexcused",
+                is_proven_absence=False,
+                is_excused=exc.is_excused,
+                notice_minutes=exc.duration_minutes,
+                cancelled_at_utc=exc.occurred_at_utc,
+                reason_summary=exc.notes or exc.category.value,
+                source_record_id=exc.exception_id,
+            )
+        )
+
+    items.sort(
+        key=lambda c: (
+            c.shift_date,
+            c.cancelled_at_utc or datetime.min.replace(tzinfo=UTC),
+            c.source_kind,
+            c.source_record_id or 0,
+        )
+    )
+    return tuple(items)
+
+
+def reduce_attendance(
+    driver_identity: CanonicalDriverIdentity,
+    total_scheduled_shifts: int,
+    attendance_events: Sequence[VerifiedAttendanceEventDTO] = (),
+    exceptions: Sequence[PerformanceExceptionDTO] = (),
+    swap_cancellations: Sequence[CancellationEventDTO] = (),
+    *,
+    window: DateWindow | None = None,
+    tardy_weight: float = 0.5,
+) -> DriverAttendanceSummaryDTO:
+    """Computes verified attendance, punctuality, and tardiness duration metrics.
+
+    - Distinguishes unknown `minutes_late is None` from known `0` minutes late;
+      averages tardiness minutes strictly over known values.
+    - Respects `exclude_from_attendance` and `exclude_from_punctuality` flags on
+      active exceptions without double-excluding the same shift date/key.
+    - NEVER counts swap/PTO requests as proven absences.
+    """
+    driver_key = driver_identity.canonical_key
+    filtered_events = [
+        ev
+        for ev in attendance_events
+        if ev.driver_identity.canonical_key == driver_key
+        and (window is None or window.contains(ev.shift_date))
+    ]
+
+    unexcused_absences = 0
+    excused_absences = 0
+    unexcused_tardies = 0
+    excused_tardies = 0
+
+    total_minutes_late = 0
+    known_tardy_minutes_n = 0
+
+    callout_keys: set[tuple[date, str | None, str | None]] = set()
+    tardy_keys: set[tuple[date, str | None, str | None]] = set()
+
+    for ev in filtered_events:
+        key = (ev.shift_date, ev.scheduled_vehicle_id, ev.scheduled_shift_key)
+        if ev.event_kind == "callout":
+            callout_keys.add(key)
+            if ev.is_excused:
+                excused_absences += 1
+            else:
+                unexcused_absences += 1
+        elif ev.event_kind == "tardiness":
+            tardy_keys.add(key)
+            if ev.is_excused:
+                excused_tardies += 1
+            else:
+                unexcused_tardies += 1
+            if ev.minutes_late is not None:
+                known_tardy_minutes_n += 1
+                total_minutes_late += ev.minutes_late
+
+    # Operational attendance/punctuality exclusions from active PerformanceExceptionDTOs.
+    attendance_excluded_keys: set[tuple[date, str | None, str | None]] = set()
+    punctuality_excluded_keys: set[tuple[date, str | None, str | None]] = set()
+    applied_reasons: list[str] = []
+    seen_reason_keys: set[tuple[int | None, str]] = set()
+
+    for exc in exceptions:
+        if not exc.is_active:
+            continue
+        if exc.driver_identity.canonical_key != driver_key:
+            continue
+        if window is not None and not window.contains(exc.shift_date):
+            continue
+
+        exc_key = (exc.shift_date, exc.scheduled_vehicle_id, exc.scheduled_shift_key)
+        affects = (
+            exc.exclusion_flags.exclude_from_attendance
+            or exc.exclusion_flags.exclude_from_punctuality
+        )
+        if exc.exclusion_flags.exclude_from_attendance and exc_key not in callout_keys:
+            attendance_excluded_keys.add(exc_key)
+        if (
+            exc.exclusion_flags.exclude_from_punctuality
+            and exc_key not in callout_keys
+            and exc_key not in attendance_excluded_keys
+        ):
+            punctuality_excluded_keys.add(exc_key)
+
+        if affects:
+            reason_text = format_exception_reason(exc)
+            dedup_key = (exc.exception_id, reason_text)
+            if dedup_key not in seen_reason_keys:
+                seen_reason_keys.add(dedup_key)
+                applied_reasons.append(reason_text)
+
+    effective_scheduled = max(
+        0, total_scheduled_shifts - excused_absences - len(attendance_excluded_keys)
+    )
+    verified_worked_opportunities = max(
+        0, effective_scheduled - unexcused_absences - len(punctuality_excluded_keys)
+    )
+
+    if verified_worked_opportunities > 0:
+        raw_ot = 100.0 * (1.0 - unexcused_tardies / verified_worked_opportunities)
+        on_time_pct: float | None = max(0.0, min(100.0, raw_ot))
+    else:
+        on_time_pct = None
+
+    if effective_scheduled > 0:
+        raw_rel = 100.0 * (
+            1.0
+            - (unexcused_absences + tardy_weight * unexcused_tardies)
+            / effective_scheduled
+        )
+        reliability_pct: float | None = max(0.0, min(100.0, raw_rel))
+    elif total_scheduled_shifts > 0:
+        reliability_pct = 100.0
+    else:
+        reliability_pct = None
+
+    avg_minutes_late = (
+        (total_minutes_late / known_tardy_minutes_n)
+        if known_tardy_minutes_n > 0
+        else None
+    )
+
+    cancellations = build_cancellation_history(
+        driver_identity,
+        attendance_events=attendance_events,
+        swap_cancellations=swap_cancellations,
+        exceptions=exceptions,
+        window=window,
+    )
+
+    return DriverAttendanceSummaryDTO(
+        total_scheduled_shifts=total_scheduled_shifts,
+        effective_scheduled_shifts=effective_scheduled,
+        unexcused_absences=unexcused_absences,
+        excused_absences=excused_absences,
+        unexcused_tardies=unexcused_tardies,
+        excused_tardies=excused_tardies,
+        verified_worked_opportunities=verified_worked_opportunities,
+        on_time_pct=on_time_pct,
+        attendance_reliability_pct=reliability_pct,
+        total_minutes_late=total_minutes_late,
+        known_tardy_minutes_n=known_tardy_minutes_n,
+        avg_minutes_late=avg_minutes_late,
+        cancellation_count=len(cancellations),
+        applied_exception_reasons=tuple(applied_reasons),
+    )
+
+
+def build_driver_shift_drilldown(
+    shifts: Sequence[SamsaraShiftRecordDTO],
+    exceptions: Sequence[PerformanceExceptionDTO] = (),
+    policy: PerformancePolicyConfig = _DEFAULT_POLICY,
+    *,
+    window: DateWindow | None = None,
+) -> tuple[ShiftDrilldownRowDTO, ...]:
+    """Builds chronological shift drill-down rows for one driver's scorecard."""
+    filtered = sorted(
+        filter_shifts_in_window(shifts, window),
+        key=lambda s: (
+            s.shift_date,
+            s.first_drive_departure_utc or datetime.min.replace(tzinfo=UTC),
+            s.natural_shift_key,
+        ),
+    )
+    delay_map, _ = evaluate_shift_departure_delays(
+        filtered, policy=policy, window=window
+    )
+    short_s = policy.short_shift_display_seconds
+
+    rows: list[ShiftDrilldownRowDTO] = []
+    for shift in filtered:
+        matched = match_exceptions_to_shift(shift, exceptions)
+        reasons = tuple(format_exception_reason(e) for e in matched)
+        is_short = shift.driving_seconds < short_s
+        rows.append(
+            ShiftDrilldownRowDTO(
+                shift=shift,
+                applied_exceptions=matched,
+                exception_reasons=reasons,
+                is_short_shift=is_short,
+                needs_reason_prompt=is_short and len(matched) == 0,
+                duty_incomplete=is_duty_record_incomplete(shift),
+                departure_delay_minutes=delay_map.get(shift.natural_shift_key),
+                departure_label=DEPARTURE_SEGMENT_LABEL,
+                return_label=RETURN_SEGMENT_LABEL,
+            )
+        )
+    return tuple(rows)
+
+
+def get_short_and_explained_shifts(
+    drilldown_rows: Sequence[ShiftDrilldownRowDTO],
+) -> tuple[ShiftDrilldownRowDTO, ...]:
+    """Returns all shifts with a logged exception OR unexplained short shifts (`< threshold`)."""
+    return tuple(
+        row for row in drilldown_rows if row.applied_exceptions or row.is_short_shift
+    )
+
+
+def previous_period_window(window: DateWindow) -> DateWindow:
+    """Returns the equal-length immediately preceding inclusive PT `DateWindow`."""
+    prev_end = window.start_date - timedelta(days=1)
+    prev_start = prev_end - timedelta(days=window.num_days - 1)
+    return DateWindow(start_date=prev_start, end_date=prev_end)
+
+
+def compute_period_deltas(
+    current_metrics: Mapping[str, tuple[float | None, str]],
+    previous_metrics: Mapping[str, float | None],
+) -> tuple[PeriodDeltaDTO, ...]:
+    """Computes `PeriodDeltaDTO` entries (`current - previous`, or `None` if either missing)."""
+    deltas: list[PeriodDeltaDTO] = []
+    for key, (cur_val, unit) in current_metrics.items():
+        prev_val = previous_metrics.get(key)
+        delta_val = (
+            (cur_val - prev_val)
+            if (cur_val is not None and prev_val is not None)
+            else None
+        )
+        deltas.append(
+            PeriodDeltaDTO(
+                metric_key=key,
+                current_value=cur_val,
+                previous_value=prev_val,
+                delta_value=delta_val,
+                unit=unit,
+            )
+        )
+    return tuple(deltas)
+
+
+def compute_data_coverage(
+    shifts: Sequence[SamsaraShiftRecordDTO],
+    window: DateWindow,
+    *,
+    as_of_date: date | None = None,
+    stale_threshold_days: int = 3,
+) -> DataCoverageDTO:
+    """Computes freshness, latest shift date, and incomplete coverage warnings."""
+    in_window = filter_shifts_in_window(shifts, window)
+    total_shifts = len(in_window)
+    dates_present = {s.shift_date for s in in_window}
+    latest_date = max(dates_present) if dates_present else None
+
+    incomplete_duty = sum(1 for s in in_window if is_duty_record_incomplete(s))
+    complete_duty = total_shifts - incomplete_duty
+    speed_tracked = sum(1 for s in in_window if s.speed_tracked_seconds is not None)
+
+    warnings: list[str] = []
+    is_stale = False
+    is_incomplete = False
+
+    if total_shifts == 0:
+        is_stale = True
+        is_incomplete = True
+        warnings.append("No shift data recorded in selected window.")
+    else:
+        ref_date = as_of_date if as_of_date is not None else window.end_date
+        if (
+            latest_date is not None
+            and (ref_date - latest_date).days > stale_threshold_days
+        ):
+            is_stale = True
+            warnings.append(
+                f"Data may be stale: latest shift date is {latest_date.isoformat()}."
+            )
+        if incomplete_duty > 0:
+            is_incomplete = True
+            warnings.append(
+                f"{incomplete_duty} shift(s) have incomplete duty logs (excluded from avg on-duty only)."
+            )
+        if speed_tracked < total_shifts:
+            is_incomplete = True
+            missing_spd = total_shifts - speed_tracked
+            warnings.append(
+                f"{missing_spd} shift(s) are missing speed-tracked driving duration denominators."
+            )
+
+    return DataCoverageDTO(
+        window=window,
+        latest_shift_date=latest_date,
+        days_with_data=len(dates_present),
+        total_shifts=total_shifts,
+        complete_duty_shifts=complete_duty,
+        incomplete_duty_shifts=incomplete_duty,
+        speed_tracked_shifts=speed_tracked,
+        is_stale=is_stale,
+        is_incomplete=is_incomplete,
+        warning_messages=tuple(warnings),
+    )
+
+
+def classify_driver_shift_type(
+    driver_identity: CanonicalDriverIdentity,
+    shifts: Sequence[SamsaraShiftRecordDTO],
+    roster_shift_types: Mapping[str, str] = (),  # type: ignore[assignment]
+    policy: PerformancePolicyConfig = _DEFAULT_POLICY,
+) -> str | None:
+    """Determines `'Morning'` or `'Afternoon'` for active roster and archived drivers (`D-014f`).
+
+    - Active scheduler roster drivers use `roster_shift_types[scheduler_driver_name]`.
+    - Archived performance-only drivers (or unlisted drivers) classify by the
+      majority of their shifts' actual PT start times vs `shift_midpoint_cutoff_time` (`12:00`).
+    """
+    if (
+        driver_identity.kind is DriverIdentityKind.SCHEDULER
+        and driver_identity.scheduler_driver_name is not None
+        and driver_identity.scheduler_driver_name in roster_shift_types
+    ):
+        return roster_shift_types[driver_identity.scheduler_driver_name]
+
+    morning_n = 0
+    afternoon_n = 0
+    driver_key = driver_identity.canonical_key
+    for shift in shifts:
+        if shift.driver_identity.canonical_key != driver_key:
+            continue
+        cls = _shift_start_pt_class(shift, policy)
+        if cls == "Morning":
+            morning_n += 1
+        elif cls == "Afternoon":
+            afternoon_n += 1
+
+    if morning_n == 0 and afternoon_n == 0:
+        return None
+    return "Morning" if morning_n >= afternoon_n else "Afternoon"
+
+
+def compute_daily_trend_points(
+    shifts: Sequence[SamsaraShiftRecordDTO],
+    window: DateWindow,
+    policy: PerformancePolicyConfig = _DEFAULT_POLICY,
+) -> tuple[DailyTrendPointDTO, ...]:
+    """Computes weighted daily trend points across PT dates in `window` (never averages averages)."""
+    by_date: dict[date, list[SamsaraShiftRecordDTO]] = defaultdict(list)
+    for s in filter_shifts_in_window(shifts, window):
+        by_date[s.shift_date].append(s)
+
+    points: list[DailyTrendPointDTO] = []
+    for d in sorted(by_date):
+        day_shifts = by_date[d]
+        prod = reduce_productivity(day_shifts, policy=policy)
+        safety = resolve_hub_speeding(day_shifts)
+        points.append(
+            DailyTrendPointDTO(
+                shift_date=d,
+                total_shifts=prod.total_shifts,
+                total_driving_seconds=prod.raw_total_driving_seconds,
+                avg_driving_seconds=prod.raw_avg_driving_seconds,
+                duty_eligible_n=prod.duty_eligible_n,
+                avg_on_duty_seconds=prod.avg_on_duty_seconds,
+                total_speeding_seconds=safety.total_speeding_seconds,
+                pooled_speeding_pct=safety.pooled_speeding_pct,
+                speeding_provenance=safety.provenance,
+            )
+        )
+    return tuple(points)
+
+
+def build_scorecard_metric_inputs(
+    driver_name: str,
+    productivity: DriverProductivitySummaryDTO,
+    attendance: DriverAttendanceSummaryDTO,
+    safety: DriverSafetySummaryDTO,
+    policy: PerformancePolicyConfig = _DEFAULT_POLICY,
+) -> ScorecardMetricInputsDTO:
+    """Builds clean Stage 2 `ScorecardMetricInputsDTO` for Wave 5 `ranking_engine`."""
+    min_n = policy.min_performance_shifts
+
+    # 1. Credited drive score (capped per shift before averaging)
+    drive_n = productivity.adjusted_eligible_drive_n
+    drive_val = productivity.credited_drive_score_pct
+    if drive_val is None:
+        drive_elig = False
+        drive_skip: MetricSkipReason | None = MetricSkipReason.UNAVAILABLE
+    elif drive_n < min_n:
+        drive_elig = False
+        drive_skip = MetricSkipReason.INSUFFICIENT_SAMPLE
+    else:
+        drive_elig = True
+        drive_skip = None
+
+    raw_drive_score = (
+        (100.0 * productivity.raw_avg_driving_seconds / policy.driving_target_seconds)
+        if productivity.raw_avg_driving_seconds is not None
+        else None
+    )
+    credited_drive_metric = MetricValueWithEligibility(
+        metric_key="credited_drive_score",
+        raw_value=raw_drive_score,
+        adjusted_value=drive_val,
+        credited_value=drive_val,
+        eligible_n=drive_n,
+        raw_n=productivity.total_shifts,
+        is_eligible=drive_elig,
+        provenance="shift_records",
+        skipped_reason=drive_skip,
+        applied_exception_reasons=productivity.applied_exception_reasons,
+    )
+
+    # 2. On-time arrival % (verified attendance ledger only; never inferred from telemetry)
+    ot_n = attendance.verified_worked_opportunities
+    ot_val = attendance.on_time_pct
+    if ot_val is None:
+        ot_elig = False
+        ot_skip: MetricSkipReason | None = MetricSkipReason.UNAVAILABLE
+    elif ot_n < min_n:
+        ot_elig = False
+        ot_skip = MetricSkipReason.INSUFFICIENT_SAMPLE
+    else:
+        ot_elig = True
+        ot_skip = None
+
+    on_time_metric = MetricValueWithEligibility(
+        metric_key="on_time_pct",
+        raw_value=ot_val,
+        adjusted_value=ot_val,
+        eligible_n=ot_n,
+        raw_n=attendance.total_scheduled_shifts,
+        is_eligible=ot_elig,
+        provenance="verified_attendance",
+        skipped_reason=ot_skip,
+        applied_exception_reasons=attendance.applied_exception_reasons,
+    )
+
+    # 3. Verified pooled speeding % (EXACT_SHIFT or VALIDATED_CSV1_BRIDGE only)
+    spd_n = safety.eligible_n
+    spd_verified = (
+        safety.provenance
+        in (SpeedingProvenance.EXACT_SHIFT, SpeedingProvenance.VALIDATED_CSV1_BRIDGE)
+        and safety.pooled_speeding_pct is not None
+    )
+    if not spd_verified:
+        spd_elig = False
+        spd_skip: MetricSkipReason | None = MetricSkipReason.UNAVAILABLE
+    elif spd_n < min_n:
+        spd_elig = False
+        spd_skip = MetricSkipReason.INSUFFICIENT_SAMPLE
+    else:
+        spd_elig = True
+        spd_skip = None
+
+    speed_metric = MetricValueWithEligibility(
+        metric_key="pooled_speeding_pct",
+        raw_value=safety.pooled_speeding_pct if spd_verified else None,
+        adjusted_value=safety.pooled_speeding_pct if spd_verified else None,
+        eligible_n=spd_n,
+        raw_n=spd_n,
+        is_eligible=spd_elig,
+        provenance=safety.provenance.value,
+        skipped_reason=spd_skip,
+        source_batch_id=safety.source_batch_id,
+    )
+
+    # 4. Target attainment % (optional, default weight 0)
+    tgt_n = productivity.adjusted_target_eligible_n
+    tgt_val = productivity.adjusted_target_attainment_pct
+    if tgt_val is None:
+        tgt_elig = False
+        tgt_skip: MetricSkipReason | None = MetricSkipReason.UNAVAILABLE
+    elif tgt_n < min_n:
+        tgt_elig = False
+        tgt_skip = MetricSkipReason.INSUFFICIENT_SAMPLE
+    else:
+        tgt_elig = True
+        tgt_skip = None
+
+    target_metric = MetricValueWithEligibility(
+        metric_key="target_attainment_pct",
+        raw_value=productivity.raw_target_attainment_pct,
+        adjusted_value=tgt_val,
+        eligible_n=tgt_n,
+        raw_n=productivity.total_shifts,
+        is_eligible=tgt_elig,
+        provenance="shift_records",
+        skipped_reason=tgt_skip,
+        applied_exception_reasons=productivity.applied_exception_reasons,
+    )
+
+    # 5. Short/incomplete shift rate % (optional, default weight 0)
+    short_n = productivity.adjusted_short_eligible_n
+    short_val = productivity.adjusted_short_shift_rate_pct
+    if short_val is None:
+        short_elig = False
+        short_skip: MetricSkipReason | None = MetricSkipReason.UNAVAILABLE
+    elif short_n < min_n:
+        short_elig = False
+        short_skip = MetricSkipReason.INSUFFICIENT_SAMPLE
+    else:
+        short_elig = True
+        short_skip = None
+
+    short_metric = MetricValueWithEligibility(
+        metric_key="short_shift_rate_pct",
+        raw_value=productivity.raw_short_shift_rate_pct,
+        adjusted_value=short_val,
+        eligible_n=short_n,
+        raw_n=productivity.total_shifts,
+        is_eligible=short_elig,
+        provenance="shift_records",
+        skipped_reason=short_skip,
+        applied_exception_reasons=productivity.applied_exception_reasons,
+    )
+
+    return ScorecardMetricInputsDTO(
+        driver_name=driver_name,
+        credited_drive_score=credited_drive_metric,
+        on_time_pct=on_time_metric,
+        pooled_speeding_pct=speed_metric,
+        target_attainment_pct=target_metric,
+        short_shift_rate_pct=short_metric,
+    )
+
+
+def build_driver_scorecard(
+    driver_identity: CanonicalDriverIdentity,
+    *,
+    window: DateWindow,
+    shifts: Sequence[SamsaraShiftRecordDTO],
+    exceptions: Sequence[PerformanceExceptionDTO] = (),
+    attendance_events: Sequence[VerifiedAttendanceEventDTO] = (),
+    swap_cancellations: Sequence[CancellationEventDTO] = (),
+    total_scheduled_shifts: int = 0,
+    driver_summary: SamsaraDriverSummaryDTO | None = None,
+    previous_shifts: Sequence[SamsaraShiftRecordDTO] = (),
+    previous_exceptions: Sequence[PerformanceExceptionDTO] = (),
+    previous_driver_summary: SamsaraDriverSummaryDTO | None = None,
+    roster_shift_types: Mapping[str, str] | None = None,
+    is_active_roster: bool = True,
+    policy: PerformancePolicyConfig = _DEFAULT_POLICY,
+    as_of_date: date | None = None,
+    coaching_records: Sequence[DriverCoachingRecordDTO] = (),
+    review_snapshots: Sequence[PerformanceReviewSnapshotDTO] = (),
+    include_approx_vs_total_drive: bool = True,
+) -> DriverScorecardProjection:
+    """Assembles a complete `DriverScorecardProjection` for one driver and PT window."""
+    driver_key = driver_identity.canonical_key
+    driver_shifts = tuple(
+        s
+        for s in filter_shifts_in_window(shifts, window)
+        if s.driver_identity.canonical_key == driver_key
+    )
+    driver_excs = tuple(
+        e
+        for e in exceptions
+        if e.driver_identity.canonical_key == driver_key
+        and window.contains(e.shift_date)
+    )
+
+    dep_delay = compute_departure_delay(driver_shifts, policy=policy, window=window)
+    productivity = reduce_productivity(
+        driver_shifts,
+        exceptions=driver_excs,
+        policy=policy,
+        window=window,
+        departure_delay=dep_delay,
+    )
+    attendance = reduce_attendance(
+        driver_identity,
+        total_scheduled_shifts=total_scheduled_shifts,
+        attendance_events=attendance_events,
+        exceptions=driver_excs,
+        swap_cancellations=swap_cancellations,
+        window=window,
+    )
+    safety = resolve_driver_speeding(
+        driver_shifts,
+        window=window,
+        driver_summary=driver_summary,
+        include_approx_vs_total_drive=include_approx_vs_total_drive,
+    )
+    coverage = compute_data_coverage(driver_shifts, window, as_of_date=as_of_date)
+    cancellations = build_cancellation_history(
+        driver_identity,
+        attendance_events=attendance_events,
+        swap_cancellations=swap_cancellations,
+        exceptions=driver_excs,
+        window=window,
+    )
+
+    shift_type = classify_driver_shift_type(
+        driver_identity,
+        driver_shifts,
+        roster_shift_types=roster_shift_types or {},
+        policy=policy,
+    )
+
+    prev_window = previous_period_window(window)
+    prev_driver_shifts = tuple(
+        s
+        for s in filter_shifts_in_window(previous_shifts, prev_window)
+        if s.driver_identity.canonical_key == driver_key
+    )
+    prev_prod = reduce_productivity(
+        prev_driver_shifts,
+        exceptions=previous_exceptions,
+        policy=policy,
+        window=prev_window,
+    )
+    prev_safety = resolve_driver_speeding(
+        prev_driver_shifts,
+        window=prev_window,
+        driver_summary=previous_driver_summary,
+    )
+    deltas = compute_period_deltas(
+        current_metrics={
+            "avg_driving_seconds": (productivity.adjusted_avg_driving_seconds, "s"),
+            "credited_drive_score_pct": (productivity.credited_drive_score_pct, "%"),
+            "avg_on_duty_seconds": (productivity.avg_on_duty_seconds, "s"),
+            "pooled_speeding_pct": (safety.pooled_speeding_pct, "%"),
+        },
+        previous_metrics={
+            "avg_driving_seconds": prev_prod.adjusted_avg_driving_seconds,
+            "credited_drive_score_pct": prev_prod.credited_drive_score_pct,
+            "avg_on_duty_seconds": prev_prod.avg_on_duty_seconds,
+            "pooled_speeding_pct": prev_safety.pooled_speeding_pct,
+        },
+    )
+
+    metric_inputs = build_scorecard_metric_inputs(
+        driver_identity.display_label,
+        productivity,
+        attendance,
+        safety,
+        policy=policy,
+    )
+    metrics_tuple = (
+        metric_inputs.credited_drive_score,
+        metric_inputs.on_time_pct,
+        metric_inputs.pooled_speeding_pct,
+        metric_inputs.target_attainment_pct,
+        metric_inputs.short_shift_rate_pct,
+    )
+
+    return DriverScorecardProjection(
+        driver_identity=driver_identity,
+        shift_type=shift_type,
+        is_active_roster=is_active_roster,
+        window=window,
+        productivity=productivity,
+        attendance=attendance,
+        safety=safety,
+        coverage=coverage,
+        metrics=metrics_tuple,
+        period_deltas=deltas,
+        shifts=driver_shifts,
+        exceptions=driver_excs,
+        cancellations=cancellations,
+        coaching_records=tuple(coaching_records),
+        review_snapshots=tuple(review_snapshots),
+    )
+
+
+def build_hub_overview(
+    *,
+    window: DateWindow,
+    shifts: Sequence[SamsaraShiftRecordDTO],
+    exceptions: Sequence[PerformanceExceptionDTO] = (),
+    attendance_events: Sequence[VerifiedAttendanceEventDTO] = (),
+    scheduled_counts_by_driver: Mapping[str, int] | None = None,
+    driver_summaries_by_key: Mapping[str, SamsaraDriverSummaryDTO] | None = None,
+    previous_shifts: Sequence[SamsaraShiftRecordDTO] = (),
+    previous_exceptions: Sequence[PerformanceExceptionDTO] = (),
+    roster_shift_types: Mapping[str, str] | None = None,
+    active_driver_keys: frozenset[str] | None = None,
+    shift_type_filter: str | None = None,
+    policy: PerformancePolicyConfig = _DEFAULT_POLICY,
+    as_of_date: date | None = None,
+) -> HubOverviewProjection:
+    """Computes fleet-wide Manager Hub Overview with weighted hub totals and period deltas.
+
+    - Active roster drivers filter by `DriverProfile.shift_type` (`roster_shift_types`).
+    - Archived performance-only drivers filter by `12:00` PT midpoint cutoff.
+    - Hub averages are ALWAYS weighted over pooled integer-second totals (NEVER
+      averaging driver averages!).
+    """
+    roster_map = roster_shift_types or {}
+    sched_map = scheduled_counts_by_driver or {}
+    summary_map = driver_summaries_by_key or {}
+
+    in_window = filter_shifts_in_window(shifts, window)
+    prev_window = previous_period_window(window)
+    prev_in_window = filter_shifts_in_window(previous_shifts, prev_window)
+
+    # Group shifts by canonical driver key.
+    shifts_by_driver: dict[str, list[SamsaraShiftRecordDTO]] = defaultdict(list)
+    identity_by_key: dict[str, CanonicalDriverIdentity] = {}
+    for s in in_window:
+        key = s.driver_identity.canonical_key
+        shifts_by_driver[key].append(s)
+        identity_by_key[key] = s.driver_identity
+
+    prev_shifts_by_driver: dict[str, list[SamsaraShiftRecordDTO]] = defaultdict(list)
+    for s in prev_in_window:
+        prev_shifts_by_driver[s.driver_identity.canonical_key].append(s)
+
+    rows: list[HubOverviewRowDTO] = []
+    included_shifts: list[SamsaraShiftRecordDTO] = []
+    included_prev_shifts: list[SamsaraShiftRecordDTO] = []
+    active_with_activity = 0
+    archived_with_activity = 0
+
+    for driver_key in sorted(
+        identity_by_key, key=lambda k: identity_by_key[k].display_label.lower()
+    ):
+        ident = identity_by_key[driver_key]
+        d_shifts = shifts_by_driver[driver_key]
+        s_type = classify_driver_shift_type(
+            ident, d_shifts, roster_shift_types=roster_map, policy=policy
+        )
+        if shift_type_filter is not None and s_type != shift_type_filter:
+            continue
+
+        is_active = (
+            (driver_key in active_driver_keys)
+            if active_driver_keys is not None
+            else (ident.kind is DriverIdentityKind.SCHEDULER)
+        )
+        if is_active:
+            active_with_activity += 1
+        else:
+            archived_with_activity += 1
+
+        included_shifts.extend(d_shifts)
+        d_prev_shifts = prev_shifts_by_driver.get(driver_key, [])
+        included_prev_shifts.extend(d_prev_shifts)
+
+        d_excs = tuple(
+            e
+            for e in exceptions
+            if e.is_active
+            and e.driver_identity.canonical_key == driver_key
+            and window.contains(e.shift_date)
+        )
+        prod = reduce_productivity(
+            d_shifts, exceptions=d_excs, policy=policy, window=window
+        )
+        safety = resolve_driver_speeding(
+            d_shifts,
+            window=window,
+            driver_summary=summary_map.get(driver_key),
+        )
+        sched_n = sched_map.get(driver_key, 0)
+        att = reduce_attendance(
+            ident,
+            total_scheduled_shifts=sched_n,
+            attendance_events=attendance_events,
+            exceptions=d_excs,
+            window=window,
+        )
+
+        prev_prod = reduce_productivity(
+            d_prev_shifts,
+            exceptions=previous_exceptions,
+            policy=policy,
+            window=prev_window,
+        )
+        prev_safety = resolve_driver_speeding(d_prev_shifts, window=prev_window)
+        row_deltas = compute_period_deltas(
+            current_metrics={
+                "avg_driving_seconds": (prod.adjusted_avg_driving_seconds, "s"),
+                "credited_drive_score_pct": (prod.credited_drive_score_pct, "%"),
+                "pooled_speeding_pct": (safety.pooled_speeding_pct, "%"),
+            },
+            previous_metrics={
+                "avg_driving_seconds": prev_prod.adjusted_avg_driving_seconds,
+                "credited_drive_score_pct": prev_prod.credited_drive_score_pct,
+                "pooled_speeding_pct": prev_safety.pooled_speeding_pct,
+            },
+        )
+
+        rows.append(
+            HubOverviewRowDTO(
+                driver_identity=ident,
+                shift_type=s_type,
+                is_active_roster=is_active,
+                total_shifts=prod.total_shifts,
+                raw_avg_driving_seconds=prod.raw_avg_driving_seconds,
+                adjusted_avg_driving_seconds=prod.adjusted_avg_driving_seconds,
+                credited_drive_score_pct=prod.credited_drive_score_pct,
+                avg_on_duty_seconds=prod.avg_on_duty_seconds,
+                duty_eligible_n=prod.duty_eligible_n,
+                avg_break_seconds=prod.avg_break_seconds,
+                pooled_speeding_pct=safety.pooled_speeding_pct,
+                speeding_provenance=safety.provenance,
+                on_time_pct=att.on_time_pct,
+                attendance_reliability_pct=att.attendance_reliability_pct,
+                target_attainment_pct=prod.adjusted_target_attainment_pct,
+                short_shift_count=prod.shifts_lt_short_threshold,
+                exception_count=len(d_excs),
+                period_deltas=row_deltas,
+            )
+        )
+
+    # Weighted hub totals over pooled integer seconds (NEVER averaging driver averages).
+    hub_prod = reduce_productivity(included_shifts, policy=policy, window=window)
+    hub_safety = resolve_hub_speeding(included_shifts, window=window)
+    coverage = compute_data_coverage(included_shifts, window, as_of_date=as_of_date)
+
+    prev_hub_prod = reduce_productivity(
+        included_prev_shifts, policy=policy, window=prev_window
+    )
+    prev_hub_safety = resolve_hub_speeding(included_prev_shifts, window=prev_window)
+    hub_deltas = compute_period_deltas(
+        current_metrics={
+            "hub_avg_driving_seconds": (hub_prod.raw_avg_driving_seconds, "s"),
+            "hub_avg_on_duty_seconds": (hub_prod.avg_on_duty_seconds, "s"),
+            "hub_avg_break_seconds": (hub_prod.avg_break_seconds, "s"),
+            "hub_pooled_speeding_pct": (hub_safety.pooled_speeding_pct, "%"),
+        },
+        previous_metrics={
+            "hub_avg_driving_seconds": prev_hub_prod.raw_avg_driving_seconds,
+            "hub_avg_on_duty_seconds": prev_hub_prod.avg_on_duty_seconds,
+            "hub_avg_break_seconds": prev_hub_prod.avg_break_seconds,
+            "hub_pooled_speeding_pct": prev_hub_safety.pooled_speeding_pct,
+        },
+    )
+
+    return HubOverviewProjection(
+        window=window,
+        rows=tuple(rows),
+        coverage=coverage,
+        total_active_drivers_with_activity=active_with_activity,
+        total_archived_drivers_with_activity=archived_with_activity,
+        total_shifts=hub_prod.total_shifts,
+        hub_total_driving_seconds=hub_prod.raw_total_driving_seconds,
+        hub_avg_driving_seconds=hub_prod.raw_avg_driving_seconds,
+        hub_duty_eligible_n=hub_prod.duty_eligible_n,
+        hub_avg_on_duty_seconds=hub_prod.avg_on_duty_seconds,
+        hub_avg_break_seconds=hub_prod.avg_break_seconds,
+        hub_total_speeding_seconds=hub_safety.total_speeding_seconds,
+        hub_total_speed_tracked_seconds=hub_safety.total_speed_tracked_seconds,
+        hub_pooled_speeding_pct=hub_safety.pooled_speeding_pct,
+        hub_speeding_provenance=hub_safety.provenance,
+        hub_shifts_gte_6h=hub_prod.shifts_gte_6h,
+        hub_shifts_gte_target=hub_prod.shifts_gte_target,
+        hub_shifts_gte_6h30_fixed=hub_prod.shifts_gte_6h30_fixed,
+        hub_shifts_gte_7h=hub_prod.shifts_gte_7h,
+        hub_shifts_lt_6h=hub_prod.shifts_lt_6h,
+        hub_shifts_lt_4h=hub_prod.shifts_lt_4h,
+        period_deltas=hub_deltas,
+    )
+
+
 __all__ = [
+    "DEPARTURE_DELAY_MAX_SECONDS",
+    "DEPARTURE_DELAY_MIN_SECONDS",
+    "DEPARTURE_SEGMENT_LABEL",
     "DURATION_TOLERANCE_MINUTES",
     "PERCENT_TOLERANCE_PP",
+    "PT_TZ",
+    "RETURN_SEGMENT_LABEL",
     "SECONDS_4H",
     "SECONDS_6H",
     "SECONDS_6H30_FIXED",
@@ -1292,17 +2393,33 @@ __all__ = [
     "SPEEDING_BRIDGE_LABEL",
     "SPEEDING_EXACT_LABEL",
     "SPEEDING_UNAVAILABLE_LABEL",
+    "DailyTrendPointDTO",
     "DriverSummaryComparisonResult",
     "HubSummaryComparisonResult",
+    "ShiftDrilldownRowDTO",
+    "build_cancellation_history",
+    "build_driver_scorecard",
+    "build_driver_shift_drilldown",
+    "build_hub_overview",
+    "build_scorecard_metric_inputs",
+    "classify_driver_shift_type",
     "compare_driver_summary",
     "compare_hub_summaries",
     "compute_covered_row_fingerprint",
+    "compute_daily_trend_points",
+    "compute_data_coverage",
+    "compute_departure_delay",
+    "compute_period_deltas",
+    "evaluate_shift_departure_delays",
     "filter_shifts_in_window",
     "format_exception_reason",
     "format_seconds_hm",
     "format_speeding_provenance_label",
+    "get_short_and_explained_shifts",
     "is_duty_record_incomplete",
     "match_exceptions_to_shift",
+    "previous_period_window",
+    "reduce_attendance",
     "reduce_productivity",
     "resolve_driver_speeding",
     "resolve_hub_speeding",

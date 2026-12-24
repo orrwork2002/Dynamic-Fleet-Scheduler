@@ -94,7 +94,9 @@ def test_exact_pooled_speed_040_vs_wrong_041_and_wrong_039() -> None:
 
 def test_exact_zero_numerator_with_positive_denominator() -> None:
     """Valid 0 speeding seconds with positive tracked denominator produces exact 0.0%."""
-    s1 = _shift(speeding_seconds=0, speed_tracked_seconds=20_000, natural_shift_key="z1")
+    s1 = _shift(
+        speeding_seconds=0, speed_tracked_seconds=20_000, natural_shift_key="z1"
+    )
     res = resolve_driver_speeding([s1], window=WINDOW_14D)
     assert res.provenance is SpeedingProvenance.EXACT_SHIFT
     assert res.total_speeding_seconds == 0
@@ -179,7 +181,9 @@ def test_validated_csv1_bridge_and_invalidation_cases() -> None:
     assert "Batch #12" in format_speeding_provenance_label(bridged)
 
     # 2. Invalidated when window changes by 1 day
-    shifted_window = DateWindow(start_date=date(2026, 12, 9), end_date=date(2026, 12, 21))
+    shifted_window = DateWindow(
+        start_date=date(2026, 12, 9), end_date=date(2026, 12, 21)
+    )
     inv_window = resolve_driver_speeding(
         [s1, s2], window=shifted_window, driver_summary=valid_summary
     )
@@ -313,11 +317,27 @@ def test_duration_reconciliation_tolerance_boundaries(
     ("delta_pp", "expected_severity", "expected_val"),
     [
         (Decimal("-0.03"), PreviewSeverity.YELLOW, SummaryValidationResult.MISMATCHED),
-        (Decimal("-0.02"), PreviewSeverity.GREEN_BLUE, SummaryValidationResult.VALIDATED),
-        (Decimal("-0.01"), PreviewSeverity.GREEN_BLUE, SummaryValidationResult.VALIDATED),
+        (
+            Decimal("-0.02"),
+            PreviewSeverity.GREEN_BLUE,
+            SummaryValidationResult.VALIDATED,
+        ),
+        (
+            Decimal("-0.01"),
+            PreviewSeverity.GREEN_BLUE,
+            SummaryValidationResult.VALIDATED,
+        ),
         (Decimal("0.00"), None, SummaryValidationResult.VALIDATED),
-        (Decimal("0.01"), PreviewSeverity.GREEN_BLUE, SummaryValidationResult.VALIDATED),
-        (Decimal("0.02"), PreviewSeverity.GREEN_BLUE, SummaryValidationResult.VALIDATED),
+        (
+            Decimal("0.01"),
+            PreviewSeverity.GREEN_BLUE,
+            SummaryValidationResult.VALIDATED,
+        ),
+        (
+            Decimal("0.02"),
+            PreviewSeverity.GREEN_BLUE,
+            SummaryValidationResult.VALIDATED,
+        ),
         (Decimal("0.03"), PreviewSeverity.YELLOW, SummaryValidationResult.MISMATCHED),
     ],
 )
@@ -397,6 +417,11 @@ def test_integer_count_mismatch_invalidates_bridge_and_csv3_isolation() -> None:
         ),
     ]
     hub_comp = compare_hub_summaries(hub_rows, shifts, window=WINDOW_14D)
-    assert hub_comp.hub_summaries[0].validation_result is SummaryValidationResult.VALIDATED
-    assert hub_comp.hub_summaries[1].validation_result is SummaryValidationResult.MISMATCHED
+    assert (
+        hub_comp.hub_summaries[0].validation_result is SummaryValidationResult.VALIDATED
+    )
+    assert (
+        hub_comp.hub_summaries[1].validation_result
+        is SummaryValidationResult.MISMATCHED
+    )
     assert any(i.severity is PreviewSeverity.YELLOW for i in hub_comp.issues)
