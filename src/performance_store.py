@@ -87,6 +87,7 @@ _UNSET: Any = object()
 
 VALID_EXCEPTION_UPDATE_ACTIONS: frozenset[str] = frozenset({"update", "reclassify"})
 EVENT_INVALID_HUB_SUMMARY_VALIDATION: str = "invalid_hub_summary_validation_result"
+EVENT_INVALID_REVIEW_SNAPSHOT_TIMESTAMP: str = "invalid_review_snapshot_timestamp"
 
 
 # ==============================================================================
@@ -1360,14 +1361,31 @@ def _review_snapshot_orm_to_dto(
             if isinstance(b_id, int) and not isinstance(b_id, bool) and b_id >= 1:
                 batch_ids.append(int(b_id))
 
+    safe_record_id = (
+        str(row.id)
+        if isinstance(row.id, int) and not isinstance(row.id, bool)
+        else "unknown"
+    )
     raw_as_of_utc = payload.get("as_of_utc")
     as_of_utc: datetime | None = None
-    if isinstance(raw_as_of_utc, str) and raw_as_of_utc.strip():
-        try:
-            parsed = datetime.fromisoformat(raw_as_of_utc.strip())
-            as_of_utc = coerce_db_utc_datetime(parsed)
-        except ValueError:
-            as_of_utc = None
+    malformed_as_of_utc = False
+    if raw_as_of_utc is not None:
+        if not isinstance(raw_as_of_utc, str) or not raw_as_of_utc.strip():
+            malformed_as_of_utc = True
+        else:
+            try:
+                parsed = datetime.fromisoformat(raw_as_of_utc.strip())
+                as_of_utc = normalize_aware_utc_datetime(parsed, "as_of_utc")
+            except ValueError:
+                malformed_as_of_utc = True
+                as_of_utc = None
+    if malformed_as_of_utc:
+        logger.warning(
+            "event=%s source_table=%s record_id=%s",
+            EVENT_INVALID_REVIEW_SNAPSHOT_TIMESTAMP,
+            "performance_review_snapshots",
+            safe_record_id,
+        )
     if as_of_utc is None:
         as_of_utc = coerce_db_utc_datetime(row.created_at) or datetime(
             row.as_of_date.year,
@@ -2708,6 +2726,7 @@ async def list_review_snapshots_in_session(
 
 __all__ = [
     "EVENT_INVALID_HUB_SUMMARY_VALIDATION",
+    "EVENT_INVALID_REVIEW_SNAPSHOT_TIMESTAMP",
     "VALID_EXCEPTION_UPDATE_ACTIONS",
     "PerformanceArchivedDriverDTO",
     "PerformanceConflictError",

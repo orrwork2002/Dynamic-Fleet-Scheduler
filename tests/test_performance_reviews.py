@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import AsyncGenerator
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -652,3 +653,260 @@ async def test_coaching_and_review_rbac_denies_all_non_managers(
             )
         with pytest.raises(AuthorizationError):
             await list_review_snapshots_in_session(db, auth_context=bad_ctx)
+
+
+@pytest.mark.asyncio
+async def test_review_snapshot_malformed_timestamp_warns_safely_and_preserves_immutable_row(
+    dual_conn_db: tuple[
+        AsyncEngine,
+        async_sessionmaker[AsyncSession],
+        AsyncEngine,
+        async_sessionmaker[AsyncSession],
+        int,
+        int,
+    ],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """R12: Malformed frozen review timestamps emit safe diagnostics, apply fallback, and keep history immutable."""
+    _, factory_a, _, factory_b, batch_id, s2_id = dual_conn_db
+    canaries = (
+        "NOT-A-DATE-CanaryReviewPII",
+        "CanaryReviewPII",
+        "CanaryDriverNameSecret",
+        "2026-12-23T18:00:00",
+        "20261223",
+        "BAD_CANARY_MIDNIGHT",
+        "Alex",
+    )
+
+    # 1. Create legitimate frozen snapshots (standalone + attached to coaching)
+    valid_snap = await save_performance_review_snapshot(
+        _ALEX,
+        window=_WINDOW,
+        as_of_date=date(2026, 12, 23),
+        auth_context=_MGR_1,
+        session_factory=factory_a,
+    )
+    assert valid_snap.snapshot_id is not None
+    coaching, attached_snap = await create_coaching_record(
+        driver_identity=_ALEX,
+        coaching_date=date(2026, 12, 23),
+        agreed_objectives="Initial review objective",
+        manager_notes="Private coaching note",
+        attach_review_window=_WINDOW,
+        as_of_date=date(2026, 12, 23),
+        auth_context=_MGR_1,
+        session_factory=factory_a,
+    )
+    assert coaching.coaching_id is not None
+    assert attached_snap is not None and attached_snap.snapshot_id is not None
+
+    # 2. Seed persisted snapshots with malformed `as_of_utc` values plus one legitimately absent key
+    fallback_created_at = datetime(2026, 12, 23, 17, 45, tzinfo=UTC)
+    base_payload: dict[str, Any] = {
+        "driver_display_label": "CanaryDriverNameSecret",
+        "source_batch_ids": [batch_id],
+        "kpi_payload": dict(valid_snap.kpi_payload),
+        "eligibility_payload": dict(valid_snap.eligibility_payload),
+    }
+    async with factory_a() as seed_db:
+        bad_str_orm = PerformanceReviewSnapshotORM(
+            canonical_driver_key=_ALEX.canonical_key,
+            as_of_date=date(2026, 12, 23),
+            window_start_date=_WINDOW.start_date,
+            window_end_date=_WINDOW.end_date,
+            actor="fleet.manager@example.com",
+            snapshot_payload_json={
+                **base_payload,
+                "as_of_utc": "NOT-A-DATE-CanaryReviewPII",
+            },
+            created_at=fallback_created_at,
+        )
+        bad_naive_orm = PerformanceReviewSnapshotORM(
+            canonical_driver_key=_ALEX.canonical_key,
+            as_of_date=date(2026, 12, 23),
+            window_start_date=_WINDOW.start_date,
+            window_end_date=_WINDOW.end_date,
+            actor="fleet.manager@example.com",
+            snapshot_payload_json={
+                **base_payload,
+                "as_of_utc": "2026-12-23T18:00:00",
+            },
+            created_at=fallback_created_at,
+        )
+        bad_blank_orm = PerformanceReviewSnapshotORM(
+            canonical_driver_key=_ALEX.canonical_key,
+            as_of_date=date(2026, 12, 23),
+            window_start_date=_WINDOW.start_date,
+            window_end_date=_WINDOW.end_date,
+            actor="fleet.manager@example.com",
+            snapshot_payload_json={
+                **base_payload,
+                "as_of_utc": "   ",
+            },
+            created_at=fallback_created_at,
+        )
+        bad_non_str_orm = PerformanceReviewSnapshotORM(
+            canonical_driver_key=_ALEX.canonical_key,
+            as_of_date=date(2026, 12, 23),
+            window_start_date=_WINDOW.start_date,
+            window_end_date=_WINDOW.end_date,
+            actor="fleet.manager@example.com",
+            snapshot_payload_json={
+                **base_payload,
+                "as_of_utc": 20261223,
+            },
+            created_at=fallback_created_at,
+        )
+        absent_key_orm = PerformanceReviewSnapshotORM(
+            canonical_driver_key=_ALEX.canonical_key,
+            as_of_date=date(2026, 12, 23),
+            window_start_date=_WINDOW.start_date,
+            window_end_date=_WINDOW.end_date,
+            actor="fleet.manager@example.com",
+            snapshot_payload_json=dict(base_payload),
+            created_at=fallback_created_at,
+        )
+        seed_db.add_all(
+            [
+                bad_str_orm,
+                bad_naive_orm,
+                bad_blank_orm,
+                bad_non_str_orm,
+                absent_key_orm,
+            ]
+        )
+        await seed_db.commit()
+        bad_ids = (
+            int(bad_str_orm.id),
+            int(bad_naive_orm.id),
+            int(bad_blank_orm.id),
+            int(bad_non_str_orm.id),
+        )
+        absent_id = int(absent_key_orm.id)
+        valid_ids = (valid_snap.snapshot_id, attached_snap.snapshot_id, absent_id)
+
+    async def _raw_payload_rows() -> dict[int, str]:
+        async with factory_b() as raw_db:
+            rows = (
+                await raw_db.execute(
+                    text(
+                        "SELECT id, snapshot_payload_json "
+                        "FROM performance_review_snapshots ORDER BY id ASC"
+                    )
+                )
+            ).all()
+            return {int(r[0]): str(r[1]) for r in rows}
+
+    raw_before = await _raw_payload_rows()
+
+    def _assert_safe_timestamp_diagnostics(records: list[logging.LogRecord]) -> None:
+        warns = [rec for rec in records if rec.levelno == logging.WARNING]
+        assert len(warns) == len(bad_ids)
+        assert all(rec.name == "src.performance_store" for rec in warns)
+        msgs = [rec.getMessage() for rec in warns]
+        for bad_id in bad_ids:
+            assert any(
+                "event=invalid_review_snapshot_timestamp" in m
+                and "source_table=performance_review_snapshots" in m
+                and f"record_id={bad_id}" in m
+                for m in msgs
+            ), msgs
+        for valid_id in valid_ids:
+            assert all(f"record_id={valid_id}" not in m for m in msgs), msgs
+        for rec in records:
+            msg = rec.getMessage()
+            for canary in canaries:
+                assert canary not in msg
+
+    # 3. Read all snapshots on second connection: safe diagnostics, documented fallback, zero mutation
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        listed = await list_performance_review_snapshots(
+            driver_key=_ALEX.canonical_key,
+            auth_context=_MGR_2,
+            session_factory=factory_b,
+        )
+    _assert_safe_timestamp_diagnostics(caplog.records)
+    by_id = {snap.snapshot_id: snap for snap in listed}
+    for bad_id in bad_ids:
+        assert by_id[bad_id].as_of_utc == fallback_created_at
+        assert by_id[bad_id].kpi_payload == valid_snap.kpi_payload
+        assert by_id[bad_id].eligibility_payload == valid_snap.eligibility_payload
+    assert by_id[absent_id].as_of_utc == fallback_created_at
+    assert by_id[valid_snap.snapshot_id].as_of_utc == valid_snap.as_of_utc
+
+    # Saved DB rows stay byte-for-byte unchanged on reload
+    assert await _raw_payload_rows() == raw_before
+
+    # Also verify second-tier fallback (`as_of_date` midnight UTC when `created_at` is absent)
+    midnight_row = PerformanceReviewSnapshotORM(
+        id=777,
+        canonical_driver_key=_ALEX.canonical_key,
+        as_of_date=date(2026, 12, 23),
+        window_start_date=_WINDOW.start_date,
+        window_end_date=_WINDOW.end_date,
+        actor="fleet.manager@example.com",
+        snapshot_payload_json={**base_payload, "as_of_utc": "BAD_CANARY_MIDNIGHT"},
+        created_at=None,  # type: ignore[arg-type]
+    )
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        midnight_dto = perf_store_mod._review_snapshot_orm_to_dto(
+            midnight_row,
+            archived_labels={},
+            scheduler_display_names={"alex": "Alex"},
+        )
+    assert midnight_dto.as_of_utc == datetime(2026, 12, 23, 0, 0, tzinfo=UTC)
+    assert len(caplog.records) == 1
+    assert "event=invalid_review_snapshot_timestamp" in caplog.records[0].getMessage()
+    assert "source_table=performance_review_snapshots" in caplog.records[0].getMessage()
+    assert "record_id=777" in caplog.records[0].getMessage()
+    for canary in canaries:
+        assert canary not in caplog.records[0].getMessage()
+
+    # 4. Mutate shifts, policy, exceptions, and coaching record -> frozen review history stays immutable!
+    async with factory_a() as mut_db:
+        s2_orm = await mut_db.get(SamsaraShiftRecordORM, s2_id)
+        assert s2_orm is not None
+        s2_orm.driving_seconds = 420 * 60
+        s2_orm.speeding_seconds = 400
+        s2_orm.version = 2
+
+        pol_orm = await mut_db.get(RankingPolicyConfigORM, 1)
+        assert pol_orm is not None
+        pol_orm.driving_target_minutes = 420
+        pol_orm.min_performance_shifts = 2
+        await mut_db.commit()
+
+    await create_performance_exception(
+        driver_identity=_ALEX,
+        shift_date=date(2026, 12, 11),
+        category=PerformanceExceptionCategory.VEHICLE_FAILURE,
+        linked_shift_record_id=s2_id,
+        auth_context=_MGR_1,
+        session_factory=factory_a,
+    )
+    await update_coaching_record(
+        coaching.coaching_id,
+        expected_version=1,
+        agreed_objectives="Revised objective after review",
+        status=CoachingStatus.COMPLETED,
+        auth_context=_MGR_2,
+        session_factory=factory_a,
+    )
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        reloaded_bad = await get_performance_review_snapshot(
+            bad_ids[0], auth_context=_MGR_2, session_factory=factory_b
+        )
+    assert reloaded_bad is not None
+    assert reloaded_bad.as_of_utc == fallback_created_at
+    assert reloaded_bad.kpi_payload == valid_snap.kpi_payload
+    assert reloaded_bad.eligibility_payload == valid_snap.eligibility_payload
+    assert len(caplog.records) == 1
+    assert f"record_id={bad_ids[0]}" in caplog.records[0].getMessage()
+    for canary in canaries:
+        assert canary not in caplog.records[0].getMessage()
+    assert await _raw_payload_rows() == raw_before
