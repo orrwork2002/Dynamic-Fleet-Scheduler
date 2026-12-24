@@ -30,7 +30,7 @@ from src.database import (
     SystemConstraintParamsORM,
     init_db,
 )
-from src.models import get_hub_today
+from src.models import DRIVER_NAME_ALIASES, get_hub_today
 from src.performance_engine import (
     DailyTrendPointDTO,
     build_driver_scorecard,
@@ -44,6 +44,7 @@ from src.performance_models import (
     DateWindow,
     DriverCoachingRecordDTO,
     DriverScorecardProjection,
+    EmployeePrintScorecardDTO,
     ExceptionExclusionFlags,
     HubOverviewProjection,
     PerformanceExceptionAuditDTO,
@@ -79,6 +80,7 @@ from src.performance_store import (
     update_coaching_record_in_session,
     update_performance_exception_in_session,
 )
+from src.scorecard_export import DEFAULT_REVIEWER_LABEL, build_employee_print_dto
 from src.swap_routes import AttendanceConflictError, update_call_out_excused
 
 logger = logging.getLogger(__name__)
@@ -1072,6 +1074,187 @@ async def list_performance_review_snapshots(
     return await _run_read(_op, session_factory=session_factory)
 
 
+# ==============================================================================
+# 5. EMPLOYEE-FACING PRINTABLE 1-ON-1 PROJECTION (TASK 19 / ROW 19a)
+# ==============================================================================
+
+
+def _collect_other_employee_identifiers(
+    bundle: PerformanceDataBundle,
+    *,
+    selected_key: str,
+) -> tuple[str, ...]:
+    """Collects all known names, aliases, canonical keys, and IDs of OTHER employees."""
+    tokens: set[str] = set()
+
+    def _add(value: str | None) -> None:
+        if isinstance(value, str):
+            cleaned = value.strip()
+            if cleaned:
+                tokens.add(cleaned)
+
+    def _add_canonical_key(key: str) -> None:
+        clean_key = key.strip()
+        if not clean_key or clean_key == selected_key:
+            return
+        _add(clean_key)
+        if clean_key.startswith("scheduler:"):
+            suffix = clean_key[len("scheduler:") :].strip()
+            _add(suffix)
+
+    # 1. Other active roster drivers and canonical keys.
+    other_names_lower: set[str] = set()
+    for driver_name in bundle.roster_shift_types:
+        sched_key = f"scheduler:{driver_name.lower()}"
+        if sched_key != selected_key:
+            _add(driver_name)
+            _add(sched_key)
+            other_names_lower.add(driver_name.lower())
+
+    # 2. Other archived performance-only drivers and canonical keys.
+    for arch_id, arch in bundle.archived_drivers.items():
+        arch_key = f"archived:{arch_id}"
+        if arch_key != selected_key:
+            _add(arch_key)
+            _add(arch.display_label)
+            _add(arch.normalized_label)
+            _add(arch.external_samsara_id)
+
+    # 3. Saved Samsara driver mappings targeting other employees.
+    for mapping in bundle.mappings:
+        if mapping.scheduler_driver_name:
+            mapped_key = f"scheduler:{mapping.scheduler_driver_name.lower()}"
+        elif mapping.archived_driver_id is not None:
+            mapped_key = f"archived:{mapping.archived_driver_id}"
+        else:
+            mapped_key = ""
+        if mapped_key != selected_key:
+            _add(mapped_key)
+            _add(mapping.source_label)
+            _add(mapping.scheduler_driver_name)
+            _add(mapping.samsara_driver_id)
+            if mapping.scheduler_driver_name:
+                other_names_lower.add(mapping.scheduler_driver_name.lower())
+
+    # 4. Other drivers present in shifts, exceptions, schedule slots, attendance, or summaries.
+    for shift in bundle.current_shifts:
+        if shift.driver_identity.canonical_key != selected_key:
+            _add_canonical_key(shift.driver_identity.canonical_key)
+            _add(shift.driver_identity.display_label)
+            _add(shift.driver_identity.scheduler_driver_name)
+            _add(shift.driver_identity.external_samsara_id)
+            other_names_lower.add(shift.driver_identity.display_label.lower())
+    for exc in bundle.current_exceptions:
+        if exc.driver_identity.canonical_key != selected_key:
+            _add_canonical_key(exc.driver_identity.canonical_key)
+            _add(exc.driver_identity.display_label)
+            _add(exc.driver_identity.scheduler_driver_name)
+            _add(exc.driver_identity.external_samsara_id)
+            other_names_lower.add(exc.driver_identity.display_label.lower())
+    for sched_key in bundle.scheduled_counts_by_driver:
+        if sched_key != selected_key:
+            _add_canonical_key(sched_key)
+            if sched_key.startswith("scheduler:"):
+                other_names_lower.add(sched_key[len("scheduler:") :].strip().lower())
+    for event in bundle.attendance_events:
+        if event.driver_identity.canonical_key != selected_key:
+            _add_canonical_key(event.driver_identity.canonical_key)
+            _add(event.driver_identity.display_label)
+            other_names_lower.add(event.driver_identity.display_label.lower())
+    for summary in bundle.current_driver_summaries.values():
+        if (
+            summary.resolved_identity is None
+            or summary.resolved_identity.canonical_key != selected_key
+        ):
+            if summary.resolved_identity is not None:
+                _add_canonical_key(summary.resolved_identity.canonical_key)
+            _add(summary.source_driver_name)
+            _add(summary.external_samsara_id)
+            other_names_lower.add(summary.source_driver_name.lower())
+
+    # 5. Known aliases for any other referenced driver (active, archived, or historical).
+    for alias, canonical_name in DRIVER_NAME_ALIASES.items():
+        if (
+            f"scheduler:{canonical_name.lower()}" != selected_key
+            and canonical_name.lower() in other_names_lower
+        ):
+            _add(alias)
+
+    return tuple(sorted(tokens))
+
+
+async def build_employee_print_projection(
+    driver_identity_or_key: CanonicalDriverIdentity | str,
+    *,
+    window: DateWindow,
+    as_of_date: date | None = None,
+    review_date: date | None = None,
+    reviewer_label: str = DEFAULT_REVIEWER_LABEL,
+    include_employee_signature_line: bool = True,
+    include_manager_signature_line: bool = True,
+    auth_context: AuthContext | None = None,
+    session_factory: SessionFactory | None = None,
+) -> EmployeePrintScorecardDTO:
+    """Builds the Manager-only, redacted `EmployeePrintScorecardDTO` for one employee.
+
+    Enforces `require_explicit_manager(auth_context)` BEFORE any SQL, loads the
+    selected employee's scorecard, anonymized hub averages, and other employees'
+    identifiers in one read-only session via `load_performance_data_bundle_in_session`,
+    and returns ONLY the allowlisted `EmployeePrintScorecardDTO`.
+    """
+    ctx = require_explicit_manager(auth_context)
+    target_driver_key = coerce_driver_identity(driver_identity_or_key).canonical_key
+
+    async def _op(db: AsyncSession) -> EmployeePrintScorecardDTO:
+        effective_as_of = as_of_date if as_of_date is not None else get_hub_today()
+        bundle = await load_performance_data_bundle_in_session(
+            db,
+            window=window,
+            auth_context=ctx,
+            as_of_date=effective_as_of,
+            include_previous_window=False,
+            include_coaching_and_reviews=True,
+            include_swap_cancellations=False,
+            coaching_and_review_driver_key=target_driver_key,
+            seed_defaults=False,
+        )
+        scorecard = _project_driver_scorecard_from_bundle(
+            bundle, driver_identity_or_key
+        )
+        hub_overview = build_hub_overview(
+            window=bundle.window,
+            shifts=bundle.current_shifts,
+            exceptions=bundle.current_exceptions,
+            attendance_events=bundle.attendance_events,
+            scheduled_counts_by_driver=bundle.scheduled_counts_by_driver,
+            driver_summaries_by_key=bundle.current_driver_summaries,
+            previous_shifts=(),
+            previous_exceptions=(),
+            roster_shift_types=bundle.roster_shift_types,
+            active_driver_keys=bundle.active_driver_keys,
+            shift_type_filter=None,
+            policy=bundle.policy,
+            as_of_date=bundle.as_of_date,
+        )
+        other_identifiers = _collect_other_employee_identifiers(
+            bundle, selected_key=scorecard.driver_identity.canonical_key
+        )
+        effective_review_date = (
+            review_date if review_date is not None else effective_as_of
+        )
+        return build_employee_print_dto(
+            scorecard,
+            hub_overview=hub_overview,
+            other_employee_identifiers=other_identifiers,
+            review_date=effective_review_date,
+            reviewer_label=reviewer_label,
+            include_employee_signature_line=include_employee_signature_line,
+            include_manager_signature_line=include_manager_signature_line,
+        )
+
+    return await _run_read(_op, session_factory=session_factory)
+
+
 __all__ = [
     "DailyTrendPointDTO",
     "PerformanceConflictError",
@@ -1080,6 +1263,7 @@ __all__ = [
     "SamsaraImportBatchSummaryDTO",
     "SessionFactory",
     "UnifiedIncidentRecordDTO",
+    "build_employee_print_projection",
     "create_coaching_record",
     "create_performance_exception",
     "get_coaching_record",

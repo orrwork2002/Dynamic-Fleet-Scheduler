@@ -1,0 +1,920 @@
+"""Tests for Row 19a — Guarded Employee 1-on-1 Scorecard Allowlist Projection (`D-014i`).
+
+Uses real SQLite + real `src/performance_service.py` and pure `src/scorecard_export.py`
+with zero mocked local `src/` collaborators.
+"""
+
+from __future__ import annotations
+
+import ast
+import dataclasses
+from collections.abc import AsyncGenerator
+from datetime import UTC, date, datetime
+from pathlib import Path
+from typing import Any
+
+import pytest
+import pytest_asyncio
+import streamlit as st
+from sqlalchemy import event
+from sqlalchemy.ext.asyncio import (
+    AsyncEngine,
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
+)
+
+from src.auth import SESSION_MANAGER_EMAIL_KEY, AuthContext, AuthorizationError
+from src.database import (
+    PRIMARY_ACTIVE_META_ID,
+    ActiveScheduleMetadataORM,
+    AssignmentRecordORM,
+    Base,
+    CallOutRecordORM,
+    CycleDateConfigORM,
+    DriverProfileORM,
+    DriverRankingValueORM,
+    DriverRankOverrideORM,
+    PerformanceArchivedDriverORM,
+    RankingMetricDefinitionORM,
+    RankingPolicyConfigORM,
+    SamsaraDriverMappingORM,
+    SamsaraImportBatchORM,
+    SamsaraShiftRecordORM,
+    SystemConstraintParamsORM,
+    TardinessRecordORM,
+    VehicleSpecORM,
+)
+from src.performance_models import (
+    CanonicalDriverIdentity,
+    CoachingStatus,
+    DataCoverageDTO,
+    DateWindow,
+    DriverAttendanceSummaryDTO,
+    DriverProductivitySummaryDTO,
+    DriverSafetySummaryDTO,
+    DriverScorecardProjection,
+    EmployeePrintHubAveragesDTO,
+    EmployeePrintScorecardDTO,
+    ExceptionExclusionFlags,
+    PerformanceExceptionCategory,
+    SpeedingProvenance,
+)
+from src.performance_service import (
+    build_employee_print_projection,
+    create_coaching_record,
+    create_performance_exception,
+)
+from src.scorecard_export import (
+    DEFAULT_REVIEWER_LABEL,
+    REDACTED_OTHER_EMPLOYEE_TEXT,
+    REDACTED_UNSAFE_CONTENT_TEXT,
+    build_employee_print_dto,
+    format_employee_speeding_provenance,
+    scrub_employee_free_text,
+)
+from tests.conftest import AttrDict
+
+_MGR = AuthContext.manager("fleet.manager@example.com")
+_UNAUTH = AuthContext.unauthenticated()
+_DRV_NO_PIN = AuthContext.driver(passcode_version=1)
+_DRV_PIN = AuthContext.driver(
+    passcode_version=1,
+    driver_name="Alex",
+    driver_pin_verified=True,
+    driver_pin_version=1,
+)
+_ALEX = CanonicalDriverIdentity.for_scheduler("Alex")
+_JORDAN = CanonicalDriverIdentity.for_scheduler("Jordan")
+_WINDOW = DateWindow(date(2026, 12, 9), date(2026, 12, 22))
+_AS_OF = date(2026, 12, 23)
+
+
+def _enable_sqlite_fks(engine: AsyncEngine) -> None:
+    @event.listens_for(engine.sync_engine, "connect")
+    def _on_connect(dbapi_connection: Any, _conn_record: Any) -> None:
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.close()
+
+
+def _flatten_dto_values(obj: Any) -> list[str]:
+    """Recursively extracts every field name and scalar string representation from a DTO."""
+    tokens: list[str] = []
+    if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
+        for f in dataclasses.fields(obj):
+            tokens.append(f.name)
+            tokens.extend(_flatten_dto_values(getattr(obj, f.name)))
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            tokens.extend(_flatten_dto_values(k))
+            tokens.extend(_flatten_dto_values(v))
+    elif isinstance(obj, (list, tuple, set, frozenset)):
+        for item in obj:
+            tokens.extend(_flatten_dto_values(item))
+    elif obj is not None:
+        tokens.append(str(obj))
+    return tokens
+
+
+@pytest_asyncio.fixture
+async def seeded_print_db(
+    tmp_path: Path,
+) -> AsyncGenerator[tuple[AsyncEngine, async_sessionmaker[AsyncSession]], None]:
+    """Real SQLite DB seeded with Alex, Jordan, an archived driver, and private canaries."""
+    db_file = tmp_path / "scorecard_export_test.db"
+    url = f"sqlite+aiosqlite:///{db_file.as_posix()}"
+    engine = create_async_engine(url)
+    _enable_sqlite_fks(engine)
+
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+
+    factory = async_sessionmaker(
+        bind=engine, class_=AsyncSession, expire_on_commit=False, autoflush=False
+    )
+
+    async with factory() as db:
+        db.add(SystemConstraintParamsORM(id=1))
+        db.add_all(
+            [
+                VehicleSpecORM(vehicle_id="101", status="Active", shifts_per_day=2),
+                VehicleSpecORM(vehicle_id="102", status="Active", shifts_per_day=2),
+            ]
+        )
+        db.add(
+            RankingPolicyConfigORM(
+                id=1,
+                driving_target_minutes=390,
+                min_performance_shifts=5,
+                short_shift_display_minutes=360,
+            )
+        )
+        db.add_all(
+            [
+                DriverProfileORM(
+                    name="Alex",
+                    shift_type="Morning",
+                    min_wkly=3,
+                    max_wkly=5,
+                    hard_min_wkly=2,
+                ),
+                DriverProfileORM(
+                    name="Jordan",
+                    shift_type="Afternoon",
+                    min_wkly=3,
+                    max_wkly=5,
+                    hard_min_wkly=2,
+                ),
+            ]
+        )
+
+        # Manager-only ranking overrides & values with private canaries.
+        db.add(
+            RankingMetricDefinitionORM(
+                metric_key="CANARY_HARD_FLOOR_METRIC",
+                display_name="CANARY_HARD_FLOOR",
+                is_builtin=False,
+                is_active=True,
+                weight=10.0,
+                direction="higher_is_better",
+                normalization_mode="fleet_minmax",
+                display_order=10,
+            )
+        )
+        await db.flush()
+        db.add(
+            DriverRankingValueORM(
+                driver_name="Alex",
+                metric_key="CANARY_HARD_FLOOR_METRIC",
+                numeric_value=99.5,
+                updated_by="fleet.manager@example.com",
+                updated_at=datetime(2026, 12, 20, 12, 0, tzinfo=UTC),
+            )
+        )
+        db.add(
+            DriverRankOverrideORM(
+                driver_name="Alex",
+                manual_rank=1,
+                override_reason="CANARY_RANK_TIER_OVERRIDE",
+                updated_by="fleet.manager@example.com",
+                updated_at=datetime(2026, 12, 20, 12, 0, tzinfo=UTC),
+            )
+        )
+
+        # Archived driver & mapping alias canaries (other employees).
+        archived = PerformanceArchivedDriverORM(
+            display_label="CANARY_OTHER_DRIVER_NAME",
+            normalized_label="canary_other_driver_name",
+            samsara_driver_id="CANARY_OTHER_EXT_ID",
+            created_by="fleet.manager@example.com",
+            created_at=datetime(2026, 12, 10, 12, 0, tzinfo=UTC),
+            updated_at=datetime(2026, 12, 10, 12, 0, tzinfo=UTC),
+        )
+        db.add(archived)
+        await db.flush()
+
+        db.add(
+            SamsaraDriverMappingORM(
+                source_key="name:canary_other_alias",
+                source_label="CANARY_OTHER_ALIAS",
+                samsara_driver_id="CANARY_JORDAN_EXT_ID",
+                scheduler_driver_name="Jordan",
+                archived_driver_id=None,
+                actor="fleet.manager@example.com",
+                created_at=datetime(2026, 12, 10, 12, 0, tzinfo=UTC),
+                updated_at=datetime(2026, 12, 10, 12, 0, tzinfo=UTC),
+            )
+        )
+
+        # Active schedule metadata + 4 scheduled shifts for Alex in [2026-12-09, 2026-12-22].
+        db.add(
+            CycleDateConfigORM(
+                id=1, week1_start=date(2026, 12, 9), cycle_length_days=14
+            )
+        )
+        db.add(
+            ActiveScheduleMetadataORM(
+                id=PRIMARY_ACTIVE_META_ID,
+                status="OPTIMAL",
+                grid_lookup_serialized={},
+                driver_lookup_serialized={},
+            )
+        )
+        for day_idx, cal_iso, lbl in (
+            (0, "2026-12-09", "Wed 12/09"),
+            (1, "2026-12-10", "Thu 12/10"),
+            (2, "2026-12-11", "Fri 12/11"),
+            (3, "2026-12-12", "Sat 12/12"),
+            (4, "2026-12-13", "Sun 12/13"),
+        ):
+            db.add(
+                AssignmentRecordORM(
+                    day_idx=day_idx,
+                    week_num=1,
+                    day_label=lbl,
+                    calendar_date=cal_iso,
+                    vehicle="101",
+                    shift="Morning",
+                    driver="Alex",
+                )
+            )
+            db.add(
+                AssignmentRecordORM(
+                    day_idx=day_idx,
+                    week_num=1,
+                    day_label=lbl,
+                    calendar_date=cal_iso,
+                    vehicle="102",
+                    shift="Afternoon",
+                    driver="Jordan",
+                )
+            )
+
+        # Verified attendance: 1 unexcused call-out, 1 excused call-out, 1 unexcused tardy (12 min).
+        db.add_all(
+            [
+                CallOutRecordORM(
+                    driver="Alex",
+                    calendar_date="2026-12-10",
+                    day_idx=1,
+                    day_label="Thu 12/10",
+                    vehicle="101",
+                    shift="Morning",
+                    week_of="2026-12-09",
+                    vacated_to_open=False,
+                    is_excused=False,
+                    incident_category="unexcused_callout",
+                    notes="CANARY_MGR_NOTE_CALLOUT",
+                    created_at=datetime(2026, 12, 10, 14, 0, tzinfo=UTC),
+                ),
+                CallOutRecordORM(
+                    driver="Alex",
+                    calendar_date="2026-12-11",
+                    day_idx=2,
+                    day_label="Fri 12/11",
+                    vehicle="101",
+                    shift="Morning",
+                    week_of="2026-12-09",
+                    vacated_to_open=False,
+                    is_excused=True,
+                    incident_category="excused_sick",
+                    notes="CANARY_MGR_NOTE_EXCUSED_CO",
+                    created_at=datetime(2026, 12, 11, 14, 0, tzinfo=UTC),
+                ),
+                TardinessRecordORM(
+                    week_of="2026-12-09",
+                    day_idx=0,
+                    day_label="Wed 12/09",
+                    driver="Alex",
+                    calendar_date="2026-12-09",
+                    vehicle="101",
+                    shift="Morning",
+                    is_excused=False,
+                    incident_category="unexcused_tardy",
+                    minutes_late=12,
+                    notes="CANARY_MGR_NOTE_TARDY",
+                    created_at=datetime(2026, 12, 9, 14, 12, tzinfo=UTC),
+                ),
+            ]
+        )
+
+        # Committed Samsara import batch & shifts for Alex and Jordan.
+        batch = SamsaraImportBatchORM(
+            status="committed",
+            window_start_date=_WINDOW.start_date,
+            window_end_date=_WINDOW.end_date,
+            source_basenames_json=["shifts.csv"],
+            file_sha256_hashes_json={"shifts.csv": "sha-print-19a"},
+            content_set_digest="digest-print-19a",
+            preview_digest="preview-print-19a",
+            inserted_shift_count=3,
+            actor="fleet.manager@example.com",
+            committed_at=datetime(2026, 12, 23, 18, 0, tzinfo=UTC),
+        )
+        db.add(batch)
+        await db.flush()
+        batch_id = int(batch.id)
+
+        # Alex shift 1 (Dec 9): 420m drive, complete duty, 60s speeding / 25,000s tracked.
+        alex_s1 = SamsaraShiftRecordORM(
+            canonical_driver_key=_ALEX.canonical_key,
+            shift_date=date(2026, 12, 9),
+            driving_seconds=420 * 60,
+            break_seconds=3600,
+            speeding_seconds=60,
+            on_duty_seconds=480 * 60,
+            speed_tracked_seconds=25000,
+            on_duty_start_at=datetime(2026, 12, 9, 14, 0, tzinfo=UTC),
+            first_drive_departure_at=datetime(2026, 12, 9, 14, 10, tzinfo=UTC),
+            last_drive_return_at=datetime(2026, 12, 9, 21, 50, tzinfo=UTC),
+            off_duty_at=datetime(2026, 12, 9, 22, 0, tzinfo=UTC),
+            duty_record_incomplete=False,
+            quality_codes_json=[],
+            natural_shift_key="alex|2026-12-09|1",
+            source_import_batch_id=batch_id,
+            last_updated_batch_id=batch_id,
+            data_notes_sanitized="CANARY_ADDRESS 742 Evergreen Terrace",
+        )
+        # Alex shift 2 (Dec 12): 300m drive (<6h), incomplete duty, 40s speeding / 15,000s tracked.
+        alex_s2 = SamsaraShiftRecordORM(
+            canonical_driver_key=_ALEX.canonical_key,
+            shift_date=date(2026, 12, 12),
+            driving_seconds=300 * 60,
+            break_seconds=1800,
+            speeding_seconds=40,
+            on_duty_seconds=None,
+            speed_tracked_seconds=15000,
+            duty_record_incomplete=True,
+            quality_codes_json=["duty_log_incomplete"],
+            natural_shift_key="alex|2026-12-12|1",
+            source_import_batch_id=batch_id,
+            last_updated_batch_id=batch_id,
+            data_notes_sanitized="CANARY_ADDRESS 999 Private Way",
+        )
+        # Jordan shift (Dec 9): 360m drive, 420m duty, 100s speeding / 20,000s tracked
+        # (ensures anonymized hub averages differ from Alex's individual averages).
+        jordan_s1 = SamsaraShiftRecordORM(
+            canonical_driver_key=_JORDAN.canonical_key,
+            shift_date=date(2026, 12, 9),
+            driving_seconds=360 * 60,
+            break_seconds=2700,
+            speeding_seconds=100,
+            on_duty_seconds=420 * 60,
+            speed_tracked_seconds=20000,
+            duty_record_incomplete=False,
+            quality_codes_json=[],
+            natural_shift_key="jordan|2026-12-09|1",
+            source_import_batch_id=batch_id,
+            last_updated_batch_id=batch_id,
+        )
+        db.add_all([alex_s1, alex_s2, jordan_s1])
+        await db.flush()
+        alex_s1_id = int(alex_s1.id)
+        alex_s2_id = int(alex_s2.id)
+        await db.commit()
+
+    # Seed exceptions and coaching records through real performance_service entrypoints.
+    await create_performance_exception(
+        driver_identity=_ALEX,
+        shift_date=date(2026, 12, 12),
+        category=PerformanceExceptionCategory.VEHICLE_FAILURE,
+        linked_shift_record_id=alex_s2_id,
+        linked_logical_shift_key="alex|2026-12-12|1",
+        notes="CANARY_MGR_NOTE_VEHICLE_EXC",
+        auth_context=_MGR,
+        session_factory=factory,
+    )
+    await create_performance_exception(
+        driver_identity=_ALEX,
+        shift_date=date(2026, 12, 9),
+        category=PerformanceExceptionCategory.OTHER,
+        is_excused=False,
+        exclusion_flags=ExceptionExclusionFlags(),
+        linked_shift_record_id=alex_s1_id,
+        linked_logical_shift_key="alex|2026-12-09|1",
+        custom_reason="CANARY_RAW_REASON_INTERNAL",
+        notes="CANARY_MGR_NOTE_OTHER_EXC",
+        auth_context=_MGR,
+        session_factory=factory,
+    )
+
+    for c_date, objectives, notes, follow_up, status in (
+        (
+            date(2026, 12, 15),
+            "Alex will maintain pre-trip inspection routine and target 6h30m drive time.",
+            "CANARY_MGR_NOTE_CONFIDENTIAL_1",
+            date(2026, 12, 29),
+            CoachingStatus.OPEN,
+        ),
+        (
+            date(2026, 12, 16),
+            "Coordinate morning handoff directly with Jordan.",
+            "CANARY_MGR_NOTE_CONFIDENTIAL_2",
+            date(2026, 12, 30),
+            CoachingStatus.IN_PROGRESS,
+        ),
+        (
+            date(2026, 12, 17),
+            "Review route notes left by CANARY_OTHER_DRIVER_NAME.",
+            "CANARY_MGR_NOTE_CONFIDENTIAL_3",
+            None,
+            CoachingStatus.OPEN,
+        ),
+        (
+            date(2026, 12, 18),
+            "Match break cadence used by CANARY_OTHER_ALIAS.",
+            "CANARY_MGR_NOTE_CONFIDENTIAL_4",
+            None,
+            CoachingStatus.COMPLETED,
+        ),
+        (
+            date(2026, 12, 19),
+            "Send update to dispatch@example.com using postgresql://u:p@h/db",
+            "CANARY_MGR_NOTE_CONFIDENTIAL_5",
+            None,
+            CoachingStatus.OPEN,
+        ),
+    ):
+        await create_coaching_record(
+            driver_identity=_ALEX,
+            coaching_date=c_date,
+            agreed_objectives=objectives,
+            manager_notes=notes,
+            follow_up_date=follow_up,
+            status=status,
+            auth_context=_MGR,
+            session_factory=factory,
+        )
+
+    yield engine, factory
+    await engine.dispose()
+
+
+def _collect_imported_modules(path: Path) -> set[str]:
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    modules: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                modules.add(alias.name.split(".")[0])
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            modules.add(node.module.split(".")[0])
+    return modules
+
+
+def test_scorecard_export_has_zero_streamlit_or_sqlalchemy_imports() -> None:
+    """AST purity check: `src/scorecard_export.py` must import zero streamlit/sqlalchemy."""
+    repo_root = Path(__file__).resolve().parent.parent
+    export_imports = _collect_imported_modules(
+        repo_root / "src" / "scorecard_export.py"
+    )
+    assert "streamlit" not in export_imports
+    assert "sqlalchemy" not in export_imports
+
+    service_imports = _collect_imported_modules(
+        repo_root / "src" / "performance_service.py"
+    )
+    assert "streamlit" not in service_imports
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("auth_ctx", "ambient_manager"),
+    [
+        (None, True),
+        (_UNAUTH, False),
+        (_DRV_NO_PIN, False),
+        (_DRV_PIN, False),
+    ],
+)
+async def test_build_employee_print_projection_denies_non_managers_before_any_sql(
+    seeded_print_db: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+    monkeypatch: pytest.MonkeyPatch,
+    auth_ctx: AuthContext | None,
+    ambient_manager: bool,
+) -> None:
+    """Every non-manager role (including None with ambient manager session) fails before SQL."""
+    engine, factory = seeded_print_db
+    if ambient_manager:
+        monkeypatch.setattr(
+            st,
+            "session_state",
+            AttrDict({SESSION_MANAGER_EMAIL_KEY: "fleet.manager@example.com"}),
+        )
+
+    executed_sql: list[str] = []
+
+    def _track_sql(
+        _conn: Any,
+        _cursor: Any,
+        statement: str,
+        _params: Any,
+        _context: Any,
+        _executemany: Any,
+    ) -> None:
+        executed_sql.append(statement)
+
+    event.listen(engine.sync_engine, "before_cursor_execute", _track_sql)
+    try:
+        with pytest.raises(AuthorizationError):
+            await build_employee_print_projection(
+                "scheduler:alex",
+                window=_WINDOW,
+                as_of_date=_AS_OF,
+                auth_context=auth_ctx,
+                session_factory=factory,
+            )
+    finally:
+        event.remove(engine.sync_engine, "before_cursor_execute", _track_sql)
+
+    assert executed_sql == []
+
+
+@pytest.mark.asyncio
+async def test_build_employee_print_projection_allowlist_and_zero_canary_leaks(
+    seeded_print_db: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    """Valid manager receives ONLY permitted fields with zero private/other-driver canaries."""
+    engine, factory = seeded_print_db
+
+    write_sql: list[str] = []
+
+    def _track_writes(
+        _conn: Any,
+        _cursor: Any,
+        statement: str,
+        _params: Any,
+        _context: Any,
+        _executemany: Any,
+    ) -> None:
+        upper = statement.lstrip().upper()
+        if upper.startswith(("INSERT", "UPDATE", "DELETE")):
+            write_sql.append(statement)
+
+    event.listen(engine.sync_engine, "before_cursor_execute", _track_writes)
+    try:
+        dto = await build_employee_print_projection(
+            "scheduler:alex",
+            window=_WINDOW,
+            as_of_date=_AS_OF,
+            auth_context=_MGR,
+            session_factory=factory,
+        )
+    finally:
+        event.remove(engine.sync_engine, "before_cursor_execute", _track_writes)
+
+    assert isinstance(dto, EmployeePrintScorecardDTO)
+    assert write_sql == [], (
+        f"Read-only projection must execute zero writes: {write_sql}"
+    )
+
+    # 1. Recursive canary scan across the ENTIRE projected DTO.
+    serialized_blob = "\n".join(_flatten_dto_values(dto))
+    serialized_lower = serialized_blob.lower()
+    forbidden_canaries = (
+        "canary_mgr_note",
+        "canary_other_driver_name",
+        "canary_other_ext_id",
+        "canary_other_alias",
+        "canary_jordan_ext_id",
+        "jordan",
+        "canary_rank_tier",
+        "canary_hard_floor",
+        "canary_raw_reason",
+        "canary_address",
+        "742 evergreen",
+        "999 private",
+        "dispatch@example.com",
+        "fleet.manager@example.com",
+        "postgresql://",
+    )
+    for canary in forbidden_canaries:
+        assert canary not in serialized_lower, (
+            f"Private/other-employee canary {canary!r} leaked into EmployeePrintScorecardDTO!"
+        )
+
+    # 2. Positive verification of all required employee-facing sections.
+    assert dto.employee_name == "Alex"
+    assert dto.window == _WINDOW
+
+    # Attendance & punctuality (5 scheduled - 1 unexcused abs - 1 excused abs - 1 vehicle exc = 2 worked; 1 tardy -> 50%)
+    assert dto.attendance.scheduled_shifts == 5
+    assert dto.attendance.unexcused_absences == 1
+    assert dto.attendance.excused_absences == 1
+    assert dto.attendance.unexcused_tardies == 1
+    assert dto.attendance.excused_tardies == 0
+    assert dto.attendance.total_minutes_late == 12
+    assert dto.attendance.avg_minutes_late == pytest.approx(12.0)
+    assert dto.attendance.on_time_pct == pytest.approx(50.0)
+
+    # Raw & adjusted productivity (Dec 12 short shift excluded by excused vehicle failure)
+    assert dto.productivity.total_shifts == 2
+    assert dto.productivity.raw_avg_driving_seconds == pytest.approx(360.0 * 60.0)
+    assert dto.productivity.adjusted_avg_driving_seconds == pytest.approx(420.0 * 60.0)
+    assert dto.productivity.duty_eligible_n == 1
+    assert dto.productivity.avg_on_duty_seconds == pytest.approx(480.0 * 60.0)
+    assert dto.productivity.avg_break_seconds == pytest.approx(2700.0)
+    assert dto.productivity.shifts_gte_target == 1
+    assert dto.productivity.driving_target_minutes == 390
+    assert dto.productivity.shifts_lt_6h == 1
+    assert dto.productivity.departure_delay_n == 1
+    assert dto.productivity.avg_departure_delay_minutes == pytest.approx(10.0)
+
+    # Safety with provenance (no internal batch ID)
+    assert dto.safety.total_speeding_seconds == 100
+    assert dto.safety.pooled_speeding_pct == pytest.approx(0.25)
+    assert dto.safety.provenance_label == "Exact (Shift-Level)"
+
+    # Chronological shift facts (employee-safe labels only)
+    assert len(dto.shift_facts) == 2
+    assert [s.shift_date for s in dto.shift_facts] == [
+        date(2026, 12, 9),
+        date(2026, 12, 12),
+    ]
+    assert dto.shift_facts[0].driving_seconds == 420 * 60
+    assert dto.shift_facts[0].on_duty_seconds == 480 * 60
+    assert dto.shift_facts[0].duty_record_incomplete is False
+    assert "Schedule Adjustment (Unexcused)" in dto.shift_facts[0].status_label
+
+    assert dto.shift_facts[1].driving_seconds == 300 * 60
+    assert dto.shift_facts[1].on_duty_seconds is None
+    assert dto.shift_facts[1].duty_record_incomplete is True
+    assert "Duty log incomplete" in dto.shift_facts[1].status_label
+    assert "Vehicle Issue (Excused)" in dto.shift_facts[1].status_label
+
+    # Agreed coaching objectives: safe text preserved, unsafe references redacted
+    assert len(dto.agreed_objectives) == 5
+    by_date = {obj.coaching_date: obj for obj in dto.agreed_objectives}
+    assert (
+        by_date[date(2026, 12, 15)].agreed_objectives
+        == "Alex will maintain pre-trip inspection routine and target 6h30m drive time."
+    )
+    assert by_date[date(2026, 12, 15)].follow_up_date == date(2026, 12, 29)
+    assert by_date[date(2026, 12, 15)].status is CoachingStatus.OPEN
+
+    assert by_date[date(2026, 12, 16)].agreed_objectives == REDACTED_OTHER_EMPLOYEE_TEXT
+    assert by_date[date(2026, 12, 16)].follow_up_date == date(2026, 12, 30)
+    assert by_date[date(2026, 12, 16)].status is CoachingStatus.IN_PROGRESS
+
+    assert by_date[date(2026, 12, 17)].agreed_objectives == REDACTED_OTHER_EMPLOYEE_TEXT
+    assert by_date[date(2026, 12, 18)].agreed_objectives == REDACTED_OTHER_EMPLOYEE_TEXT
+    assert by_date[date(2026, 12, 18)].status is CoachingStatus.COMPLETED
+    assert by_date[date(2026, 12, 19)].agreed_objectives == REDACTED_UNSAFE_CONTENT_TEXT
+
+    # Anonymized hub averages (3 fleet shifts: Alex 420m + Alex 300m + Jordan 360m -> 360m avg;
+    # duty: Alex 480m + Jordan 420m -> 450m avg; speeding: 200s / 60,000s = 0.3333...%)
+    assert dto.hub_averages.hub_avg_driving_seconds == pytest.approx(360.0 * 60.0)
+    assert dto.hub_averages.hub_avg_on_duty_seconds == pytest.approx(450.0 * 60.0)
+    assert dto.hub_averages.hub_avg_break_seconds == pytest.approx(2700.0)
+    assert dto.hub_averages.hub_pooled_speeding_pct == pytest.approx(
+        100.0 * 200.0 / 60000.0
+    )
+
+    # Sign-off block
+    assert dto.sign_off.review_date == _AS_OF
+    assert dto.sign_off.reviewer_label == DEFAULT_REVIEWER_LABEL
+    assert dto.sign_off.include_employee_signature_line is True
+    assert dto.sign_off.include_manager_signature_line is True
+
+
+def test_scrub_employee_free_text_whole_word_and_self_name_preservation() -> None:
+    """Whole-word matching avoids false positives ('Sam' vs 'sample') and keeps self-name."""
+    # Does not match substring inside unrelated word.
+    assert (
+        scrub_employee_free_text(
+            "Complete sample pre-trip checklist.",
+            other_employee_identifiers=("Sam", "Jordan"),
+            selected_employee_identifiers=("Alex",),
+        )
+        == "Complete sample pre-trip checklist."
+    )
+    # Preserves selected employee's own name even if passed in other list.
+    assert (
+        scrub_employee_free_text(
+            "Alex completed all morning checks.",
+            other_employee_identifiers=("Alex", "Jordan"),
+            selected_employee_identifiers=("Alex",),
+        )
+        == "Alex completed all morning checks."
+    )
+    # Catches case-insensitive whole-word match with punctuation.
+    assert (
+        scrub_employee_free_text(
+            "Ask sam's relief driver before leaving.",
+            other_employee_identifiers=("Sam",),
+            selected_employee_identifiers=("Alex",),
+        )
+        == REDACTED_OTHER_EMPLOYEE_TEXT
+    )
+    # Multi-word name: first-name reference, double whitespace, and underscore boundaries.
+    assert (
+        scrub_employee_free_text(
+            "Coordinate with Jordan on route handoff.",
+            other_employee_identifiers=("Jordan Smith",),
+            selected_employee_identifiers=("Alex Rivera",),
+        )
+        == REDACTED_OTHER_EMPLOYEE_TEXT
+    )
+    assert (
+        scrub_employee_free_text(
+            "Compare against Jordan  Smith.",
+            other_employee_identifiers=("Jordan Smith",),
+            selected_employee_identifiers=("Alex Rivera",),
+        )
+        == REDACTED_OTHER_EMPLOYEE_TEXT
+    )
+    assert (
+        scrub_employee_free_text(
+            "Compare with driver_jordan_smith metrics.",
+            other_employee_identifiers=("Jordan Smith",),
+            selected_employee_identifiers=("Alex Rivera",),
+        )
+        == REDACTED_OTHER_EMPLOYEE_TEXT
+    )
+    # Shared surname with selected employee is preserved while other first name is scrubbed.
+    assert (
+        scrub_employee_free_text(
+            "Alex Rivera met all morning targets.",
+            other_employee_identifiers=("Jordan Rivera",),
+            selected_employee_identifiers=("Alex Rivera",),
+        )
+        == "Alex Rivera met all morning targets."
+    )
+    assert (
+        scrub_employee_free_text(
+            "Coordinate with Jordan on morning handoff.",
+            other_employee_identifiers=("Jordan Rivera",),
+            selected_employee_identifiers=("Alex Rivera",),
+        )
+        == REDACTED_OTHER_EMPLOYEE_TEXT
+    )
+    # Namespaced keys (`archived:1`, `scheduler:jordan`) must not redact common words
+    # ("scheduler", "archived"), while still redacting the full canonical keys.
+    assert (
+        scrub_employee_free_text(
+            "Check scheduler availability for next week.",
+            other_employee_identifiers=("archived:1", "scheduler:jordan"),
+            selected_employee_identifiers=("Alex",),
+        )
+        == "Check scheduler availability for next week."
+    )
+    assert (
+        scrub_employee_free_text(
+            "Review archived shift records from last cycle.",
+            other_employee_identifiers=("archived:1", "scheduler:jordan"),
+            selected_employee_identifiers=("Alex",),
+        )
+        == "Review archived shift records from last cycle."
+    )
+    assert (
+        scrub_employee_free_text(
+            "See archived:1 for prior route notes.",
+            other_employee_identifiers=("archived:1", "scheduler:jordan"),
+            selected_employee_identifiers=("Alex",),
+        )
+        == REDACTED_OTHER_EMPLOYEE_TEXT
+    )
+
+
+@pytest.mark.asyncio
+async def test_build_employee_print_projection_scrubs_former_schedule_exception_and_canonical_keys(
+    seeded_print_db: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    """Regression: former driver in schedule/exceptions & canonical keys are scrubbed."""
+    _engine, factory = seeded_print_db
+
+    # Add an off-roster former driver in AssignmentRecordORM + another in PerformanceExceptionORM.
+    async with factory() as db:
+        db.add(
+            AssignmentRecordORM(
+                day_idx=5,
+                week_num=1,
+                day_label="Mon 12/14",
+                calendar_date="2026-12-14",
+                vehicle="102",
+                shift="Afternoon",
+                driver="FormerDriverBob",
+            )
+        )
+        await db.commit()
+
+    await create_performance_exception(
+        driver_identity=CanonicalDriverIdentity.for_scheduler("ExceptionOnlyPat"),
+        shift_date=date(2026, 12, 15),
+        category=PerformanceExceptionCategory.VEHICLE_FAILURE,
+        auth_context=_MGR,
+        session_factory=factory,
+    )
+
+    for c_date, objectives in (
+        (date(2026, 12, 20), "Ask FormerDriverBob about route 101."),
+        (date(2026, 12, 21), "Check ExceptionOnlyPat coverage notes."),
+        (date(2026, 12, 22), "Check archived:1 and scheduler:jordan notes."),
+    ):
+        await create_coaching_record(
+            driver_identity=_ALEX,
+            coaching_date=c_date,
+            agreed_objectives=objectives,
+            manager_notes="CANARY_MGR_NOTE_REG",
+            auth_context=_MGR,
+            session_factory=factory,
+        )
+
+    dto = await build_employee_print_projection(
+        "scheduler:alex",
+        window=_WINDOW,
+        as_of_date=_AS_OF,
+        auth_context=_MGR,
+        session_factory=factory,
+    )
+
+    serialized_lower = "\n".join(_flatten_dto_values(dto)).lower()
+    for leaked in (
+        "formerdriverbob",
+        "exceptiononlypat",
+        "archived:1",
+        "scheduler:jordan",
+    ):
+        assert leaked not in serialized_lower, f"{leaked!r} leaked into print DTO!"
+
+    by_date = {obj.coaching_date: obj for obj in dto.agreed_objectives}
+    assert by_date[date(2026, 12, 20)].agreed_objectives == REDACTED_OTHER_EMPLOYEE_TEXT
+    assert by_date[date(2026, 12, 21)].agreed_objectives == REDACTED_OTHER_EMPLOYEE_TEXT
+    assert by_date[date(2026, 12, 22)].agreed_objectives == REDACTED_OTHER_EMPLOYEE_TEXT
+
+
+def test_speeding_provenance_labels_and_reviewer_label_scrubbing() -> None:
+    """All three SpeedingProvenance labels are employee-safe; unsafe reviewer_label falls back."""
+    assert format_employee_speeding_provenance(SpeedingProvenance.EXACT_SHIFT) == (
+        "Exact (Shift-Level)"
+    )
+    assert format_employee_speeding_provenance(
+        SpeedingProvenance.VALIDATED_CSV1_BRIDGE
+    ) == ("Validated Summary (CSV 1)")
+    assert format_employee_speeding_provenance(SpeedingProvenance.UNAVAILABLE) == (
+        "Exact Pooled % Unavailable (speed-tracked denominator missing)"
+    )
+
+    scorecard = DriverScorecardProjection(
+        driver_identity=_ALEX,
+        shift_type="Morning",
+        is_active_roster=True,
+        window=_WINDOW,
+        productivity=DriverProductivitySummaryDTO(
+            total_shifts=0,
+            raw_total_driving_seconds=0,
+            raw_avg_driving_seconds=None,
+            adjusted_eligible_drive_n=0,
+            adjusted_total_driving_seconds=0,
+            adjusted_avg_driving_seconds=None,
+            credited_avg_driving_seconds=None,
+            credited_drive_score_pct=None,
+            duty_eligible_n=0,
+            duty_incomplete_n=0,
+            total_on_duty_seconds=0,
+            avg_on_duty_seconds=None,
+            break_n=0,
+            total_break_seconds=0,
+            avg_break_seconds=None,
+        ),
+        attendance=DriverAttendanceSummaryDTO(),
+        safety=DriverSafetySummaryDTO(
+            total_speeding_seconds=120,
+            pooled_speeding_pct=0.42,
+            provenance=SpeedingProvenance.VALIDATED_CSV1_BRIDGE,
+            source_batch_id=77,
+        ),
+        coverage=DataCoverageDTO(window=_WINDOW),
+    )
+
+    dto = build_employee_print_dto(
+        scorecard,
+        hub_averages=EmployeePrintHubAveragesDTO(hub_avg_driving_seconds=21600.0),
+        other_employee_identifiers=("Jordan",),
+        reviewer_label="fleet.manager@example.com",
+    )
+    assert dto.safety.provenance_label == "Validated Summary (CSV 1)"
+    assert "77" not in dto.safety.provenance_label
+    assert dto.sign_off.reviewer_label == DEFAULT_REVIEWER_LABEL
+    assert dto.sign_off.review_date == _WINDOW.end_date
