@@ -23,7 +23,12 @@ from sqlalchemy.ext.asyncio import (
 
 import src.ranking_store as ranking_store_mod
 import src.scorecard_comparison as comparison_mod
-from src.auth import SESSION_MANAGER_EMAIL_KEY, AuthContext, AuthorizationError
+from src.auth import (
+    SESSION_MANAGER_EMAIL_KEY,
+    AuthContext,
+    AuthorizationError,
+    format_manager_actor,
+)
 from src.database import (
     PRIMARY_ACTIVE_META_ID,
     ActiveScheduleMetadataORM,
@@ -38,6 +43,7 @@ from src.database import (
     PerformanceExceptionORM,
     RankingMetricDefinitionORM,
     RankingPolicyConfigORM,
+    SamsaraDriverSummaryORM,
     SamsaraImportBatchORM,
     SamsaraShiftRecordORM,
     TardinessRecordORM,
@@ -66,11 +72,15 @@ from src.ranking_store import (
     update_ranking_policy,
 )
 from src.scorecard_comparison import (
+    SCORECARD_COMPARISON_RULE_VERSION,
     ScorecardModeComparisonResult,
+    StaleActivationComparisonError,
     build_ranking_impact_entries,
     build_scorecard_mode_comparison,
     compute_scorecard_mode_comparison,
     compute_scorecard_mode_comparison_in_session,
+    verify_activation_comparison,
+    verify_activation_comparison_in_session,
 )
 from tests.conftest import AttrDict
 
@@ -1271,3 +1281,629 @@ async def test_build_scorecard_mode_comparison_rejects_invalid_invariants(
             legacy_snapshots=comp.legacy_snapshots,
             scorecard_snapshots=dropped_key_sc,
         )
+
+
+# ==============================================================================
+# 6. ROW 23b — ACTOR-BOUND CONSENT FINGERPRINT & STALE INVALIDATION
+# ==============================================================================
+
+_MGR_B = AuthContext.manager("second.manager@example.com")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad_ctx",
+    [
+        None,
+        AuthContext.unauthenticated(),
+        AuthContext.driver(passcode_version=1),
+        AuthContext.driver(
+            passcode_version=1,
+            driver_name="Alex",
+            driver_pin_verified=True,
+            driver_pin_version=1,
+        ),
+    ],
+    ids=[
+        "none_with_ambient_manager",
+        "unauthenticated",
+        "driver_no_pin",
+        "driver_pin",
+    ],
+)
+async def test_verify_activation_comparison_denies_unauthorized_before_any_sql(
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+    monkeypatch: pytest.MonkeyPatch,
+    bad_ctx: AuthContext | None,
+) -> None:
+    """Consent verification fails closed with AuthorizationError BEFORE ANY SQL."""
+    engine, factory = sqlite_env
+    drivers = await _seed_comparison_db(factory)
+
+    fake_state = AttrDict(
+        {
+            "auth_role": "manager",
+            "manager_mode": True,
+            SESSION_MANAGER_EMAIL_KEY: "ambient.manager@example.com",
+        }
+    )
+    monkeypatch.setattr(st, "session_state", fake_state, raising=False)
+
+    stmts, listener = _capture_sql(engine)
+    try:
+        with pytest.raises(AuthorizationError):
+            await verify_activation_comparison(
+                drivers,
+                reviewed_fingerprint="a" * 64,
+                auth_context=bad_ctx,
+                as_of_date=_AS_OF,
+                session_factory=factory,
+            )
+        async with factory() as db:
+            with pytest.raises(AuthorizationError):
+                await verify_activation_comparison_in_session(
+                    db,
+                    drivers,
+                    reviewed_fingerprint="a" * 64,
+                    auth_context=bad_ctx,
+                    as_of_date=_AS_OF,
+                )
+    finally:
+        event.remove(engine.sync_engine, "before_cursor_execute", listener)
+
+    assert stmts == [], f"Unauthorized consent verification executed SQL: {stmts}"
+
+
+@pytest.mark.asyncio
+async def test_consent_verification_succeeds_same_manager_unchanged_db_zero_writes(
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    """Same manager with unchanged DB passes verification with 0 write SQL and stable fingerprint."""
+    engine, factory = sqlite_env
+    drivers = await _seed_comparison_db(factory, use_scorecard_ranking_inputs=False)
+
+    stmts, listener = _capture_sql(engine)
+    try:
+        reviewed = await compute_scorecard_mode_comparison(
+            drivers,
+            auth_context=_MGR,
+            as_of_date=_AS_OF,
+            session_factory=factory,
+        )
+        assert reviewed.reviewer_actor == format_manager_actor(_MGR)
+        assert reviewed.rule_version == SCORECARD_COMPARISON_RULE_VERSION
+        assert len(reviewed.comparison_fingerprint) == 64
+        assert all(c in "0123456789abcdef" for c in reviewed.comparison_fingerprint)
+
+        verified = await verify_activation_comparison(
+            drivers,
+            reviewed_fingerprint=reviewed.comparison_fingerprint,
+            auth_context=_MGR,
+            as_of_date=_AS_OF,
+            session_factory=factory,
+        )
+        async with factory() as db:
+            verified_in_sess = await verify_activation_comparison_in_session(
+                db,
+                drivers,
+                reviewed_fingerprint=reviewed.comparison_fingerprint,
+                auth_context=_MGR,
+                as_of_date=_AS_OF,
+            )
+    finally:
+        event.remove(engine.sync_engine, "before_cursor_execute", listener)
+
+    _assert_no_write_sql(stmts)
+    assert verified == reviewed
+    assert verified_in_sess == reviewed
+
+    # DB policy MUST remain False (verification never activates).
+    async with factory() as db:
+        row = await db.get(RankingPolicyConfigORM, 1)
+        assert row is not None
+        assert row.use_scorecard_ranking_inputs is False
+
+
+@pytest.mark.asyncio
+async def test_consent_rejects_cross_manager_confirmation_with_fresh_diff(
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    """Manager B submitting Manager A's valid fingerprint raises StaleActivationComparisonError."""
+    engine, factory = sqlite_env
+    drivers = await _seed_comparison_db(factory, use_scorecard_ranking_inputs=False)
+
+    mgr_a_comp = await compute_scorecard_mode_comparison(
+        drivers,
+        auth_context=_MGR,
+        as_of_date=_AS_OF,
+        session_factory=factory,
+    )
+
+    stmts, listener = _capture_sql(engine)
+    try:
+        with pytest.raises(StaleActivationComparisonError) as exc_info:
+            await verify_activation_comparison(
+                drivers,
+                reviewed_fingerprint=mgr_a_comp.comparison_fingerprint,
+                auth_context=_MGR_B,
+                as_of_date=_AS_OF,
+                session_factory=factory,
+            )
+    finally:
+        event.remove(engine.sync_engine, "before_cursor_execute", listener)
+
+    _assert_no_write_sql(stmts)
+    fresh = exc_info.value.fresh_comparison
+    assert fresh.reviewer_actor == format_manager_actor(_MGR_B)
+    assert fresh.comparison_fingerprint != mgr_a_comp.comparison_fingerprint
+    assert exc_info.value.reason
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad_token",
+    [True, False, None, 12345, "", "   ", "not-hex", "a" * 63, "A" * 64, "g" * 64],
+    ids=[
+        "bool_true",
+        "bool_false",
+        "none",
+        "int",
+        "empty",
+        "whitespace",
+        "short_text",
+        "too_short_hex",
+        "uppercase_hex",
+        "non_hex_64",
+    ],
+)
+async def test_consent_rejects_non_string_blank_and_malformed_fingerprints_before_sql(
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+    bad_token: Any,
+) -> None:
+    """Bare booleans, None, blanks, and malformed digests are rejected before executing SQL."""
+    engine, factory = sqlite_env
+    drivers = await _seed_comparison_db(factory)
+
+    stmts, listener = _capture_sql(engine)
+    try:
+        with pytest.raises((TypeError, ValueError)):
+            await verify_activation_comparison(
+                drivers,
+                reviewed_fingerprint=bad_token,
+                auth_context=_MGR,
+                as_of_date=_AS_OF,
+                session_factory=factory,
+            )
+    finally:
+        event.remove(engine.sync_engine, "before_cursor_execute", listener)
+
+    assert stmts == [], f"Malformed fingerprint executed SQL: {stmts}"
+
+
+@pytest.mark.asyncio
+async def test_consent_rejects_tampered_64_hex_fingerprint_with_fresh_comparison(
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    """A syntactically valid but tampered 64-hex digest raises StaleActivationComparisonError."""
+    engine, factory = sqlite_env
+    drivers = await _seed_comparison_db(factory)
+
+    stmts, listener = _capture_sql(engine)
+    try:
+        with pytest.raises(StaleActivationComparisonError) as exc_info:
+            await verify_activation_comparison(
+                drivers,
+                reviewed_fingerprint="0" * 64,
+                auth_context=_MGR,
+                as_of_date=_AS_OF,
+                session_factory=factory,
+            )
+    finally:
+        event.remove(engine.sync_engine, "before_cursor_execute", listener)
+
+    _assert_no_write_sql(stmts)
+    assert len(exc_info.value.fresh_comparison.comparison_fingerprint) == 64
+    assert exc_info.value.fresh_comparison.comparison_fingerprint != "0" * 64
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "policy_mutation",
+    [
+        {"driving_target_minutes": 360},
+        {"scorecard_drive_weight": Decimal("45.0000")},
+        {"lookback_days": 30},
+    ],
+    ids=["driving_target", "drive_weight", "lookback_days"],
+)
+async def test_consent_invalidated_by_policy_edit(
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+    policy_mutation: dict[str, Any],
+) -> None:
+    """Editing policy fields invalidates an earlier reviewed comparison fingerprint."""
+    engine, factory = sqlite_env
+    drivers = await _seed_comparison_db(factory, use_scorecard_ranking_inputs=False)
+    reviewed = await compute_scorecard_mode_comparison(
+        drivers,
+        auth_context=_MGR,
+        as_of_date=_AS_OF,
+        session_factory=factory,
+    )
+
+    updated_policy = replace(reviewed.current_policy, **policy_mutation)
+    await update_ranking_policy(
+        updated_policy, auth_context=_MGR, session_factory=factory
+    )
+
+    stmts, listener = _capture_sql(engine)
+    try:
+        with pytest.raises(StaleActivationComparisonError) as exc_info:
+            await verify_activation_comparison(
+                drivers,
+                reviewed_fingerprint=reviewed.comparison_fingerprint,
+                auth_context=_MGR,
+                as_of_date=_AS_OF,
+                session_factory=factory,
+            )
+    finally:
+        event.remove(engine.sync_engine, "before_cursor_execute", listener)
+
+    _assert_no_write_sql(stmts)
+    assert exc_info.value.fresh_comparison.current_policy == updated_policy
+    assert (
+        exc_info.value.fresh_comparison.comparison_fingerprint
+        != reviewed.comparison_fingerprint
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "roster_mutation",
+    ["add_driver", "remove_driver", "deactivate_driver", "change_shift_type"],
+)
+async def test_consent_invalidated_by_roster_edit(
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+    roster_mutation: str,
+) -> None:
+    """Adding, removing, deactivating, or changing shift_type on active roster invalidates consent."""
+    engine, factory = sqlite_env
+    drivers = await _seed_comparison_db(factory, use_scorecard_ranking_inputs=False)
+    reviewed = await compute_scorecard_mode_comparison(
+        drivers,
+        auth_context=_MGR,
+        as_of_date=_AS_OF,
+        session_factory=factory,
+    )
+
+    if roster_mutation == "add_driver":
+        mutated_roster = [*drivers, _make_driver("Fiona", shift_type="Morning")]
+    elif roster_mutation == "remove_driver":
+        mutated_roster = [d for d in drivers if d.name != "Drew"]
+    elif roster_mutation == "deactivate_driver":
+        mutated_roster = [
+            replace(d, status="Inactive") if d.name == "Blair" else d for d in drivers
+        ]
+    else:
+        mutated_roster = [
+            replace(d, shift_type="Afternoon") if d.name == "Alex" else d
+            for d in drivers
+        ]
+
+    stmts, listener = _capture_sql(engine)
+    try:
+        with pytest.raises(StaleActivationComparisonError) as exc_info:
+            await verify_activation_comparison(
+                mutated_roster,
+                reviewed_fingerprint=reviewed.comparison_fingerprint,
+                auth_context=_MGR,
+                as_of_date=_AS_OF,
+                session_factory=factory,
+            )
+    finally:
+        event.remove(engine.sync_engine, "before_cursor_execute", listener)
+
+    _assert_no_write_sql(stmts)
+    assert (
+        exc_info.value.fresh_comparison.comparison_fingerprint
+        != reviewed.comparison_fingerprint
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "shift_mutation",
+    ["version_bump_only", "edit_duration", "insert_shift"],
+)
+async def test_consent_invalidated_by_samsara_shift_change(
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+    shift_mutation: str,
+) -> None:
+    """Shift version bump (even with identical scores), duration edit, or insert invalidates consent."""
+    engine, factory = sqlite_env
+    drivers = await _seed_comparison_db(factory, use_scorecard_ranking_inputs=False)
+    reviewed = await compute_scorecard_mode_comparison(
+        drivers,
+        auth_context=_MGR,
+        as_of_date=_AS_OF,
+        session_factory=factory,
+    )
+
+    async with factory() as db:
+        if shift_mutation == "version_bump_only":
+            shift = (
+                await db.execute(
+                    select(SamsaraShiftRecordORM)
+                    .where(
+                        SamsaraShiftRecordORM.canonical_driver_key == "scheduler:alex"
+                    )
+                    .limit(1)
+                )
+            ).scalar_one()
+            shift.version = int(shift.version) + 1
+        elif shift_mutation == "edit_duration":
+            shift = (
+                await db.execute(
+                    select(SamsaraShiftRecordORM)
+                    .where(
+                        SamsaraShiftRecordORM.canonical_driver_key == "scheduler:blair"
+                    )
+                    .limit(1)
+                )
+            ).scalar_one()
+            shift.driving_seconds = 23400
+            shift.version = int(shift.version) + 1
+        else:
+            batch_id = (
+                await db.execute(select(SamsaraImportBatchORM.id).limit(1))
+            ).scalar_one()
+            db.add(
+                SamsaraShiftRecordORM(
+                    canonical_driver_key="scheduler:cara",
+                    shift_date=_WINDOW_START + timedelta(days=5),
+                    driving_seconds=23400,
+                    break_seconds=1800,
+                    speeding_seconds=0,
+                    on_duty_seconds=27000,
+                    speed_tracked_seconds=18000,
+                    duty_record_incomplete=False,
+                    quality_codes_json=[],
+                    samsara_shift_id="SHF-cara-new",
+                    natural_shift_key="scheduler:cara|2026-12-14|cara-new",
+                    source_import_batch_id=batch_id,
+                    last_updated_batch_id=batch_id,
+                    version=1,
+                )
+            )
+        await db.commit()
+
+    stmts, listener = _capture_sql(engine)
+    try:
+        with pytest.raises(StaleActivationComparisonError) as exc_info:
+            await verify_activation_comparison(
+                drivers,
+                reviewed_fingerprint=reviewed.comparison_fingerprint,
+                auth_context=_MGR,
+                as_of_date=_AS_OF,
+                session_factory=factory,
+            )
+    finally:
+        event.remove(engine.sync_engine, "before_cursor_execute", listener)
+
+    _assert_no_write_sql(stmts)
+    assert (
+        exc_info.value.fresh_comparison.comparison_fingerprint
+        != reviewed.comparison_fingerprint
+    )
+
+
+@pytest.mark.asyncio
+async def test_consent_invalidated_by_exception_add_edit_and_deactivation(
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    """Adding, editing/bumping version, or soft-deleting a performance exception invalidates consent."""
+    engine, factory = sqlite_env
+    drivers = await _seed_comparison_db(factory, use_scorecard_ranking_inputs=False)
+    now_utc = datetime(2026, 12, 22, 18, 0, tzinfo=UTC)
+
+    comp_0 = await compute_scorecard_mode_comparison(
+        drivers, auth_context=_MGR, as_of_date=_AS_OF, session_factory=factory
+    )
+
+    # 1. Add a performance exception -> invalidates comp_0
+    async with factory() as db:
+        exc = PerformanceExceptionORM(
+            canonical_driver_key="scheduler:blair",
+            shift_date=_WINDOW_START,
+            category="vehicle_failure",
+            notes="Mechanical delay",
+            is_excused=True,
+            exclude_from_attendance=True,
+            exclude_from_punctuality=False,
+            exclude_from_drive_time=True,
+            exclude_from_target_rate=True,
+            exclude_from_incomplete_rate=True,
+            is_active=True,
+            version=1,
+            created_by="fleet.manager@example.com",
+            updated_by="fleet.manager@example.com",
+            created_at=now_utc,
+            updated_at=now_utc,
+        )
+        db.add(exc)
+        await db.commit()
+        exc_id = exc.id
+
+    with pytest.raises(StaleActivationComparisonError) as exc_1:
+        await verify_activation_comparison(
+            drivers,
+            reviewed_fingerprint=comp_0.comparison_fingerprint,
+            auth_context=_MGR,
+            as_of_date=_AS_OF,
+            session_factory=factory,
+        )
+    comp_1 = exc_1.value.fresh_comparison
+
+    # 2. Bump exception version / toggle flag -> invalidates comp_1
+    async with factory() as db:
+        row = await db.get(PerformanceExceptionORM, exc_id)
+        assert row is not None
+        row.exclude_from_punctuality = True
+        row.version = 2
+        await db.commit()
+
+    with pytest.raises(StaleActivationComparisonError) as exc_2:
+        await verify_activation_comparison(
+            drivers,
+            reviewed_fingerprint=comp_1.comparison_fingerprint,
+            auth_context=_MGR,
+            as_of_date=_AS_OF,
+            session_factory=factory,
+        )
+    comp_2 = exc_2.value.fresh_comparison
+
+    # 3. Soft-delete exception (`is_active=False`) -> invalidates comp_2 AND differs from comp_0
+    async with factory() as db:
+        row = await db.get(PerformanceExceptionORM, exc_id)
+        assert row is not None
+        row.is_active = False
+        row.version = 3
+        await db.commit()
+
+    stmts, listener = _capture_sql(engine)
+    try:
+        with pytest.raises(StaleActivationComparisonError) as exc_3:
+            await verify_activation_comparison(
+                drivers,
+                reviewed_fingerprint=comp_2.comparison_fingerprint,
+                auth_context=_MGR,
+                as_of_date=_AS_OF,
+                session_factory=factory,
+            )
+    finally:
+        event.remove(engine.sync_engine, "before_cursor_execute", listener)
+
+    _assert_no_write_sql(stmts)
+    comp_3 = exc_3.value.fresh_comparison
+    assert (
+        len(
+            {
+                comp_0.comparison_fingerprint,
+                comp_1.comparison_fingerprint,
+                comp_2.comparison_fingerprint,
+                comp_3.comparison_fingerprint,
+            }
+        )
+        == 4
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "ledger_mutation",
+    [
+        "tardiness",
+        "callout_excused",
+        "manual_override",
+        "legacy_custom_value",
+        "csv1_driver_summary",
+    ],
+)
+async def test_consent_invalidated_by_attendance_override_legacy_and_summary_edits(
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+    ledger_mutation: str,
+) -> None:
+    """Changes to attendance ledgers, overrides, legacy values, or CSV 1 summaries invalidate consent."""
+    engine, factory = sqlite_env
+    drivers = await _seed_comparison_db(factory, use_scorecard_ranking_inputs=False)
+    now_utc = datetime(2026, 12, 22, 18, 0, tzinfo=UTC)
+
+    reviewed = await compute_scorecard_mode_comparison(
+        drivers,
+        auth_context=_MGR,
+        as_of_date=_AS_OF,
+        session_factory=factory,
+    )
+
+    async with factory() as db:
+        if ledger_mutation == "tardiness":
+            db.add(
+                TardinessRecordORM(
+                    week_of=_WINDOW_START.isoformat(),
+                    day_idx=3,
+                    day_label="Day 4",
+                    calendar_date="2026-12-12",
+                    driver="Alex",
+                    vehicle="V1",
+                    shift="Morning",
+                    is_excused=False,
+                    incident_category="unexcused_tardy",
+                    minutes_late=10,
+                    notes="Late",
+                    created_at=now_utc,
+                )
+            )
+        elif ledger_mutation == "callout_excused":
+            co = (await db.execute(select(CallOutRecordORM).limit(1))).scalar_one()
+            co.is_excused = True
+            co.incident_category = "excused_sick"
+        elif ledger_mutation == "manual_override":
+            db.add(
+                DriverRankOverrideORM(
+                    driver_name="Blair",
+                    manual_rank=1,
+                    override_reason="Lead pin",
+                    updated_by="fleet.manager@example.com",
+                    updated_at=now_utc,
+                )
+            )
+        elif ledger_mutation == "legacy_custom_value":
+            val = (
+                await db.execute(
+                    select(DriverRankingValueORM)
+                    .where(DriverRankingValueORM.driver_name == "Alex")
+                    .limit(1)
+                )
+            ).scalar_one()
+            val.numeric_value = 85.0
+        else:
+            batch_id = (
+                await db.execute(select(SamsaraImportBatchORM.id).limit(1))
+            ).scalar_one()
+            db.add(
+                SamsaraDriverSummaryORM(
+                    batch_id=batch_id,
+                    source_identity_key="name:erin",
+                    source_driver_name="Erin",
+                    resolved_driver_key="scheduler:erin",
+                    driver_status="Active",
+                    window_start_date=_WINDOW_START,
+                    window_end_date=_AS_OF,
+                    total_shifts_worked=3,
+                    total_drive_seconds=70200,
+                    pooled_speeding_pct=Decimal("0.5000"),
+                    speeding_pct_precision=2,
+                    validation_result="validated",
+                    covered_row_fingerprint="fp-erin-csv1",
+                    created_at=now_utc,
+                )
+            )
+        await db.commit()
+
+    stmts, listener = _capture_sql(engine)
+    try:
+        with pytest.raises(StaleActivationComparisonError) as exc_info:
+            await verify_activation_comparison(
+                drivers,
+                reviewed_fingerprint=reviewed.comparison_fingerprint,
+                auth_context=_MGR,
+                as_of_date=_AS_OF,
+                session_factory=factory,
+            )
+    finally:
+        event.remove(engine.sync_engine, "before_cursor_execute", listener)
+
+    _assert_no_write_sql(stmts)
+    assert (
+        exc_info.value.fresh_comparison.comparison_fingerprint
+        != reviewed.comparison_fingerprint
+    )

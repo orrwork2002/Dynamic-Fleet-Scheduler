@@ -30,8 +30,12 @@ from src.auth import (
 from src.database import (
     DriverRankingValueORM,
     DriverRankOverrideORM,
+    PerformanceExceptionORM,
     RankingMetricDefinitionORM,
     RankingPolicyConfigORM,
+    SamsaraDriverSummaryORM,
+    SamsaraImportBatchORM,
+    SamsaraShiftRecordORM,
     get_db_session,
     init_db,
 )
@@ -72,6 +76,7 @@ MAX_METRIC_DISPLAY_NAME_LEN: int = 128
 
 __all__ = [
     "RankingEvaluationInputs",
+    "ScorecardDataStateSnapshot",
     "SessionFactory",
     "_execute_acknowledge_legacy_review",
     "_execute_bulk_upsert_driver_ranking_values",
@@ -1398,6 +1403,15 @@ async def load_db_attendance_summaries(
 
 
 @dataclass(frozen=True)
+class ScorecardDataStateSnapshot:
+    """Read-only scalar row-version snapshot of scorecard tables in `window` for consent binding."""
+
+    shift_rows: tuple[tuple[object, ...], ...] = ()
+    exception_rows: tuple[tuple[object, ...], ...] = ()
+    driver_summary_rows: tuple[tuple[object, ...], ...] = ()
+
+
+@dataclass(frozen=True)
 class RankingEvaluationInputs:
     """Single-session inputs loaded for evaluating legacy and/or scorecard rankings."""
 
@@ -1409,6 +1423,157 @@ class RankingEvaluationInputs:
     overrides: list[DriverRankOverride]
     attendance_by_driver: dict[str, DriverAttendanceSummary]
     scorecard_inputs: dict[str, ScorecardMetricInputsDTO] | None = None
+    scorecard_data_state: ScorecardDataStateSnapshot | None = None
+
+
+async def _load_scorecard_data_state_in_session(
+    db: AsyncSession,
+    *,
+    window: DateWindow,
+) -> ScorecardDataStateSnapshot:
+    """Loads O(1)-query scalar row/version state for shifts, exceptions, and CSV 1 summaries.
+
+    Strictly read-only (`SELECT` only), zero per-driver fan-out, and excludes all free-text
+    notes/reasons/addresses so consent fingerprints bind exact row versions without PII.
+    """
+    shift_result = (
+        await db.execute(
+            select(
+                SamsaraShiftRecordORM.id,
+                SamsaraShiftRecordORM.canonical_driver_key,
+                SamsaraShiftRecordORM.shift_date,
+                SamsaraShiftRecordORM.natural_shift_key,
+                SamsaraShiftRecordORM.driving_seconds,
+                SamsaraShiftRecordORM.break_seconds,
+                SamsaraShiftRecordORM.speeding_seconds,
+                SamsaraShiftRecordORM.on_duty_seconds,
+                SamsaraShiftRecordORM.speed_tracked_seconds,
+                SamsaraShiftRecordORM.duty_record_incomplete,
+                SamsaraShiftRecordORM.source_import_batch_id,
+                SamsaraShiftRecordORM.last_updated_batch_id,
+                SamsaraShiftRecordORM.version,
+            )
+            .where(
+                SamsaraShiftRecordORM.shift_date >= window.start_date,
+                SamsaraShiftRecordORM.shift_date <= window.end_date,
+            )
+            .order_by(SamsaraShiftRecordORM.id.asc())
+        )
+    ).all()
+    shift_rows = tuple(
+        (
+            int(r[0]),
+            str(r[1]),
+            r[2].isoformat(),
+            str(r[3]),
+            int(r[4]),
+            int(r[5]),
+            int(r[6]),
+            int(r[7]) if r[7] is not None else None,
+            int(r[8]) if r[8] is not None else None,
+            bool(r[9]),
+            int(r[10]),
+            int(r[11]),
+            int(r[12]),
+        )
+        for r in shift_result
+    )
+
+    exc_result = (
+        await db.execute(
+            select(
+                PerformanceExceptionORM.id,
+                PerformanceExceptionORM.canonical_driver_key,
+                PerformanceExceptionORM.shift_date,
+                PerformanceExceptionORM.samsara_shift_record_id,
+                PerformanceExceptionORM.logical_shift_key,
+                PerformanceExceptionORM.category,
+                PerformanceExceptionORM.is_excused,
+                PerformanceExceptionORM.exclude_from_attendance,
+                PerformanceExceptionORM.exclude_from_punctuality,
+                PerformanceExceptionORM.exclude_from_drive_time,
+                PerformanceExceptionORM.exclude_from_target_rate,
+                PerformanceExceptionORM.exclude_from_incomplete_rate,
+                PerformanceExceptionORM.is_active,
+                PerformanceExceptionORM.version,
+            )
+            .where(
+                PerformanceExceptionORM.shift_date >= window.start_date,
+                PerformanceExceptionORM.shift_date <= window.end_date,
+            )
+            .order_by(PerformanceExceptionORM.id.asc())
+        )
+    ).all()
+    exception_rows = tuple(
+        (
+            int(r[0]),
+            str(r[1]),
+            r[2].isoformat(),
+            int(r[3]) if r[3] is not None else None,
+            str(r[4]) if r[4] is not None else None,
+            str(r[5]),
+            bool(r[6]),
+            bool(r[7]),
+            bool(r[8]),
+            bool(r[9]),
+            bool(r[10]),
+            bool(r[11]),
+            bool(r[12]),
+            int(r[13]),
+        )
+        for r in exc_result
+    )
+
+    summary_result = (
+        await db.execute(
+            select(
+                SamsaraDriverSummaryORM.id,
+                SamsaraDriverSummaryORM.batch_id,
+                SamsaraImportBatchORM.version,
+                SamsaraDriverSummaryORM.source_identity_key,
+                SamsaraDriverSummaryORM.resolved_driver_key,
+                SamsaraDriverSummaryORM.total_shifts_worked,
+                SamsaraDriverSummaryORM.total_drive_seconds,
+                SamsaraDriverSummaryORM.pooled_speeding_pct,
+                SamsaraDriverSummaryORM.speeding_pct_precision,
+                SamsaraDriverSummaryORM.validation_result,
+                SamsaraDriverSummaryORM.covered_row_fingerprint,
+            )
+            .join(
+                SamsaraImportBatchORM,
+                SamsaraDriverSummaryORM.batch_id == SamsaraImportBatchORM.id,
+            )
+            .where(
+                SamsaraImportBatchORM.status == "committed",
+                SamsaraDriverSummaryORM.window_start_date == window.start_date,
+                SamsaraDriverSummaryORM.window_end_date == window.end_date,
+            )
+            .order_by(SamsaraDriverSummaryORM.id.asc())
+        )
+    ).all()
+    quant = Decimal("0.0001")
+    driver_summary_rows = tuple(
+        (
+            int(r[0]),
+            int(r[1]),
+            int(r[2]),
+            str(r[3]),
+            str(r[4]) if r[4] is not None else None,
+            int(r[5]),
+            int(r[6]),
+            str(Decimal(str(r[7])).quantize(quant)) if r[7] is not None else None,
+            int(r[8]),
+            str(r[9]),
+            str(r[10]) if r[10] is not None else None,
+        )
+        for r in summary_result
+    )
+
+    return ScorecardDataStateSnapshot(
+        shift_rows=shift_rows,
+        exception_rows=exception_rows,
+        driver_summary_rows=driver_summary_rows,
+    )
 
 
 async def load_ranking_inputs_in_session(
@@ -1421,6 +1586,7 @@ async def load_ranking_inputs_in_session(
     attendance_by_driver: Mapping[str, DriverAttendanceSummary] | None = None,
     policy_override: RankingPolicyConfig | None = None,
     include_scorecard_inputs: bool | None = None,
+    include_scorecard_state: bool = False,
 ) -> RankingEvaluationInputs:
     """Loads all persisted ranking inputs over ONE DB session and single cutoff date.
 
@@ -1430,6 +1596,8 @@ async def load_ranking_inputs_in_session(
     - Queries Samsara scorecard tables ONLY when `include_scorecard_inputs` is True
       (or when `include_scorecard_inputs is None` and `policy.use_scorecard_ranking_inputs`
       is True).
+    - Optionally loads O(1) scalar row-version state (`scorecard_data_state`) when
+      `include_scorecard_state=True` for consent fingerprint binding.
     """
     ctx = _require_explicit_manager(auth_context)
     if as_of_date is not None and (
@@ -1494,6 +1662,11 @@ async def load_ranking_inputs_in_session(
             policy_override=policy.to_performance_policy(),
             tardy_weight_override=policy.tardy_weight,
         )
+    scorecard_data_state: ScorecardDataStateSnapshot | None = None
+    if include_scorecard_state:
+        scorecard_data_state = await _load_scorecard_data_state_in_session(
+            db, window=window
+        )
     return RankingEvaluationInputs(
         as_of_date=effective_as_of,
         window=window,
@@ -1503,6 +1676,7 @@ async def load_ranking_inputs_in_session(
         overrides=overrides,
         attendance_by_driver=attendance,
         scorecard_inputs=scorecard_inputs,
+        scorecard_data_state=scorecard_data_state,
     )
 
 
