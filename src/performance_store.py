@@ -840,7 +840,7 @@ async def update_performance_exception_in_session(
                     f"{shift_row.canonical_driver_key!r}, not {row.canonical_driver_key!r}."
                 )
             row.samsara_shift_record_id = int(linked_shift_record_id)
-            if linked_logical_shift_key is _UNSET and row.logical_shift_key is None:
+            if linked_logical_shift_key is _UNSET:
                 row.logical_shift_key = shift_row.natural_shift_key
 
     if linked_logical_shift_key is not _UNSET:

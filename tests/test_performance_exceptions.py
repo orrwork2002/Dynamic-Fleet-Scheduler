@@ -908,3 +908,120 @@ async def test_rbac_denies_all_non_managers_even_with_ambient_manager_session(
             await db.execute(select(func.count(PerformanceExceptionAuditLogORM.id)))
         ).scalar_one()
         assert audit_cnt == 1
+
+
+@pytest.mark.asyncio
+async def test_relink_moves_one_exception_to_one_same_day_shift(
+    file_sqlite_db: tuple[
+        AsyncEngine,
+        async_sessionmaker[AsyncSession],
+        AsyncEngine,
+        async_sessionmaker[AsyncSession],
+    ],
+) -> None:
+    _, writer, _, reader = file_sqlite_db
+    day = date(2026, 12, 11)
+    shifts: list[SamsaraShiftRecordDTO] = []
+    async with writer() as db:
+        batch = SamsaraImportBatchORM(
+            status="committed",
+            window_start_date=day,
+            window_end_date=day,
+            content_set_digest="relink-same-day",
+            preview_digest="reviewed-relink",
+            actor="fleet.manager@example.com",
+            committed_at=datetime(2026, 12, 12, 12, tzinfo=UTC),
+        )
+        db.add(batch)
+        await db.flush()
+        for index, seconds in enumerate((7200, 3600), 1):
+            key = f"alex|{day.isoformat()}|{index}"
+            row = SamsaraShiftRecordORM(
+                canonical_driver_key=_ALEX.canonical_key,
+                shift_date=day,
+                driving_seconds=seconds,
+                natural_shift_key=key,
+                source_import_batch_id=batch.id,
+                last_updated_batch_id=batch.id,
+            )
+            db.add(row)
+            await db.flush()
+            shifts.append(
+                SamsaraShiftRecordDTO(
+                    driver_identity=_ALEX,
+                    shift_date=day,
+                    driving_seconds=seconds,
+                    break_seconds=0,
+                    speeding_seconds=0,
+                    natural_shift_key=key,
+                    shift_record_id=row.id,
+                )
+            )
+        await db.commit()
+
+    first, second = shifts
+    exc = await create_performance_exception(
+        driver_identity=_ALEX,
+        shift_date=day,
+        category=PerformanceExceptionCategory.VEHICLE_FAILURE,
+        linked_shift_record_id=first.shift_record_id,
+        auth_context=_MGR_1,
+        session_factory=writer,
+    )
+    assert exc.exception_id is not None
+    assert exc.linked_logical_shift_key == first.natural_shift_key
+    updated = await update_performance_exception(
+        exc.exception_id,
+        expected_version=exc.version,
+        linked_shift_record_id=second.shift_record_id,
+        auth_context=_MGR_1,
+        session_factory=writer,
+    )
+    assert updated.version == 2
+    assert updated.linked_shift_record_id == second.shift_record_id
+    assert updated.linked_logical_shift_key == second.natural_shift_key
+
+    reopened = await get_performance_exception(
+        exc.exception_id, auth_context=_MGR_1, session_factory=reader
+    )
+    assert reopened is not None
+    assert reopened.version == 2
+    assert reopened.linked_shift_record_id == second.shift_record_id
+    result = reduce_productivity(shifts, [reopened])
+    assert result.adjusted_eligible_drive_n == 1
+    assert result.adjusted_avg_driving_seconds == first.driving_seconds
+    assert reopened.linked_logical_shift_key == second.natural_shift_key
+
+    audits = await get_performance_exception_audit_logs(
+        exc.exception_id, auth_context=_MGR_1, session_factory=reader
+    )
+    assert [audit.action for audit in audits] == ["create", "update"]
+    assert audits[1].before_payload is not None
+    assert audits[1].after_payload is not None
+    assert audits[1].before_payload["version"] == 1
+    assert audits[1].before_payload["samsara_shift_record_id"] == first.shift_record_id
+    assert audits[1].before_payload["logical_shift_key"] == first.natural_shift_key
+    assert audits[1].after_payload["version"] == 2
+    assert audits[1].after_payload["samsara_shift_record_id"] == second.shift_record_id
+    assert audits[1].after_payload["logical_shift_key"] == second.natural_shift_key
+
+    with pytest.raises(PerformanceConflictError, match="Stale version"):
+        await update_performance_exception(
+            exc.exception_id,
+            expected_version=exc.version,
+            linked_shift_record_id=first.shift_record_id,
+            auth_context=_MGR_2,
+            session_factory=writer,
+        )
+
+    still_reopened = await get_performance_exception(
+        exc.exception_id, auth_context=_MGR_1, session_factory=reader
+    )
+    assert still_reopened is not None
+    assert still_reopened.version == 2
+    assert still_reopened.linked_shift_record_id == second.shift_record_id
+    assert still_reopened.linked_logical_shift_key == second.natural_shift_key
+    audits_after_stale = await get_performance_exception_audit_logs(
+        exc.exception_id, auth_context=_MGR_1, session_factory=reader
+    )
+    assert len(audits_after_stale) == 2
