@@ -10,8 +10,8 @@ from __future__ import annotations
 
 import logging
 import math
-from collections.abc import Awaitable, Callable, Mapping, Sequence
-from contextlib import AbstractAsyncContextManager
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
@@ -204,6 +204,23 @@ async def _acquire_d008_system_lock(session: AsyncSession) -> None:
         .where(SystemConstraintParamsORM.id == 1)
         .with_for_update()
     )
+
+
+@asynccontextmanager
+async def _insert_savepoint(session: AsyncSession) -> AsyncIterator[None]:
+    """Uses `begin_nested()` on dialects that emit `BEGIN` before `SAVEPOINT` (e.g. PostgreSQL).
+
+    On SQLite (`aiosqlite` default `isolation_level=""`), emitting `SAVEPOINT` before any DML
+    causes `RELEASE SAVEPOINT` to prematurely commit the outer transaction before later writes
+    (such as `ranking_snapshots`) execute.
+    """
+    bind = session.get_bind()
+    dialect_name = getattr(getattr(bind, "dialect", None), "name", "")
+    if dialect_name == "sqlite":
+        yield
+        return
+    async with session.begin_nested():
+        yield
 
 
 async def _append_config_snapshot_in_session(
@@ -429,7 +446,7 @@ async def _execute_get_ranking_policy(
         now_utc=now_utc,
     )
     try:
-        async with session.begin_nested():
+        async with _insert_savepoint(session):
             session.add(new_row)
             await session.flush()
     except IntegrityError:
@@ -530,7 +547,7 @@ async def _execute_update_ranking_policy(
     else:
         row = _build_policy_orm(validated, actor=actor, now_utc=now_utc)
         try:
-            async with session.begin_nested():
+            async with _insert_savepoint(session):
                 session.add(row)
                 await session.flush()
         except IntegrityError:
@@ -639,7 +656,7 @@ async def _execute_acknowledge_legacy_review(
             now_utc=now_utc,
         )
         try:
-            async with session.begin_nested():
+            async with _insert_savepoint(session):
                 session.add(row)
                 await session.flush()
         except IntegrityError:
@@ -795,7 +812,7 @@ async def _execute_seed_default_ranking_metrics(
                     updated_at=now_utc,
                 )
                 try:
-                    async with session.begin_nested():
+                    async with _insert_savepoint(session):
                         session.add(new_row)
                         await session.flush()
                 except IntegrityError:
@@ -823,7 +840,7 @@ async def _execute_seed_default_ranking_metrics(
                 updated_at=now_utc,
             )
             try:
-                async with session.begin_nested():
+                async with _insert_savepoint(session):
                     session.add(row)
                     await session.flush()
             except IntegrityError:
@@ -900,14 +917,7 @@ async def list_ranking_metrics(
     return await _run_read(_op, session=session, session_factory=session_factory)
 
 
-async def _execute_upsert_ranking_metric(
-    session: AsyncSession,
-    spec: RankingMetricSpec,
-    *,
-    auth_context: AuthContext | None = None,
-) -> RankingMetricSpec:
-    """Creates or updates a ranking metric definition, protecting `is_builtin` integrity."""
-    _require_explicit_manager(auth_context)
+def _validate_metric_spec(spec: RankingMetricSpec) -> RankingMetricSpec:
     validated = RankingMetricSpec(
         metric_key=_validate_metric_key(spec.metric_key),
         display_name=spec.display_name,
@@ -922,6 +932,18 @@ async def _execute_upsert_ranking_metric(
         raise ValueError(
             f"display_name must be at most {MAX_METRIC_DISPLAY_NAME_LEN} characters."
         )
+    return validated
+
+
+async def _apply_upsert_ranking_metric_in_session(
+    session: AsyncSession,
+    spec: RankingMetricSpec,
+    *,
+    auth_context: AuthContext,
+) -> tuple[RankingMetricSpec, bool]:
+    """Upserts one ranking metric inside an already-locked transaction; returns `(spec, changed)`."""
+    _require_explicit_manager(auth_context)
+    validated = _validate_metric_spec(spec)
 
     stmt = (
         select(RankingMetricDefinitionORM)
@@ -936,40 +958,86 @@ async def _execute_upsert_ranking_metric(
         if validated.metric_key in BUILTIN_METRIC_KEYS
         else (bool(existing.is_builtin) if existing is not None else False)
     )
+    target = RankingMetricSpec(
+        metric_key=validated.metric_key,
+        display_name=validated.display_name,
+        weight=validated.weight,
+        direction=validated.direction,
+        normalization_mode=validated.normalization_mode,
+        is_builtin=effective_is_builtin,
+        is_active=validated.is_active,
+        display_order=validated.display_order,
+    )
 
     if existing is not None:
-        existing.display_name = validated.display_name
-        existing.is_builtin = effective_is_builtin
-        existing.is_active = validated.is_active
-        existing.weight = validated.weight
-        existing.direction = validated.direction
-        existing.normalization_mode = validated.normalization_mode
-        existing.display_order = validated.display_order
+        before = _metric_from_orm(existing)
+        if before == target:
+            return (before, False)
+        existing.display_name = target.display_name
+        existing.is_builtin = target.is_builtin
+        existing.is_active = target.is_active
+        existing.weight = target.weight
+        existing.direction = target.direction
+        existing.normalization_mode = target.normalization_mode
+        existing.display_order = target.display_order
         existing.updated_at = now_utc
         row = existing
     else:
         row = RankingMetricDefinitionORM(
-            metric_key=validated.metric_key,
-            display_name=validated.display_name,
-            is_builtin=effective_is_builtin,
-            is_active=validated.is_active,
-            weight=validated.weight,
-            direction=validated.direction,
-            normalization_mode=validated.normalization_mode,
-            display_order=validated.display_order,
+            metric_key=target.metric_key,
+            display_name=target.display_name,
+            is_builtin=target.is_builtin,
+            is_active=target.is_active,
+            weight=target.weight,
+            direction=target.direction,
+            normalization_mode=target.normalization_mode,
+            display_order=target.display_order,
             created_at=now_utc,
             updated_at=now_utc,
         )
         session.add(row)
 
     await session.flush()
-    return _metric_from_orm(row)
+    return (_metric_from_orm(row), True)
+
+
+async def _execute_upsert_ranking_metric(
+    session: AsyncSession,
+    spec: RankingMetricSpec,
+    *,
+    auth_context: AuthContext | None = None,
+    drivers: Sequence[DriverProfile] | None = None,
+    as_of_date: date | None = None,
+    event_id: str | None = None,
+) -> RankingMetricSpec:
+    """Creates or updates a ranking metric definition with D-008 locking and immutable history."""
+    ctx = _require_explicit_manager(auth_context)
+    validated = _validate_metric_spec(spec)
+    await _acquire_d008_system_lock(session)
+    saved, changed = await _apply_upsert_ranking_metric_in_session(
+        session, validated, auth_context=ctx
+    )
+    if changed:
+        from src.ranking_history_store import CAUSE_METRIC_CHANGE
+
+        await _append_config_snapshot_in_session(
+            session,
+            cause=CAUSE_METRIC_CHANGE,
+            auth_context=ctx,
+            drivers=drivers,
+            as_of_date=as_of_date,
+            event_id=event_id,
+        )
+    return saved
 
 
 async def upsert_ranking_metric(
     spec: RankingMetricSpec,
     *,
     auth_context: AuthContext | None = None,
+    drivers: Sequence[DriverProfile] | None = None,
+    as_of_date: date | None = None,
+    event_id: str | None = None,
     session: AsyncSession | None = None,
     session_factory: SessionFactory | None = None,
 ) -> RankingMetricSpec:
@@ -977,7 +1045,14 @@ async def upsert_ranking_metric(
     ctx = _require_explicit_manager(auth_context)
 
     async def _op(db: AsyncSession) -> RankingMetricSpec:
-        return await _execute_upsert_ranking_metric(db, spec, auth_context=ctx)
+        return await _execute_upsert_ranking_metric(
+            db,
+            spec,
+            auth_context=ctx,
+            drivers=drivers,
+            as_of_date=as_of_date,
+            event_id=event_id,
+        )
 
     return await _run_write(_op, session=session, session_factory=session_factory)
 
@@ -987,23 +1062,50 @@ async def bulk_upsert_ranking_metrics(
     *,
     auth_context: AuthContext | None = None,
     seed_defaults_if_needed: bool = False,
+    drivers: Sequence[DriverProfile] | None = None,
+    as_of_date: date | None = None,
+    event_id: str | None = None,
     session: AsyncSession | None = None,
     session_factory: SessionFactory | None = None,
 ) -> list[RankingMetricSpec]:
-    """Atomically upserts multiple ranking metric definitions inside one transaction."""
+    """Atomically upserts multiple ranking metric definitions with at most one snapshot."""
     ctx = _require_explicit_manager(auth_context)
 
     async def _op(db: AsyncSession) -> list[RankingMetricSpec]:
-        if seed_defaults_if_needed:
-            existing = await _execute_list_ranking_metrics(
-                db, auth_context=ctx, seed_defaults=False
-            )
-            if needs_default_ranking_metrics_seed(existing):
-                await _execute_seed_default_ranking_metrics(db, auth_context=ctx)
+        if not specs and not seed_defaults_if_needed:
+            return []
+        validated_specs = [_validate_metric_spec(spec) for spec in specs]
+        await _acquire_d008_system_lock(db)
+        before_raw = await _execute_list_ranking_metrics(
+            db, auth_context=ctx, seed_defaults=False
+        )
+        before_effective = {
+            m.metric_key: m for m in _resolve_read_only_metrics(before_raw)
+        }
+        if seed_defaults_if_needed and needs_default_ranking_metrics_seed(before_raw):
+            await _execute_seed_default_ranking_metrics(db, auth_context=ctx)
         saved: list[RankingMetricSpec] = []
-        for spec in specs:
-            saved.append(
-                await _execute_upsert_ranking_metric(db, spec, auth_context=ctx)
+        for spec in validated_specs:
+            saved_spec, _ = await _apply_upsert_ranking_metric_in_session(
+                db, spec, auth_context=ctx
+            )
+            saved.append(saved_spec)
+        after_raw = await _execute_list_ranking_metrics(
+            db, auth_context=ctx, seed_defaults=False
+        )
+        after_effective = {
+            m.metric_key: m for m in _resolve_read_only_metrics(after_raw)
+        }
+        if before_effective != after_effective:
+            from src.ranking_history_store import CAUSE_METRIC_CHANGE
+
+            await _append_config_snapshot_in_session(
+                db,
+                cause=CAUSE_METRIC_CHANGE,
+                auth_context=ctx,
+                drivers=drivers,
+                as_of_date=as_of_date,
+                event_id=event_id,
             )
         return saved
 
@@ -1015,12 +1117,17 @@ async def _execute_delete_ranking_metric(
     metric_key: str,
     *,
     auth_context: AuthContext | None = None,
+    drivers: Sequence[DriverProfile] | None = None,
+    as_of_date: date | None = None,
+    event_id: str | None = None,
 ) -> bool:
     """Deletes a custom metric definition (cascading `driver_ranking_values`); rejects built-ins."""
-    _require_explicit_manager(auth_context)
+    ctx = _require_explicit_manager(auth_context)
     clean_key = _validate_metric_key(metric_key)
     if clean_key in BUILTIN_METRIC_KEYS:
         raise ValueError(f"Built-in ranking metric {clean_key!r} cannot be deleted.")
+
+    await _acquire_d008_system_lock(session)
 
     stmt = (
         select(RankingMetricDefinitionORM)
@@ -1039,6 +1146,16 @@ async def _execute_delete_ranking_metric(
         )
     )
     await session.flush()
+    from src.ranking_history_store import CAUSE_METRIC_CHANGE
+
+    await _append_config_snapshot_in_session(
+        session,
+        cause=CAUSE_METRIC_CHANGE,
+        auth_context=ctx,
+        drivers=drivers,
+        as_of_date=as_of_date,
+        event_id=event_id,
+    )
     return True
 
 
@@ -1046,6 +1163,9 @@ async def delete_ranking_metric(
     metric_key: str,
     *,
     auth_context: AuthContext | None = None,
+    drivers: Sequence[DriverProfile] | None = None,
+    as_of_date: date | None = None,
+    event_id: str | None = None,
     session: AsyncSession | None = None,
     session_factory: SessionFactory | None = None,
 ) -> bool:
@@ -1053,7 +1173,14 @@ async def delete_ranking_metric(
     ctx = _require_explicit_manager(auth_context)
 
     async def _op(db: AsyncSession) -> bool:
-        return await _execute_delete_ranking_metric(db, metric_key, auth_context=ctx)
+        return await _execute_delete_ranking_metric(
+            db,
+            metric_key,
+            auth_context=ctx,
+            drivers=drivers,
+            as_of_date=as_of_date,
+            event_id=event_id,
+        )
 
     return await _run_write(_op, session=session, session_factory=session_factory)
 
@@ -1111,15 +1238,15 @@ async def list_driver_ranking_values(
     return await _run_read(_op, session=session, session_factory=session_factory)
 
 
-async def _execute_upsert_driver_ranking_value(
+async def _apply_upsert_driver_ranking_value_in_session(
     session: AsyncSession,
     driver_name: str,
     metric_key: str,
     numeric_value: float,
     *,
-    auth_context: AuthContext | None = None,
-) -> float:
-    """Upserts one custom driver metric value, rejecting NaN/Inf and unknown metric keys."""
+    auth_context: AuthContext,
+) -> tuple[float, bool]:
+    """Upserts one custom driver metric value inside an already-locked tx; returns `(val, changed)`."""
     ctx = _require_explicit_manager(auth_context)
     clean_drv = _validate_driver_name(driver_name)
     clean_key = _validate_metric_key(metric_key)
@@ -1142,6 +1269,8 @@ async def _execute_upsert_driver_ranking_value(
     )
     existing = (await session.execute(stmt)).scalars().first()
     if existing is not None:
+        if float(existing.numeric_value) == clean_val:
+            return (clean_val, False)
         existing.numeric_value = clean_val
         existing.updated_by = actor
         existing.updated_at = now_utc
@@ -1157,7 +1286,41 @@ async def _execute_upsert_driver_ranking_value(
         )
 
     await session.flush()
-    return clean_val
+    return (clean_val, True)
+
+
+async def _execute_upsert_driver_ranking_value(
+    session: AsyncSession,
+    driver_name: str,
+    metric_key: str,
+    numeric_value: float,
+    *,
+    auth_context: AuthContext | None = None,
+    drivers: Sequence[DriverProfile] | None = None,
+    as_of_date: date | None = None,
+    event_id: str | None = None,
+) -> float:
+    """Upserts one custom driver metric value with D-008 locking and immutable history."""
+    ctx = _require_explicit_manager(auth_context)
+    clean_drv = _validate_driver_name(driver_name)
+    clean_key = _validate_metric_key(metric_key)
+    clean_val = _validate_finite_numeric(numeric_value, f"{clean_key}[{clean_drv}]")
+    await _acquire_d008_system_lock(session)
+    val, changed = await _apply_upsert_driver_ranking_value_in_session(
+        session, clean_drv, clean_key, clean_val, auth_context=ctx
+    )
+    if changed:
+        from src.ranking_history_store import CAUSE_VALUE_CHANGE
+
+        await _append_config_snapshot_in_session(
+            session,
+            cause=CAUSE_VALUE_CHANGE,
+            auth_context=ctx,
+            drivers=drivers,
+            as_of_date=as_of_date,
+            event_id=event_id,
+        )
+    return val
 
 
 async def upsert_driver_ranking_value(
@@ -1166,6 +1329,9 @@ async def upsert_driver_ranking_value(
     numeric_value: float,
     *,
     auth_context: AuthContext | None = None,
+    drivers: Sequence[DriverProfile] | None = None,
+    as_of_date: date | None = None,
+    event_id: str | None = None,
     session: AsyncSession | None = None,
     session_factory: SessionFactory | None = None,
 ) -> float:
@@ -1179,21 +1345,24 @@ async def upsert_driver_ranking_value(
             metric_key,
             numeric_value,
             auth_context=ctx,
+            drivers=drivers,
+            as_of_date=as_of_date,
+            event_id=event_id,
         )
 
     return await _run_write(_op, session=session, session_factory=session_factory)
 
 
-async def _execute_bulk_upsert_driver_ranking_values(
+async def _apply_bulk_upsert_driver_ranking_values_in_session(
     session: AsyncSession,
     values: Mapping[tuple[str, str], float],
     *,
-    auth_context: AuthContext | None = None,
-) -> dict[tuple[str, str], float]:
-    """Atomically validates and bulk-upserts `(driver_name, metric_key) -> float` values."""
+    auth_context: AuthContext,
+) -> tuple[dict[tuple[str, str], float], bool]:
+    """Validates and bulk-upserts values inside an already-locked tx; returns `(persisted, changed)`."""
     ctx = _require_explicit_manager(auth_context)
     if not values:
-        return {}
+        return ({}, False)
 
     # Validate every entry BEFORE writing any row so invalid batches fail atomically
     deduped: dict[tuple[str, str], tuple[str, str, float]] = {}
@@ -1239,12 +1408,15 @@ async def _execute_bulk_upsert_driver_ranking_values(
     }
 
     persisted: dict[tuple[str, str], float] = {}
+    any_changed = False
     for (drv_lower, clean_key), (clean_drv, _, clean_val) in deduped.items():
         existing = existing_by_lower.get((drv_lower, clean_key))
         if existing is not None:
-            existing.numeric_value = clean_val
-            existing.updated_by = actor
-            existing.updated_at = now_utc
+            if float(existing.numeric_value) != clean_val:
+                existing.numeric_value = clean_val
+                existing.updated_by = actor
+                existing.updated_at = now_utc
+                any_changed = True
             persisted[(existing.driver_name, clean_key)] = clean_val
         else:
             new_row = DriverRankingValueORM(
@@ -1257,8 +1429,41 @@ async def _execute_bulk_upsert_driver_ranking_values(
             session.add(new_row)
             existing_by_lower[(drv_lower, clean_key)] = new_row
             persisted[(clean_drv, clean_key)] = clean_val
+            any_changed = True
 
-    await session.flush()
+    if any_changed:
+        await session.flush()
+    return (persisted, any_changed)
+
+
+async def _execute_bulk_upsert_driver_ranking_values(
+    session: AsyncSession,
+    values: Mapping[tuple[str, str], float],
+    *,
+    auth_context: AuthContext | None = None,
+    drivers: Sequence[DriverProfile] | None = None,
+    as_of_date: date | None = None,
+    event_id: str | None = None,
+) -> dict[tuple[str, str], float]:
+    """Atomically validates and bulk-upserts values with D-008 locking and one snapshot."""
+    ctx = _require_explicit_manager(auth_context)
+    if not values:
+        return {}
+    await _acquire_d008_system_lock(session)
+    persisted, changed = await _apply_bulk_upsert_driver_ranking_values_in_session(
+        session, values, auth_context=ctx
+    )
+    if changed:
+        from src.ranking_history_store import CAUSE_VALUE_CHANGE
+
+        await _append_config_snapshot_in_session(
+            session,
+            cause=CAUSE_VALUE_CHANGE,
+            auth_context=ctx,
+            drivers=drivers,
+            as_of_date=as_of_date,
+            event_id=event_id,
+        )
     return persisted
 
 
@@ -1266,6 +1471,9 @@ async def bulk_upsert_driver_ranking_values(
     values: Mapping[tuple[str, str], float],
     *,
     auth_context: AuthContext | None = None,
+    drivers: Sequence[DriverProfile] | None = None,
+    as_of_date: date | None = None,
+    event_id: str | None = None,
     session: AsyncSession | None = None,
     session_factory: SessionFactory | None = None,
 ) -> dict[tuple[str, str], float]:
@@ -1274,20 +1482,25 @@ async def bulk_upsert_driver_ranking_values(
 
     async def _op(db: AsyncSession) -> dict[tuple[str, str], float]:
         return await _execute_bulk_upsert_driver_ranking_values(
-            db, values, auth_context=ctx
+            db,
+            values,
+            auth_context=ctx,
+            drivers=drivers,
+            as_of_date=as_of_date,
+            event_id=event_id,
         )
 
     return await _run_write(_op, session=session, session_factory=session_factory)
 
 
-async def _execute_delete_driver_ranking_value(
+async def _apply_delete_driver_ranking_value_in_session(
     session: AsyncSession,
     driver_name: str,
     metric_key: str,
     *,
-    auth_context: AuthContext | None = None,
+    auth_context: AuthContext,
 ) -> bool:
-    """Deletes a single driver's custom metric value (reverting that driver to median imputation)."""
+    """Deletes one custom driver metric value inside an already-locked transaction."""
     _require_explicit_manager(auth_context)
     clean_drv = _validate_driver_name(driver_name)
     clean_key = _validate_metric_key(metric_key)
@@ -1308,11 +1521,46 @@ async def _execute_delete_driver_ranking_value(
     return True
 
 
+async def _execute_delete_driver_ranking_value(
+    session: AsyncSession,
+    driver_name: str,
+    metric_key: str,
+    *,
+    auth_context: AuthContext | None = None,
+    drivers: Sequence[DriverProfile] | None = None,
+    as_of_date: date | None = None,
+    event_id: str | None = None,
+) -> bool:
+    """Deletes a single driver's custom metric value with D-008 locking and immutable history."""
+    ctx = _require_explicit_manager(auth_context)
+    clean_drv = _validate_driver_name(driver_name)
+    clean_key = _validate_metric_key(metric_key)
+    await _acquire_d008_system_lock(session)
+    deleted = await _apply_delete_driver_ranking_value_in_session(
+        session, clean_drv, clean_key, auth_context=ctx
+    )
+    if deleted:
+        from src.ranking_history_store import CAUSE_VALUE_CHANGE
+
+        await _append_config_snapshot_in_session(
+            session,
+            cause=CAUSE_VALUE_CHANGE,
+            auth_context=ctx,
+            drivers=drivers,
+            as_of_date=as_of_date,
+            event_id=event_id,
+        )
+    return deleted
+
+
 async def delete_driver_ranking_value(
     driver_name: str,
     metric_key: str,
     *,
     auth_context: AuthContext | None = None,
+    drivers: Sequence[DriverProfile] | None = None,
+    as_of_date: date | None = None,
+    event_id: str | None = None,
     session: AsyncSession | None = None,
     session_factory: SessionFactory | None = None,
 ) -> bool:
@@ -1321,7 +1569,13 @@ async def delete_driver_ranking_value(
 
     async def _op(db: AsyncSession) -> bool:
         return await _execute_delete_driver_ranking_value(
-            db, driver_name, metric_key, auth_context=ctx
+            db,
+            driver_name,
+            metric_key,
+            auth_context=ctx,
+            drivers=drivers,
+            as_of_date=as_of_date,
+            event_id=event_id,
         )
 
     return await _run_write(_op, session=session, session_factory=session_factory)
@@ -1369,8 +1623,11 @@ async def _execute_upsert_driver_rank_override(
     override_reason: str,
     *,
     auth_context: AuthContext | None = None,
+    drivers: Sequence[DriverProfile] | None = None,
+    as_of_date: date | None = None,
+    event_id: str | None = None,
 ) -> DriverRankOverride:
-    """Case-insensitively upserts a manual rank pin (`manual_rank >= 1`, non-empty reason)."""
+    """Case-insensitively upserts a manual rank pin with D-008 locking and immutable history."""
     ctx = _require_explicit_manager(auth_context)
     if isinstance(manual_rank, bool):
         raise TypeError(f"manual_rank must be an integer >= 1, got {manual_rank!r}")
@@ -1384,6 +1641,8 @@ async def _execute_upsert_driver_rank_override(
     )
     now_utc = datetime.now(UTC)
 
+    await _acquire_d008_system_lock(session)
+
     stmt = (
         select(DriverRankOverrideORM)
         .where(
@@ -1394,6 +1653,11 @@ async def _execute_upsert_driver_rank_override(
     )
     existing = (await session.execute(stmt)).scalars().first()
     if existing is not None:
+        if (
+            int(existing.manual_rank) == validated.manual_rank
+            and existing.override_reason == validated.override_reason
+        ):
+            return _override_from_orm(existing)
         existing.manual_rank = validated.manual_rank
         existing.override_reason = validated.override_reason
         existing.updated_by = actor
@@ -1408,7 +1672,7 @@ async def _execute_upsert_driver_rank_override(
             updated_at=now_utc,
         )
         try:
-            async with session.begin_nested():
+            async with _insert_savepoint(session):
                 session.add(row)
                 await session.flush()
         except IntegrityError:
@@ -1416,6 +1680,11 @@ async def _execute_upsert_driver_rank_override(
             raced = (await session.execute(stmt)).scalars().first()
             if raced is None:
                 raise
+            if (
+                int(raced.manual_rank) == validated.manual_rank
+                and raced.override_reason == validated.override_reason
+            ):
+                return _override_from_orm(raced)
             raced.manual_rank = validated.manual_rank
             raced.override_reason = validated.override_reason
             raced.updated_by = actor
@@ -1423,7 +1692,18 @@ async def _execute_upsert_driver_rank_override(
             row = raced
 
     await session.flush()
-    return _override_from_orm(row)
+    saved = _override_from_orm(row)
+    from src.ranking_history_store import CAUSE_OVERRIDE_CHANGE
+
+    await _append_config_snapshot_in_session(
+        session,
+        cause=CAUSE_OVERRIDE_CHANGE,
+        auth_context=ctx,
+        drivers=drivers,
+        as_of_date=as_of_date,
+        event_id=event_id,
+    )
+    return saved
 
 
 async def upsert_driver_rank_override(
@@ -1432,6 +1712,9 @@ async def upsert_driver_rank_override(
     override_reason: str,
     *,
     auth_context: AuthContext | None = None,
+    drivers: Sequence[DriverProfile] | None = None,
+    as_of_date: date | None = None,
+    event_id: str | None = None,
     session: AsyncSession | None = None,
     session_factory: SessionFactory | None = None,
 ) -> DriverRankOverride:
@@ -1445,6 +1728,9 @@ async def upsert_driver_rank_override(
             manual_rank,
             override_reason,
             auth_context=ctx,
+            drivers=drivers,
+            as_of_date=as_of_date,
+            event_id=event_id,
         )
 
     return await _run_write(_op, session=session, session_factory=session_factory)
@@ -1455,10 +1741,15 @@ async def _execute_delete_driver_rank_override(
     driver_name: str,
     *,
     auth_context: AuthContext | None = None,
+    drivers: Sequence[DriverProfile] | None = None,
+    as_of_date: date | None = None,
+    event_id: str | None = None,
 ) -> bool:
-    """Case-insensitively deletes a driver's manual rank override if present."""
-    _require_explicit_manager(auth_context)
+    """Case-insensitively deletes a driver's manual rank override with D-008 locking and history."""
+    ctx = _require_explicit_manager(auth_context)
     clean_drv = _validate_driver_name(driver_name)
+
+    await _acquire_d008_system_lock(session)
 
     stmt = (
         select(DriverRankOverrideORM)
@@ -1470,6 +1761,16 @@ async def _execute_delete_driver_rank_override(
         return False
     await session.delete(existing)
     await session.flush()
+    from src.ranking_history_store import CAUSE_OVERRIDE_CHANGE
+
+    await _append_config_snapshot_in_session(
+        session,
+        cause=CAUSE_OVERRIDE_CHANGE,
+        auth_context=ctx,
+        drivers=drivers,
+        as_of_date=as_of_date,
+        event_id=event_id,
+    )
     return True
 
 
@@ -1477,6 +1778,9 @@ async def delete_driver_rank_override(
     driver_name: str,
     *,
     auth_context: AuthContext | None = None,
+    drivers: Sequence[DriverProfile] | None = None,
+    as_of_date: date | None = None,
+    event_id: str | None = None,
     session: AsyncSession | None = None,
     session_factory: SessionFactory | None = None,
 ) -> bool:
@@ -1485,7 +1789,12 @@ async def delete_driver_rank_override(
 
     async def _op(db: AsyncSession) -> bool:
         return await _execute_delete_driver_rank_override(
-            db, driver_name, auth_context=ctx
+            db,
+            driver_name,
+            auth_context=ctx,
+            drivers=drivers,
+            as_of_date=as_of_date,
+            event_id=event_id,
         )
 
     return await _run_write(_op, session=session, session_factory=session_factory)
@@ -1959,23 +2268,42 @@ async def apply_driver_ranking_value_changes(
     deletes: Sequence[tuple[str, str]],
     *,
     auth_context: AuthContext | None = None,
+    drivers: Sequence[DriverProfile] | None = None,
+    as_of_date: date | None = None,
+    event_id: str | None = None,
     session: AsyncSession | None = None,
     session_factory: SessionFactory | None = None,
 ) -> dict[tuple[str, str], float]:
-    """Atomically applies custom ranking value upserts and deletes in one transaction."""
+    """Atomically applies custom ranking value upserts and deletes with at most one snapshot."""
     ctx = _require_explicit_manager(auth_context)
 
     async def _op(db: AsyncSession) -> dict[tuple[str, str], float]:
-        persisted = (
-            await _execute_bulk_upsert_driver_ranking_values(
+        if not upserts and not deletes:
+            return {}
+        await _acquire_d008_system_lock(db)
+        persisted, upserts_changed = (
+            await _apply_bulk_upsert_driver_ranking_values_in_session(
                 db, upserts, auth_context=ctx
             )
             if upserts
-            else {}
+            else ({}, False)
         )
+        deletes_changed = False
         for drv_name, metric_key in deletes:
-            await _execute_delete_driver_ranking_value(
+            deleted = await _apply_delete_driver_ranking_value_in_session(
                 db, drv_name, metric_key, auth_context=ctx
+            )
+            deletes_changed = deletes_changed or deleted
+        if upserts_changed or deletes_changed:
+            from src.ranking_history_store import CAUSE_VALUE_CHANGE
+
+            await _append_config_snapshot_in_session(
+                db,
+                cause=CAUSE_VALUE_CHANGE,
+                auth_context=ctx,
+                drivers=drivers,
+                as_of_date=as_of_date,
+                event_id=event_id,
             )
         return persisted
 

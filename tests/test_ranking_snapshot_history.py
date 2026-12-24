@@ -54,9 +54,12 @@ from src.ranking_engine import (
     BUILTIN_METRIC_ON_TIME,
     DIRECTION_HIGHER_IS_BETTER,
     DIRECTION_LOWER_IS_BETTER,
+    NORM_MODE_FLEET_MINMAX,
     NORM_MODE_PERCENT_0_100,
+    RankingMetricSpec,
     RankingPolicyConfig,
     evaluate_driver_rankings,
+    get_default_ranking_metrics,
 )
 from src.ranking_history_store import (
     CAUSE_LEGACY_REVIEW_ACK,
@@ -78,9 +81,22 @@ from src.ranking_history_store import (
 )
 from src.ranking_store import (
     acknowledge_legacy_review,
+    apply_driver_ranking_value_changes,
+    bulk_upsert_driver_ranking_values,
+    bulk_upsert_ranking_metrics,
+    delete_driver_rank_override,
+    delete_driver_ranking_value,
+    delete_ranking_metric,
     get_ranking_policy,
+    list_driver_rank_overrides,
+    list_driver_ranking_values,
+    list_ranking_metrics,
     load_ranking_inputs_in_session,
+    seed_default_ranking_metrics,
     update_ranking_policy,
+    upsert_driver_rank_override,
+    upsert_driver_ranking_value,
+    upsert_ranking_metric,
 )
 from tests.conftest import AttrDict
 
@@ -1250,3 +1266,900 @@ async def test_snapshot_loads_mixed_case_whitespace_active_driver_when_drivers_o
     assert captured_names == {"Alex", "Blair", "Casey", "Devon"}
     assert "Retired" not in captured_names
     assert "Dormant" not in captured_names
+
+
+# ==============================================================================
+# ROW 24b — METRIC CRUD, VALUE EDITS, BULK OPS & OVERRIDE SNAPSHOT HISTORY
+# ==============================================================================
+
+
+@pytest.mark.asyncio
+async def test_metric_crud_paths_append_single_snapshot_and_suppress_noops(
+    async_db_engine: AsyncEngine,
+) -> None:
+    """Metric upsert, bulk upsert (incl. seed_defaults_if_needed), and delete each append 1 snapshot on change and 0 on no-op."""
+    session_factory = async_sessionmaker(
+        bind=async_db_engine, class_=AsyncSession, expire_on_commit=False
+    )
+    await _seed_fleet_fixture(session_factory)
+
+    # 1. Single upsert (insert new custom metric) -> 1 snapshot
+    safety_v1 = RankingMetricSpec(
+        metric_key="safety_index",
+        display_name="Safety Index",
+        weight=25.0,
+        direction=DIRECTION_HIGHER_IS_BETTER,
+        normalization_mode=NORM_MODE_PERCENT_0_100,
+        display_order=3,
+    )
+    await upsert_ranking_metric(
+        safety_v1,
+        auth_context=_MGR_CTX,
+        session_factory=session_factory,
+    )
+    snaps = await list_ranking_snapshots(
+        auth_context=_MGR_CTX, session_factory=session_factory
+    )
+    assert len(snaps) == 1
+    assert snaps[0].cause == CAUSE_METRIC_CHANGE
+    keys_after_insert = {
+        m["metric_key"] for m in snaps[0].weights_payload["legacy_metrics"]
+    }
+    assert "safety_index" in keys_after_insert
+
+    # Repeat identical single upsert -> 0 new snapshots
+    await upsert_ranking_metric(
+        safety_v1,
+        auth_context=_MGR_CTX,
+        session_factory=session_factory,
+    )
+    assert (
+        len(
+            await list_ranking_snapshots(
+                auth_context=_MGR_CTX, session_factory=session_factory
+            )
+        )
+        == 1
+    )
+
+    # 2. Single upsert (edit existing custom metric weight) -> 1 new snapshot (total 2)
+    safety_v2 = replace(safety_v1, weight=30.0)
+    await upsert_ranking_metric(
+        safety_v2,
+        auth_context=_MGR_CTX,
+        session_factory=session_factory,
+    )
+    snaps = await list_ranking_snapshots(
+        auth_context=_MGR_CTX, session_factory=session_factory
+    )
+    assert len(snaps) == 2
+    assert snaps[0].cause == CAUSE_METRIC_CHANGE
+    weights_by_key = {
+        m["metric_key"]: m["weight"] for m in snaps[0].weights_payload["legacy_metrics"]
+    }
+    assert weights_by_key["safety_index"] == 30.0
+
+    # 3. Multi-row bulk_upsert_ranking_metrics -> EXACTLY ONE snapshot for whole batch (total 3)
+    csat_spec = RankingMetricSpec(
+        metric_key="customer_csat",
+        display_name="Customer CSAT",
+        weight=15.0,
+        direction=DIRECTION_HIGHER_IS_BETTER,
+        normalization_mode=NORM_MODE_FLEET_MINMAX,
+        display_order=4,
+    )
+    safety_v3 = replace(safety_v2, weight=20.0)
+    await bulk_upsert_ranking_metrics(
+        [safety_v3, csat_spec],
+        auth_context=_MGR_CTX,
+        session_factory=session_factory,
+    )
+    snaps = await list_ranking_snapshots(
+        auth_context=_MGR_CTX, session_factory=session_factory
+    )
+    assert len(snaps) == 3
+    assert snaps[0].cause == CAUSE_METRIC_CHANGE
+    weights_by_key = {
+        m["metric_key"]: m["weight"] for m in snaps[0].weights_payload["legacy_metrics"]
+    }
+    assert weights_by_key["safety_index"] == 20.0
+    assert weights_by_key["customer_csat"] == 15.0
+
+    # No-op bulk calls (empty list & identical specs) -> 0 new snapshots
+    await bulk_upsert_ranking_metrics(
+        [], auth_context=_MGR_CTX, session_factory=session_factory
+    )
+    await bulk_upsert_ranking_metrics(
+        [safety_v3, csat_spec],
+        auth_context=_MGR_CTX,
+        session_factory=session_factory,
+    )
+    assert (
+        len(
+            await list_ranking_snapshots(
+                auth_context=_MGR_CTX, session_factory=session_factory
+            )
+        )
+        == 3
+    )
+
+    # 4. Delete existing custom metric -> 1 new snapshot (total 4)
+    deleted = await delete_ranking_metric(
+        "customer_csat",
+        auth_context=_MGR_CTX,
+        session_factory=session_factory,
+    )
+    assert deleted is True
+    snaps = await list_ranking_snapshots(
+        auth_context=_MGR_CTX, session_factory=session_factory
+    )
+    assert len(snaps) == 4
+    assert snaps[0].cause == CAUSE_METRIC_CHANGE
+    keys_after_delete = {
+        m["metric_key"] for m in snaps[0].weights_payload["legacy_metrics"]
+    }
+    assert "customer_csat" not in keys_after_delete
+
+    # Delete nonexistent metric -> False & 0 new snapshots; built-in reject -> ValueError & 0
+    assert (
+        await delete_ranking_metric(
+            "nonexistent_metric",
+            auth_context=_MGR_CTX,
+            session_factory=session_factory,
+        )
+        is False
+    )
+    with pytest.raises(ValueError, match="Built-in ranking metric"):
+        await delete_ranking_metric(
+            BUILTIN_METRIC_ON_TIME,
+            auth_context=_MGR_CTX,
+            session_factory=session_factory,
+        )
+    assert (
+        len(
+            await list_ranking_snapshots(
+                auth_context=_MGR_CTX, session_factory=session_factory
+            )
+        )
+        == 4
+    )
+
+
+@pytest.mark.asyncio
+async def test_bulk_upsert_ranking_metrics_with_seed_defaults_emits_single_snapshot(
+    tmp_path: Path,
+) -> None:
+    """Seeding defaults + upserting metrics in `bulk_upsert_ranking_metrics` emits 1 snapshot (and 0 for seed-only / no-op)."""
+    db_file = tmp_path / "seed_and_bulk.db"
+    engine = create_async_engine(f"sqlite+aiosqlite:///{db_file}")
+    _enable_sqlite_fks(engine)
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        sf = async_sessionmaker(
+            bind=engine, class_=AsyncSession, expire_on_commit=False
+        )
+
+        async with sf() as db:
+            db.add(
+                SystemConstraintParamsORM.from_domain(
+                    SystemConstraintParams(), row_id=1
+                )
+            )
+            db.add(DriverProfileORM.from_domain(_make_driver("Alex"), roster_order=0))
+            await db.commit()
+
+        # 1. `seed_default_ranking_metrics` alone emits 0 snapshots
+        await seed_default_ranking_metrics(auth_context=_MGR_CTX, session_factory=sf)
+        assert (
+            await list_ranking_snapshots(auth_context=_MGR_CTX, session_factory=sf)
+            == []
+        )
+
+        # 2. Saving untouched default specs with `seed_defaults_if_needed=True` is a no-op -> 0 snapshots
+        await bulk_upsert_ranking_metrics(
+            get_default_ranking_metrics(),
+            auth_context=_MGR_CTX,
+            seed_defaults_if_needed=True,
+            session_factory=sf,
+        )
+        assert (
+            await list_ranking_snapshots(auth_context=_MGR_CTX, session_factory=sf)
+            == []
+        )
+
+        # 3. Clear metrics table to simulate unseeded DB; verify trigger failure rolls back BOTH seeding AND custom upsert!
+        async with sf() as db:
+            await db.execute(text("DELETE FROM ranking_metric_definitions"))
+            await db.commit()
+
+        custom_extra = RankingMetricSpec(
+            metric_key="eco_score",
+            display_name="Eco Driving",
+            weight=10.0,
+            direction=DIRECTION_HIGHER_IS_BETTER,
+            normalization_mode=NORM_MODE_PERCENT_0_100,
+            display_order=6,
+        )
+        engine_check = create_async_engine(f"sqlite+aiosqlite:///{db_file}")
+        _enable_sqlite_fks(engine_check)
+        try:
+            sf_check = async_sessionmaker(
+                bind=engine_check, class_=AsyncSession, expire_on_commit=False
+            )
+            async with engine.begin() as conn:
+                await conn.execute(
+                    text(
+                        """
+                        CREATE TRIGGER trg_fail_seed_bulk_snap
+                        BEFORE INSERT ON ranking_snapshots
+                        BEGIN
+                            SELECT RAISE(ABORT, 'simulated seed-bulk snapshot failure');
+                        END;
+                        """
+                    )
+                )
+            with pytest.raises(
+                IntegrityError, match="simulated seed-bulk snapshot failure"
+            ):
+                await bulk_upsert_ranking_metrics(
+                    [custom_extra],
+                    auth_context=_MGR_CTX,
+                    seed_defaults_if_needed=True,
+                    session_factory=sf,
+                )
+            assert (
+                await list_ranking_metrics(
+                    auth_context=_MGR_CTX,
+                    seed_defaults=False,
+                    session_factory=sf_check,
+                )
+                == []
+            )
+            assert (
+                await list_ranking_snapshots(
+                    auth_context=_MGR_CTX, session_factory=sf_check
+                )
+                == []
+            )
+            async with engine.begin() as conn:
+                await conn.execute(text("DROP TRIGGER trg_fail_seed_bulk_snap"))
+        finally:
+            await engine_check.dispose()
+
+        # 4. Retry seed + add custom metric in ONE call -> EXACTLY 1 snapshot
+        await bulk_upsert_ranking_metrics(
+            [custom_extra],
+            auth_context=_MGR_CTX,
+            seed_defaults_if_needed=True,
+            session_factory=sf,
+        )
+        snaps = await list_ranking_snapshots(auth_context=_MGR_CTX, session_factory=sf)
+        assert len(snaps) == 1
+        assert snaps[0].cause == CAUSE_METRIC_CHANGE
+        keys = {m["metric_key"] for m in snaps[0].weights_payload["legacy_metrics"]}
+        assert {"shifts_finished_early", "on_time_pct", "eco_score"}.issubset(keys)
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_driver_value_mutation_paths_append_single_snapshot_and_suppress_noops(
+    async_db_engine: AsyncEngine,
+) -> None:
+    """Single upsert, bulk upsert, delete, and combined apply_driver_ranking_value_changes emit 1 snapshot per effective op."""
+    session_factory = async_sessionmaker(
+        bind=async_db_engine, class_=AsyncSession, expire_on_commit=False
+    )
+    await _seed_fleet_fixture(session_factory)
+
+    # 1. Single upsert (update existing value for Alex: 10.0 -> 2.0) -> 1 snapshot
+    await upsert_driver_ranking_value(
+        "Alex",
+        "shifts_finished_early",
+        2.0,
+        auth_context=_MGR_CTX,
+        session_factory=session_factory,
+    )
+    snaps = await list_ranking_snapshots(
+        auth_context=_MGR_CTX, session_factory=session_factory
+    )
+    assert len(snaps) == 1
+    assert snaps[0].cause == CAUSE_VALUE_CHANGE
+
+    # Repeat identical single upsert -> 0 new snapshots
+    await upsert_driver_ranking_value(
+        "Alex",
+        "shifts_finished_early",
+        2.0,
+        auth_context=_MGR_CTX,
+        session_factory=session_factory,
+    )
+    assert (
+        len(
+            await list_ranking_snapshots(
+                auth_context=_MGR_CTX, session_factory=session_factory
+            )
+        )
+        == 1
+    )
+
+    # 2. Multi-row bulk_upsert_driver_ranking_values -> EXACTLY ONE snapshot (total 2)
+    await bulk_upsert_driver_ranking_values(
+        {
+            ("Alex", "shifts_finished_early"): 40.0,
+            ("Blair", "shifts_finished_early"): 5.0,
+            ("Casey", "shifts_finished_early"): 12.0,
+        },
+        auth_context=_MGR_CTX,
+        session_factory=session_factory,
+    )
+    snaps = await list_ranking_snapshots(
+        auth_context=_MGR_CTX, session_factory=session_factory
+    )
+    assert len(snaps) == 2
+    assert snaps[0].cause == CAUSE_VALUE_CHANGE
+    # Blair (5.0 early) now beats Alex (40.0 early) on Morning shift
+    morning_ranks = {
+        e.driver_name: e.final_shift_rank
+        for e in snaps[0].driver_entries
+        if e.shift_type == "Morning"
+    }
+    assert morning_ranks["Blair"] < morning_ranks["Alex"]
+
+    # No-op bulk upsert (empty dict & identical values) -> 0 new snapshots
+    await bulk_upsert_driver_ranking_values(
+        {}, auth_context=_MGR_CTX, session_factory=session_factory
+    )
+    await bulk_upsert_driver_ranking_values(
+        {
+            ("Alex", "shifts_finished_early"): 40.0,
+            ("Blair", "shifts_finished_early"): 5.0,
+        },
+        auth_context=_MGR_CTX,
+        session_factory=session_factory,
+    )
+    assert (
+        len(
+            await list_ranking_snapshots(
+                auth_context=_MGR_CTX, session_factory=session_factory
+            )
+        )
+        == 2
+    )
+
+    # 3. Single delete (existing) -> 1 new snapshot (total 3); nonexistent -> False & 0
+    assert (
+        await delete_driver_ranking_value(
+            "Casey",
+            "shifts_finished_early",
+            auth_context=_MGR_CTX,
+            session_factory=session_factory,
+        )
+        is True
+    )
+    assert (
+        len(
+            await list_ranking_snapshots(
+                auth_context=_MGR_CTX, session_factory=session_factory
+            )
+        )
+        == 3
+    )
+    assert (
+        await delete_driver_ranking_value(
+            "Casey",
+            "shifts_finished_early",
+            auth_context=_MGR_CTX,
+            session_factory=session_factory,
+        )
+        is False
+    )
+    assert (
+        len(
+            await list_ranking_snapshots(
+                auth_context=_MGR_CTX, session_factory=session_factory
+            )
+        )
+        == 3
+    )
+
+    # 4. Combined apply_driver_ranking_value_changes (2 upserts + 1 delete) -> EXACTLY ONE snapshot (total 4)
+    await apply_driver_ranking_value_changes(
+        {
+            ("Alex", "shifts_finished_early"): 8.0,
+            ("Casey", "shifts_finished_early"): 15.0,
+        },
+        [("Blair", "shifts_finished_early")],
+        auth_context=_MGR_CTX,
+        session_factory=session_factory,
+    )
+    snaps = await list_ranking_snapshots(
+        auth_context=_MGR_CTX, session_factory=session_factory
+    )
+    assert len(snaps) == 4
+    assert snaps[0].cause == CAUSE_VALUE_CHANGE
+    assert snaps[0].input_summary_payload["custom_value_count"] == 2
+
+    # No-op combined apply (empty & identical upserts + nonexistent delete) -> 0 new snapshots
+    await apply_driver_ranking_value_changes(
+        {}, [], auth_context=_MGR_CTX, session_factory=session_factory
+    )
+    await apply_driver_ranking_value_changes(
+        {("Alex", "shifts_finished_early"): 8.0},
+        [("Blair", "shifts_finished_early")],
+        auth_context=_MGR_CTX,
+        session_factory=session_factory,
+    )
+    assert (
+        len(
+            await list_ranking_snapshots(
+                auth_context=_MGR_CTX, session_factory=session_factory
+            )
+        )
+        == 4
+    )
+
+
+@pytest.mark.asyncio
+async def test_manual_rank_override_paths_append_single_snapshot_and_suppress_noops(
+    async_db_engine: AsyncEngine,
+) -> None:
+    """Manual rank override upsert & delete each emit 1 snapshot on change, 0 on no-op, and never leak override_reason."""
+    session_factory = async_sessionmaker(
+        bind=async_db_engine, class_=AsyncSession, expire_on_commit=False
+    )
+    await _seed_fleet_fixture(session_factory)
+
+    # 1. Insert manual override pinning Blair -> #1
+    await upsert_driver_rank_override(
+        "Blair",
+        1,
+        "CANARY_PIN_REASON_24B",
+        auth_context=_MGR_CTX,
+        session_factory=session_factory,
+    )
+    snaps = await list_ranking_snapshots(
+        auth_context=_MGR_CTX, session_factory=session_factory
+    )
+    assert len(snaps) == 1
+    assert snaps[0].cause == CAUSE_OVERRIDE_CHANGE
+    assert snaps[0].input_summary_payload["manual_override_count"] == 1
+    blair_entry = next(e for e in snaps[0].driver_entries if e.driver_name == "Blair")
+    assert blair_entry.final_shift_rank == 1
+    assert "CANARY_PIN_REASON_24B" not in json.dumps(
+        {
+            "policy": dict(snaps[0].policy_payload),
+            "weights": dict(snaps[0].weights_payload),
+            "summary": dict(snaps[0].input_summary_payload),
+            "entries": [e.driver_name for e in snaps[0].driver_entries],
+        }
+    )
+
+    # Repeat identical override (including case variant) -> 0 new snapshots
+    await upsert_driver_rank_override(
+        "blair",
+        1,
+        "CANARY_PIN_REASON_24B",
+        auth_context=_MGR_CTX,
+        session_factory=session_factory,
+    )
+    assert (
+        len(
+            await list_ranking_snapshots(
+                auth_context=_MGR_CTX, session_factory=session_factory
+            )
+        )
+        == 1
+    )
+
+    # Update override rank -> 1 new snapshot (total 2)
+    await upsert_driver_rank_override(
+        "Blair",
+        2,
+        "Adjusted pin rank",
+        auth_context=_MGR_CTX,
+        session_factory=session_factory,
+    )
+    snaps = await list_ranking_snapshots(
+        auth_context=_MGR_CTX, session_factory=session_factory
+    )
+    assert len(snaps) == 2
+    assert snaps[0].cause == CAUSE_OVERRIDE_CHANGE
+
+    # Delete existing override -> 1 new snapshot (total 3)
+    assert (
+        await delete_driver_rank_override(
+            "blair", auth_context=_MGR_CTX, session_factory=session_factory
+        )
+        is True
+    )
+    snaps = await list_ranking_snapshots(
+        auth_context=_MGR_CTX, session_factory=session_factory
+    )
+    assert len(snaps) == 3
+    assert snaps[0].cause == CAUSE_OVERRIDE_CHANGE
+    assert snaps[0].input_summary_payload["manual_override_count"] == 0
+
+    # Delete nonexistent override -> False & 0 new snapshots
+    assert (
+        await delete_driver_rank_override(
+            "Blair", auth_context=_MGR_CTX, session_factory=session_factory
+        )
+        is False
+    )
+    assert (
+        len(
+            await list_ranking_snapshots(
+                auth_context=_MGR_CTX, session_factory=session_factory
+            )
+        )
+        == 3
+    )
+
+
+@pytest.mark.asyncio
+async def test_remaining_mutation_paths_acquire_d008_system_lock_first(
+    async_db_engine: AsyncEngine,
+) -> None:
+    """Every 24b mutation path locks SystemConstraintParamsORM(1) before its target ranking table."""
+    session_factory = async_sessionmaker(
+        bind=async_db_engine, class_=AsyncSession, expire_on_commit=False
+    )
+    await _seed_fleet_fixture(session_factory)
+
+    statements: list[str] = []
+
+    @event.listens_for(async_db_engine.sync_engine, "before_cursor_execute")
+    def _trace(
+        _conn: Any,
+        _cursor: Any,
+        statement: str,
+        _params: Any,
+        _context: Any,
+        _executemany: bool,
+    ) -> None:
+        statements.append(statement.lower())
+
+    def _assert_sys_before(target_table: str) -> None:
+        sys_idx = next(
+            i for i, s in enumerate(statements) if "system_constraint_params" in s
+        )
+        tgt_idx = next(i for i, s in enumerate(statements) if target_table in s)
+        assert sys_idx < tgt_idx, (
+            f"Expected system_constraint_params before {target_table}, got: {statements}"
+        )
+
+    try:
+        spec_a = RankingMetricSpec(
+            metric_key="lock_metric_a", display_name="Lock A", weight=10.0
+        )
+        spec_b = RankingMetricSpec(
+            metric_key="lock_metric_b", display_name="Lock B", weight=12.0
+        )
+
+        statements.clear()
+        await upsert_ranking_metric(
+            spec_a, auth_context=_MGR_CTX, session_factory=session_factory
+        )
+        _assert_sys_before("ranking_metric_definitions")
+
+        statements.clear()
+        await bulk_upsert_ranking_metrics(
+            [spec_b], auth_context=_MGR_CTX, session_factory=session_factory
+        )
+        _assert_sys_before("ranking_metric_definitions")
+
+        statements.clear()
+        await upsert_driver_ranking_value(
+            "Alex",
+            "lock_metric_a",
+            85.0,
+            auth_context=_MGR_CTX,
+            session_factory=session_factory,
+        )
+        _assert_sys_before("driver_ranking_values")
+
+        statements.clear()
+        await bulk_upsert_driver_ranking_values(
+            {("Blair", "lock_metric_a"): 90.0},
+            auth_context=_MGR_CTX,
+            session_factory=session_factory,
+        )
+        _assert_sys_before("driver_ranking_values")
+
+        statements.clear()
+        await apply_driver_ranking_value_changes(
+            {("Casey", "lock_metric_a"): 80.0},
+            [("Blair", "lock_metric_a")],
+            auth_context=_MGR_CTX,
+            session_factory=session_factory,
+        )
+        _assert_sys_before("driver_ranking_values")
+
+        statements.clear()
+        await delete_driver_ranking_value(
+            "Casey",
+            "lock_metric_a",
+            auth_context=_MGR_CTX,
+            session_factory=session_factory,
+        )
+        _assert_sys_before("driver_ranking_values")
+
+        statements.clear()
+        await delete_ranking_metric(
+            "lock_metric_b", auth_context=_MGR_CTX, session_factory=session_factory
+        )
+        _assert_sys_before("ranking_metric_definitions")
+
+        statements.clear()
+        await upsert_driver_rank_override(
+            "Alex",
+            1,
+            "Lock test",
+            auth_context=_MGR_CTX,
+            session_factory=session_factory,
+        )
+        _assert_sys_before("driver_rank_overrides")
+
+        statements.clear()
+        await delete_driver_rank_override(
+            "Alex", auth_context=_MGR_CTX, session_factory=session_factory
+        )
+        _assert_sys_before("driver_rank_overrides")
+    finally:
+        event.remove(async_db_engine.sync_engine, "before_cursor_execute", _trace)
+
+
+@pytest.mark.asyncio
+async def test_failing_last_write_rolls_back_all_24b_mutation_categories_verified_on_fresh_connection(
+    tmp_path: Path,
+) -> None:
+    """Real SQLite BEFORE INSERT trigger abort rolls back metric CRUD, value edits, and overrides on an independent connection."""
+    db_file = tmp_path / "atomicity_24b.db"
+    engine_a = create_async_engine(f"sqlite+aiosqlite:///{db_file}")
+    engine_b = create_async_engine(f"sqlite+aiosqlite:///{db_file}")
+    _enable_sqlite_fks(engine_a)
+    _enable_sqlite_fks(engine_b)
+    try:
+        async with engine_a.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+
+        factory_a = async_sessionmaker(
+            bind=engine_a, class_=AsyncSession, expire_on_commit=False
+        )
+        factory_b = async_sessionmaker(
+            bind=engine_b, class_=AsyncSession, expire_on_commit=False
+        )
+        await _seed_fleet_fixture(factory_a)
+
+        # Seed one baseline override before installing trigger
+        await upsert_driver_rank_override(
+            "Alex",
+            1,
+            "Baseline pin",
+            auth_context=_MGR_CTX,
+            session_factory=factory_a,
+        )
+
+        baseline_metrics = await list_ranking_metrics(
+            auth_context=_MGR_CTX, seed_defaults=False, session_factory=factory_b
+        )
+        baseline_values = await list_driver_ranking_values(
+            auth_context=_MGR_CTX, session_factory=factory_b
+        )
+        baseline_overrides = await list_driver_rank_overrides(
+            auth_context=_MGR_CTX, session_factory=factory_b
+        )
+        baseline_snaps = await list_ranking_snapshots(
+            auth_context=_MGR_CTX, session_factory=factory_b
+        )
+        assert len(baseline_snaps) == 1
+
+        # Install real trigger aborting every ranking_snapshots insert
+        async with engine_a.begin() as conn:
+            await conn.execute(
+                text(
+                    """
+                    CREATE TRIGGER trg_fail_ranking_snapshot_insert_24b
+                    BEFORE INSERT ON ranking_snapshots
+                    BEGIN
+                        SELECT RAISE(ABORT, 'simulated 24b snapshot write failure');
+                    END;
+                    """
+                )
+            )
+
+        async def _assert_baseline_intact_on_fresh_connection() -> None:
+            assert (
+                await list_ranking_metrics(
+                    auth_context=_MGR_CTX,
+                    seed_defaults=False,
+                    session_factory=factory_b,
+                )
+                == baseline_metrics
+            )
+            assert (
+                await list_driver_ranking_values(
+                    auth_context=_MGR_CTX, session_factory=factory_b
+                )
+                == baseline_values
+            )
+            assert (
+                await list_driver_rank_overrides(
+                    auth_context=_MGR_CTX, session_factory=factory_b
+                )
+                == baseline_overrides
+            )
+            assert (
+                len(
+                    await list_ranking_snapshots(
+                        auth_context=_MGR_CTX, session_factory=factory_b
+                    )
+                )
+                == 1
+            )
+
+        # 1. Metric CRUD rollbacks (upsert, bulk_upsert, bulk_upsert w/ seed_defaults_if_needed, delete w/ cascaded values)
+        with pytest.raises(
+            IntegrityError, match="simulated 24b snapshot write failure"
+        ):
+            await upsert_ranking_metric(
+                RankingMetricSpec(
+                    metric_key="rb_metric", display_name="RB Metric", weight=10.0
+                ),
+                auth_context=_MGR_CTX,
+                session_factory=factory_a,
+            )
+        await _assert_baseline_intact_on_fresh_connection()
+
+        with pytest.raises(
+            IntegrityError, match="simulated 24b snapshot write failure"
+        ):
+            await bulk_upsert_ranking_metrics(
+                [
+                    RankingMetricSpec(
+                        metric_key="rb_bulk_1", display_name="RB Bulk 1", weight=10.0
+                    ),
+                    RankingMetricSpec(
+                        metric_key="shifts_finished_early",
+                        display_name="Shifts Finished Early %",
+                        weight=99.0,
+                        direction=DIRECTION_LOWER_IS_BETTER,
+                        normalization_mode=NORM_MODE_PERCENT_0_100,
+                        display_order=1,
+                    ),
+                ],
+                auth_context=_MGR_CTX,
+                seed_defaults_if_needed=True,
+                session_factory=factory_a,
+            )
+        await _assert_baseline_intact_on_fresh_connection()
+
+        with pytest.raises(
+            IntegrityError, match="simulated 24b snapshot write failure"
+        ):
+            await delete_ranking_metric(
+                "shifts_finished_early",
+                auth_context=_MGR_CTX,
+                session_factory=factory_a,
+            )
+        await _assert_baseline_intact_on_fresh_connection()
+
+        # 2. Value edit rollbacks (single upsert, bulk upsert, single delete, combined apply)
+        with pytest.raises(
+            IntegrityError, match="simulated 24b snapshot write failure"
+        ):
+            await upsert_driver_ranking_value(
+                "Alex",
+                "shifts_finished_early",
+                99.0,
+                auth_context=_MGR_CTX,
+                session_factory=factory_a,
+            )
+        await _assert_baseline_intact_on_fresh_connection()
+
+        with pytest.raises(
+            IntegrityError, match="simulated 24b snapshot write failure"
+        ):
+            await bulk_upsert_driver_ranking_values(
+                {
+                    ("Alex", "shifts_finished_early"): 77.0,
+                    ("Blair", "shifts_finished_early"): 66.0,
+                },
+                auth_context=_MGR_CTX,
+                session_factory=factory_a,
+            )
+        await _assert_baseline_intact_on_fresh_connection()
+
+        with pytest.raises(
+            IntegrityError, match="simulated 24b snapshot write failure"
+        ):
+            await delete_driver_ranking_value(
+                "Alex",
+                "shifts_finished_early",
+                auth_context=_MGR_CTX,
+                session_factory=factory_a,
+            )
+        await _assert_baseline_intact_on_fresh_connection()
+
+        with pytest.raises(
+            IntegrityError, match="simulated 24b snapshot write failure"
+        ):
+            await apply_driver_ranking_value_changes(
+                {("Alex", "shifts_finished_early"): 55.0},
+                [("Blair", "shifts_finished_early")],
+                auth_context=_MGR_CTX,
+                session_factory=factory_a,
+            )
+        await _assert_baseline_intact_on_fresh_connection()
+
+        # 3. Override rollbacks (upsert & delete)
+        with pytest.raises(
+            IntegrityError, match="simulated 24b snapshot write failure"
+        ):
+            await upsert_driver_rank_override(
+                "Blair",
+                1,
+                "Should rollback",
+                auth_context=_MGR_CTX,
+                session_factory=factory_a,
+            )
+        await _assert_baseline_intact_on_fresh_connection()
+
+        with pytest.raises(
+            IntegrityError, match="simulated 24b snapshot write failure"
+        ):
+            await delete_driver_rank_override(
+                "Alex",
+                auth_context=_MGR_CTX,
+                session_factory=factory_a,
+            )
+        await _assert_baseline_intact_on_fresh_connection()
+
+        # 4. Drop trigger and confirm retries succeed cleanly across connections
+        async with engine_a.begin() as conn:
+            await conn.execute(
+                text("DROP TRIGGER trg_fail_ranking_snapshot_insert_24b")
+            )
+
+        await upsert_ranking_metric(
+            RankingMetricSpec(
+                metric_key="rb_metric", display_name="RB Metric", weight=10.0
+            ),
+            auth_context=_MGR_CTX,
+            session_factory=factory_a,
+        )
+        await apply_driver_ranking_value_changes(
+            {("Alex", "rb_metric"): 88.0},
+            [("Blair", "shifts_finished_early")],
+            auth_context=_MGR_CTX,
+            session_factory=factory_a,
+        )
+        await delete_driver_rank_override(
+            "Alex", auth_context=_MGR_CTX, session_factory=factory_a
+        )
+
+        final_snaps = await list_ranking_snapshots(
+            auth_context=_MGR_CTX, session_factory=factory_b
+        )
+        assert [s.cause for s in final_snaps] == [
+            CAUSE_OVERRIDE_CHANGE,
+            CAUSE_VALUE_CHANGE,
+            CAUSE_METRIC_CHANGE,
+            CAUSE_OVERRIDE_CHANGE,
+        ]
+        final_vals = await list_driver_ranking_values(
+            auth_context=_MGR_CTX, session_factory=factory_b
+        )
+        assert final_vals[("Alex", "rb_metric")] == 88.0
+        assert ("Blair", "shifts_finished_early") not in final_vals
+        assert (
+            await list_driver_rank_overrides(
+                auth_context=_MGR_CTX, session_factory=factory_b
+            )
+            == []
+        )
+    finally:
+        await engine_a.dispose()
+        await engine_b.dispose()

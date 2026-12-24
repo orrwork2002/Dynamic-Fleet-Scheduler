@@ -27,6 +27,7 @@ from src.database import (
     AssignmentRecordORM,
     CallOutRecordORM,
     CycleDateConfigORM,
+    DriverProfileORM,
     RankingMetricDefinitionORM,
     RankingPolicyConfigORM,
     VehicleSpecORM,
@@ -43,6 +44,12 @@ from src.ranking_engine import (
     RankingMetricSpec,
     RankingPolicyConfig,
     evaluate_driver_rankings,
+)
+from src.ranking_history_store import (
+    CAUSE_METRIC_CHANGE,
+    CAUSE_OVERRIDE_CHANGE,
+    CAUSE_VALUE_CHANGE,
+    list_ranking_snapshots,
 )
 from src.ranking_store import (
     get_ranking_policy,
@@ -1646,3 +1653,128 @@ def test_rankings_tab_untouched_legacy_50_25_25_db_upgrades_on_write_without_pre
     )
     assert persisted_vals[("Alice", "shifts_finished_early")] == 8.5
     assert persisted_vals[("Bob", "shifts_finished_early")] == 12.0
+
+
+def test_rankings_tab_ui_actions_emit_single_snapshot_per_effective_action_and_zero_on_preview(
+    monkeypatch: pytest.MonkeyPatch,
+    async_db_engine: Any,
+) -> None:
+    """UI metric/value/CSV/override actions emit 1 immutable snapshot per effective action and 0 on previews or no-ops."""
+    sf = _make_session_factory(async_db_engine)
+    mgr = _mgr_ctx()
+    drivers = _make_drivers()
+
+    async def _seed_drivers() -> None:
+        async with sf() as db:
+            for idx, drv in enumerate(drivers):
+                db.add(DriverProfileORM.from_domain(drv, roster_order=idx))
+            await db.commit()
+
+    asyncio.run(_seed_drivers())
+
+    # 1. Preview render emits 0 snapshots
+    rec_preview = _install_fake_widgets(monkeypatch)
+    rt_mod._render_rankings_tab(auth_context=mgr, session_factory=sf)
+    assert rec_preview["errors"] == []
+    assert (
+        asyncio.run(list_ranking_snapshots(auth_context=mgr, session_factory=sf)) == []
+    )
+
+    # 2. Add custom metric via UI action (seeds defaults + inserts metric in one tx) -> 1 snapshot
+    safety_metric = RankingMetricSpec(
+        metric_key="safety_ui",
+        display_name="Safety UI",
+        weight=15.0,
+        direction=DIRECTION_HIGHER_IS_BETTER,
+        normalization_mode="percent_0_100",
+        display_order=6,
+    )
+    rt_mod._save_ranking_metrics_action(
+        [safety_metric], auth_context=mgr, session_factory=sf
+    )
+    snaps = asyncio.run(list_ranking_snapshots(auth_context=mgr, session_factory=sf))
+    assert len(snaps) == 1
+    assert snaps[0].cause == CAUSE_METRIC_CHANGE
+    assert {e.driver_name for e in snaps[0].driver_entries} == {"Alice", "Bob", "Cara"}
+
+    # Repeat identical save -> 0 new snapshots
+    rt_mod._save_ranking_metrics_action(
+        [safety_metric], auth_context=mgr, session_factory=sf
+    )
+    assert (
+        len(asyncio.run(list_ranking_snapshots(auth_context=mgr, session_factory=sf)))
+        == 1
+    )
+
+    # 3. Edit metric weight -> 1 new snapshot (total 2)
+    edited_metric = replace(safety_metric, weight=25.0)
+    rt_mod._save_ranking_metrics_action(
+        [edited_metric], auth_context=mgr, session_factory=sf
+    )
+    snaps = asyncio.run(list_ranking_snapshots(auth_context=mgr, session_factory=sf))
+    assert len(snaps) == 2
+    assert snaps[0].cause == CAUSE_METRIC_CHANGE
+
+    # 4. Save driver matrix values -> 1 new snapshot (total 3)
+    matrix_df = rt_mod._build_driver_matrix_df(drivers, [edited_metric], {})
+    matrix_df.loc[matrix_df["Driver Name"] == "Alice", "safety_ui"] = 92.0
+    matrix_df.loc[matrix_df["Driver Name"] == "Bob", "safety_ui"] = 84.0
+    rt_mod._save_driver_matrix_action(
+        matrix_df,
+        drivers,
+        [edited_metric],
+        {},
+        auth_context=mgr,
+        session_factory=sf,
+        persist_drivers=False,
+    )
+    snaps = asyncio.run(list_ranking_snapshots(auth_context=mgr, session_factory=sf))
+    assert len(snaps) == 3
+    assert snaps[0].cause == CAUSE_VALUE_CHANGE
+
+    # 5. CSV import -> 1 new snapshot (total 4)
+    rt_mod._import_ranking_csv_action(
+        "driver_name,safety_ui\nAlice,95.0\nCara,88.0\n",
+        custom_metrics=[edited_metric],
+        auth_context=mgr,
+        session_factory=sf,
+    )
+    snaps = asyncio.run(list_ranking_snapshots(auth_context=mgr, session_factory=sf))
+    assert len(snaps) == 4
+    assert snaps[0].cause == CAUSE_VALUE_CHANGE
+
+    # 6. Manual rank override save & clear -> 1 snapshot each (totals 5 & 6)
+    rt_mod._save_rank_override_action(
+        "Bob", 1, "UI lead pin", auth_context=mgr, session_factory=sf
+    )
+    snaps = asyncio.run(list_ranking_snapshots(auth_context=mgr, session_factory=sf))
+    assert len(snaps) == 5
+    assert snaps[0].cause == CAUSE_OVERRIDE_CHANGE
+
+    assert (
+        rt_mod._clear_rank_override_action("Bob", auth_context=mgr, session_factory=sf)
+        is True
+    )
+    snaps = asyncio.run(list_ranking_snapshots(auth_context=mgr, session_factory=sf))
+    assert len(snaps) == 6
+    assert snaps[0].cause == CAUSE_OVERRIDE_CHANGE
+
+    # 7. Delete custom metric -> 1 new snapshot (total 7)
+    assert (
+        rt_mod._delete_ranking_metric_action(
+            "safety_ui", auth_context=mgr, session_factory=sf
+        )
+        is True
+    )
+    snaps = asyncio.run(list_ranking_snapshots(auth_context=mgr, session_factory=sf))
+    assert len(snaps) == 7
+    assert snaps[0].cause == CAUSE_METRIC_CHANGE
+
+    # 8. Subsequent preview render writes 0 additional snapshots
+    rec_after = _install_fake_widgets(monkeypatch)
+    rt_mod._render_rankings_tab(auth_context=mgr, session_factory=sf)
+    assert rec_after["errors"] == []
+    assert (
+        len(asyncio.run(list_ranking_snapshots(auth_context=mgr, session_factory=sf)))
+        == 7
+    )
