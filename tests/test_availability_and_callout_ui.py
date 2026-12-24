@@ -2589,3 +2589,88 @@ def test_daily_quick_log_independent_of_analytics_filter_and_blocks_overwrite(
         assert tds[0].is_excused is True
     finally:
         asyncio.run(engine.dispose())
+
+
+def test_daily_quick_log_sheet_exposes_verified_tardy_and_callout_timing_details_across_filters(
+    tmp_path: Any,
+) -> None:
+    """Task 15: Daily Quick-Log sheet preserves optional tardy arrival/minutes and call-out notice details across past/future dates and latest-timestamp conflict resolution."""
+    from datetime import UTC, datetime
+
+    from src import attendance_service as att_mod
+
+    _, res = _build_fixture_state(week1_start=date(2026, 10, 25))
+    res.grid_lookup[(1, "101", "Morning")] = "Alice"
+    res.grid_lookup[(1, "101", "Afternoon")] = "Bob"
+
+    mgr_ctx = AuthContext.manager("fleet.manager@example.com", passcode_version=1)
+    sched_utc = datetime(2026, 10, 26, 13, 0, tzinfo=UTC)
+    arr_utc = datetime(2026, 10, 26, 13, 14, tzinfo=UTC)
+    canc_utc = datetime(2026, 10, 26, 20, 30, tzinfo=UTC)
+    pm_sched_utc = datetime(2026, 10, 26, 21, 30, tzinfo=UTC)
+
+    db_file = tmp_path / "qlog_tardy_details.db"
+    engine, maker = _seed_sqlite_schedule_db(db_file, res)
+
+    async def _seed_and_load() -> list[dict[str, Any]]:
+        async with maker() as s:
+            await att_mod._db_record_tardiness(
+                "2026-10-26",
+                "Alice",
+                "101",
+                "Morning",
+                day_idx=1,
+                scheduled_start_time=sched_utc,
+                actual_arrival_time=arr_utc,
+                session=s,
+                auth_context=mgr_ctx,
+            )
+            from src.database import CallOutRecordORM
+
+            s.add(
+                CallOutRecordORM(
+                    week_of="2026-10-25",
+                    day_idx=1,
+                    day_label="Mon 26th",
+                    calendar_date="2026-10-26",
+                    vehicle="101",
+                    shift="Afternoon",
+                    driver="Bob",
+                    vacated_to_open=True,
+                    is_excused=True,
+                    incident_category="excused_sick",
+                    scheduled_start_time=pm_sched_utc,
+                    cancelled_at=canc_utc,
+                    notice_minutes=60,
+                    notes="Called 1h early",
+                )
+            )
+            await s.commit()
+
+        async with maker() as s_read:
+            co_day, td_day = await att_mod._db_list_incidents_for_date(
+                "2026-10-26", session=s_read, auth_context=mgr_ctx
+            )
+            return att_mod.list_scheduled_shifts_for_date(
+                "2026-10-26",
+                [("Primary", res, True)],
+                callout_events=co_day,
+                tardy_events=td_day,
+                auth_context=mgr_ctx,
+            )
+
+    try:
+        rows = asyncio.run(_seed_and_load())
+    finally:
+        asyncio.run(engine.dispose())
+
+    by_driver = {r["driver"]: r for r in rows}
+    assert by_driver["Alice"]["status"] == "Tardy"
+    assert by_driver["Alice"]["tardy_scheduled_start_time"] == sched_utc
+    assert by_driver["Alice"]["tardy_actual_arrival_time"] == arr_utc
+    assert by_driver["Alice"]["tardy_minutes_late"] == 14
+
+    assert by_driver["Bob"]["status"] == "Excused Absence"
+    assert by_driver["Bob"]["callout_scheduled_start_time"] == pm_sched_utc
+    assert by_driver["Bob"]["callout_cancelled_at"] == canc_utc
+    assert by_driver["Bob"]["callout_notice_minutes"] == 60

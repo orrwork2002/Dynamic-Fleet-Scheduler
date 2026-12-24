@@ -97,6 +97,91 @@ def _validate_tardy_excused_category(
     return (True, EXCUSED_TARDY_CATEGORY)
 
 
+def _normalize_aware_utc_datetime(
+    value: datetime | None, field_name: str
+) -> datetime | None:
+    """Validates an optional timezone-aware `datetime` and normalizes it to UTC."""
+    if value is None:
+        return None
+    if not isinstance(value, datetime):
+        raise TypeError(
+            f"{field_name} must be a timezone-aware datetime or None, "
+            f"got {type(value).__name__}."
+        )
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError(
+            f"{field_name} must be timezone-aware (naive datetime rejected)."
+        )
+    return value.astimezone(UTC)
+
+
+def _coerce_db_utc_datetime(value: datetime | None) -> datetime | None:
+    """Coerces a DB-returned `datetime` (naive UTC on SQLite or aware on PG) to UTC."""
+    if value is None:
+        return None
+    if value.tzinfo is None or value.utcoffset() is None:
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
+
+
+def _validate_tardiness_timing_details(
+    scheduled_start_time: datetime | None = None,
+    actual_arrival_time: datetime | None = None,
+    minutes_late: int | None = None,
+) -> tuple[datetime | None, datetime | None, int | None]:
+    """Validates optional verified tardiness timing fields (`minutes_late >= 0`, tz-aware instants).
+
+    - Distinguishes `None` (unknown) from `0`.
+    - Auto-derives `minutes_late` ONLY when `minutes_late is None` and both
+      `scheduled_start_time` and `actual_arrival_time` are provided with
+      `actual_arrival_time >= scheduled_start_time`.
+    - Validates consistency when all three fields are provided.
+    """
+    norm_sched = _normalize_aware_utc_datetime(
+        scheduled_start_time, "scheduled_start_time"
+    )
+    norm_arr = _normalize_aware_utc_datetime(actual_arrival_time, "actual_arrival_time")
+    if minutes_late is not None:
+        if isinstance(minutes_late, bool) or not isinstance(minutes_late, int):
+            raise TypeError(
+                f"minutes_late must be an int or None, got {type(minutes_late).__name__}."
+            )
+        if minutes_late < 0:
+            raise ValueError(f"minutes_late must be >= 0, got {minutes_late}.")
+        if norm_sched is not None and norm_arr is not None:
+            delta_seconds = (norm_arr - norm_sched).total_seconds()
+            if delta_seconds < 0:
+                if minutes_late > 0:
+                    raise ValueError(
+                        "minutes_late cannot be positive when actual_arrival_time "
+                        "precedes scheduled_start_time."
+                    )
+            elif abs(delta_seconds - minutes_late * 60) >= 60:
+                expected_min = int(delta_seconds // 60)
+                raise ValueError(
+                    f"minutes_late ({minutes_late}) is not consistent with "
+                    f"scheduled_start_time and actual_arrival_time (expected {expected_min} min)."
+                )
+        norm_minutes: int | None = int(minutes_late)
+    elif norm_sched is not None and norm_arr is not None:
+        delta_seconds = (norm_arr - norm_sched).total_seconds()
+        norm_minutes = int(delta_seconds // 60) if delta_seconds >= 0 else None
+    else:
+        norm_minutes = None
+    return (norm_sched, norm_arr, norm_minutes)
+
+
+def _tardiness_orm_to_dict(t_orm: TardinessRecordORM) -> dict[str, Any]:
+    """Serializes `TardinessRecordORM` including optional verified arrival/minutes fields."""
+    payload = t_orm.to_dict()
+    payload["scheduledStartTime"] = _coerce_db_utc_datetime(t_orm.scheduled_start_time)
+    payload["actualArrivalTime"] = _coerce_db_utc_datetime(t_orm.actual_arrival_time)
+    payload["minutesLate"] = (
+        int(t_orm.minutes_late) if t_orm.minutes_late is not None else None
+    )
+    return payload
+
+
 # ==============================================================================
 # 1. TARDINESS ASYNC DATABASE CRUD (DISPATCH MANAGER ONLY)
 # ==============================================================================
@@ -114,6 +199,9 @@ async def _db_record_tardiness(
     *,
     is_excused: bool = False,
     incident_category: str | None = None,
+    scheduled_start_time: datetime | None = None,
+    actual_arrival_time: datetime | None = None,
+    minutes_late: int | None = None,
     allow_overwrite_existing: bool = False,
     session: AsyncSession | None = None,
     auth_context: AuthContext | None = None,
@@ -125,6 +213,11 @@ async def _db_record_tardiness(
     _require_explicit_manager_attendance(auth_context)
     validated_excused, validated_category = _validate_tardy_excused_category(
         is_excused, incident_category
+    )
+    norm_sched, norm_arr, norm_minutes = _validate_tardiness_timing_details(
+        scheduled_start_time=scheduled_start_time,
+        actual_arrival_time=actual_arrival_time,
+        minutes_late=minutes_late,
     )
     if session is None:
         await init_db()
@@ -173,6 +266,12 @@ async def _db_record_tardiness(
                 )
             existing.is_excused = validated_excused
             existing.incident_category = validated_category
+            if norm_sched is not None:
+                existing.scheduled_start_time = norm_sched
+            if norm_arr is not None:
+                existing.actual_arrival_time = norm_arr
+            if norm_minutes is not None:
+                existing.minutes_late = norm_minutes
             existing.notes = notes.strip() or existing.notes
             existing.created_at = now_utc
             tardy_orm = existing
@@ -187,6 +286,9 @@ async def _db_record_tardiness(
                 driver=norm_drv,
                 is_excused=validated_excused,
                 incident_category=validated_category,
+                scheduled_start_time=norm_sched,
+                actual_arrival_time=norm_arr,
+                minutes_late=norm_minutes,
                 notes=notes.strip(),
                 created_at=now_utc,
             )
@@ -198,7 +300,7 @@ async def _db_record_tardiness(
         else:
             await db.flush()
             await db.refresh(tardy_orm)
-        return tardy_orm.to_dict()
+        return _tardiness_orm_to_dict(tardy_orm)
 
     if session is not None:
         return await _run(session)
@@ -223,7 +325,7 @@ async def _db_list_tardiness_records(
             TardinessRecordORM.id.desc(),
         )
         rows = (await db.execute(stmt)).scalars().all()
-        return [r.to_dict() for r in rows]
+        return [_tardiness_orm_to_dict(r) for r in rows]
 
     if session is not None:
         return await _run(session)
@@ -319,6 +421,11 @@ async def _db_list_incidents_for_date(
                 "is_excused": bool(r.is_excused),
                 "incident_category": r.incident_category
                 or ("excused_other" if r.is_excused else "unexcused_callout"),
+                "scheduled_start_time": _coerce_db_utc_datetime(r.scheduled_start_time),
+                "cancelled_at": _coerce_db_utc_datetime(r.cancelled_at),
+                "notice_minutes": (
+                    int(r.notice_minutes) if r.notice_minutes is not None else None
+                ),
                 "SlotAction": (
                     "Vacated to OPEN SHIFT"
                     if r.vacated_to_open
@@ -346,6 +453,11 @@ async def _db_list_incidents_for_date(
                 or (
                     EXCUSED_TARDY_CATEGORY if r.is_excused else UNEXCUSED_TARDY_CATEGORY
                 ),
+                "scheduled_start_time": _coerce_db_utc_datetime(r.scheduled_start_time),
+                "actual_arrival_time": _coerce_db_utc_datetime(r.actual_arrival_time),
+                "minutes_late": (
+                    int(r.minutes_late) if r.minutes_late is not None else None
+                ),
                 "SlotAction": "Internal Tardy Log (No Schedule Change)",
                 "notes": r.notes or "",
                 "created_at": r.created_at.isoformat() if r.created_at else "",
@@ -366,6 +478,9 @@ async def _db_update_tardiness_excused(
     is_excused: bool,
     incident_category: str | None = None,
     notes: str | None = None,
+    scheduled_start_time: datetime | None = None,
+    actual_arrival_time: datetime | None = None,
+    minutes_late: int | None = None,
     calendar_date_iso: str | None = None,
     driver_name: str | None = None,
     vehicle_id: str | None = None,
@@ -383,6 +498,11 @@ async def _db_update_tardiness_excused(
     _require_explicit_manager_attendance(auth_context)
     validated_excused, validated_category = _validate_tardy_excused_category(
         is_excused, incident_category
+    )
+    norm_sched, norm_arr, norm_minutes = _validate_tardiness_timing_details(
+        scheduled_start_time=scheduled_start_time,
+        actual_arrival_time=actual_arrival_time,
+        minutes_late=minutes_late,
     )
     if session is None:
         await init_db()
@@ -436,6 +556,12 @@ async def _db_update_tardiness_excused(
         tardy_orm.is_excused = validated_excused
         tardy_orm.incident_category = validated_category
         tardy_orm.created_at = datetime.now(UTC)
+        if norm_sched is not None:
+            tardy_orm.scheduled_start_time = norm_sched
+        if norm_arr is not None:
+            tardy_orm.actual_arrival_time = norm_arr
+        if norm_minutes is not None:
+            tardy_orm.minutes_late = norm_minutes
         if notes is not None:
             tardy_orm.notes = notes.strip()
 
@@ -445,7 +571,7 @@ async def _db_update_tardiness_excused(
         else:
             await db.flush()
             await db.refresh(tardy_orm)
-        return tardy_orm.to_dict()
+        return _tardiness_orm_to_dict(tardy_orm)
 
     if session is not None:
         return await _run(session)
@@ -459,6 +585,9 @@ async def update_tardiness_excused(
     is_excused: bool,
     incident_category: str | None = None,
     notes: str | None = None,
+    scheduled_start_time: datetime | None = None,
+    actual_arrival_time: datetime | None = None,
+    minutes_late: int | None = None,
     calendar_date_iso: str | None = None,
     driver_name: str | None = None,
     vehicle_id: str | None = None,
@@ -473,6 +602,9 @@ async def update_tardiness_excused(
         is_excused=is_excused,
         incident_category=incident_category,
         notes=notes,
+        scheduled_start_time=scheduled_start_time,
+        actual_arrival_time=actual_arrival_time,
+        minutes_late=minutes_late,
         calendar_date_iso=calendar_date_iso,
         driver_name=driver_name,
         vehicle_id=vehicle_id,
@@ -611,12 +743,30 @@ def list_scheduled_shifts_for_date(
                         if co_ev
                         else ("unexcused_callout" if is_grid_co else None)
                     ),
+                    "callout_scheduled_start_time": (
+                        co_ev.get("scheduled_start_time") if co_ev else None
+                    ),
+                    "callout_cancelled_at": (
+                        co_ev.get("cancelled_at") if co_ev else None
+                    ),
+                    "callout_notice_minutes": (
+                        co_ev.get("notice_minutes") if co_ev else None
+                    ),
                     "callout_notes": str(co_ev.get("notes") or "") if co_ev else "",
                     "has_tardy": has_td,
                     "tardy_id": td_ev.get("id") if td_ev else None,
                     "tardy_is_excused": td_excused,
                     "tardy_category": (
                         td_ev.get("incident_category") if td_ev else None
+                    ),
+                    "tardy_scheduled_start_time": (
+                        td_ev.get("scheduled_start_time") if td_ev else None
+                    ),
+                    "tardy_actual_arrival_time": (
+                        td_ev.get("actual_arrival_time") if td_ev else None
+                    ),
+                    "tardy_minutes_late": (
+                        td_ev.get("minutes_late") if td_ev else None
                     ),
                     "tardy_notes": str(td_ev.get("notes") or "") if td_ev else "",
                 }
@@ -652,11 +802,21 @@ def list_scheduled_shifts_for_date(
             ),
             "callout_is_excused": co_excused,
             "callout_category": co_ev.get("incident_category") or "unexcused_callout",
+            "callout_scheduled_start_time": co_ev.get("scheduled_start_time"),
+            "callout_cancelled_at": co_ev.get("cancelled_at"),
+            "callout_notice_minutes": co_ev.get("notice_minutes"),
             "callout_notes": str(co_ev.get("notes") or ""),
             "has_tardy": has_td,
             "tardy_id": td_ev.get("id") if td_ev else None,
             "tardy_is_excused": td_excused,
             "tardy_category": td_ev.get("incident_category") if td_ev else None,
+            "tardy_scheduled_start_time": (
+                td_ev.get("scheduled_start_time") if td_ev else None
+            ),
+            "tardy_actual_arrival_time": (
+                td_ev.get("actual_arrival_time") if td_ev else None
+            ),
+            "tardy_minutes_late": td_ev.get("minutes_late") if td_ev else None,
             "tardy_notes": str(td_ev.get("notes") or "") if td_ev else "",
         }
 
@@ -995,6 +1155,9 @@ def _compute_rolling_callout_metrics(
             "shift_key": co_rec.shift,
             "is_excused": co_excused_flag,
             "incident_category": co_category,
+            "scheduled_start_time": co_rec.scheduledStartTime,
+            "cancelled_at": co_rec.cancelledAt,
+            "notice_minutes": co_rec.noticeMinutes,
             "SlotAction": (
                 "Vacated to OPEN SHIFT"
                 if co_rec.vacatedToOpen
@@ -1034,6 +1197,7 @@ def _compute_rolling_callout_metrics(
             td_rec.get("incidentCategory")
             or (EXCUSED_TARDY_CATEGORY if td_excused_flag else UNEXCUSED_TARDY_CATEGORY)
         )
+        raw_min_late = td_rec.get("minutesLate")
         tardy_by_slot[key] = {
             "id": td_rec["id"],
             "incident_type": "Tardy",
@@ -1047,6 +1211,9 @@ def _compute_rolling_callout_metrics(
             "shift_key": str(td_rec["shift"]),
             "is_excused": td_excused_flag,
             "incident_category": td_category,
+            "scheduled_start_time": td_rec.get("scheduledStartTime"),
+            "actual_arrival_time": td_rec.get("actualArrivalTime"),
+            "minutes_late": (int(raw_min_late) if raw_min_late is not None else None),
             "SlotAction": "Internal Tardy Log (No Schedule Change)",
             "notes": str(td_rec.get("notes") or ""),
             "created_at": str(td_rec.get("createdAt") or ""),
@@ -1091,6 +1258,8 @@ def _compute_rolling_callout_metrics(
     fleet_tardies = 0
     fleet_unexcused_tardies = 0
     fleet_excused_tardies = 0
+    fleet_known_tardy_minutes_n = 0
+    fleet_total_minutes_late = 0
     morning_scheduled = 0
     morning_callouts = 0
     morning_tardies = 0
@@ -1117,6 +1286,16 @@ def _compute_rolling_callout_metrics(
         td_cnt = len(d_td_items)
         excused_td_cnt = sum(1 for item in d_td_items if item.get("is_excused"))
         unexcused_td_cnt = td_cnt - excused_td_cnt
+        known_td_mins = [
+            int(item["minutes_late"])
+            for item in d_td_items
+            if item.get("minutes_late") is not None
+        ]
+        known_td_min_n = len(known_td_mins)
+        total_td_min = sum(known_td_mins)
+        avg_td_min = (
+            round(total_td_min / known_td_min_n, 1) if known_td_min_n > 0 else None
+        )
 
         effective_sched_cnt = max(0, sched_cnt - excused_co_cnt)
         worked_cnt = max(0, sched_cnt - co_cnt)
@@ -1137,6 +1316,8 @@ def _compute_rolling_callout_metrics(
         fleet_tardies += td_cnt
         fleet_unexcused_tardies += unexcused_td_cnt
         fleet_excused_tardies += excused_td_cnt
+        fleet_known_tardy_minutes_n += known_td_min_n
+        fleet_total_minutes_late += total_td_min
 
         attendance_summaries[d_name] = DriverAttendanceSummary(
             driver_name=d_name,
@@ -1200,6 +1381,9 @@ def _compute_rolling_callout_metrics(
                 "Tardies": td_cnt,
                 "Unexcused Tardies": unexcused_td_cnt,
                 "Excused Tardies": excused_td_cnt,
+                "Known Tardy Minutes n": known_td_min_n,
+                "Total Minutes Late": total_td_min,
+                "Avg Minutes Late": avg_td_min,
                 "Tardy %": round(td_pct, 1),
                 "Attendance Reliability %": round(rel_pct, 1),
                 "On-Time %": round(ontime_pct, 1),
@@ -1223,6 +1407,11 @@ def _compute_rolling_callout_metrics(
         (fleet_unexcused_tardies / fleet_worked * 100.0) if fleet_worked > 0 else 0.0
     )
     fleet_ontime_pct = max(0.0, 100.0 - fleet_td_pct) if fleet_worked > 0 else 100.0
+    fleet_avg_minutes_late = (
+        round(fleet_total_minutes_late / fleet_known_tardy_minutes_n, 1)
+        if fleet_known_tardy_minutes_n > 0
+        else None
+    )
 
     am_co_pct = (
         (morning_callouts / morning_scheduled * 100.0) if morning_scheduled > 0 else 0.0
@@ -1264,6 +1453,9 @@ def _compute_rolling_callout_metrics(
         "fleet_tardies": fleet_tardies,
         "fleet_unexcused_tardies": fleet_unexcused_tardies,
         "fleet_excused_tardies": fleet_excused_tardies,
+        "fleet_known_tardy_minutes_n": fleet_known_tardy_minutes_n,
+        "fleet_total_minutes_late": fleet_total_minutes_late,
+        "fleet_avg_minutes_late": fleet_avg_minutes_late,
         "fleet_td_pct": round(fleet_td_pct, 2),
         "fleet_ontime_pct": round(fleet_ontime_pct, 2),
         "morning_scheduled": morning_scheduled,
