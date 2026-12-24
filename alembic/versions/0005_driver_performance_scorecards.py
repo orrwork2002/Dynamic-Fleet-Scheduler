@@ -564,11 +564,11 @@ def _existing_tables_online() -> set[str]:
 
 
 def _default_matches(
-    actual_raw: object, expected_token: str | None, *, is_pk_id: bool = False
+    actual_raw: object, expected_default: str | None, *, is_pk_id: bool = False
 ) -> bool:
-    """Compares SQLite/PostgreSQL reflected column default against an expected normalized token."""
+    """Compares SQLite/PostgreSQL reflected column default against an expected normalized value."""
     raw_str = None if actual_raw is None else str(actual_raw).strip()
-    if expected_token is None:
+    if expected_default is None:
         if raw_str is None:
             return True
         return bool(is_pk_id and raw_str.lower().startswith("nextval("))
@@ -579,12 +579,12 @@ def _default_matches(
     cleaned = _PG_TYPE_CAST_RE.sub("", raw_str).strip()
     cleaned_lower = cleaned.lower()
 
-    if expected_token == "now":
+    if expected_default == "now":
         return "now()" in cleaned_lower or "current_timestamp" in cleaned_lower
 
-    if expected_token == "false":
+    if expected_default == "false":
         return cleaned_lower in ("false", "'false'", "0")
-    if expected_token == "true":
+    if expected_default == "true":
         return cleaned_lower in ("true", "'true'", "1")
 
     unquoted = (
@@ -593,13 +593,13 @@ def _default_matches(
         else cleaned
     )
 
-    if expected_token.startswith("dec:"):
+    if expected_default.startswith("dec:"):
         try:
-            return Decimal(unquoted) == Decimal(expected_token[4:])
+            return Decimal(unquoted) == Decimal(expected_default[4:])
         except InvalidOperation:
             return False
 
-    return unquoted == expected_token
+    return unquoted == expected_default
 
 
 def _assert_existing_table_compatible_online(table_name: str) -> None:
