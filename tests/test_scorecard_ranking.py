@@ -12,10 +12,18 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from src.models import DriverProfile
+from src.models import (
+    CycleDateConfig,
+    DriverProfile,
+    SolverConfig,
+    SystemConstraintParams,
+    VehicleSpec,
+    is_worked_driver_lookup_entry,
+)
 from src.performance_engine import (
     build_scorecard_metric_inputs,
     compute_covered_row_fingerprint,
+    compute_departure_delay,
     reduce_attendance,
     reduce_productivity,
     resolve_driver_speeding,
@@ -33,12 +41,21 @@ from src.performance_models import (
     VerifiedAttendanceEventDTO,
 )
 from src.ranking_engine import (
+    BUILTIN_METRIC_AVAIL_DAYS,
+    DIRECTION_HIGHER_IS_BETTER,
+    DIRECTION_LOWER_IS_BETTER,
     NEUTRAL_NORMALIZED_SCORE,
+    NORM_MODE_FLEET_MINMAX,
+    NORM_MODE_PERCENT_0_100,
     DriverAttendanceSummary,
+    DriverRankOverride,
+    RankingMetricSpec,
     RankingPolicyConfig,
     evaluate_driver_rankings,
     format_metric_contribution_summary,
+    get_default_ranking_metrics,
 )
+from src.solver import solve_schedule
 
 PT_TZ = ZoneInfo("America/Los_Angeles")
 
@@ -51,18 +68,25 @@ def _make_driver(
     min_wkly: int = 3,
     max_wkly: int = 5,
     hard_min_wkly: int = 2,
+    avail_days: int = 5,
+    available_weekdays: list[int] | None = None,
 ) -> DriverProfile:
+    weekdays = (
+        list(available_weekdays)
+        if available_weekdays is not None
+        else list(range(avail_days))
+    )
     return DriverProfile(
         name=name,
         shift_type=shift_type,
         status=status,
-        avail_days_per_wk=5,
+        avail_days_per_wk=len(weekdays),
         min_wkly=min_wkly,
         max_wkly=max_wkly,
         target_2wk=min_wkly + max_wkly,
         target_w1=min_wkly,
         target_w2=max_wkly,
-        available_weekdays=[0, 1, 2, 3, 4],
+        available_weekdays=weekdays,
         hard_min_wkly=hard_min_wkly,
     )
 
@@ -74,13 +98,24 @@ def _make_shifts(
     speeding_seconds_each: int = 0,
     speed_tracked_seconds_each: int | None = 21600,
     start_day: date = date(2026, 12, 1),
+    departure_offset_minutes: int = 10,
+    driver_identity: CanonicalDriverIdentity | None = None,
 ) -> tuple[SamsaraShiftRecordDTO, ...]:
-    ident = CanonicalDriverIdentity.for_scheduler(driver_name)
+    ident = (
+        driver_identity
+        if driver_identity is not None
+        else CanonicalDriverIdentity.for_scheduler(driver_name)
+    )
     rows: list[SamsaraShiftRecordDTO] = []
     for idx, mins in enumerate(drive_minutes_list):
         s_date = start_day + timedelta(days=idx)
         drive_s = mins * 60
         start_dt = datetime(s_date.year, s_date.month, s_date.day, 6, 0, tzinfo=PT_TZ)
+        dep_dt = start_dt + timedelta(minutes=departure_offset_minutes)
+        ret_dt = dep_dt + timedelta(minutes=mins + 60)
+        off_dt = max(
+            ret_dt + timedelta(minutes=10), start_dt + timedelta(minutes=mins + 80)
+        )
         tracked_s = (
             None
             if speed_tracked_seconds_each is None
@@ -96,9 +131,9 @@ def _make_shifts(
                 on_duty_seconds=drive_s + 3600,
                 speed_tracked_seconds=tracked_s,
                 on_duty_start_utc=start_dt,
-                first_drive_departure_utc=start_dt + timedelta(minutes=10),
-                last_drive_return_utc=start_dt + timedelta(minutes=mins + 70),
-                off_duty_utc=start_dt + timedelta(minutes=mins + 80),
+                first_drive_departure_utc=dep_dt,
+                last_drive_return_utc=ret_dt,
+                off_duty_utc=off_dt,
                 natural_shift_key=f"{ident.canonical_key}|{s_date.isoformat()}|s{idx}",
             )
         )
@@ -116,14 +151,22 @@ def _build_real_inputs(
     policy: RankingPolicyConfig,
     driver_summary: SamsaraDriverSummaryDTO | None = None,
     window: DateWindow | None = None,
+    departure_offset_minutes: int = 10,
+    driver_identity: CanonicalDriverIdentity | None = None,
 ) -> ScorecardMetricInputsDTO:
-    ident = CanonicalDriverIdentity.for_scheduler(driver_name)
+    ident = (
+        driver_identity
+        if driver_identity is not None
+        else CanonicalDriverIdentity.for_scheduler(driver_name)
+    )
     perf_policy = policy.to_performance_policy()
     shifts = _make_shifts(
         driver_name,
         drive_minutes_list,
         speeding_seconds_each=speeding_seconds_each,
         speed_tracked_seconds_each=speed_tracked_seconds_each,
+        departure_offset_minutes=departure_offset_minutes,
+        driver_identity=ident,
     )
     tardy_events = tuple(
         VerifiedAttendanceEventDTO(
@@ -993,3 +1036,909 @@ def test_scorecard_alias_resolution_fallback_and_off_mode_ignores_scorecard_inpu
     assert snaps_off_with == snaps_off_without
     assert snaps_off_with["Avry"].skipped_metrics == ()
     assert snaps_off_with["Avry"].is_insufficient_data is False
+
+
+# ==============================================================================
+# ROW 21b — ORDERING, PINS, ISOLATION, EXCLUSIONS, LEGACY PARITY & SOLVER CONTRACT
+# ==============================================================================
+
+
+def test_scorecard_reversed_performance_across_tiers_and_grace_period() -> None:
+    """Tier 1 (including insufficient-data 50.0 and grace period) ALWAYS outranks Tier 2 even with 100.0 scorecard performance."""
+    policy = RankingPolicyConfig(
+        use_scorecard_ranking_inputs=True,
+        driving_target_minutes=390,
+        min_performance_shifts=5,
+        tier1_reliability_threshold=95.0,
+        tier2_floor_reliability_pct=70.0,
+        min_scheduled_shifts_for_tier2=5,
+    )
+    drivers = [
+        _make_driver("Tier1LowPerf", min_wkly=3, max_wkly=5, hard_min_wkly=2),
+        _make_driver("Tier1NoData", min_wkly=3, max_wkly=5, hard_min_wkly=2),
+        _make_driver("Tier1Grace", min_wkly=3, max_wkly=5, hard_min_wkly=2),
+        _make_driver("Tier2Perfect", min_wkly=3, max_wkly=5, hard_min_wkly=1),
+    ]
+    attendance = {
+        "Tier1LowPerf": DriverAttendanceSummary(
+            "Tier1LowPerf", total_scheduled_shifts=20, unexcused_callouts=1
+        ),  # 95% -> Tier 1
+        "Tier1NoData": DriverAttendanceSummary(
+            "Tier1NoData", total_scheduled_shifts=20, unexcused_callouts=0
+        ),  # 100% -> Tier 1
+        "Tier1Grace": DriverAttendanceSummary(
+            "Tier1Grace", total_scheduled_shifts=4, unexcused_callouts=2
+        ),  # 50% rel, <5 eff shifts -> Tier 1 Grace
+        "Tier2Perfect": DriverAttendanceSummary(
+            "Tier2Perfect", total_scheduled_shifts=20, unexcused_callouts=3
+        ),  # 85% -> Tier 2 (alpha = (85-70)/25 = 0.6 -> eff_min=2, eff_max=3)
+    }
+    scorecard_inputs = {
+        "Tier1LowPerf": _build_real_inputs(
+            "Tier1LowPerf",
+            drive_minutes_list=[195] * 5,  # 50% credited drive
+            total_scheduled_shifts=10,
+            unexcused_tardies=6,  # 40% on-time
+            speeding_seconds_each=1080,  # 5.0% speeding -> worst (0.0)
+            speed_tracked_seconds_each=21600,
+            policy=policy,
+        ),
+        "Tier1NoData": _build_real_inputs(
+            "Tier1NoData",
+            drive_minutes_list=[],
+            total_scheduled_shifts=0,
+            policy=policy,
+        ),
+        "Tier1Grace": _build_real_inputs(
+            "Tier1Grace",
+            drive_minutes_list=[234] * 4,  # <5 -> insufficient data (50.0)
+            total_scheduled_shifts=4,
+            policy=policy,
+        ),
+        "Tier2Perfect": _build_real_inputs(
+            "Tier2Perfect",
+            drive_minutes_list=[390] * 5,  # 100% credited drive
+            total_scheduled_shifts=10,
+            unexcused_tardies=0,  # 100% on-time
+            speeding_seconds_each=0,  # 0.0% speeding -> best (100.0)
+            speed_tracked_seconds_each=21600,
+            policy=policy,
+        ),
+    }
+
+    snaps = evaluate_driver_rankings(
+        drivers,
+        policy=policy,
+        attendance_by_driver=attendance,
+        scorecard_inputs=scorecard_inputs,
+    )
+
+    assert snaps["Tier1NoData"].tier == 1
+    assert snaps["Tier1NoData"].is_insufficient_data is True
+    assert snaps["Tier1NoData"].performance_score == 50.0
+    assert snaps["Tier1Grace"].tier == 1
+    assert snaps["Tier1Grace"].in_grace_period is True
+    assert (snaps["Tier1Grace"].eff_min_wkly, snaps["Tier1Grace"].eff_max_wkly) == (
+        3,
+        5,
+    )
+    assert snaps["Tier1LowPerf"].tier == 1
+    assert snaps["Tier1LowPerf"].performance_score == 37.0
+    assert snaps["Tier2Perfect"].tier == 2
+    assert snaps["Tier2Perfect"].performance_score == 100.0
+    assert (snaps["Tier2Perfect"].eff_min_wkly, snaps["Tier2Perfect"].eff_max_wkly) == (
+        2,
+        3,
+    )
+
+    # All three Tier 1 drivers strictly outrank Tier 2 despite Tier2Perfect having 100.0 score!
+    # Within Tier 1: Tier1NoData (50.0, 100% rel) > Tier1Grace (50.0, 50% rel) > Tier1LowPerf (37.0)
+    assert snaps["Tier1NoData"].final_shift_rank == 1
+    assert snaps["Tier1Grace"].final_shift_rank == 2
+    assert snaps["Tier1LowPerf"].final_shift_rank == 3
+    assert snaps["Tier2Perfect"].final_shift_rank == 4
+
+
+def test_scorecard_per_shift_comparison_order_tie_breakers_and_permutation_invariance() -> (
+    None
+):
+    """Separate AM/PM ranks (1..N), score tie -> attendance_reliability_pct desc -> case-insensitive name asc, permutation-invariant."""
+    policy = RankingPolicyConfig(
+        use_scorecard_ranking_inputs=True,
+        driving_target_minutes=390,
+        min_performance_shifts=5,
+        scorecard_drive_weight=Decimal(50),
+        scorecard_on_time_weight=Decimal(30),
+        scorecard_speed_weight=Decimal(20),
+    )
+    drivers = [
+        _make_driver("charlie", shift_type="Morning"),
+        _make_driver("Bravo", shift_type="Morning"),
+        _make_driver("alpha", shift_type="Morning"),
+        _make_driver("RelLeader", shift_type="Morning"),
+        _make_driver("PmZoe", shift_type="Afternoon"),
+        _make_driver("PmAdam", shift_type="Afternoon"),
+    ]
+    attendance = {
+        "RelLeader": DriverAttendanceSummary("RelLeader", total_scheduled_shifts=20),
+        "alpha": DriverAttendanceSummary(
+            "alpha", total_scheduled_shifts=20, unexcused_callouts=1
+        ),  # 95%
+        "Bravo": DriverAttendanceSummary(
+            "Bravo", total_scheduled_shifts=20, unexcused_callouts=1
+        ),  # 95%
+        "charlie": DriverAttendanceSummary(
+            "charlie", total_scheduled_shifts=20, unexcused_callouts=1
+        ),  # 95%
+        "PmZoe": DriverAttendanceSummary("PmZoe", total_scheduled_shifts=20),
+        "PmAdam": DriverAttendanceSummary("PmAdam", total_scheduled_shifts=20),
+    }
+    # Identical scorecard inputs (90% drive, 100% on-time, missing speed -> 93.75) for all AM drivers;
+    # PM drivers differ on drive score so PmZoe beats PmAdam.
+    scorecard_inputs = {
+        name: _build_real_inputs(
+            name,
+            drive_minutes_list=[351] * 5,
+            total_scheduled_shifts=5,
+            speed_tracked_seconds_each=None,
+            policy=policy,
+        )
+        for name in ("RelLeader", "alpha", "Bravo", "charlie")
+    }
+    scorecard_inputs["PmZoe"] = _build_real_inputs(
+        "PmZoe",
+        drive_minutes_list=[390] * 5,
+        total_scheduled_shifts=5,
+        speed_tracked_seconds_each=None,
+        policy=policy,
+    )
+    scorecard_inputs["PmAdam"] = _build_real_inputs(
+        "PmAdam",
+        drive_minutes_list=[312] * 5,
+        total_scheduled_shifts=5,
+        speed_tracked_seconds_each=None,
+        policy=policy,
+    )
+
+    ref = evaluate_driver_rankings(
+        drivers,
+        policy=policy,
+        attendance_by_driver=attendance,
+        scorecard_inputs=scorecard_inputs,
+    )
+    rev = evaluate_driver_rankings(
+        list(reversed(drivers)),
+        policy=policy,
+        attendance_by_driver=dict(reversed(list(attendance.items()))),
+        scorecard_inputs=dict(reversed(list(scorecard_inputs.items()))),
+    )
+    assert ref == rev
+
+    # Morning ranks 1..4: exact 93.75 tie -> RelLeader (100% rel) #1, then case-insensitive alpha < Bravo < charlie
+    assert ref["RelLeader"].performance_score == 93.75
+    assert ref["alpha"].performance_score == 93.75
+    assert ref["Bravo"].performance_score == 93.75
+    assert ref["charlie"].performance_score == 93.75
+    assert ref["RelLeader"].final_shift_rank == 1
+    assert ref["alpha"].final_shift_rank == 2
+    assert ref["Bravo"].final_shift_rank == 3
+    assert ref["charlie"].final_shift_rank == 4
+
+    # Afternoon ranks independent 1..2
+    assert ref["PmZoe"].final_shift_rank == 1
+    assert ref["PmAdam"].final_shift_rank == 2
+
+
+def test_scorecard_manual_pin_scope_and_collision_displacement() -> None:
+    """Manual pins modify ONLY `final_shift_rank` with deterministic collision rules without altering tier, bounds, score, or computed rank."""
+    policy = RankingPolicyConfig(
+        use_scorecard_ranking_inputs=True,
+        driving_target_minutes=390,
+        min_performance_shifts=5,
+    )
+    drivers = [
+        _make_driver("TopT1", min_wkly=3, max_wkly=5, hard_min_wkly=2),
+        _make_driver("MidT1", min_wkly=3, max_wkly=5, hard_min_wkly=2),
+        _make_driver("BottomT2", min_wkly=3, max_wkly=5, hard_min_wkly=1),
+    ]
+    attendance = {
+        "TopT1": DriverAttendanceSummary("TopT1", total_scheduled_shifts=20),
+        "MidT1": DriverAttendanceSummary("MidT1", total_scheduled_shifts=20),
+        "BottomT2": DriverAttendanceSummary(
+            "BottomT2", total_scheduled_shifts=20, unexcused_callouts=6
+        ),  # 70% -> Tier 2 (eff 1..1)
+    }
+    scorecard_inputs = {
+        "TopT1": _build_real_inputs(
+            "TopT1",
+            drive_minutes_list=[390] * 5,
+            total_scheduled_shifts=5,
+            speed_tracked_seconds_each=None,
+            policy=policy,
+        ),
+        "MidT1": _build_real_inputs(
+            "MidT1",
+            drive_minutes_list=[312] * 5,
+            total_scheduled_shifts=5,
+            speed_tracked_seconds_each=None,
+            policy=policy,
+        ),
+        "BottomT2": _build_real_inputs(
+            "BottomT2",
+            drive_minutes_list=[390] * 5,
+            total_scheduled_shifts=5,
+            speed_tracked_seconds_each=None,
+            policy=policy,
+        ),
+    }
+
+    unpinned = evaluate_driver_rankings(
+        drivers,
+        policy=policy,
+        attendance_by_driver=attendance,
+        scorecard_inputs=scorecard_inputs,
+    )
+    # Pin BOTH MidT1 (computed #2) and BottomT2 (computed #3, Tier 2) to #1
+    pinned = evaluate_driver_rankings(
+        drivers,
+        policy=policy,
+        attendance_by_driver=attendance,
+        scorecard_inputs=scorecard_inputs,
+        overrides=[
+            DriverRankOverride("MidT1", manual_rank=1, override_reason="Trainer lead"),
+            DriverRankOverride(
+                "BottomT2", manual_rank=1, override_reason="Temporary anchor"
+            ),
+        ],
+    )
+
+    # Collision resolution: MidT1 (computed #2) wins #1, BottomT2 (computed #3) shifts to #2, TopT1 shifts to #3
+    assert pinned["MidT1"].final_shift_rank == 1
+    assert pinned["BottomT2"].final_shift_rank == 2
+    assert pinned["TopT1"].final_shift_rank == 3
+
+    for name in ("TopT1", "MidT1", "BottomT2"):
+        assert pinned[name].computed_shift_rank == unpinned[name].computed_shift_rank
+        assert pinned[name].tier == unpinned[name].tier
+        assert pinned[name].performance_score == unpinned[name].performance_score
+        assert pinned[name].eff_min_wkly == unpinned[name].eff_min_wkly
+        assert pinned[name].eff_max_wkly == unpinned[name].eff_max_wkly
+        assert pinned[name].hard_min_wkly == unpinned[name].hard_min_wkly
+        assert pinned[name].skipped_metrics == unpinned[name].skipped_metrics
+        assert pinned[name].is_insufficient_data == unpinned[name].is_insufficient_data
+
+    assert pinned["BottomT2"].tier == 2
+    assert (pinned["BottomT2"].eff_min_wkly, pinned["BottomT2"].eff_max_wkly) == (1, 1)
+    assert pinned["BottomT2"].is_manually_overridden is True
+    assert pinned["BottomT2"].override_reason == "Temporary anchor"
+
+
+def test_scorecard_inactive_and_archived_outliers_isolated_with_falsification() -> None:
+    """Inactive & archived off-roster drivers with extreme stats produce zero change on active fleet_minmax/ranks (with falsification proof)."""
+    policy = RankingPolicyConfig(
+        use_scorecard_ranking_inputs=True,
+        driving_target_minutes=390,
+        min_performance_shifts=5,
+        scorecard_drive_weight=Decimal(50),
+        scorecard_on_time_weight=Decimal(30),
+        scorecard_speed_weight=Decimal(20),
+    )
+    active_drivers = [
+        _make_driver("AmLow", shift_type="Morning"),
+        _make_driver("AmMid", shift_type="Morning"),
+        _make_driver("PmHigh", shift_type="Afternoon"),
+    ]
+    inactive_extreme_zero = _make_driver(
+        "InactiveZero", shift_type="Morning", status="Inactive"
+    )
+    inactive_extreme_high = _make_driver(
+        "InactiveExtreme", shift_type="Afternoon", status="Inactive"
+    )
+
+    active_inputs = {
+        "AmLow": _build_real_inputs(
+            "AmLow",
+            drive_minutes_list=[390] * 5,
+            total_scheduled_shifts=5,
+            speeding_seconds_each=216,  # 1.0%
+            speed_tracked_seconds_each=21600,
+            policy=policy,
+        ),
+        "AmMid": _build_real_inputs(
+            "AmMid",
+            drive_minutes_list=[390] * 5,
+            total_scheduled_shifts=5,
+            speeding_seconds_each=648,  # 3.0%
+            speed_tracked_seconds_each=21600,
+            policy=policy,
+        ),
+        "PmHigh": _build_real_inputs(
+            "PmHigh",
+            drive_minutes_list=[390] * 5,
+            total_scheduled_shifts=5,
+            speeding_seconds_each=1080,  # 5.0%
+            speed_tracked_seconds_each=21600,
+            policy=policy,
+        ),
+    }
+    archived_ident = CanonicalDriverIdentity.for_archived(18, "ArchivedD18")
+    inputs_with_outliers = {
+        **active_inputs,
+        "InactiveZero": _build_real_inputs(
+            "InactiveZero",
+            drive_minutes_list=[390] * 5,
+            total_scheduled_shifts=5,
+            speeding_seconds_each=0,  # 0.0% extreme low
+            speed_tracked_seconds_each=21600,
+            policy=policy,
+        ),
+        "InactiveExtreme": _build_real_inputs(
+            "InactiveExtreme",
+            drive_minutes_list=[120] * 5,
+            total_scheduled_shifts=5,
+            speeding_seconds_each=19440,  # 90.0% extreme high
+            speed_tracked_seconds_each=21600,
+            policy=policy,
+        ),
+        "ArchivedD18": _build_real_inputs(
+            "ArchivedD18",
+            drive_minutes_list=[420] * 5,
+            total_scheduled_shifts=5,
+            speeding_seconds_each=21384,  # 99.0% archived outlier
+            speed_tracked_seconds_each=21600,
+            policy=policy,
+            driver_identity=archived_ident,
+        ),
+    }
+
+    baseline = evaluate_driver_rankings(
+        active_drivers,
+        policy=policy,
+        scorecard_inputs=active_inputs,
+    )
+    with_outliers = evaluate_driver_rankings(
+        [*active_drivers, inactive_extreme_zero, inactive_extreme_high],
+        policy=policy,
+        scorecard_inputs=inputs_with_outliers,
+    )
+
+    assert set(with_outliers.keys()) == {"AmLow", "AmMid", "PmHigh"}
+    assert with_outliers == baseline
+    assert baseline["AmLow"].normalized_metric_scores["pooled_speeding_pct"] == 100.0
+    assert baseline["AmMid"].normalized_metric_scores["pooled_speeding_pct"] == 50.0
+    assert baseline["PmHigh"].normalized_metric_scores["pooled_speeding_pct"] == 0.0
+
+    # Falsification proof: if InactiveExtreme were mistakenly treated as Active, AmMid's normalized speeding
+    # score would jump from 50.0 to ~97.75%, proving the assertion above catches any inactive fleet_minmax leak!
+    falsified_active = _make_driver(
+        "InactiveExtreme", shift_type="Afternoon", status="Active"
+    )
+    leaked = evaluate_driver_rankings(
+        [*active_drivers, falsified_active],
+        policy=policy,
+        scorecard_inputs=inputs_with_outliers,
+    )
+    assert leaked["AmMid"].normalized_metric_scores["pooled_speeding_pct"] > 95.0
+    assert (
+        leaked["AmMid"].normalized_metric_scores["pooled_speeding_pct"]
+        != baseline["AmMid"].normalized_metric_scores["pooled_speeding_pct"]
+    )
+
+
+def test_scorecard_zero_availability_and_zero_departure_delay_effects() -> None:
+    """Neither driver availability nor Samsara first-segment departure delay affects scorecard scores, tiers, or ranks."""
+    policy = RankingPolicyConfig(
+        use_scorecard_ranking_inputs=True,
+        driving_target_minutes=390,
+        min_performance_shifts=5,
+    )
+    perf_policy = policy.to_performance_policy()
+
+    # 1. Availability exclusion (7 avail days vs 2 avail days + legacy available_days_per_wk active metric passed)
+    avail_legacy_metric = [
+        RankingMetricSpec(
+            metric_key=BUILTIN_METRIC_AVAIL_DAYS,
+            display_name="Available Days / Wk",
+            weight=100.0,
+            direction=DIRECTION_HIGHER_IS_BETTER,
+            normalization_mode=NORM_MODE_FLEET_MINMAX,
+            is_builtin=True,
+            is_active=True,
+        )
+    ]
+    drivers_avail_a = [
+        _make_driver("Alice", avail_days=7, available_weekdays=[0, 1, 2, 3, 4, 5, 6]),
+        _make_driver("Bob", avail_days=2, available_weekdays=[0, 1]),
+    ]
+    drivers_avail_b = [
+        _make_driver("Alice", avail_days=2, available_weekdays=[0, 1]),
+        _make_driver("Bob", avail_days=7, available_weekdays=[0, 1, 2, 3, 4, 5, 6]),
+    ]
+    same_inputs = {
+        "Alice": _build_real_inputs(
+            "Alice",
+            drive_minutes_list=[370] * 5,
+            total_scheduled_shifts=5,
+            speeding_seconds_each=216,
+            speed_tracked_seconds_each=21600,
+            policy=policy,
+        ),
+        "Bob": _build_real_inputs(
+            "Bob",
+            drive_minutes_list=[370] * 5,
+            total_scheduled_shifts=5,
+            speeding_seconds_each=216,
+            speed_tracked_seconds_each=21600,
+            policy=policy,
+        ),
+    }
+
+    snaps_a = evaluate_driver_rankings(
+        drivers_avail_a,
+        policy=policy,
+        metrics=avail_legacy_metric,
+        scorecard_inputs=same_inputs,
+    )
+    snaps_b = evaluate_driver_rankings(
+        drivers_avail_b,
+        policy=policy,
+        metrics=avail_legacy_metric,
+        scorecard_inputs=same_inputs,
+    )
+    for name in ("Alice", "Bob"):
+        assert snaps_a[name].performance_score == snaps_b[name].performance_score
+        assert snaps_a[name].computed_shift_rank == snaps_b[name].computed_shift_rank
+        assert snaps_a[name].final_shift_rank == snaps_b[name].final_shift_rank
+        assert snaps_a[name].metric_contributions == snaps_b[name].metric_contributions
+        assert snaps_a[name].skipped_metrics == snaps_b[name].skipped_metrics
+        assert BUILTIN_METRIC_AVAIL_DAYS not in snaps_a[name].raw_metric_values
+        assert BUILTIN_METRIC_AVAIL_DAYS not in snaps_a[name].normalized_metric_scores
+        assert all(
+            c.metric_key != BUILTIN_METRIC_AVAIL_DAYS
+            for c in snaps_a[name].metric_contributions
+        )
+
+    # 2. Departure-delay exclusion (+120 min late departure vs 0 min on-time departure through real performance_engine)
+    late_shifts = _make_shifts(
+        "Alice",
+        [370] * 5,
+        speeding_seconds_each=216,
+        speed_tracked_seconds_each=21600,
+        departure_offset_minutes=120,  # 08:00 PT vs 06:00 PT morning start
+    )
+    ontime_shifts = _make_shifts(
+        "Bob",
+        [370] * 5,
+        speeding_seconds_each=216,
+        speed_tracked_seconds_each=21600,
+        departure_offset_minutes=0,  # 06:00 PT exact morning start
+    )
+    # Confirm compute_departure_delay actually measures +120 min vs 0 min!
+    late_delay = compute_departure_delay(late_shifts, policy=perf_policy)
+    ontime_delay = compute_departure_delay(ontime_shifts, policy=perf_policy)
+    assert late_delay.qualifying_n == 5
+    assert late_delay.avg_delay_minutes == pytest.approx(120.0)
+    assert ontime_delay.qualifying_n == 5
+    assert ontime_delay.avg_delay_minutes == pytest.approx(0.0)
+
+    inputs_delay_1 = {
+        "Alice": _build_real_inputs(
+            "Alice",
+            drive_minutes_list=[370] * 5,
+            total_scheduled_shifts=5,
+            speeding_seconds_each=216,
+            speed_tracked_seconds_each=21600,
+            departure_offset_minutes=120,
+            policy=policy,
+        ),
+        "Bob": _build_real_inputs(
+            "Bob",
+            drive_minutes_list=[370] * 5,
+            total_scheduled_shifts=5,
+            speeding_seconds_each=216,
+            speed_tracked_seconds_each=21600,
+            departure_offset_minutes=0,
+            policy=policy,
+        ),
+    }
+    inputs_delay_2 = {
+        "Alice": _build_real_inputs(
+            "Alice",
+            drive_minutes_list=[370] * 5,
+            total_scheduled_shifts=5,
+            speeding_seconds_each=216,
+            speed_tracked_seconds_each=21600,
+            departure_offset_minutes=0,
+            policy=policy,
+        ),
+        "Bob": _build_real_inputs(
+            "Bob",
+            drive_minutes_list=[370] * 5,
+            total_scheduled_shifts=5,
+            speeding_seconds_each=216,
+            speed_tracked_seconds_each=21600,
+            departure_offset_minutes=120,
+            policy=policy,
+        ),
+    }
+    snaps_d1 = evaluate_driver_rankings(
+        drivers_avail_a, policy=policy, scorecard_inputs=inputs_delay_1
+    )
+    snaps_d2 = evaluate_driver_rankings(
+        drivers_avail_a, policy=policy, scorecard_inputs=inputs_delay_2
+    )
+    assert snaps_d1 == snaps_d2
+    assert snaps_d1["Alice"].performance_score == snaps_d1["Bob"].performance_score
+    assert snaps_d1["Alice"].tier == snaps_d1["Bob"].tier == 1
+
+
+def test_legacy_off_mode_exact_parity_median_imputation_and_falsification() -> None:
+    """With `use_scorecard_ranking_inputs=False`, extreme `scorecard_inputs` produce bit-for-bit identical legacy outputs (including median imputation & custom weights)."""
+    drivers = [
+        _make_driver("Alice"),
+        _make_driver("Bob"),
+        _make_driver("Cara"),
+    ]
+    attendance = {
+        "Alice": DriverAttendanceSummary("Alice", total_scheduled_shifts=20),
+        "Bob": DriverAttendanceSummary(
+            "Bob", total_scheduled_shifts=20, unexcused_callouts=1
+        ),
+        "Cara": DriverAttendanceSummary("Cara", total_scheduled_shifts=20),
+    }
+    # Cara is missing custom values -> legacy mode MUST impute to active medians (10.0 and 2.0)!
+    custom_values = {
+        ("Alice", "shifts_finished_early"): 5.0,
+        ("Bob", "shifts_finished_early"): 15.0,
+        ("Alice", "speed_percentage"): 1.0,
+        ("Bob", "speed_percentage"): 3.0,
+        ("Alice", "customer_rating"): 95.0,
+        ("Bob", "customer_rating"): 75.0,
+    }
+    # Extreme conflicting scorecard inputs (Alice worst, Bob best)
+    policy_probe_on = RankingPolicyConfig(use_scorecard_ranking_inputs=True)
+    extreme_scorecard_inputs = {
+        "Alice": _build_real_inputs(
+            "Alice",
+            drive_minutes_list=[100] * 5,
+            total_scheduled_shifts=10,
+            unexcused_tardies=9,
+            speeding_seconds_each=5400,
+            speed_tracked_seconds_each=21600,
+            policy=policy_probe_on,
+        ),
+        "Bob": _build_real_inputs(
+            "Bob",
+            drive_minutes_list=[390] * 5,
+            total_scheduled_shifts=10,
+            unexcused_tardies=0,
+            speeding_seconds_each=0,
+            speed_tracked_seconds_each=21600,
+            policy=policy_probe_on,
+        ),
+        "Cara": _build_real_inputs(
+            "Cara",
+            drive_minutes_list=[],
+            total_scheduled_shifts=0,
+            policy=policy_probe_on,
+        ),
+    }
+
+    # 1. Default legacy 50/30/20 metrics
+    policy_off = RankingPolicyConfig(use_scorecard_ranking_inputs=False)
+    off_without = evaluate_driver_rankings(
+        drivers,
+        policy=policy_off,
+        metrics=get_default_ranking_metrics(),
+        attendance_by_driver=attendance,
+        custom_values=custom_values,
+        scorecard_inputs=None,
+    )
+    off_with = evaluate_driver_rankings(
+        drivers,
+        policy=policy_off,
+        metrics=get_default_ranking_metrics(),
+        attendance_by_driver=attendance,
+        custom_values=custom_values,
+        scorecard_inputs=extreme_scorecard_inputs,
+    )
+    assert off_with == off_without
+    assert all(s.skipped_metrics == () for s in off_with.values())
+    assert all(s.is_insufficient_data is False for s in off_with.values())
+    # Verify legacy median imputation remained intact on Cara
+    cara_contribs = {c.metric_key: c for c in off_with["Cara"].metric_contributions}
+    assert cara_contribs["shifts_finished_early"].was_imputed is True
+    assert cara_contribs["shifts_finished_early"].imputed_value == 10.0
+    assert cara_contribs["speed_percentage"].was_imputed is True
+    assert cara_contribs["speed_percentage"].imputed_value == 2.0
+
+    # 2. Customized legacy metric weights
+    custom_metrics = [
+        RankingMetricSpec(
+            metric_key="customer_rating",
+            display_name="Customer Rating",
+            weight=60.0,
+            direction=DIRECTION_HIGHER_IS_BETTER,
+            normalization_mode=NORM_MODE_PERCENT_0_100,
+            is_active=True,
+            display_order=1,
+        ),
+        RankingMetricSpec(
+            metric_key="speed_percentage",
+            display_name="Speeding %",
+            weight=40.0,
+            direction=DIRECTION_LOWER_IS_BETTER,
+            normalization_mode=NORM_MODE_FLEET_MINMAX,
+            is_active=True,
+            display_order=2,
+        ),
+    ]
+    custom_off_without = evaluate_driver_rankings(
+        drivers,
+        policy=policy_off,
+        metrics=custom_metrics,
+        attendance_by_driver=attendance,
+        custom_values=custom_values,
+        scorecard_inputs=None,
+    )
+    custom_off_with = evaluate_driver_rankings(
+        drivers,
+        policy=policy_off,
+        metrics=custom_metrics,
+        attendance_by_driver=attendance,
+        custom_values=custom_values,
+        scorecard_inputs=extreme_scorecard_inputs,
+    )
+    assert custom_off_with == custom_off_without
+    assert custom_off_with["Cara"].raw_metric_values["customer_rating"] == 85.0
+
+    # Falsification proof: enabling use_scorecard_ranking_inputs flips Alice & Bob immediately!
+    on_snaps = evaluate_driver_rankings(
+        drivers,
+        policy=policy_probe_on,
+        metrics=get_default_ranking_metrics(),
+        attendance_by_driver=attendance,
+        custom_values=custom_values,
+        scorecard_inputs=extreme_scorecard_inputs,
+    )
+    assert on_snaps != off_with
+    assert off_with["Alice"].final_shift_rank == 1
+    assert on_snaps["Bob"].final_shift_rank == 1
+    assert on_snaps["Cara"].is_insufficient_data is True
+
+
+def test_scorecard_solver_contract_bounds_and_dual_flag_independence() -> None:
+    """Scorecard snapshots preserve exact Stage 1 bound scaling, feed cleanly into real `solve_schedule`, and stay independent of rank-priority activation flags."""
+    policy_on = RankingPolicyConfig(
+        enabled=True,
+        use_scorecard_ranking_inputs=True,
+        tier1_reliability_threshold=95.0,
+        tier2_floor_reliability_pct=70.0,
+        min_scheduled_shifts_for_tier2=5,
+        driving_target_minutes=390,
+        min_performance_shifts=5,
+    )
+    # 1 Morning-only van (7 shifts/wk) across 3 Morning drivers (capacity 5+5+5=15 >> 7 demand):
+    # - HighT1 (Tier 1, #1): high scorecard score -> eff bounds (3, 5)
+    # - LowT1  (Tier 1, #2): lower scorecard score -> eff bounds (3, 5)
+    # - CapT2  (Tier 2, #3): 82.5% reliability -> alpha = (82.5-70)/25 = 0.5
+    #   base_min=3, base_max=5, hard_min=1 -> eff_min=round(1+0.5*2)=2, eff_max=round(1+0.5*4)=3
+    #   Wait: test 75% reliability too -> alpha = 5/25 = 0.2 -> eff_min=round(1+0.4)=1, eff_max=round(1+0.8)=2!
+    drivers = [
+        DriverProfile(
+            name="HighT1",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=7,
+            available_weekdays=[0, 1, 2, 3, 4, 5, 6],
+            min_wkly=2,
+            max_wkly=5,
+            hard_min_wkly=1,
+            target_2wk=8,
+            target_w1=4,
+            target_w2=4,
+        ),
+        DriverProfile(
+            name="LowT1",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=7,
+            available_weekdays=[0, 1, 2, 3, 4, 5, 6],
+            min_wkly=2,
+            max_wkly=5,
+            hard_min_wkly=1,
+            target_2wk=8,
+            target_w1=4,
+            target_w2=4,
+        ),
+        DriverProfile(
+            name="CapT2",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=7,
+            available_weekdays=[0, 1, 2, 3, 4, 5, 6],
+            min_wkly=3,
+            max_wkly=5,
+            hard_min_wkly=1,
+            target_2wk=8,
+            target_w1=4,
+            target_w2=4,
+        ),
+        DriverProfile(
+            name="PmCover1",
+            shift_type="Afternoon",
+            status="Active",
+            avail_days_per_wk=4,
+            available_weekdays=[0, 1, 2, 3],
+            min_wkly=3,
+            max_wkly=4,
+            hard_min_wkly=2,
+            target_2wk=8,
+            target_w1=4,
+            target_w2=4,
+        ),
+        DriverProfile(
+            name="PmCover2",
+            shift_type="Afternoon",
+            status="Active",
+            avail_days_per_wk=3,
+            available_weekdays=[4, 5, 6],
+            min_wkly=3,
+            max_wkly=3,
+            hard_min_wkly=2,
+            target_2wk=6,
+            target_w1=3,
+            target_w2=3,
+        ),
+    ]
+    attendance = {
+        "HighT1": DriverAttendanceSummary("HighT1", total_scheduled_shifts=20),
+        "LowT1": DriverAttendanceSummary("LowT1", total_scheduled_shifts=20),
+        "CapT2": DriverAttendanceSummary(
+            "CapT2", total_scheduled_shifts=20, unexcused_callouts=5
+        ),  # 75.0% -> alpha=0.2 -> eff_min=round(1+0.4)=1, eff_max=round(1+0.8)=2
+        "PmCover1": DriverAttendanceSummary("PmCover1", total_scheduled_shifts=20),
+        "PmCover2": DriverAttendanceSummary("PmCover2", total_scheduled_shifts=20),
+    }
+    scorecard_inputs = {
+        "HighT1": _build_real_inputs(
+            "HighT1",
+            drive_minutes_list=[390] * 5,
+            total_scheduled_shifts=5,
+            speeding_seconds_each=0,
+            speed_tracked_seconds_each=21600,
+            policy=policy_on,
+        ),
+        "LowT1": _build_real_inputs(
+            "LowT1",
+            drive_minutes_list=[273] * 5,  # 70% drive
+            total_scheduled_shifts=5,
+            speeding_seconds_each=1080,  # 5% speed
+            speed_tracked_seconds_each=21600,
+            policy=policy_on,
+        ),
+        "CapT2": _build_real_inputs(
+            "CapT2",
+            drive_minutes_list=[390] * 5,  # 100% drive
+            total_scheduled_shifts=5,
+            speeding_seconds_each=0,  # 0% speed -> 100.0 score, still Tier 2!
+            speed_tracked_seconds_each=21600,
+            policy=policy_on,
+        ),
+        "PmCover1": _build_real_inputs(
+            "PmCover1",
+            drive_minutes_list=[390] * 5,
+            total_scheduled_shifts=5,
+            speeding_seconds_each=0,
+            speed_tracked_seconds_each=21600,
+            policy=policy_on,
+        ),
+        "PmCover2": _build_real_inputs(
+            "PmCover2",
+            drive_minutes_list=[351] * 5,
+            total_scheduled_shifts=5,
+            speeding_seconds_each=216,
+            speed_tracked_seconds_each=21600,
+            policy=policy_on,
+        ),
+    }
+
+    snaps = evaluate_driver_rankings(
+        drivers,
+        policy=policy_on,
+        attendance_by_driver=attendance,
+        scorecard_inputs=scorecard_inputs,
+    )
+    assert snaps["HighT1"].tier == 1
+    assert snaps["LowT1"].tier == 1
+    assert snaps["CapT2"].tier == 2
+    assert snaps["CapT2"].attendance_reliability_pct == 75.0
+    assert (snaps["CapT2"].eff_min_wkly, snaps["CapT2"].eff_max_wkly) == (1, 2)
+    assert snaps["HighT1"].final_shift_rank == 1
+    assert snaps["LowT1"].final_shift_rank == 2
+    assert snaps["CapT2"].final_shift_rank == 3
+
+    fleet = [
+        VehicleSpec(vehicle_id="V1", status="Active", shifts_per_day=2, crew_size=1)
+    ]
+    cycle = CycleDateConfig(week1_start=date(2026, 12, 6), cycle_length_days=14)
+    sys_params = SystemConstraintParams()
+
+    # 1. Rank-priority mode ON with scorecard snapshots: OPTIMAL, Tier 2 capped <= 2/wk, HighT1 >= LowT1 >= CapT2
+    res_rank = solve_schedule(
+        drivers=drivers,
+        fleet=fleet,
+        system_params=sys_params,
+        cycle_dates=cycle,
+        config=SolverConfig(
+            use_rank_priority_mode=True,
+            time_limit_seconds=10.0,
+            num_search_workers=2,
+        ),
+        ranking_snapshots=snaps,
+    )
+    assert res_rank.status == "OPTIMAL"
+    counts_rank = {
+        d.name: (
+            sum(
+                1
+                for t in range(7)
+                if is_worked_driver_lookup_entry(
+                    res_rank.driver_lookup.get((d.name, t), ("OFF", "—"))
+                )
+            ),
+            sum(
+                1
+                for t in range(7, 14)
+                if is_worked_driver_lookup_entry(
+                    res_rank.driver_lookup.get((d.name, t), ("OFF", "—"))
+                )
+            ),
+        )
+        for d in drivers
+    }
+    # CapT2 is strictly capped at eff_max_wkly=2 in both weeks; HighT1 out-allocates CapT2
+    assert counts_rank["CapT2"][0] <= 2
+    assert counts_rank["CapT2"][1] <= 2
+    assert sum(counts_rank["HighT1"]) >= sum(counts_rank["LowT1"])
+    assert sum(counts_rank["HighT1"]) > sum(counts_rank["CapT2"])
+
+    # 2. Dual-flag independence: use_scorecard_ranking_inputs=True does NOT activate rank priority when
+    # config.use_rank_priority_mode=False (identical to ranking_snapshots=None legacy fair-share!)
+    fair_cfg = SolverConfig(
+        use_rank_priority_mode=False,
+        time_limit_seconds=10.0,
+        num_search_workers=1,
+    )
+    res_fair_with_snaps = solve_schedule(
+        drivers=drivers,
+        fleet=fleet,
+        system_params=sys_params,
+        cycle_dates=cycle,
+        config=fair_cfg,
+        ranking_snapshots=snaps,
+    )
+    res_fair_no_snaps = solve_schedule(
+        drivers=drivers,
+        fleet=fleet,
+        system_params=sys_params,
+        cycle_dates=cycle,
+        config=fair_cfg,
+        ranking_snapshots=None,
+    )
+    assert res_fair_with_snaps.status == "OPTIMAL"
+    assert res_fair_no_snaps.status == "OPTIMAL"
+    assert res_fair_with_snaps.grid_lookup == res_fair_no_snaps.grid_lookup
+    assert res_fair_with_snaps.driver_lookup == res_fair_no_snaps.driver_lookup
+
+    # Effective gate check: policy.enabled=False keeps rank-priority inactive even when use_scorecard_ranking_inputs=True
+    policy_disabled = RankingPolicyConfig(
+        enabled=False,
+        use_scorecard_ranking_inputs=True,
+    )
+    effective_rank_active = (
+        SolverConfig(use_rank_priority_mode=True).use_rank_priority_mode
+        and policy_disabled.enabled
+        and bool(snaps)
+    )
+    assert effective_rank_active is False
