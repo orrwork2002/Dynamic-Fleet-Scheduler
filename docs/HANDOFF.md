@@ -34,3 +34,14 @@ Append only observed results per chat or joined wave. Give base/tip, actual rout
 - **Evidence:** Task 3 P1 PASS (10 passed); Task 4 Red `--expect-red` PASS (3 failed / 97 passed) -> P1 PASS (100 passed); Chat 1B P2 (`run_checks.py --full-suite --security --format-check` across 10 changed `.py` files) PASS (`695 passed, 15 skipped`, total `691 -> 710`); `_evidence.py check` PASS; `_receipt.py check --scoped` PASS (`11 branch change(s) verified`); independent verifier `@preflight` confirmed PASS (`110 passed, 0 failed`, `ruff` + `mypy` clean on `src/`).
 - **Unverified / Carry Forward:** 15 opt-in live Neon PG tests skipped (`RUN_NEON_INTEGRATION_TESTS=0`; scheduled for Task 6 & final gate).
 - **Next Task:** Wave 2 / Chat 2A (Task 5: ORM schema expansion in `src/database.py` with P1 + independent inspection + diagnostic disposable-worktree P2; held open until Task 6 supplies Alembic `0005`).
+
+### Wave 2 / Chat 2A — ORM Expansion (Task 5 — HELD OPEN PENDING TASK 6)
+- **Branch / Range:** `7fa02daa274f0f8f5ae823a865ed0e0b6b1c3db2` -> `0da7c690f4186457ce9f065b27b61c0037d4d19f`.
+- **Actual Routing:** Author `w2a` (`gemini-4-neon-high`, matches prescribed Chat 2A model), independent read-only verifier `preflight` (`gemini-4-neon-high`), coordinator `gemini-4-neon-xhigh`.
+- **Commits & Stats:**
+  - `0da7c69` — Task 5 ORM expansion: 12 new performance/scorecard tables + additive columns/checks on `ranking_policy_configs`, `call_out_records`, `tardiness_records`, zero FKs to `driver_profiles`, zero cascading deletes into human/audit data (`src/database.py`, `tests/test_performance_schema.py`, `tests/test_persistence.py`; `3 files, +2841/-1`).
+- **Evidence & Wave 2 Gate Correction Proof:**
+  - Task 5 P1 PASS (`29 passed, 0 skipped`, total `691 -> 719`, `ruff` + `mypy` + `format` PASS); `_receipt.py check --scoped` PASS (`14 branch changes verified`).
+  - Independent verifier `@preflight` audited `Base.metadata` (36 tables, 0 unnamed constraints/indexes, 0 identifiers > 63 chars, 0 FKs to `driver_profiles`, 0 DDL errors on PG & SQLite) and ran diagnostic P2 in disposable detached worktree `%TEMP%\dfs-w2a-diag-p2` at `0da7c69` (main receipts/evidence untouched & hash-verified): **703 passed, 15 skipped, 1 failed** — proven sole failure is `tests/test_migrations.py:1600::test_alembic_0004_upgrade_downgrade_upgrade_backfill_survival_and_metadata_parity_sqlite` due exclusively to pending Alembic `0005`.
+- **Status:** **Task 5 HELD OPEN** per Wave 2 Gate Correction; only isolated Task 6 migration owner is cleared to proceed. Combined Task 5 + Task 6 P2, receipts, and all migration proofs (SQLite + offline PG SQL + live isolated PG `RUN_NEON_INTEGRATION_TESTS=1`) are required before closing Wave 2 or starting Wave 3.
+- **Next Task:** Wave 2 / Chat 2B (Task 6 `[isolated]`: `alembic/versions/0005_driver_performance_scorecards.py`, `tests/test_migrations.py`, `tests/test_neon_integration.py`).
