@@ -20,7 +20,7 @@ import pandas as pd
 import pytest
 import pytest_asyncio
 import streamlit as st
-from sqlalchemy import event
+from sqlalchemy import event, select
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -34,8 +34,18 @@ from src.auth import (
     AuthorizationError,
     logout_manager,
 )
-from src.database import Base, DriverProfileORM
-from src.performance_models import CsvFileKind, DateWindow
+from src.database import (
+    Base,
+    DriverProfileORM,
+    PerformanceArchivedDriverORM,
+    SamsaraDriverMappingORM,
+)
+from src.performance_models import (
+    CsvFileKind,
+    DateWindow,
+    DriverIdentityKind,
+    IdentityResolutionAction,
+)
 from src.samsara_csv import (
     RawCsvUpload,
     compute_batch_source_digest,
@@ -181,6 +191,8 @@ def _install_fake_widgets(
         "expanders": [],
         "dataframes": [],
         "file_uploaders": [],
+        "selectboxes": {},
+        "text_inputs": {},
         "session_keys_written": [],
     }
 
@@ -262,9 +274,47 @@ def _install_fake_widgets(
             recorded["session_keys_written"].append(str(key))
         return files
 
+    def _fake_selectbox(
+        label: str, options: list[Any], index: int = 0, **kw: Any
+    ) -> Any:
+        key = str(kw.get("key") or label)
+        opts = list(options)
+        if key in values:
+            res = values[key]
+        elif key in st.session_state and st.session_state[key] in opts:
+            res = st.session_state[key]
+        else:
+            res = opts[index] if opts else None
+        recorded["selectboxes"][key] = {
+            "label": str(label),
+            "options": opts,
+            "selected": res,
+            "disabled": bool(kw.get("disabled", False)),
+        }
+        _record_key(kw.get("key"), res)
+        return res
+
+    def _fake_text_input(label: str, value: str = "", **kw: Any) -> str:
+        key = str(kw.get("key") or label)
+        if key in values:
+            res = str(values[key])
+        elif key in st.session_state:
+            res = str(st.session_state[key])
+        else:
+            res = str(value)
+        recorded["text_inputs"][key] = {
+            "label": str(label),
+            "value": res,
+            "disabled": bool(kw.get("disabled", False)),
+        }
+        _record_key(kw.get("key"), res)
+        return res
+
     monkeypatch.setattr(st, "checkbox", _fake_checkbox)
     monkeypatch.setattr(st, "date_input", _fake_date_input)
     monkeypatch.setattr(st, "file_uploader", _fake_file_uploader)
+    monkeypatch.setattr(st, "selectbox", _fake_selectbox)
+    monkeypatch.setattr(st, "text_input", _fake_text_input)
     return recorded
 
 
@@ -863,3 +913,359 @@ def test_real_db_error_with_dsn_renders_sanitized_warning_without_leaking_secret
     assert "ep-neon.example.com" not in all_output
     session_repr = repr(dict(st.session_state))
     assert "SUPER_SECRET_PW_32A" not in session_repr
+
+
+# ---------------------------------------------------------------------------
+# 9. Row 32b — Explicit Identity Resolution (Map / Archived / Skip)
+# ---------------------------------------------------------------------------
+
+
+def test_shuffled_3_file_kit_d18_archive_resolution_zero_writes_and_no_forced_duty_action(
+    monkeypatch: pytest.MonkeyPatch,
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    engine, sf = sqlite_env
+    asyncio.run(_seed_roster(sf))
+
+    # Add an Inactive roster driver to prove inactive drivers are NEVER offered as Map targets
+    async def _add_inactive() -> None:
+        async with sf() as db:
+            db.add(
+                DriverProfileORM(
+                    name="Inactive Legacy Driver",
+                    status="Inactive",
+                    shift_type="Morning",
+                    roster_order=99,
+                    avail_days_per_wk=5,
+                    min_wkly=3,
+                    max_wkly=5,
+                    target_2wk=8,
+                    target_w1=4,
+                    target_w2=4,
+                    hard_min_wkly=2,
+                )
+            )
+            await db.commit()
+
+    asyncio.run(_add_inactive())
+
+    write_sql: list[str] = []
+
+    @event.listens_for(engine.sync_engine, "before_cursor_execute")
+    def _track_writes(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+        if statement.strip().upper().startswith(_WRITE_SQL_PREFIXES):
+            write_sql.append(statement.strip())
+
+    kit = _load_fixture_kit_shuffled()
+    window_inputs: dict[str, Any] = {
+        "samsara_use_explicit_window": True,
+        "samsara_window_start": date(2026, 12, 9),
+        "samsara_window_end": date(2026, 12, 22),
+    }
+
+    # Step A: Initial upload — D01..D17 auto-resolved, 20 zero-shift auto-skipped,
+    # 5 blank-duty shifts require 0 forced manager action, D18 starts unresolved.
+    rec_a = _install_fake_widgets(
+        monkeypatch, uploaded_files=kit, inputs=dict(window_inputs)
+    )
+    res_a = imp_mod.render_samsara_import_view(
+        auth_context=_MGR,
+        session_factory=sf,
+        as_of_date=_TODAY,
+    )
+    assert res_a is not None
+    assert res_a.proposal is not None
+    assert res_a.auto_resolved_identity_count == 17
+    assert res_a.auto_skipped_identity_count == 20
+    assert res_a.incomplete_duty_shift_count == 5
+    assert res_a.unresolved_identity_count == 1
+    assert "id:D18" not in res_a.proposal.resolved_identities_by_source_key
+    assert any("incomplete duty" in cap.lower() for cap in rec_a["captions"])
+
+    # Step B: Manager explicitly chooses Archived for D18 via stable source_identity_key widget
+    d18_token = imp_mod.identity_widget_key_token("id:D18")
+    d18_action_key = f"samsara_identity_action_{d18_token}"
+    d18_archive_target_key = f"samsara_identity_archive_target_{d18_token}"
+    d18_archive_label_key = f"samsara_identity_archive_label_{d18_token}"
+    assert d18_action_key in rec_a["selectboxes"]
+
+    archive_inputs = {
+        **window_inputs,
+        d18_action_key: IdentityResolutionAction.ARCHIVE.value,
+        d18_archive_target_key: None,
+        d18_archive_label_key: "Fixture Driver 18",
+    }
+    rec_b = _install_fake_widgets(
+        monkeypatch, uploaded_files=kit, inputs=archive_inputs
+    )
+    res_b = imp_mod.render_samsara_import_view(
+        auth_context=_MGR,
+        session_factory=sf,
+        as_of_date=_TODAY,
+    )
+    assert res_b is not None
+    assert res_b.proposal is not None
+    assert res_b.unresolved_identity_count == 0
+    assert "id:D18" in res_b.identity_decisions
+    assert res_b.identity_decisions["id:D18"].action is IdentityResolutionAction.ARCHIVE
+    assert "id:D18" in res_b.proposal.provisional_archived_identities_by_source_key
+    d18_ident = res_b.proposal.resolved_identities_by_source_key["id:D18"]
+    assert d18_ident.kind is DriverIdentityKind.ARCHIVED
+
+    # Verify zero DB writes and zero new active DriverProfileORM rows
+    assert write_sql == []
+
+    async def _count_roster() -> tuple[int, int]:
+        async with sf() as db:
+            rows = (await db.execute(select(DriverProfileORM))).scalars().all()
+            active = sum(1 for r in rows if r.status == "Active")
+            return active, len(rows)
+
+    active_cnt, total_cnt = asyncio.run(_count_roster())
+    assert active_cnt == 17
+    assert total_cnt == 18
+
+    # All widget keys remain strictly samsara_*
+    assert all(k.startswith("samsara_") for k in rec_b["session_keys_written"])
+
+
+def test_ambiguous_driver_reassignment_map_a_to_map_b_to_skip_clears_consent(
+    monkeypatch: pytest.MonkeyPatch,
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    engine, sf = sqlite_env
+
+    async def _seed_ambiguous_roster() -> None:
+        async with sf() as db:
+            db.add_all(
+                [
+                    DriverProfileORM(
+                        name="Jordan Alpha",
+                        status="Active",
+                        shift_type="Morning",
+                        roster_order=1,
+                        avail_days_per_wk=5,
+                        min_wkly=3,
+                        max_wkly=5,
+                        target_2wk=8,
+                        target_w1=4,
+                        target_w2=4,
+                        hard_min_wkly=2,
+                    ),
+                    DriverProfileORM(
+                        name="Jordan Beta",
+                        status="Active",
+                        shift_type="Afternoon",
+                        roster_order=2,
+                        avail_days_per_wk=5,
+                        min_wkly=3,
+                        max_wkly=5,
+                        target_2wk=8,
+                        target_w1=4,
+                        target_w2=4,
+                        hard_min_wkly=2,
+                    ),
+                    DriverProfileORM(
+                        name="Jordan Inactive",
+                        status="Inactive",
+                        shift_type="Morning",
+                        roster_order=3,
+                        avail_days_per_wk=5,
+                        min_wkly=3,
+                        max_wkly=5,
+                        target_2wk=8,
+                        target_w1=4,
+                        target_w2=4,
+                        hard_min_wkly=2,
+                    ),
+                    PerformanceArchivedDriverORM(
+                        display_label="Jordan Archive",
+                        normalized_label="jordan archive",
+                        samsara_driver_id="AMBIG-1",
+                        created_by="fleet.manager@example.com",
+                    ),
+                    SamsaraDriverMappingORM(
+                        source_key="name:jordan",
+                        source_label="Jordan",
+                        samsara_driver_id="AMBIG-1",
+                        scheduler_driver_name="Jordan Alpha",
+                        actor="fleet.manager@example.com",
+                    ),
+                ]
+            )
+            await db.commit()
+
+    asyncio.run(_seed_ambiguous_roster())
+
+    write_sql: list[str] = []
+
+    @event.listens_for(engine.sync_engine, "before_cursor_execute")
+    def _track_writes(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+        if statement.strip().upper().startswith(_WRITE_SQL_PREFIXES):
+            write_sql.append(statement.strip())
+
+    ambig_csv = _FakeUploadedFile(
+        "shifts_ambig.csv",
+        (
+            b'Driver name,"Shift date (PT, date shift began)",On-duty start time,'
+            b"Garage departure time (first drive segment start),"
+            b"Garage return time (last drive segment end),Off-duty time,"
+            b"Total driving duration (HH:MM),Total on-duty duration (HH:MM),"
+            b"Total break duration (HH:MM),Total speeding duration (HH:MM),"
+            b"Speeding percentage,6h30m driving target achieved,Data notes,"
+            b"Samsara driver ID\n"
+            b"Jordan,2026-12-15,06:00,06:05,13:00,13:10,06:30,07:10,00:40,00:01,"
+            b"0.25%,Yes,,AMBIG-1\n"
+        ),
+    )
+
+    # Step A: Ambiguous driver starts blocked/unresolved
+    _install_fake_widgets(monkeypatch, uploaded_files=[ambig_csv])
+    res_a = imp_mod.render_samsara_import_view(
+        auth_context=_MGR,
+        session_factory=sf,
+        as_of_date=_TODAY,
+    )
+    assert res_a is not None
+    assert res_a.proposal is not None
+    assert res_a.unresolved_identity_count == 1
+    assert any(i.code == "AMBIGUOUS_DRIVER_IDENTITY" for i in res_a.proposal.red_issues)
+
+    token = imp_mod.identity_widget_key_token("id:AMBIG-1")
+    action_key = f"samsara_identity_action_{token}"
+    target_key = f"samsara_identity_target_{token}"
+
+    # Step B: Map to Active Driver A ("Jordan Alpha") — verify Inactive driver NOT in options!
+    rec_b = _install_fake_widgets(
+        monkeypatch,
+        uploaded_files=[ambig_csv],
+        inputs={
+            action_key: IdentityResolutionAction.MAP.value,
+            target_key: "Jordan Alpha",
+        },
+    )
+    res_b = imp_mod.render_samsara_import_view(
+        auth_context=_MGR,
+        session_factory=sf,
+        as_of_date=_TODAY,
+    )
+    assert res_b is not None
+    assert res_b.proposal is not None
+    assert res_b.unresolved_identity_count == 0
+    assert (
+        res_b.proposal.resolved_identities_by_source_key["id:AMBIG-1"].canonical_key
+        == "scheduler:jordan alpha"
+    )
+    target_options = rec_b["selectboxes"][target_key]["options"]
+    assert "Jordan Alpha" in target_options
+    assert "Jordan Beta" in target_options
+    assert "Jordan Inactive" not in target_options
+
+    # Seed stale consent keys before switching to Driver B
+    st.session_state["samsara_yellow_ack"] = True
+    st.session_state["samsara_preview_fingerprint"] = "fp-before-switch"
+
+    # Step C: Switch to Active Driver B ("Jordan Beta") -> updates decision & clears consent
+    _install_fake_widgets(
+        monkeypatch,
+        uploaded_files=[ambig_csv],
+        inputs={
+            action_key: IdentityResolutionAction.MAP.value,
+            target_key: "Jordan Beta",
+        },
+    )
+    res_c = imp_mod.render_samsara_import_view(
+        auth_context=_MGR,
+        session_factory=sf,
+        as_of_date=_TODAY,
+    )
+    assert res_c is not None
+    assert res_c.proposal is not None
+    assert res_c.consent_state_cleared is True
+    assert "samsara_yellow_ack" not in st.session_state
+    assert "samsara_preview_fingerprint" not in st.session_state
+    assert (
+        res_c.identity_decisions["id:AMBIG-1"].target_scheduler_driver_name
+        == "Jordan Beta"
+    )
+    assert (
+        res_c.proposal.resolved_identities_by_source_key["id:AMBIG-1"].canonical_key
+        == "scheduler:jordan beta"
+    )
+
+    # Seed stale consent keys again before switching to Skip
+    st.session_state["samsara_yellow_ack"] = True
+    st.session_state["samsara_preview_fingerprint"] = "fp-before-skip"
+
+    # Step D: Switch to Skip -> updates decision, skips driver, clears consent, 0 DB writes
+    _install_fake_widgets(
+        monkeypatch,
+        uploaded_files=[ambig_csv],
+        inputs={action_key: IdentityResolutionAction.SKIP.value},
+    )
+    res_d = imp_mod.render_samsara_import_view(
+        auth_context=_MGR,
+        session_factory=sf,
+        as_of_date=_TODAY,
+    )
+    assert res_d is not None
+    assert res_d.proposal is not None
+    assert res_d.consent_state_cleared is True
+    assert "samsara_yellow_ack" not in st.session_state
+    assert "samsara_preview_fingerprint" not in st.session_state
+    assert (
+        res_d.identity_decisions["id:AMBIG-1"].action is IdentityResolutionAction.SKIP
+    )
+    assert "id:AMBIG-1" in res_d.proposal.identity_classification.skipped_source_keys
+    assert write_sql == []
+
+
+def test_input_or_window_change_clears_all_samsara_identity_keys(
+    monkeypatch: pytest.MonkeyPatch,
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    _, sf = sqlite_env
+    asyncio.run(_seed_roster(sf))
+    kit = _load_fixture_kit_shuffled()
+    d18_token = imp_mod.identity_widget_key_token("id:D18")
+    d18_action_key = f"samsara_identity_action_{d18_token}"
+    d18_archive_target_key = f"samsara_identity_archive_target_{d18_token}"
+    d18_archive_label_key = f"samsara_identity_archive_label_{d18_token}"
+
+    _install_fake_widgets(
+        monkeypatch,
+        uploaded_files=kit,
+        inputs={
+            d18_action_key: IdentityResolutionAction.ARCHIVE.value,
+            d18_archive_target_key: None,
+            d18_archive_label_key: "Fixture Driver 18",
+        },
+    )
+    r1 = imp_mod.render_samsara_import_view(
+        auth_context=_MGR,
+        session_factory=sf,
+        as_of_date=_TODAY,
+    )
+    assert r1 is not None
+    assert d18_action_key in st.session_state
+    assert "samsara_identity_decisions" in st.session_state
+
+    # Now change reporting window -> ALL samsara_identity_* keys cleared before re-rendering
+    # (supply empty uploads to confirm nothing re-populates stale D18 keys)
+    _install_fake_widgets(
+        monkeypatch,
+        uploaded_files=[],
+        inputs={
+            "samsara_use_explicit_window": True,
+            "samsara_window_start": date(2026, 12, 10),
+            "samsara_window_end": date(2026, 12, 20),
+        },
+    )
+    r2 = imp_mod.render_samsara_import_view(
+        auth_context=_MGR,
+        session_factory=sf,
+        as_of_date=_TODAY,
+    )
+    assert r2 is not None
+    assert r2.stale_state_cleared is True
+    assert not any(str(k).startswith("samsara_identity_") for k in st.session_state)
