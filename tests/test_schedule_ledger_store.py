@@ -17,9 +17,12 @@ scorecard outputs (`AUDIT.md` adjustment #2), and fail-closed manager RBAC.
 
 from __future__ import annotations
 
+import ast
 import json
+import logging
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -58,6 +61,12 @@ from src.ranking_engine import compute_reliability_metrics
 from src.ranking_store import (
     _load_db_attendance_summaries,
     load_db_attendance_summaries,
+)
+from src.schedule_ledger_store import (
+    GridCallOutSlot,
+    decode_meta_json_payload,
+    ingest_serialized_block_dict,
+    ingest_serialized_grid_slots,
 )
 
 _MGR = AuthContext.manager("fleet.manager@example.com")
@@ -1153,3 +1162,362 @@ async def test_public_db_readers_fail_closed_for_non_managers(
                 as_of_date=_END_DATE,
                 lookback_days=_LOOKBACK_DAYS,
             )
+
+
+# ==============================================================================
+# R07: UNIFIED SCHEDULE DECODING, LAYER BOUNDARIES & SAFE DIAGNOSTICS
+# ==============================================================================
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+
+_FORBIDDEN_LEDGER_IMPORT_PREFIXES: tuple[str, ...] = (
+    "streamlit",
+    "app",
+    "src.ui",
+    "src.ranking_",
+    "src.performance_",
+    "src.swap_routes",
+    "src.attendance_service",
+)
+
+_FORBIDDEN_DUPLICATE_DECODERS: frozenset[str] = frozenset(
+    {
+        "_decode_meta_json_payload",
+        "_ingest_serialized_grid_slots",
+        "_ingest_serialized_block_dict",
+        "_ingest_grid_slots_for_window",
+        "_ingest_serialized_block_for_window",
+    }
+)
+
+
+def test_schedule_ledger_store_layer_boundaries_and_single_decoder_ownership() -> None:
+    """R07: Enforces strict lower-layer imports and eliminates duplicate decoders in both stores."""
+    ledger_path = _REPO_ROOT / "src" / "schedule_ledger_store.py"
+    assert ledger_path.is_file(), "src/schedule_ledger_store.py must exist"
+
+    ledger_tree = ast.parse(ledger_path.read_text(encoding="utf-8"))
+    imported_modules: set[str] = set()
+    for node in ast.walk(ledger_tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                imported_modules.add(alias.name)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported_modules.add(node.module)
+
+    for mod in imported_modules:
+        for forbidden in _FORBIDDEN_LEDGER_IMPORT_PREFIXES:
+            assert not mod.startswith(forbidden), (
+                f"Forbidden reverse/upper-layer import {mod!r} in src/schedule_ledger_store.py"
+            )
+
+    expected_imports = {
+        "decode_meta_json_payload",
+        "ingest_serialized_block_dict",
+        "ingest_serialized_grid_slots",
+    }
+    for store_rel in ("src/ranking_store.py", "src/performance_store.py"):
+        store_tree = ast.parse((_REPO_ROOT / store_rel).read_text(encoding="utf-8"))
+        defined_funcs = {
+            node.name
+            for node in ast.walk(store_tree)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        }
+        duplicates = defined_funcs & _FORBIDDEN_DUPLICATE_DECODERS
+        assert not duplicates, (
+            f"Duplicate decoder(s) remain in {store_rel}: {duplicates}"
+        )
+
+        imported_from_ledger: set[str] = set()
+        for node in ast.walk(store_tree):
+            if (
+                isinstance(node, ast.ImportFrom)
+                and node.module == "src.schedule_ledger_store"
+            ):
+                imported_from_ledger.update(alias.name for alias in node.names)
+        assert expected_imports.issubset(imported_from_ledger), (
+            f"{store_rel} must import {expected_imports} from src.schedule_ledger_store"
+        )
+
+
+@pytest.mark.asyncio
+async def test_invalid_week_start_and_corrupt_meta_json_log_safe_diagnostics(
+    async_db_engine: AsyncEngine,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """R07: Malformed week1_start & JSON payloads emit safe warnings with zero PII/payload leakage."""
+    factory = async_sessionmaker(
+        bind=async_db_engine,
+        class_=AsyncSession,
+        expire_on_commit=False,
+        autoflush=False,
+    )
+    canaries = (
+        "CANARY_WEEK_SECRET",
+        "CANARY_NOTES_SECRET",
+        "CANARY_ARCHIVE_SECRET",
+        "CANARY_JSON_SECRET",
+        "CANARY_LIST_SECRET",
+        "not-a-date",
+        "2026-12-99",
+        "Alex",
+        "Blair",
+    )
+
+    async with factory() as seed_db:
+        seed_db.add_all(
+            [
+                DriverProfileORM(
+                    name="Alex",
+                    shift_type="Morning",
+                    min_wkly=3,
+                    max_wkly=5,
+                    hard_min_wkly=2,
+                ),
+                DriverProfileORM(
+                    name="Blair",
+                    shift_type="Afternoon",
+                    min_wkly=3,
+                    max_wkly=5,
+                    hard_min_wkly=2,
+                ),
+                CycleDateConfigORM(
+                    id=1, week1_start=_START_DATE, cycle_length_days=_LOOKBACK_DAYS
+                ),
+                ActiveScheduleMetadataORM(
+                    id=STACKED_BLOCKS_META_ID,
+                    status="STACKED_BLOCKS (3)",
+                    grid_lookup_serialized={
+                        PAYLOAD_JSON_KEY: json.dumps(
+                            {
+                                "blocks": [
+                                    {
+                                        "cycle_dates": {"week1_start": "2026-12-15"},
+                                        "grid_lookup_serialized": {
+                                            "0|V1|Morning": "Alex",
+                                        },
+                                    },
+                                    {
+                                        "cycle_dates": {
+                                            "week1_start": "not-a-date CANARY_WEEK_SECRET"
+                                        },
+                                        "notes": "CANARY_NOTES_SECRET",
+                                        "grid_lookup_serialized": {
+                                            "0|V2|Morning": "Alex",
+                                        },
+                                    },
+                                    {
+                                        "notes": "CANARY_NOTES_SECRET",
+                                        "grid_lookup_serialized": {
+                                            "0|V3|Morning": "Alex",
+                                        },
+                                    },
+                                ]
+                            }
+                        )
+                    },
+                    driver_lookup_serialized={},
+                ),
+                ActiveScheduleMetadataORM(
+                    id=ARCHIVE_SNAPSHOTS_META_ID,
+                    status="ARCHIVE_SNAPSHOTS",
+                    grid_lookup_serialized={
+                        PAYLOAD_JSON_KEY: json.dumps(
+                            {
+                                "snapshots": {
+                                    "rec-valid": {
+                                        "cycle_dates": {"week1_start": "2026-12-16"},
+                                        "grid_lookup_serialized": {
+                                            "0|V2|Afternoon": "Blair",
+                                        },
+                                    },
+                                    "rec-bad": {
+                                        "cycle_dates": {
+                                            "week1_start": "2026-12-99 CANARY_ARCHIVE_SECRET"
+                                        },
+                                        "grid_lookup_serialized": {
+                                            "0|V2|Afternoon": "Blair",
+                                        },
+                                    },
+                                }
+                            }
+                        )
+                    },
+                    driver_lookup_serialized={},
+                ),
+            ]
+        )
+        await seed_db.commit()
+
+    # Exercise BOTH DB readers and assert identical retained good counts + safe WARNING diagnostics
+    async with factory() as read_db:
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="src.schedule_ledger_store"):
+            rank_summaries = await load_db_attendance_summaries(
+                read_db,
+                lookback_days=_LOOKBACK_DAYS,
+                as_of_date=_END_DATE,
+                auth_context=_MGR,
+            )
+        rank_msgs = [
+            r.getMessage() for r in caplog.records if r.levelno == logging.WARNING
+        ]
+
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="src.schedule_ledger_store"):
+            bundle = await load_performance_data_bundle_in_session(
+                read_db,
+                window=_WINDOW,
+                auth_context=_MGR,
+                as_of_date=_END_DATE,
+                include_previous_window=False,
+                include_coaching_and_reviews=False,
+                seed_defaults=False,
+            )
+        perf_msgs = [
+            r.getMessage() for r in caplog.records if r.levelno == logging.WARNING
+        ]
+
+    assert rank_summaries["Alex"].total_scheduled_shifts == 1
+    assert rank_summaries["Blair"].total_scheduled_shifts == 1
+    assert bundle.scheduled_counts_by_driver == {
+        "scheduler:alex": 1,
+        "scheduler:blair": 1,
+    }
+
+    # Both readers emitted identical 3 invalid_week_start warnings (2 stacked + 1 archive)
+    for msgs in (rank_msgs, perf_msgs):
+        assert len(msgs) == 3
+        assert all("event=invalid_week_start" in m for m in msgs)
+        assert all("source_table=active_schedule_metadata" in m for m in msgs)
+        assert any("record_id=id=3:block[1]" in m for m in msgs)
+        assert any("record_id=id=3:block[2]" in m for m in msgs)
+        assert any("record_id=id=4:rec-bad" in m for m in msgs)
+        for m in msgs:
+            for canary in canaries:
+                assert canary not in m
+
+    # Corrupt JSON string + non-dict JSON in active_schedule_metadata emit safe warnings
+    for raw_payload in (
+        "{broken CANARY_JSON_SECRET",
+        '["CANARY_LIST_SECRET"]',
+    ):
+        async with factory() as mut_db:
+            row = await mut_db.get(ActiveScheduleMetadataORM, STACKED_BLOCKS_META_ID)
+            assert row is not None
+            row.grid_lookup_serialized = {PAYLOAD_JSON_KEY: raw_payload}
+            await mut_db.commit()
+
+        async with factory() as read_db:
+            caplog.clear()
+            with caplog.at_level(logging.WARNING, logger="src.schedule_ledger_store"):
+                await load_db_attendance_summaries(
+                    read_db,
+                    lookback_days=_LOOKBACK_DAYS,
+                    as_of_date=_END_DATE,
+                    auth_context=_MGR,
+                )
+            r_json_msgs = [
+                r.getMessage() for r in caplog.records if r.levelno == logging.WARNING
+            ]
+
+            caplog.clear()
+            with caplog.at_level(logging.WARNING, logger="src.schedule_ledger_store"):
+                await load_performance_data_bundle_in_session(
+                    read_db,
+                    window=_WINDOW,
+                    auth_context=_MGR,
+                    as_of_date=_END_DATE,
+                    include_previous_window=False,
+                    include_coaching_and_reviews=False,
+                    seed_defaults=False,
+                )
+            p_json_msgs = [
+                r.getMessage() for r in caplog.records if r.levelno == logging.WARNING
+            ]
+
+        for msgs in (r_json_msgs, p_json_msgs):
+            json_warns = [m for m in msgs if "event=invalid_meta_json_payload" in m]
+            assert len(json_warns) == 1
+            assert "source_table=active_schedule_metadata" in json_warns[0]
+            assert "record_id=3" in json_warns[0]
+            for canary in canaries:
+                assert canary not in json_warns[0]
+
+
+def test_shared_schedule_decoders_preserve_grid_callout_detail_and_skip_counts(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """R07: Direct contract test for `src/schedule_ledger_store.py` decoders & diagnostics."""
+    scheduled_slots: dict[tuple[str, str, str], str] = {}
+    grid_callout_slots: dict[tuple[str, str, str], GridCallOutSlot] = {}
+    diagnostics: dict[str, int] = {}
+
+    # Direct grid ingestion preserves vehicle + raw shift detail for grid-only call-outs
+    ingest_serialized_grid_slots(
+        {
+            "0|V1|Morning": "Alex",
+            "1|V2|Morning Shift": _format_called_out_cell("Alex"),
+            "2|V3|Afternoon": "OPEN (Unfilled)",
+            "-1|V1|Morning": "Blair",
+            "bad-key": "Casey",
+        },
+        date(2026, 12, 9),
+        start_date=_START_DATE,
+        end_date=_END_DATE,
+        scheduled_slots=scheduled_slots,
+        grid_callout_slots=grid_callout_slots,
+    )
+    assert scheduled_slots == {
+        ("2026-12-09", "alex", "Morning"): "Alex",
+        ("2026-12-10", "alex", "Morning"): "Alex",
+    }
+    assert grid_callout_slots == {
+        ("2026-12-10", "alex", "Morning"): GridCallOutSlot(
+            driver_name="Alex",
+            vehicle_id="V2",
+            raw_shift="Morning Shift",
+        )
+    }
+
+    # Malformed block week1_start + unsafe record_id with PII is redacted safely
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="src.schedule_ledger_store"):
+        skipped = ingest_serialized_block_dict(
+            {
+                "cycle_dates": {"week1_start": "bad-date CANARY_RAW_VAL"},
+                "grid_lookup_serialized": {"0|V1|Morning": "Blair"},
+            },
+            start_date=_START_DATE,
+            end_date=_END_DATE,
+            scheduled_slots=scheduled_slots,
+            grid_callout_slots=grid_callout_slots,
+            source_table="active_schedule_metadata",
+            record_id="Alex Private Note <PII>",
+            diagnostic_counts=diagnostics,
+        )
+    assert skipped == 1
+    assert diagnostics == {"invalid_week_start": 1}
+    assert len(caplog.records) == 1
+    msg = caplog.records[0].getMessage()
+    assert "event=invalid_week_start" in msg
+    assert "source_table=active_schedule_metadata" in msg
+    assert "record_id=redacted_id" in msg
+    assert "CANARY_RAW_VAL" not in msg
+    assert "Alex" not in msg
+    assert "Private" not in msg
+
+    # Corrupt JSON payload increments diagnostic skip count without leaking raw payload
+    bad_meta = ActiveScheduleMetadataORM(
+        id=STACKED_BLOCKS_META_ID,
+        status="CORRUPT",
+        grid_lookup_serialized={PAYLOAD_JSON_KEY: "{not-json CANARY_BAD_JSON"},
+        driver_lookup_serialized={},
+    )
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="src.schedule_ledger_store"):
+        decoded = decode_meta_json_payload(bad_meta, diagnostic_counts=diagnostics)
+    assert decoded is None
+    assert diagnostics["invalid_meta_json_payload"] == 1
+    assert len(caplog.records) == 1
+    assert "CANARY_BAD_JSON" not in caplog.records[0].getMessage()

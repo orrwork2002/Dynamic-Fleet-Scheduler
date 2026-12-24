@@ -8,7 +8,6 @@ via an explicit `auth_context` parameter.
 
 from __future__ import annotations
 
-import json
 import logging
 import math
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -28,7 +27,6 @@ from src.auth import (
 )
 from src.database import (
     ARCHIVE_SNAPSHOTS_META_ID,
-    PAYLOAD_JSON_KEY,
     PRIMARY_ACTIVE_META_ID,
     STACKED_BLOCKS_META_ID,
     ActiveScheduleMetadataORM,
@@ -46,8 +44,6 @@ from src.database import (
 )
 from src.models import (
     DriverProfile,
-    _extract_called_out_driver,
-    _is_called_out_cell,
     get_hub_today,
     is_synthetic_slot_status,
     normalize_driver_name,
@@ -69,6 +65,13 @@ from src.ranking_engine import (
     evaluate_driver_rankings,
     get_default_builtin_metrics,
     get_default_ranking_metrics,
+)
+from src.schedule_ledger_store import (
+    GridCallOutSlot,
+    SlotKey,
+    decode_meta_json_payload,
+    ingest_serialized_block_dict,
+    ingest_serialized_grid_slots,
 )
 from src.serialization import _parse_start_date_from_cycle_label
 
@@ -1192,101 +1195,6 @@ async def delete_driver_rank_override(
 # ==============================================================================
 
 
-def _decode_meta_json_payload(
-    meta_row: ActiveScheduleMetadataORM | None,
-) -> dict[str, Any] | None:
-    if meta_row is None or not meta_row.grid_lookup_serialized:
-        return None
-    raw_dict = dict(meta_row.grid_lookup_serialized)
-    if PAYLOAD_JSON_KEY in raw_dict:
-        try:
-            decoded = json.loads(raw_dict[PAYLOAD_JSON_KEY])
-            return decoded if isinstance(decoded, dict) else None
-        except (TypeError, ValueError) as exc:
-            logger.warning(
-                "Skipping corrupt JSON payload in active_schedule_metadata id=%s: %s",
-                meta_row.id,
-                exc,
-            )
-            return None
-    return raw_dict
-
-
-def _ingest_serialized_grid_slots(
-    grid_serialized: Mapping[str, Any],
-    week1_start: date,
-    *,
-    start_dt: date,
-    end_dt: date,
-    scheduled_slots: dict[tuple[str, str, str], str],
-    callout_slots: dict[tuple[str, str, str], bool],
-) -> None:
-    """Collects scheduled and grid-only called-out shift slots within `[start_dt, end_dt]`."""
-    for raw_key, raw_occ in grid_serialized.items():
-        parts = str(raw_key).split("|")
-        if len(parts) != 3 or not parts[0].strip().lstrip("-").isdigit():
-            continue
-        day_idx = int(parts[0].strip())
-        if day_idx < 0:
-            continue
-        cal_dt = week1_start + timedelta(days=day_idx)
-        if not (start_dt <= cal_dt <= end_dt):
-            continue
-
-        occ_str = str(raw_occ or "").strip()
-        if not occ_str or (
-            is_synthetic_slot_status(occ_str) and not _is_called_out_cell(occ_str)
-        ):
-            continue
-
-        cal_iso = cal_dt.isoformat()
-        base_shift = normalize_raw_shift(parts[2])
-        if _is_called_out_cell(occ_str):
-            co_drv = normalize_driver_name(_extract_called_out_driver(occ_str)).strip()
-            if not co_drv:
-                continue
-            slot_key = (cal_iso, co_drv.lower(), base_shift)
-            scheduled_slots.setdefault(slot_key, co_drv)
-            callout_slots.setdefault(slot_key, False)
-        else:
-            norm_drv = normalize_driver_name(occ_str).strip()
-            if not norm_drv:
-                continue
-            slot_key = (cal_iso, norm_drv.lower(), base_shift)
-            scheduled_slots.setdefault(slot_key, norm_drv)
-
-
-def _ingest_serialized_block_dict(
-    block: Mapping[str, Any],
-    *,
-    start_dt: date,
-    end_dt: date,
-    scheduled_slots: dict[tuple[str, str, str], str],
-    callout_slots: dict[tuple[str, str, str], bool],
-) -> None:
-    cycle_raw = block.get("cycle_dates")
-    if not isinstance(cycle_raw, Mapping):
-        return
-    wk_start_raw = cycle_raw.get("week1_start")
-    if not isinstance(wk_start_raw, str) or len(wk_start_raw.strip()) < 10:
-        return
-    try:
-        wk_start = date.fromisoformat(wk_start_raw.strip()[:10])
-    except ValueError:
-        return
-
-    grid_raw = block.get("grid_lookup_serialized")
-    if isinstance(grid_raw, Mapping):
-        _ingest_serialized_grid_slots(
-            grid_raw,
-            wk_start,
-            start_dt=start_dt,
-            end_dt=end_dt,
-            scheduled_slots=scheduled_slots,
-            callout_slots=callout_slots,
-        )
-
-
 async def _load_db_attendance_summaries(
     session: AsyncSession,
     *,
@@ -1307,9 +1215,9 @@ async def _load_db_attendance_summaries(
 
     # Keyed by (calendar_date_iso, driver_lower, base_shift) so same-day double shifts
     # never clobber each other and vacated call-outs remain attributed to the original driver.
-    scheduled_slots: dict[tuple[str, str, str], str] = {}
-    callout_slots: dict[tuple[str, str, str], bool] = {}
-    tardy_slots: dict[tuple[str, str, str], bool] = {}
+    scheduled_slots: dict[SlotKey, str] = {}
+    grid_callout_slots: dict[SlotKey, GridCallOutSlot] = {}
+    tardy_slots: dict[SlotKey, bool] = {}
 
     # 1. Primary active schedule assignments
     assign_rows = (
@@ -1369,31 +1277,33 @@ async def _load_db_attendance_summaries(
         and cycle_cfg is not None
         and isinstance(primary_meta.grid_lookup_serialized, Mapping)
     ):
-        _ingest_serialized_grid_slots(
+        ingest_serialized_grid_slots(
             primary_meta.grid_lookup_serialized,
             cycle_cfg.week1_start,
-            start_dt=start_dt,
-            end_dt=end_dt,
+            start_date=start_dt,
+            end_date=end_dt,
             scheduled_slots=scheduled_slots,
-            callout_slots=callout_slots,
+            grid_callout_slots=grid_callout_slots,
         )
 
-    stacked_wrapper = _decode_meta_json_payload(meta_by_id.get(STACKED_BLOCKS_META_ID))
+    stacked_wrapper = decode_meta_json_payload(meta_by_id.get(STACKED_BLOCKS_META_ID))
     if isinstance(stacked_wrapper, Mapping) and isinstance(
         stacked_wrapper.get("blocks"), list
     ):
-        for blk in stacked_wrapper["blocks"]:
+        for blk_idx, blk in enumerate(stacked_wrapper["blocks"]):
             if isinstance(blk, Mapping):
-                _ingest_serialized_block_dict(
+                ingest_serialized_block_dict(
                     blk,
-                    start_dt=start_dt,
-                    end_dt=end_dt,
+                    start_date=start_dt,
+                    end_date=end_dt,
                     scheduled_slots=scheduled_slots,
-                    callout_slots=callout_slots,
+                    grid_callout_slots=grid_callout_slots,
+                    source_table="active_schedule_metadata",
+                    record_id=f"id={STACKED_BLOCKS_META_ID}:block[{blk_idx}]",
                 )
 
     ingested_archive_record_ids: set[str] = set()
-    archive_map = _decode_meta_json_payload(meta_by_id.get(ARCHIVE_SNAPSHOTS_META_ID))
+    archive_map = decode_meta_json_payload(meta_by_id.get(ARCHIVE_SNAPSHOTS_META_ID))
     if isinstance(archive_map, Mapping):
         nested_snapshots = archive_map.get("snapshots")
         snapshot_entries: Mapping[str, Any] = (
@@ -1402,12 +1312,14 @@ async def _load_db_attendance_summaries(
         for rec_id, snap in snapshot_entries.items():
             if isinstance(snap, Mapping):
                 ingested_archive_record_ids.add(str(rec_id))
-                _ingest_serialized_block_dict(
+                ingest_serialized_block_dict(
                     snap,
-                    start_dt=start_dt,
-                    end_dt=end_dt,
+                    start_date=start_dt,
+                    end_date=end_dt,
                     scheduled_slots=scheduled_slots,
-                    callout_slots=callout_slots,
+                    grid_callout_slots=grid_callout_slots,
+                    source_table="active_schedule_metadata",
+                    record_id=f"id={ARCHIVE_SNAPSHOTS_META_ID}:{rec_id}",
                 )
 
     # 2b. HistoricalCycleRecordORM fallback for archived cycles without an `id=4` snapshot
@@ -1428,14 +1340,18 @@ async def _load_db_attendance_summaries(
         if not hist_grid:
             continue
         hist_start = _parse_start_date_from_cycle_label(hist.cycle_label, hist.saved_at)
-        _ingest_serialized_grid_slots(
+        ingest_serialized_grid_slots(
             hist_grid,
             hist_start,
-            start_dt=start_dt,
-            end_dt=end_dt,
+            start_date=start_dt,
+            end_date=end_dt,
             scheduled_slots=scheduled_slots,
-            callout_slots=callout_slots,
+            grid_callout_slots=grid_callout_slots,
         )
+
+    callout_slots: dict[SlotKey, bool] = {
+        slot_key: False for slot_key in grid_callout_slots
+    }
 
     # 3. Authoritative DB call-out ledger (oldest -> newest so latest decision wins deterministically)
     co_rows = (
