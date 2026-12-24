@@ -1,17 +1,19 @@
-"""Manager-only Hub Performance Overview view (`src/ui/performance_overview_view.py`, Row 29a).
+"""Manager-only Hub Performance Overview view (`src/ui/performance_overview_view.py`, Rows 29a–29b).
 
 Enforces fail-closed server-side `require_explicit_manager(auth_context)` before
 any DB query or UI render, delegates all metric computations to
-`src.performance_service.load_hub_overview`, owns `perf_overview_*` widget/session
-keys exclusively, and returns the exact selected `canonical_driver_key` for drill-down.
+`src.performance_service` (`load_hub_overview`, `load_daily_trend_points`), owns
+`perf_overview_*` widget/session keys exclusively, and returns the exact selected
+`canonical_driver_key` and period summary for the Wave 8 router.
 """
 
 from __future__ import annotations
 
 import logging
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, timedelta
+from decimal import Decimal
 from typing import Any
 
 import pandas as pd
@@ -20,14 +22,27 @@ import streamlit as st
 from src.auth import AuthContext, AuthorizationError, require_explicit_manager
 from src.history_store import run_async
 from src.models import get_hub_today
-from src.performance_engine import format_seconds_hm, round_half_up_pct
+from src.performance_engine import (
+    SPEEDING_EXACT_LABEL,
+    SPEEDING_UNAVAILABLE_LABEL,
+    DailyTrendPointDTO,
+    format_seconds_hm,
+    format_speeding_provenance_label,
+    round_half_up_pct,
+)
 from src.performance_models import (
     DateWindow,
+    DriverSafetySummaryDTO,
     HubOverviewProjection,
     HubOverviewRowDTO,
+    PeriodDeltaDTO,
     SpeedingProvenance,
 )
-from src.performance_service import SessionFactory, load_hub_overview
+from src.performance_service import (
+    SessionFactory,
+    load_daily_trend_points,
+    load_hub_overview,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -103,6 +118,35 @@ _SORT_EXTRACTORS: dict[str, Callable[[HubOverviewRowDTO], str | int | float | No
 
 
 @dataclass(frozen=True)
+class OverviewPeriodSummaryDTO:
+    """Formatted Hub period KPI summary, coverage status, and prior-period deltas."""
+
+    total_driving_hm: str
+    mean_driving_hm: str
+    mean_driving_n: int
+    mean_on_duty_hm: str
+    mean_on_duty_n: int
+    duty_incomplete_n: int
+    mean_break_hm: str
+    mean_break_n: int
+    pooled_speeding_text: str
+    speeding_provenance_label: str
+    speeding_tracked_n: int
+    speeding_total_n: int
+    shifts_gte_target: int
+    shifts_gte_6h: int
+    shifts_lt_6h: int
+    coverage_status: str
+    coverage_warnings: tuple[str, ...]
+    latest_shift_date: date | None
+    days_with_data: int
+    total_shifts: int
+    active_drivers_with_activity: int
+    archived_drivers_with_activity: int
+    deltas: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
 class OverviewViewResult:
     """Result returned by `render_performance_overview_view` to the Wave 8 router."""
 
@@ -114,6 +158,8 @@ class OverviewViewResult:
     sort_by: str = "driver_name"
     sort_ascending: bool = True
     visible_driver_keys: tuple[str, ...] = ()
+    period_summary: OverviewPeriodSummaryDTO | None = None
+    daily_trend_count: int = 0
 
 
 def resolve_overview_date_window(
@@ -278,6 +324,166 @@ def build_overview_comparison_df(rows: Sequence[HubOverviewRowDTO]) -> pd.DataFr
     return pd.DataFrame(formatted_rows)
 
 
+def format_period_delta(delta: PeriodDeltaDTO | None) -> str:
+    """Formats a `PeriodDeltaDTO` for Hub KPI cards, returning `'No prior data'` if absent."""
+    if delta is None or delta.delta_value is None or delta.previous_value is None:
+        return "No prior data"
+    val = delta.delta_value
+    if delta.unit == "s":
+        hm = format_seconds_hm(abs(val))
+        if hm == "00:00":
+            return "00:00 vs prior"
+        sign = "+" if val > 0 else "-"
+        return f"{sign}{hm} vs prior"
+    if delta.unit == "%":
+        rounded = round_half_up_pct(val, decimals=2)
+        if rounded == Decimal("0.00"):
+            return "0.00 pp vs prior"
+        sign = "+" if rounded > 0 else ""
+        return f"{sign}{rounded} pp vs prior"
+    return f"{val:+.2f} {delta.unit}".strip()
+
+
+def build_overview_period_summary(
+    projection: HubOverviewProjection,
+) -> OverviewPeriodSummaryDTO:
+    """Builds the formatted Hub KPI, coverage, provenance, and delta summary from `HubOverviewProjection`."""
+    cov = projection.coverage
+    has_exact_hub_speed = (
+        projection.hub_speeding_provenance is SpeedingProvenance.EXACT_SHIFT
+        and projection.hub_pooled_speeding_pct is not None
+        and projection.hub_total_speed_tracked_seconds is not None
+        and projection.hub_total_speed_tracked_seconds > 0
+    )
+    effective_provenance = (
+        SpeedingProvenance.EXACT_SHIFT
+        if has_exact_hub_speed
+        else SpeedingProvenance.UNAVAILABLE
+    )
+    safety_dto = DriverSafetySummaryDTO(
+        total_speeding_seconds=projection.hub_total_speeding_seconds,
+        total_speed_tracked_seconds=(
+            projection.hub_total_speed_tracked_seconds if has_exact_hub_speed else None
+        ),
+        pooled_speeding_pct=(
+            projection.hub_pooled_speeding_pct if has_exact_hub_speed else None
+        ),
+        provenance=effective_provenance,
+        eligible_n=cov.speed_tracked_shifts,
+    )
+    provenance_label = format_speeding_provenance_label(safety_dto)
+    if has_exact_hub_speed and projection.hub_pooled_speeding_pct is not None:
+        pooled_speeding_text = _format_optional_pct(
+            projection.hub_pooled_speeding_pct, decimals=2
+        )
+    else:
+        pooled_speeding_text = "Unavailable"
+
+    warnings = list(cov.warning_messages)
+    has_end_lag = (
+        cov.latest_shift_date is not None
+        and cov.latest_shift_date < cov.window.end_date
+    )
+    if cov.total_shifts == 0:
+        coverage_status = "uncovered"
+        if not any("no samsara" in w.lower() for w in warnings):
+            warnings.insert(
+                0, "No Samsara shift data recorded in the selected reporting window."
+            )
+    elif cov.is_stale or has_end_lag:
+        coverage_status = "stale_or_partial"
+        if has_end_lag and cov.latest_shift_date is not None:
+            lag_msg = (
+                f"Stale / partial window coverage: latest shift date is "
+                f"{cov.latest_shift_date.isoformat()}, before selected window end "
+                f"{cov.window.end_date.isoformat()}."
+            )
+            if lag_msg not in warnings:
+                warnings.insert(0, lag_msg)
+    elif cov.is_incomplete or warnings:
+        coverage_status = "partial_metrics"
+    else:
+        coverage_status = "complete"
+
+    delta_by_key = {d.metric_key: d for d in projection.period_deltas}
+    deltas = {
+        key: format_period_delta(delta_by_key.get(key))
+        for key in (
+            "hub_avg_driving_seconds",
+            "hub_avg_on_duty_seconds",
+            "hub_avg_break_seconds",
+            "hub_pooled_speeding_pct",
+        )
+    }
+
+    return OverviewPeriodSummaryDTO(
+        total_driving_hm=format_seconds_hm(projection.hub_total_driving_seconds),
+        mean_driving_hm=_format_optional_hm(projection.hub_avg_driving_seconds),
+        mean_driving_n=int(projection.total_shifts),
+        mean_on_duty_hm=_format_optional_hm(projection.hub_avg_on_duty_seconds),
+        mean_on_duty_n=int(projection.hub_duty_eligible_n),
+        duty_incomplete_n=int(cov.incomplete_duty_shifts),
+        mean_break_hm=_format_optional_hm(projection.hub_avg_break_seconds),
+        mean_break_n=int(projection.total_shifts),
+        pooled_speeding_text=pooled_speeding_text,
+        speeding_provenance_label=provenance_label,
+        speeding_tracked_n=int(cov.speed_tracked_shifts),
+        speeding_total_n=int(cov.total_shifts),
+        shifts_gte_target=int(projection.hub_shifts_gte_target),
+        shifts_gte_6h=int(projection.hub_shifts_gte_6h),
+        shifts_lt_6h=int(projection.hub_shifts_lt_6h),
+        coverage_status=coverage_status,
+        coverage_warnings=tuple(warnings),
+        latest_shift_date=cov.latest_shift_date,
+        days_with_data=int(cov.days_with_data),
+        total_shifts=int(cov.total_shifts),
+        active_drivers_with_activity=int(projection.total_active_drivers_with_activity),
+        archived_drivers_with_activity=int(
+            projection.total_archived_drivers_with_activity
+        ),
+        deltas=deltas,
+    )
+
+
+def build_daily_trend_df(points: Sequence[DailyTrendPointDTO]) -> pd.DataFrame:
+    """Transforms `DailyTrendPointDTO` sequence into structured daily trend table & chart rows."""
+    if not points:
+        return pd.DataFrame()
+    rows: list[dict[str, Any]] = []
+    for pt in points:
+        if (
+            pt.speeding_provenance is SpeedingProvenance.EXACT_SHIFT
+            and pt.pooled_speeding_pct is not None
+        ):
+            speeding_text = _format_optional_pct(pt.pooled_speeding_pct, decimals=2)
+            prov_text = SPEEDING_EXACT_LABEL
+        else:
+            speeding_text = "Unavailable"
+            prov_text = SPEEDING_UNAVAILABLE_LABEL
+        on_duty_text = (
+            f"{format_seconds_hm(pt.avg_on_duty_seconds)} (n={pt.duty_eligible_n})"
+            if pt.avg_on_duty_seconds is not None
+            else "—"
+        )
+        rows.append(
+            {
+                "Date": pt.shift_date.isoformat(),
+                "Shifts": int(pt.total_shifts),
+                "Total Drive": format_seconds_hm(pt.total_driving_seconds),
+                "Avg Drive": _format_optional_hm(pt.avg_driving_seconds),
+                "Avg Drive (hrs)": (
+                    round(pt.avg_driving_seconds / 3600.0, 2)
+                    if pt.avg_driving_seconds is not None
+                    else None
+                ),
+                "Avg On-Duty": on_duty_text,
+                "Speeding %": speeding_text,
+                "Speeding Source": prov_text,
+            }
+        )
+    return pd.DataFrame(rows)
+
+
 def load_overview_projection(
     *,
     window: DateWindow,
@@ -302,13 +508,128 @@ def load_overview_projection(
     )
 
 
+def load_overview_daily_trends(
+    *,
+    window: DateWindow,
+    driver_key: str | None = None,
+    shift_type_filter: str | None = None,
+    as_of_date: date | None = None,
+    auth_context: AuthContext | None = None,
+    session_factory: SessionFactory | None = None,
+    async_runner: Callable[
+        [Awaitable[tuple[DailyTrendPointDTO, ...]]], tuple[DailyTrendPointDTO, ...]
+    ]
+    | None = None,
+) -> tuple[DailyTrendPointDTO, ...]:
+    """Enforces explicit manager auth and loads daily trend points via `load_daily_trend_points`."""
+    ctx = require_explicit_manager(auth_context)
+    runner = async_runner if async_runner is not None else run_async
+    return runner(
+        load_daily_trend_points(
+            window=window,
+            driver_key=driver_key,
+            shift_type_filter=shift_type_filter,
+            as_of_date=as_of_date,
+            auth_context=ctx,
+            session_factory=session_factory,
+        )
+    )
+
+
+def _render_period_explanation_section(summary: OverviewPeriodSummaryDTO) -> None:
+    """Renders coverage warnings, Hub KPI cards with prior-period deltas, and speeding source."""
+    if summary.coverage_status in ("uncovered", "stale_or_partial"):
+        st.warning(" ".join(summary.coverage_warnings))
+    elif summary.coverage_status == "partial_metrics" and summary.coverage_warnings:
+        st.info(" ".join(summary.coverage_warnings))
+
+    latest_label = (
+        summary.latest_shift_date.isoformat()
+        if summary.latest_shift_date is not None
+        else "None"
+    )
+    st.caption(
+        f"Coverage: {summary.days_with_data} day(s) with data · "
+        f"{summary.total_shifts} shift(s) "
+        f"({summary.active_drivers_with_activity} active, "
+        f"{summary.archived_drivers_with_activity} archived/inactive) · "
+        f"Latest shift: {latest_label} · "
+        f"Speeding Source: {summary.speeding_provenance_label}"
+    )
+
+    k1, k2, k3, k4, k5 = st.columns(5)
+    with k1:
+        st.metric(
+            f"Total Drive ({summary.total_shifts} shifts)",
+            summary.total_driving_hm,
+        )
+    with k2:
+        drv_delta = summary.deltas.get("hub_avg_driving_seconds", "No prior data")
+        st.metric(
+            f"Mean Drive (n={summary.mean_driving_n})",
+            summary.mean_driving_hm,
+            delta=drv_delta,
+            delta_color="off" if drv_delta == "No prior data" else "normal",
+        )
+    with k3:
+        duty_delta = summary.deltas.get("hub_avg_on_duty_seconds", "No prior data")
+        duty_label = f"Mean On-Duty (n={summary.mean_on_duty_n}" + (
+            f", {summary.duty_incomplete_n} incomplete)"
+            if summary.duty_incomplete_n > 0
+            else ")"
+        )
+        st.metric(
+            duty_label,
+            summary.mean_on_duty_hm,
+            delta=duty_delta,
+            delta_color="off" if duty_delta == "No prior data" else "normal",
+        )
+    with k4:
+        brk_delta = summary.deltas.get("hub_avg_break_seconds", "No prior data")
+        st.metric(
+            f"Mean Break (n={summary.mean_break_n})",
+            summary.mean_break_hm,
+            delta=brk_delta,
+            delta_color="off" if brk_delta == "No prior data" else "normal",
+        )
+    with k5:
+        spd_delta = summary.deltas.get("hub_pooled_speeding_pct", "No prior data")
+        st.metric(
+            f"Pooled Speeding ({summary.speeding_tracked_n}/{summary.speeding_total_n} tracked)",
+            summary.pooled_speeding_text,
+            delta=spd_delta,
+            delta_color="off" if spd_delta == "No prior data" else "inverse",
+        )
+
+    st.caption(
+        f"Thresholds: {summary.shifts_gte_target} ≥ target · "
+        f"{summary.shifts_gte_6h} ≥ 6h · {summary.shifts_lt_6h} < 6h"
+    )
+
+
+def _render_daily_trends_section(trend_points: Sequence[DailyTrendPointDTO]) -> None:
+    """Renders daily trend chart and tabular series from `load_daily_trend_points`."""
+    st.subheader("📈 Daily Trends")
+    if not trend_points:
+        st.info("No daily trend points recorded for the selected filters and window.")
+        return
+
+    trend_df = build_daily_trend_df(trend_points)
+    chart_df = trend_df.set_index("Date")[["Avg Drive (hrs)"]]
+    st.line_chart(chart_df)
+    st.dataframe(
+        trend_df.drop(columns=["Avg Drive (hrs)"]),
+        width="stretch",
+        hide_index=True,
+    )
+
+
 def render_performance_overview_view(
     *,
     auth_context: AuthContext | None = None,
     session_factory: SessionFactory | None = None,
     as_of_date: date | None = None,
-    async_runner: Callable[[Awaitable[HubOverviewProjection]], HubOverviewProjection]
-    | None = None,
+    async_runner: Callable[[Awaitable[Any]], Any] | None = None,
 ) -> OverviewViewResult | None:
     """Renders the Manager-only Hub Performance Overview comparison table and drill-down."""
     try:
@@ -430,6 +751,14 @@ def render_performance_overview_view(
             session_factory=session_factory,
             async_runner=async_runner,
         )
+        trend_points = load_overview_daily_trends(
+            window=window,
+            shift_type_filter=service_shift_filter,
+            as_of_date=ref_today,
+            auth_context=ctx,
+            session_factory=session_factory,
+            async_runner=async_runner,
+        )
     except AuthorizationError:
         st.error(
             "Dispatch Manager authorization is required to view Hub Performance Overview."
@@ -441,6 +770,9 @@ def render_performance_overview_view(
             "Unable to load hub performance overview right now. Please try again shortly."
         )
         return None
+
+    period_summary = build_overview_period_summary(projection)
+    _render_period_explanation_section(period_summary)
 
     filtered_rows = filter_and_sort_overview_rows(
         projection.rows,
@@ -455,6 +787,7 @@ def render_performance_overview_view(
     selected_driver_key: str | None = None
     if not filtered_rows:
         st.info("No drivers match the selected filters and reporting window.")
+        _render_daily_trends_section(trend_points)
         return OverviewViewResult(
             window=window,
             selected_driver_key=None,
@@ -464,6 +797,8 @@ def render_performance_overview_view(
             sort_by=sort_by,
             sort_ascending=sort_ascending,
             visible_driver_keys=(),
+            period_summary=period_summary,
+            daily_trend_count=len(trend_points),
         )
 
     st.dataframe(
@@ -507,6 +842,8 @@ def render_performance_overview_view(
             ):
                 selected_driver_key = c_key
 
+    _render_daily_trends_section(trend_points)
+
     return OverviewViewResult(
         window=window,
         selected_driver_key=selected_driver_key,
@@ -516,6 +853,8 @@ def render_performance_overview_view(
         sort_by=sort_by,
         sort_ascending=sort_ascending,
         visible_driver_keys=visible_keys,
+        period_summary=period_summary,
+        daily_trend_count=len(trend_points),
     )
 
 
@@ -525,10 +864,15 @@ __all__ = [
     "OVERVIEW_PRESET_OPTIONS",
     "OVERVIEW_SHIFT_OPTIONS",
     "OVERVIEW_SORT_OPTIONS",
+    "OverviewPeriodSummaryDTO",
     "OverviewViewResult",
+    "build_daily_trend_df",
     "build_overview_comparison_df",
+    "build_overview_period_summary",
     "filter_and_sort_overview_rows",
     "format_overview_row_label",
+    "format_period_delta",
+    "load_overview_daily_trends",
     "load_overview_projection",
     "map_shift_filter_to_service",
     "render_performance_overview_view",

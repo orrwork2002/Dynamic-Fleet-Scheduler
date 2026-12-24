@@ -9,7 +9,8 @@ from __future__ import annotations
 import ast
 import asyncio
 from collections.abc import AsyncGenerator
-from datetime import UTC, date, datetime, time
+from datetime import UTC, date, datetime, time, timedelta
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Self
 from zoneinfo import ZoneInfo
@@ -39,12 +40,32 @@ from src.database import (
     CycleDateConfigORM,
     DriverProfileORM,
     PerformanceArchivedDriverORM,
+    SamsaraDriverSummaryORM,
     SamsaraImportBatchORM,
     SamsaraShiftRecordORM,
     TardinessRecordORM,
     VehicleSpecORM,
 )
-from src.performance_models import DateWindow, SpeedingProvenance
+from src.performance_engine import (
+    SPEEDING_EXACT_LABEL,
+    SPEEDING_UNAVAILABLE_LABEL,
+    DailyTrendPointDTO,
+)
+from src.performance_models import (
+    DataCoverageDTO,
+    DateWindow,
+    HubOverviewProjection,
+    IdentityDecision,
+    IdentityResolutionAction,
+    PeriodDeltaDTO,
+    SpeedingProvenance,
+)
+from src.samsara_csv import RawCsvUpload
+from src.samsara_import_service import (
+    SamsaraImportAcknowledgement,
+    commit_samsara_import,
+)
+from src.samsara_preview import build_samsara_import_preview
 from src.ui import performance_overview_view as ov_mod
 
 _PT_TZ = ZoneInfo("America/Los_Angeles")
@@ -133,6 +154,8 @@ def _install_fake_widgets(
         "subheaders": [],
         "buttons": [],
         "dataframes": [],
+        "metrics": [],
+        "line_charts": [],
         "selectboxes": {},
         "session_keys_written": [],
     }
@@ -167,6 +190,18 @@ def _install_fake_widgets(
     )
     monkeypatch.setattr(
         st, "dataframe", lambda df, **_kw: recorded["dataframes"].append(df.copy())
+    )
+    monkeypatch.setattr(
+        st,
+        "metric",
+        lambda label, value, delta=None, **_kw: recorded["metrics"].append(
+            {"label": str(label), "value": str(value), "delta": delta}
+        ),
+    )
+    monkeypatch.setattr(
+        st,
+        "line_chart",
+        lambda data, **_kw: recorded["line_charts"].append(data.copy()),
     )
 
     def _record_key(key: str | None, val: Any) -> None:
@@ -1178,3 +1213,532 @@ def test_build_overview_comparison_df_formats_missing_and_active_statuses() -> N
     assert list(df["Avg On-Duty"]) == ["—"]
     assert list(df["On-Time %"]) == ["—"]
     assert list(df["Speeding %"]) == ["Unavailable"]
+
+
+# ---------------------------------------------------------------------------
+# 7. Row 29b: Hub Period KPIs (>24h), Pooled Speeding, Deltas, Coverage & Trends
+# ---------------------------------------------------------------------------
+
+
+async def _seed_real_104_shift_kit_via_import(
+    factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Seeds active Fixture Driver 01..17 and commits real `tests/fixtures/scorecards/` CSVs."""
+    from src.models import DriverProfile
+
+    fixture_dir = Path(__file__).resolve().parent / "fixtures" / "scorecards"
+    uploads = [
+        RawCsvUpload(name, (fixture_dir / name).read_bytes())
+        for name in ("drivers.csv", "shifts.csv", "hub.csv")
+    ]
+    driver_profiles = [
+        DriverProfile(
+            name=f"Fixture Driver {i:02d}",
+            shift_type="Morning" if i <= 9 else "Afternoon",
+            status="Active",
+            avail_days_per_wk=5,
+            min_wkly=3,
+            max_wkly=5,
+            target_2wk=8,
+            target_w1=4,
+            target_w2=4,
+            hard_min_wkly=2,
+        )
+        for i in range(1, 18)
+    ]
+
+    async with factory() as db:
+        db.add_all(
+            [
+                DriverProfileORM(
+                    name=d.name,
+                    shift_type=d.shift_type,
+                    status=d.status,
+                    avail_days_per_wk=d.avail_days_per_wk,
+                    min_wkly=d.min_wkly,
+                    max_wkly=d.max_wkly,
+                    target_2wk=d.target_2wk,
+                    target_w1=d.target_w1,
+                    target_w2=d.target_w2,
+                    hard_min_wkly=d.hard_min_wkly,
+                )
+                for d in driver_profiles
+            ]
+        )
+        await db.commit()
+
+    decisions = [
+        IdentityDecision(
+            source_identity_key=f"id:D{i:02d}",
+            action=IdentityResolutionAction.MAP,
+            target_scheduler_driver_name=f"Fixture Driver {i:02d}",
+            external_samsara_id=f"D{i:02d}",
+        )
+        for i in range(1, 18)
+    ] + [
+        IdentityDecision(
+            source_identity_key="id:D18",
+            action=IdentityResolutionAction.ARCHIVE,
+            archived_display_label="Fixture Driver 18",
+            external_samsara_id="D18",
+        )
+    ]
+    kit_window = DateWindow(date(2026, 12, 9), date(2026, 12, 22))
+    preview_bundle = await build_samsara_import_preview(
+        uploads,
+        auth_context=_MGR,
+        selected_window=kit_window,
+        identity_decisions=decisions,
+        drivers=driver_profiles,
+        as_of_date=_TODAY,
+        session_factory=factory,
+    )
+    assert not preview_bundle.preview.is_blocked
+    await commit_samsara_import(
+        uploads,
+        acknowledgement=SamsaraImportAcknowledgement(
+            reviewed_preview_fingerprint=preview_bundle.preview.preview_fingerprint,
+            explicitly_acknowledged=bool(preview_bundle.preview.requires_yellow_ack),
+            acknowledged_yellow_issue_ids=preview_bundle.preview.yellow_issue_ids,
+        ),
+        auth_context=_MGR,
+        selected_window=kit_window,
+        identity_decisions=decisions,
+        drivers=driver_profiles,
+        as_of_date=_TODAY,
+        session_factory=factory,
+    )
+
+
+async def _seed_104_shift_kit_fixture(
+    factory: async_sessionmaker[AsyncSession],
+    *,
+    include_prior_period: bool = False,
+    omit_speed_tracked: bool = False,
+) -> None:
+    """Seeds the canonical 104-shift / 99-duty kit fixture across 18 drivers."""
+    drive_minutes_list: list[int] = (
+        [210] * 9
+        + [314] * 15
+        + [370] * 1
+        + [375] * 27
+        + [380] * 1
+        + [395] * 41
+        + [420] * 10
+    )
+    assert len(drive_minutes_list) == 104
+    missing_duty_targets = [210, 375, 375, 380, 395]
+    base_date = date(2026, 12, 9)
+
+    async with factory() as db:
+        drivers = [
+            DriverProfileORM(
+                name=f"D{i:02d}",
+                shift_type="Morning" if i <= 9 else "Afternoon",
+                status="Active",
+                avail_days_per_wk=5,
+                min_wkly=3,
+                max_wkly=5,
+                target_2wk=8,
+                target_w1=4,
+                target_w2=4,
+                hard_min_wkly=2,
+            )
+            for i in range(1, 19)
+        ]
+        db.add_all(drivers)
+        batch = SamsaraImportBatchORM(
+            status="committed",
+            window_start_date=date(2026, 12, 9),
+            window_end_date=date(2026, 12, 22),
+            source_basenames_json=["shifts.csv"],
+            file_sha256_hashes_json={"shifts.csv": "sha-104"},
+            content_set_digest="digest_104_kit",
+            preview_digest="preview_104_kit",
+            inserted_shift_count=104,
+            actor="fleet.manager@example.com",
+            committed_at=_pt_utc(date(2026, 12, 22), 18, 0),
+        )
+        db.add(batch)
+        await db.flush()
+
+        shifts: list[SamsaraShiftRecordORM] = []
+        for idx, drive_min in enumerate(drive_minutes_list):
+            is_missing_duty = False
+            if drive_min in missing_duty_targets:
+                missing_duty_targets.remove(drive_min)
+                is_missing_duty = True
+            s_date = base_date + timedelta(days=idx % 14)
+            drv_name = f"D{(idx % 18) + 1:02d}"
+            start_hr = 6 if (idx % 18) < 9 else 14
+            shifts.append(
+                SamsaraShiftRecordORM(
+                    canonical_driver_key=f"scheduler:{drv_name.lower()}",
+                    shift_date=s_date,
+                    natural_shift_key=f"kit-s{idx + 1:03d}",
+                    driving_seconds=drive_min * 60,
+                    break_seconds=64 * 60,
+                    on_duty_seconds=None if is_missing_duty else (drive_min + 64) * 60,
+                    speeding_seconds=80,
+                    speed_tracked_seconds=None if omit_speed_tracked else 20_000,
+                    on_duty_start_at=_pt_utc(s_date, start_hr, 0),
+                    first_drive_departure_at=_pt_utc(s_date, start_hr, 10),
+                    duty_record_incomplete=is_missing_duty,
+                    quality_codes_json=(
+                        ["duty_log_incomplete"] if is_missing_duty else []
+                    ),
+                    source_import_batch_id=batch.id,
+                    last_updated_batch_id=batch.id,
+                )
+            )
+
+        if omit_speed_tracked:
+            # Add a validated CSV 1 bridge for D01 to prove HUB level NEVER uses CSV 1 bridge!
+            db.add(
+                SamsaraDriverSummaryORM(
+                    batch_id=batch.id,
+                    source_identity_key="name:d01",
+                    source_driver_name="D01",
+                    resolved_driver_key="scheduler:d01",
+                    driver_status="Active",
+                    window_start_date=date(2026, 12, 9),
+                    window_end_date=date(2026, 12, 22),
+                    total_shifts_worked=6,
+                    total_drive_seconds=126_000,
+                    pooled_speeding_pct=Decimal("0.40"),
+                    speeding_pct_precision=2,
+                    validation_result="validated",
+                )
+            )
+
+        if include_prior_period:
+            # Prior 14-day window (2026-11-25 .. 2026-12-08): 2 shifts with 05:30 avg drive,
+            # 06:30 avg on-duty, 01:00 avg break, 0.20% speeding.
+            for p_idx, p_date in enumerate((date(2026, 11, 28), date(2026, 12, 5))):
+                shifts.append(
+                    SamsaraShiftRecordORM(
+                        canonical_driver_key="scheduler:d01",
+                        shift_date=p_date,
+                        natural_shift_key=f"kit-prev-{p_idx}",
+                        driving_seconds=330 * 60,  # 05:30
+                        break_seconds=60 * 60,  # 01:00
+                        on_duty_seconds=390 * 60,  # 06:30
+                        speeding_seconds=40,
+                        speed_tracked_seconds=20_000,  # 0.20%
+                        on_duty_start_at=_pt_utc(p_date, 6, 0),
+                        first_drive_departure_at=_pt_utc(p_date, 6, 10),
+                        duty_record_incomplete=False,
+                        source_import_batch_id=batch.id,
+                        last_updated_batch_id=batch.id,
+                    )
+                )
+
+        db.add_all(shifts)
+        await db.commit()
+
+
+def test_overview_104_shift_kit_long_durations_exact_pooled_speed_and_trends(
+    monkeypatch: pytest.MonkeyPatch,
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    _, sf = sqlite_env
+    asyncio.run(_seed_real_104_shift_kit_via_import(sf))
+
+    rec = _install_fake_widgets(
+        monkeypatch,
+        inputs={"perf_overview_date_preset": "Last 14 days"},
+    )
+    res = ov_mod.render_performance_overview_view(
+        auth_context=_MGR,
+        session_factory=sf,
+        as_of_date=_TODAY,
+    )
+    assert res is not None
+    summary = getattr(res, "period_summary", None)
+    assert summary is not None
+
+    # Real tests/fixtures/scorecards/ kit (17 active + 1 archived D18, 8,880 / 2,205,660 = 0.4026% -> 0.40%)
+    assert summary.total_driving_hm == "631:10"
+    assert summary.mean_driving_hm == "06:04"
+    assert summary.mean_driving_n == 104
+    assert summary.mean_on_duty_hm == "07:09"
+    assert summary.mean_on_duty_n == 99
+    assert summary.duty_incomplete_n == 5
+    assert summary.mean_break_hm == "01:04"
+    assert summary.mean_break_n == 104
+    assert summary.pooled_speeding_text == "0.40%"
+    assert summary.speeding_provenance_label == SPEEDING_EXACT_LABEL
+    assert summary.speeding_tracked_n == 104
+    assert summary.speeding_total_n == 104
+    assert summary.active_drivers_with_activity == 17
+    assert summary.archived_drivers_with_activity == 1
+    assert summary.coverage_status == "partial_metrics"  # 5 incomplete duty logs
+
+    # Absent prior data -> explicit "No prior data" (never fake 0.0)
+    assert summary.deltas["hub_avg_driving_seconds"] == "No prior data"
+    assert summary.deltas["hub_pooled_speeding_pct"] == "No prior data"
+
+    metric_values = {m["label"]: m for m in rec["metrics"]}
+    assert any("631:10" in m["value"] for m in metric_values.values())
+    assert any("06:04" in m["value"] for m in metric_values.values())
+    assert any("07:09" in m["value"] for m in metric_values.values())
+    assert any("01:04" in m["value"] for m in metric_values.values())
+    assert any("0.40%" in m["value"] for m in metric_values.values())
+    assert any(SPEEDING_EXACT_LABEL in c for c in rec["captions"])
+
+    # Daily trends rendered over all 14 dates via real load_daily_trend_points
+    assert getattr(res, "daily_trend_count", 0) == 14
+    assert len(rec["line_charts"]) == 1
+    assert len(rec["line_charts"][0]) == 14
+    # Roster comparison df + Daily trend df both rendered
+    assert len(rec["dataframes"]) == 2
+    assert len(rec["dataframes"][1]) == 14
+
+
+def test_overview_hub_speeding_unavailable_when_tracked_denominator_missing(
+    monkeypatch: pytest.MonkeyPatch,
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    _, sf = sqlite_env
+    asyncio.run(_seed_104_shift_kit_fixture(sf, omit_speed_tracked=True))
+
+    rec = _install_fake_widgets(
+        monkeypatch,
+        inputs={"perf_overview_date_preset": "Last 14 days"},
+    )
+    res = ov_mod.render_performance_overview_view(
+        auth_context=_MGR,
+        session_factory=sf,
+        as_of_date=_TODAY,
+    )
+    assert res is not None
+    summary = getattr(res, "period_summary", None)
+    assert summary is not None
+    assert summary.pooled_speeding_text == "Unavailable"
+    assert summary.speeding_provenance_label == SPEEDING_UNAVAILABLE_LABEL
+    assert summary.speeding_tracked_n == 0
+    assert any(
+        SPEEDING_UNAVAILABLE_LABEL in m for m in rec["captions"] + rec["warnings"]
+    )
+
+    # Even if a HubOverviewProjection carries a non-EXACT provenance or missing pct,
+    # build_overview_period_summary never emits contradictory provenance vs text.
+    contradictory_proj = HubOverviewProjection(
+        window=DateWindow(date(2026, 12, 9), date(2026, 12, 22)),
+        rows=(),
+        coverage=DataCoverageDTO(
+            window=DateWindow(date(2026, 12, 9), date(2026, 12, 22)),
+            latest_shift_date=date(2026, 12, 22),
+            days_with_data=1,
+            total_shifts=1,
+            complete_duty_shifts=1,
+            incomplete_duty_shifts=0,
+            speed_tracked_shifts=0,
+            is_stale=False,
+            is_incomplete=True,
+        ),
+        total_active_drivers_with_activity=1,
+        total_archived_drivers_with_activity=0,
+        total_shifts=1,
+        hub_total_driving_seconds=21_600,
+        hub_avg_driving_seconds=21_600.0,
+        hub_duty_eligible_n=1,
+        hub_avg_on_duty_seconds=24_000.0,
+        hub_avg_break_seconds=1_800.0,
+        hub_total_speeding_seconds=60,
+        hub_total_speed_tracked_seconds=None,
+        hub_pooled_speeding_pct=0.5,
+        hub_speeding_provenance=SpeedingProvenance.VALIDATED_CSV1_BRIDGE,
+    )
+    clamped_summary = ov_mod.build_overview_period_summary(contradictory_proj)
+    assert clamped_summary.pooled_speeding_text == "Unavailable"
+    assert clamped_summary.speeding_provenance_label == SPEEDING_UNAVAILABLE_LABEL
+
+
+def test_overview_populated_prior_period_deltas_formatted_accurately(
+    monkeypatch: pytest.MonkeyPatch,
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    _, sf = sqlite_env
+    asyncio.run(_seed_104_shift_kit_fixture(sf, include_prior_period=True))
+
+    rec = _install_fake_widgets(
+        monkeypatch,
+        inputs={"perf_overview_date_preset": "Last 14 days"},
+    )
+    res = ov_mod.render_performance_overview_view(
+        auth_context=_MGR,
+        session_factory=sf,
+        as_of_date=_TODAY,
+    )
+    assert res is not None
+    summary = getattr(res, "period_summary", None)
+    assert summary is not None
+    # Current avg drive 06:04 vs prior 05:30 -> +00:34 vs prior
+    assert summary.deltas["hub_avg_driving_seconds"] == "+00:34 vs prior"
+    # Current avg on-duty 07:09 vs prior 06:30 -> +00:39 vs prior
+    assert summary.deltas["hub_avg_on_duty_seconds"] == "+00:39 vs prior"
+    # Current avg break 01:04 vs prior 01:00 -> +00:04 vs prior
+    assert summary.deltas["hub_avg_break_seconds"] == "+00:04 vs prior"
+    # Current speeding 0.40% vs prior 0.20% -> +0.20 pp vs prior
+    assert summary.deltas["hub_pooled_speeding_pct"] == "+0.20 pp vs prior"
+    assert any(m["delta"] == "+00:34 vs prior" for m in rec["metrics"])
+
+
+def test_overview_stale_and_uncovered_windows_render_explicit_warnings(
+    monkeypatch: pytest.MonkeyPatch,
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    _, sf = sqlite_env
+    asyncio.run(_seed_overview_fixture(sf))
+
+    # 1. Seeded fixture latest shift in Dec is 2026-12-19; window ending 2026-12-22 lags by 3 days!
+    rec_stale = _install_fake_widgets(
+        monkeypatch,
+        inputs={"perf_overview_date_preset": "Last 14 days"},
+    )
+    res_stale = ov_mod.render_performance_overview_view(
+        auth_context=_MGR,
+        session_factory=sf,
+        as_of_date=_TODAY,
+    )
+    assert res_stale is not None
+    stale_summary = getattr(res_stale, "period_summary", None)
+    assert stale_summary is not None
+    assert stale_summary.coverage_status == "stale_or_partial"
+    assert stale_summary.latest_shift_date == date(2026, 12, 19)
+    assert any("2026-12-19" in w and "2026-12-22" in w for w in rec_stale["warnings"])
+
+    # 2. Complete historical custom window (latest_shift_date == window.end_date == 2026-12-19)
+    # must NOT falsely emit "before selected window end"
+    rec_hist = _install_fake_widgets(
+        monkeypatch,
+        inputs={
+            "perf_overview_date_preset": "Custom range",
+            "perf_overview_custom_start": date(2026, 12, 18),
+            "perf_overview_custom_end": date(2026, 12, 19),
+        },
+    )
+    res_hist = ov_mod.render_performance_overview_view(
+        auth_context=_MGR,
+        session_factory=sf,
+        as_of_date=_TODAY,
+    )
+    assert res_hist is not None
+    hist_summary = getattr(res_hist, "period_summary", None)
+    assert hist_summary is not None
+    assert hist_summary.latest_shift_date == date(2026, 12, 19)
+    assert not any("before selected window end" in w for w in rec_hist["warnings"])
+
+    # 3. Completely uncovered window (2026-10-01 .. 2026-10-14)
+    rec_empty = _install_fake_widgets(
+        monkeypatch,
+        inputs={
+            "perf_overview_date_preset": "Custom range",
+            "perf_overview_custom_start": date(2026, 10, 1),
+            "perf_overview_custom_end": date(2026, 10, 14),
+        },
+    )
+    res_empty = ov_mod.render_performance_overview_view(
+        auth_context=_MGR,
+        session_factory=sf,
+        as_of_date=_TODAY,
+    )
+    assert res_empty is not None
+    empty_summary = getattr(res_empty, "period_summary", None)
+    assert empty_summary is not None
+    assert empty_summary.coverage_status == "uncovered"
+    assert getattr(res_empty, "daily_trend_count", -1) == 0
+    assert any("no samsara" in w.lower() for w in rec_empty["warnings"])
+    assert any("no daily trend" in i.lower() for i in rec_empty["infos"])
+
+
+def test_overview_daily_trends_auth_guard_and_db_error_sanitization(
+    monkeypatch: pytest.MonkeyPatch,
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    engine, sf = sqlite_env
+    asyncio.run(_seed_overview_fixture(sf))
+    sql_count = 0
+
+    @event.listens_for(engine.sync_engine, "before_cursor_execute")
+    def _count_sql(*_args: Any) -> None:
+        nonlocal sql_count
+        sql_count += 1
+
+    assert hasattr(ov_mod, "load_overview_daily_trends")
+    st.session_state[SESSION_MANAGER_EMAIL_KEY] = "fleet.manager@example.com"
+    for bad_ctx in (None, _UNAUTH, _DRV_NO_PIN, _DRV_PIN):
+        with pytest.raises(AuthorizationError):
+            ov_mod.load_overview_daily_trends(
+                window=DateWindow(date(2026, 12, 9), date(2026, 12, 22)),
+                auth_context=bad_ctx,
+                session_factory=sf,
+                as_of_date=_TODAY,
+            )
+    assert sql_count == 0
+
+    # Pure trend formatter checks
+    assert hasattr(ov_mod, "build_daily_trend_df")
+    assert ov_mod.build_daily_trend_df(()).empty
+    trend_df = ov_mod.build_daily_trend_df(
+        (
+            DailyTrendPointDTO(
+                shift_date=date(2026, 12, 18),
+                total_shifts=2,
+                total_driving_seconds=43_200,
+                avg_driving_seconds=21_600.0,
+                duty_eligible_n=0,
+                avg_on_duty_seconds=None,
+                total_speeding_seconds=100,
+                pooled_speeding_pct=None,
+                speeding_provenance=SpeedingProvenance.UNAVAILABLE,
+            ),
+        )
+    )
+    assert list(trend_df["Date"]) == ["2026-12-18"]
+    assert list(trend_df["Total Drive"]) == ["12:00"]
+    assert list(trend_df["Avg On-Duty"]) == ["—"]
+    assert list(trend_df["Speeding %"]) == ["Unavailable"]
+
+    # Delta formatter checks
+    assert hasattr(ov_mod, "format_period_delta")
+    assert ov_mod.format_period_delta(None) == "No prior data"
+    assert (
+        ov_mod.format_period_delta(
+            PeriodDeltaDTO(
+                metric_key="hub_avg_driving_seconds",
+                current_value=21_000.0,
+                previous_value=21_900.0,
+                delta_value=-900.0,
+                unit="s",
+            )
+        )
+        == "-00:15 vs prior"
+    )
+
+    # Trend loader failure via real session_factory (1st call succeeds for hub overview,
+    # 2nd call raises DB error with secret DSN during real load_daily_trend_points)
+    secret_dsn = "postgresql+asyncpg://mgr:SecretPass123@db.internal:5432/prod"
+    session_calls = 0
+
+    def _fail_on_second_session() -> Any:
+        nonlocal session_calls
+        session_calls += 1
+        if session_calls >= 2:
+            raise RuntimeError(f"Trend query failed for DATABASE_URL={secret_dsn}")
+        return sf()
+
+    rec_err = _install_fake_widgets(monkeypatch)
+    res_err = ov_mod.render_performance_overview_view(
+        auth_context=_MGR,
+        session_factory=_fail_on_second_session,  # type: ignore[arg-type]
+        as_of_date=_TODAY,
+    )
+    assert session_calls == 2
+    assert res_err is None
+    msgs = " ".join(rec_err["errors"] + rec_err["warnings"])
+    assert msgs
+    assert "SecretPass123" not in msgs
+    assert "postgresql" not in msgs.lower()
+    assert "DATABASE_URL" not in msgs
