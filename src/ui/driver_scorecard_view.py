@@ -55,6 +55,10 @@ from src.ui.performance_overview_view import (
     format_period_delta,
     resolve_overview_date_window,
 )
+from src.ui.scorecard_coaching import (
+    ScorecardCoachingResult,
+    render_scorecard_coaching_section,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -252,6 +256,7 @@ class DriverScorecardViewResult:
     state_was_reset: bool = False
     active_shift_target: ScorecardShiftTargetDTO | None = None
     created_exception: PerformanceExceptionDTO | None = None
+    coaching_result: ScorecardCoachingResult | None = None
 
 
 def _format_shift_badge(shift_type: str | None) -> str:
@@ -1488,6 +1493,36 @@ def render_driver_scorecard_view(
                 "Failed to refresh Driver Scorecard after saving exception."
             )
 
+    st.divider()
+    coaching_result = render_scorecard_coaching_section(
+        projection=projection,
+        db_degraded=bool(st.session_state.get("db_read_error", False)),
+        auth_context=ctx,
+        session_factory=session_factory,
+        as_of_date=ref_today,
+        async_runner=async_runner,
+    )
+
+    if coaching_result is not None and (
+        coaching_result.created_coaching is not None
+        or coaching_result.updated_coaching is not None
+        or coaching_result.saved_review_snapshot is not None
+    ):
+        try:
+            projection = load_driver_scorecard_projection(
+                chosen_driver_key,
+                window=window,
+                as_of_date=ref_today,
+                auth_context=ctx,
+                session_factory=session_factory,
+                async_runner=async_runner,
+            )
+            view_model = build_driver_scorecard_view_model(projection)
+        except Exception:
+            logger.exception(
+                "Failed to refresh Driver Scorecard after coaching/review write."
+            )
+
     return DriverScorecardViewResult(
         driver_key=view_model.driver_key,
         window=window,
@@ -1496,6 +1531,7 @@ def render_driver_scorecard_view(
         state_was_reset=state_was_reset,
         active_shift_target=active_shift_target,
         created_exception=created_exception,
+        coaching_result=coaching_result,
     )
 
 

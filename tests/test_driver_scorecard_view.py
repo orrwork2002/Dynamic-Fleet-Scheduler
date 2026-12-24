@@ -19,7 +19,7 @@ import pandas as pd
 import pytest
 import pytest_asyncio
 import streamlit as st
-from sqlalchemy import event, select
+from sqlalchemy import event, select, text
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -38,9 +38,12 @@ from src.database import (
     Base,
     CallOutRecordORM,
     CycleDateConfigORM,
+    DriverCoachingRecordORM,
     DriverProfileORM,
     PerformanceArchivedDriverORM,
     PerformanceExceptionORM,
+    PerformanceReviewSnapshotORM,
+    RankingPolicyConfigORM,
     SamsaraDriverSummaryORM,
     SamsaraImportBatchORM,
     SamsaraShiftRecordORM,
@@ -56,13 +59,16 @@ from src.performance_engine import (
 )
 from src.performance_models import (
     CanonicalDriverIdentity,
+    CoachingStatus,
     DateWindow,
     ExceptionExclusionFlags,
     PerformanceExceptionCategory,
     SamsaraShiftRecordDTO,
     SpeedingProvenance,
 )
+from src.performance_service import PerformanceConflictError, load_driver_scorecard
 from src.ui import driver_scorecard_view as sc_mod
+from src.ui import scorecard_coaching as coach_mod
 
 _PT_TZ = ZoneInfo("America/Los_Angeles")
 _TODAY = date(2026, 12, 22)
@@ -131,6 +137,7 @@ def _isolated_session(monkeypatch: pytest.MonkeyPatch) -> _AttrDict:
     monkeypatch.setenv("MANAGER_PIN", "987654")
     monkeypatch.setenv("DEV_DEMO_AUTH", "false")
     monkeypatch.setattr(sc_mod, "run_async", lambda coro: asyncio.run(coro))
+    monkeypatch.setattr(coach_mod, "run_async", lambda coro: asyncio.run(coro))
     return state
 
 
@@ -785,15 +792,17 @@ def test_scorecard_session_keys_use_only_scorecard_prefix_and_purge_on_logout(
     assert result is not None
     written_keys = recorded["session_keys_written"]
     assert written_keys
-    assert all(k.startswith("scorecard_") for k in written_keys)
+    assert all(k.startswith(("scorecard_", "coaching_")) for k in written_keys)
     # Also check all state keys added by view
     added_state_keys = [str(k) for k in st.session_state if str(k) != "db_read_error"]
-    assert all(k.startswith("scorecard_") for k in added_state_keys)
+    assert all(k.startswith(("scorecard_", "coaching_")) for k in added_state_keys)
 
-    # Logout must scrub all scorecard_* keys
+    # Logout must scrub all scorecard_* and coaching_* keys
     st.session_state[SESSION_MANAGER_EMAIL_KEY] = "fleet.manager@example.com"
     logout_manager(session_state=st.session_state)
-    assert not any(str(k).startswith("scorecard_") for k in st.session_state)
+    assert not any(
+        str(k).startswith(("scorecard_", "coaching_")) for k in st.session_state
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1577,7 +1586,9 @@ def test_same_day_two_short_shifts_targets_exact_shift_s2_leaving_s1_untouched(
     assert res_3.created_exception.linked_shift_record_id == same_ids["s2_id"]
     assert res_3.created_exception.linked_logical_shift_key == "alex-same-day-s2"
     assert res_3.active_shift_target is None
-    assert all(k.startswith("scorecard_") for k in rec_3["session_keys_written"])
+    assert all(
+        k.startswith(("scorecard_", "coaching_")) for k in rec_3["session_keys_written"]
+    )
 
     # Verify in real SQLite: ONLY S2 got the new exception; S1 is completely untouched!
     async def _load_same_day_excs() -> list[PerformanceExceptionORM]:
@@ -1882,4 +1893,675 @@ def test_submit_shift_exception_reason_blocks_when_degraded_db(
             auth_context=_MGR,
             session_factory=sf,
         )
+    assert sql_count == 0
+
+
+# ---------------------------------------------------------------------------
+# 6. Row 31a — Private Coaching, Attached/Standalone Frozen Reviews & Isolation
+# ---------------------------------------------------------------------------
+
+
+def test_scorecard_coaching_module_has_no_raw_sqlalchemy_imports() -> None:
+    source_path = (
+        Path(__file__).resolve().parent.parent / "src" / "ui" / "scorecard_coaching.py"
+    )
+    tree = ast.parse(source_path.read_text(encoding="utf-8"))
+    imported_modules: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported_modules.extend(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported_modules.append(node.module)
+    assert not any(
+        mod == "sqlalchemy" or mod.startswith("sqlalchemy.") for mod in imported_modules
+    )
+    assert "src.database" not in imported_modules
+
+
+def test_coaching_section_uses_only_coaching_prefix_and_purges_on_logout(
+    monkeypatch: pytest.MonkeyPatch,
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    _, sf = sqlite_env
+    asyncio.run(_seed_scorecard_fixture(sf))
+    win = DateWindow(date(2026, 12, 9), _TODAY)
+    proj = sc_mod.load_driver_scorecard_projection(
+        "scheduler:alex",
+        window=win,
+        auth_context=_MGR,
+        session_factory=sf,
+        as_of_date=_TODAY,
+    )
+    recorded = _install_fake_widgets(monkeypatch)
+    res = coach_mod.render_scorecard_coaching_section(
+        projection=proj,
+        auth_context=_MGR,
+        session_factory=sf,
+        as_of_date=_TODAY,
+    )
+    assert res is not None
+    assert recorded["session_keys_written"]
+    assert all(k.startswith("coaching_") for k in recorded["session_keys_written"])
+    added_keys = [str(k) for k in st.session_state if str(k) != "db_read_error"]
+    assert added_keys
+    assert all(k.startswith("coaching_") for k in added_keys)
+
+    st.session_state[SESSION_MANAGER_EMAIL_KEY] = "fleet.manager@example.com"
+    logout_manager(session_state=st.session_state)
+    assert not any(str(k).startswith("coaching_") for k in st.session_state)
+
+
+@pytest.mark.parametrize(
+    ("label", "auth_ctx"),
+    [
+        ("none_with_ambient_mgr", None),
+        ("unauthenticated", _UNAUTH),
+        ("driver_no_pin", _DRV_NO_PIN),
+        ("driver_with_pin", _DRV_PIN),
+    ],
+)
+def test_coaching_and_review_actions_fail_closed_before_sql(
+    monkeypatch: pytest.MonkeyPatch,
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+    label: str,
+    auth_ctx: AuthContext | None,
+) -> None:
+    engine, sf = sqlite_env
+    asyncio.run(_seed_scorecard_fixture(sf))
+    win = DateWindow(date(2026, 12, 9), _TODAY)
+    proj = sc_mod.load_driver_scorecard_projection(
+        "scheduler:alex",
+        window=win,
+        auth_context=_MGR,
+        session_factory=sf,
+        as_of_date=_TODAY,
+    )
+    recorded = _install_fake_widgets(monkeypatch)
+    st.session_state[SESSION_MANAGER_EMAIL_KEY] = "fleet.manager@example.com"
+
+    sql_count = 0
+
+    @event.listens_for(engine.sync_engine, "before_cursor_execute")
+    def _count_sql(*_args: Any) -> None:
+        nonlocal sql_count
+        sql_count += 1
+
+    # 1. Render section fails closed with 0 SQL
+    render_res = coach_mod.render_scorecard_coaching_section(
+        projection=proj,
+        auth_context=auth_ctx,
+        session_factory=sf,
+        as_of_date=_TODAY,
+    )
+    assert render_res is None
+    assert recorded["errors"], f"Expected auth error banner for {label}"
+
+    # 2. Direct create coaching fails closed with 0 SQL
+    with pytest.raises(AuthorizationError):
+        coach_mod.submit_create_coaching_record(
+            driver_key="scheduler:alex",
+            projection=proj,
+            coaching_date=_TODAY,
+            agreed_objectives="Maintain 6h30 target",
+            manager_notes="Private manager note",
+            auth_context=auth_ctx,
+            session_factory=sf,
+        )
+
+    # 3. Direct update coaching fails closed with 0 SQL
+    with pytest.raises(AuthorizationError):
+        coach_mod.submit_update_coaching_record(
+            coaching_id=1,
+            expected_version=1,
+            driver_key="scheduler:alex",
+            projection=proj,
+            status=CoachingStatus.COMPLETED,
+            auth_context=auth_ctx,
+            session_factory=sf,
+        )
+
+    # 4. Direct save frozen review fails closed with 0 SQL
+    with pytest.raises(AuthorizationError):
+        coach_mod.submit_save_frozen_review(
+            driver_key="scheduler:alex",
+            projection=proj,
+            as_of_date=_TODAY,
+            auth_context=auth_ctx,
+            session_factory=sf,
+        )
+
+    assert sql_count == 0, f"Unexpected SQL executed for {label}"
+
+
+def test_create_coaching_with_attached_frozen_review_persists_both_and_reloads(
+    monkeypatch: pytest.MonkeyPatch,
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    _, sf = sqlite_env
+    asyncio.run(_seed_scorecard_fixture(sf))
+
+    rec = _install_fake_widgets(
+        monkeypatch,
+        inputs={
+            "scorecard_date_preset": "Last 14 days",
+            "coaching_date": _TODAY,
+            "coaching_status": CoachingStatus.IN_PROGRESS.value,
+            "coaching_has_follow_up": True,
+            "coaching_follow_up_date": date(2027, 1, 5),
+            "coaching_agreed_objectives": "Hit 6h30 driving target on 4 of 5 shifts",
+            "coaching_manager_notes": "PRIVATE_CANARY_ALEX_NOTE: review morning departure prep",
+            "coaching_attach_review_snapshot": True,
+        },
+        button_clicks={"coaching_create_submit_btn": True},
+    )
+    res = sc_mod.render_driver_scorecard_view(
+        selected_driver_key="scheduler:alex",
+        auth_context=_MGR,
+        session_factory=sf,
+        as_of_date=_TODAY,
+    )
+    assert res is not None
+    assert res.coaching_result is not None
+    assert res.coaching_result.created_coaching is not None
+    assert res.coaching_result.saved_review_snapshot is not None
+    created = res.coaching_result.created_coaching
+    snap = res.coaching_result.saved_review_snapshot
+    assert created.attached_review_snapshot_id == snap.snapshot_id
+    assert snap.coaching_record_id == created.coaching_id
+    assert created.follow_up_date == date(2027, 1, 5)
+    assert created.status is CoachingStatus.IN_PROGRESS
+    assert "PRIVATE_CANARY_ALEX_NOTE" in created.manager_notes
+    assert rec["successes"]
+
+    # Reload via real performance_service.load_driver_scorecard and confirm both persisted
+    reloaded = asyncio.run(
+        load_driver_scorecard(
+            "scheduler:alex",
+            window=res.window,
+            as_of_date=_TODAY,
+            auth_context=_MGR,
+            session_factory=sf,
+        )
+    )
+    assert len(reloaded.coaching_records) == 1
+    assert reloaded.coaching_records[0].coaching_id == created.coaching_id
+    assert reloaded.coaching_records[0].follow_up_date == date(2027, 1, 5)
+    assert reloaded.coaching_records[0].status is CoachingStatus.IN_PROGRESS
+    assert (
+        reloaded.coaching_records[0].agreed_objectives
+        == "Hit 6h30 driving target on 4 of 5 shifts"
+    )
+    assert len(reloaded.review_snapshots) == 1
+    assert reloaded.review_snapshots[0].snapshot_id == snap.snapshot_id
+    assert reloaded.review_snapshots[0].coaching_record_id == created.coaching_id
+
+
+def test_update_coaching_record_and_optimistic_version_conflict_handled_cleanly(
+    monkeypatch: pytest.MonkeyPatch,
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    _, sf = sqlite_env
+    asyncio.run(_seed_scorecard_fixture(sf))
+    win = DateWindow(date(2026, 12, 9), _TODAY)
+    proj = sc_mod.load_driver_scorecard_projection(
+        "scheduler:alex",
+        window=win,
+        auth_context=_MGR,
+        session_factory=sf,
+        as_of_date=_TODAY,
+    )
+    created, _ = coach_mod.submit_create_coaching_record(
+        driver_key="scheduler:alex",
+        projection=proj,
+        coaching_date=_TODAY,
+        agreed_objectives="Initial objective",
+        manager_notes="Initial private note",
+        follow_up_date=date(2027, 1, 2),
+        status=CoachingStatus.OPEN,
+        attach_review_snapshot=False,
+        auth_context=_MGR,
+        session_factory=sf,
+    )
+    assert created.coaching_id is not None
+    assert created.version == 1
+
+    proj_with_rec = sc_mod.load_driver_scorecard_projection(
+        "scheduler:alex",
+        window=win,
+        auth_context=_MGR,
+        session_factory=sf,
+        as_of_date=_TODAY,
+    )
+
+    # Open edit mode via UI button
+    _install_fake_widgets(
+        monkeypatch,
+        button_clicks={f"coaching_edit_btn_{created.coaching_id}": True},
+    )
+    coach_mod.render_scorecard_coaching_section(
+        projection=proj_with_rec,
+        auth_context=_MGR,
+        session_factory=sf,
+        as_of_date=_TODAY,
+    )
+    assert st.session_state["coaching_edit_record_id"] == created.coaching_id
+    assert st.session_state["coaching_edit_expected_version"] == 1
+
+    # Save valid update -> version becomes 2
+    rec_save = _install_fake_widgets(
+        monkeypatch,
+        inputs={
+            "coaching_edit_date": _TODAY,
+            "coaching_edit_status": CoachingStatus.COMPLETED.value,
+            "coaching_edit_has_follow_up": True,
+            "coaching_edit_follow_up_date": date(2027, 1, 10),
+            "coaching_edit_agreed_objectives": "Completed objective with follow-up",
+            "coaching_edit_manager_notes": "Updated private note",
+        },
+        button_clicks={"coaching_edit_save_btn": True},
+    )
+    res_upd = coach_mod.render_scorecard_coaching_section(
+        projection=proj_with_rec,
+        auth_context=_MGR,
+        session_factory=sf,
+        as_of_date=_TODAY,
+    )
+    assert res_upd is not None
+    assert res_upd.updated_coaching is not None
+    assert res_upd.updated_coaching.version == 2
+    assert res_upd.updated_coaching.status is CoachingStatus.COMPLETED
+    assert res_upd.updated_coaching.follow_up_date == date(2027, 1, 10)
+    assert rec_save["successes"]
+
+    # Direct stale-version update raises PerformanceConflictError
+    with pytest.raises(PerformanceConflictError):
+        coach_mod.submit_update_coaching_record(
+            coaching_id=created.coaching_id,
+            expected_version=1,
+            driver_key="scheduler:alex",
+            projection=proj_with_rec,
+            status=CoachingStatus.OPEN,
+            auth_context=_MGR,
+            session_factory=sf,
+        )
+
+    # UI stale-version conflict surfaces sanitized error banner cleanly
+    st.session_state["coaching_edit_record_id"] = created.coaching_id
+    st.session_state["coaching_edit_expected_version"] = 1
+    st.session_state["coaching_edit_driver_key"] = "scheduler:alex"
+    rec_conflict = _install_fake_widgets(
+        monkeypatch,
+        inputs={
+            "coaching_edit_date": _TODAY,
+            "coaching_edit_status": CoachingStatus.OPEN.value,
+            "coaching_edit_has_follow_up": False,
+            "coaching_edit_agreed_objectives": "Stale edit",
+            "coaching_edit_manager_notes": "Stale note",
+        },
+        button_clicks={"coaching_edit_save_btn": True},
+    )
+    res_conflict = coach_mod.render_scorecard_coaching_section(
+        projection=proj_with_rec,
+        auth_context=_MGR,
+        session_factory=sf,
+        as_of_date=_TODAY,
+    )
+    assert res_conflict is not None
+    assert res_conflict.updated_coaching is None
+    assert res_conflict.error_message is not None
+    assert "updated by another session" in res_conflict.error_message.lower()
+    assert rec_conflict["errors"]
+
+    # Partial update (status only, current version=2) preserves manager_notes and follow_up_date
+    partial_upd = coach_mod.submit_update_coaching_record(
+        coaching_id=created.coaching_id,
+        expected_version=2,
+        driver_key="scheduler:alex",
+        projection=proj_with_rec,
+        status=CoachingStatus.IN_PROGRESS,
+        auth_context=_MGR,
+        session_factory=sf,
+    )
+    assert partial_upd.version == 3
+    assert partial_upd.status is CoachingStatus.IN_PROGRESS
+    assert partial_upd.manager_notes == "Updated private note"
+    assert partial_upd.follow_up_date == date(2027, 1, 10)
+
+    # Explicit follow_up_date=None clears follow_up_date while preserving manager_notes
+    cleared_fu = coach_mod.submit_update_coaching_record(
+        coaching_id=created.coaching_id,
+        expected_version=3,
+        driver_key="scheduler:alex",
+        projection=proj_with_rec,
+        follow_up_date=None,
+        auth_context=_MGR,
+        session_factory=sf,
+    )
+    assert cleared_fu.version == 4
+    assert cleared_fu.follow_up_date is None
+    assert cleared_fu.manager_notes == "Updated private note"
+
+
+def test_standalone_frozen_review_remains_immutable_after_policy_target_change(
+    monkeypatch: pytest.MonkeyPatch,
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    _, sf = sqlite_env
+    asyncio.run(_seed_scorecard_fixture(sf))
+
+    # 1. Click standalone "Save Frozen Review" under default 390-minute (6h30) target
+    _install_fake_widgets(
+        monkeypatch,
+        inputs={"scorecard_date_preset": "Last 14 days"},
+        button_clicks={"coaching_save_frozen_review_btn": True},
+    )
+    res_save = sc_mod.render_driver_scorecard_view(
+        selected_driver_key="scheduler:alex",
+        auth_context=_MGR,
+        session_factory=sf,
+        as_of_date=_TODAY,
+    )
+    assert res_save is not None
+    assert res_save.coaching_result is not None
+    assert res_save.coaching_result.saved_review_snapshot is not None
+    snap = res_save.coaching_result.saved_review_snapshot
+    assert snap.kpi_payload["policy"]["driving_target_minutes"] == 390
+    orig_credited_pct = snap.kpi_payload["productivity"]["credited_drive_score_pct"]
+    orig_target_att_pct = snap.kpi_payload["productivity"][
+        "adjusted_target_attainment_pct"
+    ]
+
+    # 2. Mutate RankingPolicyConfigORM.driving_target_minutes to 420 (7h00)
+    async def _change_target_to_420() -> None:
+        async with sf() as db:
+            row = (await db.execute(select(RankingPolicyConfigORM))).scalars().first()
+            if row is None:
+                db.add(RankingPolicyConfigORM(driving_target_minutes=420))
+            else:
+                row.driving_target_minutes = 420
+            await db.commit()
+
+    asyncio.run(_change_target_to_420())
+
+    # 3. Reload Driver Scorecard & inspect comparison against the prior frozen review
+    _install_fake_widgets(
+        monkeypatch,
+        inputs={
+            "scorecard_date_preset": "Last 14 days",
+            "coaching_compare_snapshot_id": snap.snapshot_id,
+        },
+    )
+    res_after = sc_mod.render_driver_scorecard_view(
+        selected_driver_key="scheduler:alex",
+        auth_context=_MGR,
+        session_factory=sf,
+        as_of_date=_TODAY,
+    )
+    assert res_after is not None
+    assert res_after.projection.productivity.driving_target_minutes == 420
+    assert res_after.coaching_result is not None
+    compared = res_after.coaching_result.compared_review_summary
+    assert compared is not None
+    assert compared.snapshot_id == snap.snapshot_id
+    # Frozen review MUST display its exact original 390m (06:30) target & original KPIs!
+    assert compared.driving_target_minutes == 390
+    assert compared.driving_target_hm == "06:30"
+    assert res_after.view_model.productivity.driving_target_minutes == 420
+    assert res_after.view_model.productivity.driving_target_hm == "07:00"
+    assert (
+        res_after.projection.productivity.adjusted_target_attainment_pct
+        != orig_target_att_pct
+    )
+    assert (
+        res_after.projection.productivity.credited_drive_score_pct != orig_credited_pct
+    )
+
+    comp_df = coach_mod.build_frozen_review_comparison_df(
+        res_after.projection.review_snapshots[0],
+        res_after.projection,
+    )
+    target_row = comp_df.loc[comp_df["Metric"] == "Driving Target"].iloc[0]
+    frozen_col = next(c for c in comp_df.columns if c.startswith("Frozen Review"))
+    current_col = next(c for c in comp_df.columns if c.startswith("Current Scorecard"))
+    assert "06:30" in str(target_row[frozen_col])
+    assert "07:00" in str(target_row[current_col])
+
+
+def test_attached_review_second_write_failure_rolls_back_atomically_with_sanitized_error(
+    monkeypatch: pytest.MonkeyPatch,
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    _, sf = sqlite_env
+    asyncio.run(_seed_scorecard_fixture(sf))
+
+    # Install real SQLite BEFORE INSERT trigger on performance_review_snapshots to abort 2nd write
+    async def _install_abort_trigger() -> None:
+        async with sf() as db:
+            await db.execute(
+                text(
+                    "CREATE TRIGGER abort_review_snapshot "
+                    "BEFORE INSERT ON performance_review_snapshots "
+                    "BEGIN "
+                    "SELECT RAISE(ABORT, 'postgres://secret_user:super_secret_pw@db.internal/prod snapshot failed'); "
+                    "END;"
+                )
+            )
+            await db.commit()
+
+    asyncio.run(_install_abort_trigger())
+
+    rec = _install_fake_widgets(
+        monkeypatch,
+        inputs={
+            "scorecard_date_preset": "Last 14 days",
+            "coaching_date": _TODAY,
+            "coaching_status": CoachingStatus.OPEN.value,
+            "coaching_has_follow_up": True,
+            "coaching_follow_up_date": date(2027, 1, 6),
+            "coaching_agreed_objectives": "Atomic rollback objective",
+            "coaching_manager_notes": "Private note that must not persist",
+            "coaching_attach_review_snapshot": True,
+        },
+        button_clicks={"coaching_create_submit_btn": True},
+    )
+    res = sc_mod.render_driver_scorecard_view(
+        selected_driver_key="scheduler:alex",
+        auth_context=_MGR,
+        session_factory=sf,
+        as_of_date=_TODAY,
+    )
+    assert res is not None
+    assert res.coaching_result is not None
+    assert res.coaching_result.created_coaching is None
+    assert res.coaching_result.saved_review_snapshot is None
+    assert res.coaching_result.error_message is not None
+    assert rec["warnings"] or rec["errors"]
+
+    # Verify zero secret/DSN leakage in all UI messages
+    all_ui_text = " ".join(
+        rec["warnings"] + rec["errors"] + [res.coaching_result.error_message]
+    )
+    assert "postgres://" not in all_ui_text
+    assert "super_secret_pw" not in all_ui_text
+    assert "secret_user" not in all_ui_text
+
+    # Fresh SQLite check: 0 coaching records AND 0 review snapshots persisted!
+    async def _count_rows() -> tuple[int, int]:
+        async with sf() as db:
+            c_rows = (await db.execute(select(DriverCoachingRecordORM))).scalars().all()
+            s_rows = (
+                (await db.execute(select(PerformanceReviewSnapshotORM))).scalars().all()
+            )
+            return len(c_rows), len(s_rows)
+
+    assert asyncio.run(_count_rows()) == (0, 0)
+
+
+def test_mid_form_driver_switch_clears_coaching_draft_and_blocks_stale_submit(
+    monkeypatch: pytest.MonkeyPatch,
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    _, sf = sqlite_env
+    asyncio.run(_seed_scorecard_fixture(sf))
+
+    # 1. Populate Alex's private coaching draft without submitting
+    _install_fake_widgets(
+        monkeypatch,
+        inputs={
+            "scorecard_date_preset": "Last 14 days",
+            "coaching_agreed_objectives": "ALEX_PRIVATE_OBJECTIVE_DRAFT",
+            "coaching_manager_notes": "ALEX_CONFIDENTIAL_MANAGER_NOTE_DO_NOT_LEAK",
+            "coaching_has_follow_up": True,
+            "coaching_follow_up_date": date(2027, 1, 8),
+            "coaching_status": CoachingStatus.IN_PROGRESS.value,
+            "coaching_attach_review_snapshot": True,
+        },
+    )
+    res_alex = sc_mod.render_driver_scorecard_view(
+        selected_driver_key="scheduler:alex",
+        auth_context=_MGR,
+        session_factory=sf,
+        as_of_date=_TODAY,
+    )
+    assert res_alex is not None
+    assert (
+        st.session_state["coaching_manager_notes"]
+        == "ALEX_CONFIDENTIAL_MANAGER_NOTE_DO_NOT_LEAK"
+    )
+    assert st.session_state["coaching_active_driver_key"] == "scheduler:alex"
+
+    # 2. Switch active driver to Blake mid-form -> coaching_* draft MUST be cleared immediately!
+    _install_fake_widgets(
+        monkeypatch,
+        inputs={
+            "scorecard_date_preset": "Last 14 days",
+            "scorecard_driver_key": "scheduler:blake",
+        },
+    )
+    res_blake = sc_mod.render_driver_scorecard_view(
+        selected_driver_key="scheduler:alex",
+        auth_context=_MGR,
+        session_factory=sf,
+        as_of_date=_TODAY,
+    )
+    assert res_blake is not None
+    assert res_blake.driver_key == "scheduler:blake"
+    assert res_blake.coaching_result is not None
+    assert res_blake.coaching_result.state_was_reset is True
+    assert st.session_state["coaching_active_driver_key"] == "scheduler:blake"
+    assert st.session_state.get("coaching_manager_notes", "") == ""
+    assert st.session_state.get("coaching_agreed_objectives", "") == ""
+    assert st.session_state.get("coaching_attach_review_snapshot", False) is False
+
+    # 3. Attempting stale submit targeting Alex while viewing Blake MUST fail with 0 writes!
+    with pytest.raises(ValueError, match="stale"):
+        coach_mod.submit_create_coaching_record(
+            driver_key="scheduler:alex",
+            projection=res_blake.projection,
+            coaching_date=_TODAY,
+            agreed_objectives="ALEX_PRIVATE_OBJECTIVE_DRAFT",
+            manager_notes="ALEX_CONFIDENTIAL_MANAGER_NOTE_DO_NOT_LEAK",
+            auth_context=_MGR,
+            session_factory=sf,
+        )
+    with pytest.raises(ValueError, match="stale"):
+        coach_mod.submit_save_frozen_review(
+            driver_key="scheduler:alex",
+            projection=res_blake.projection,
+            as_of_date=_TODAY,
+            auth_context=_MGR,
+            session_factory=sf,
+        )
+
+    async def _count_all() -> tuple[int, int]:
+        async with sf() as db:
+            c_rows = (await db.execute(select(DriverCoachingRecordORM))).scalars().all()
+            s_rows = (
+                (await db.execute(select(PerformanceReviewSnapshotORM))).scalars().all()
+            )
+            return len(c_rows), len(s_rows)
+
+    assert asyncio.run(_count_all()) == (0, 0)
+
+
+def test_coaching_degraded_db_disables_buttons_and_refuses_writes_with_zero_sql(
+    monkeypatch: pytest.MonkeyPatch,
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    engine, sf = sqlite_env
+    asyncio.run(_seed_scorecard_fixture(sf))
+    win = DateWindow(date(2026, 12, 9), _TODAY)
+    proj = sc_mod.load_driver_scorecard_projection(
+        "scheduler:alex",
+        window=win,
+        auth_context=_MGR,
+        session_factory=sf,
+        as_of_date=_TODAY,
+    )
+
+    st.session_state["db_read_error"] = True
+    rec = _install_fake_widgets(
+        monkeypatch,
+        button_clicks={
+            "coaching_create_submit_btn": True,
+            "coaching_save_frozen_review_btn": True,
+        },
+    )
+
+    sql_count = 0
+
+    @event.listens_for(engine.sync_engine, "before_cursor_execute")
+    def _count_sql(*_args: Any) -> None:
+        nonlocal sql_count
+        sql_count += 1
+
+    res = coach_mod.render_scorecard_coaching_section(
+        projection=proj,
+        db_degraded=True,
+        auth_context=_MGR,
+        session_factory=sf,
+        as_of_date=_TODAY,
+    )
+    assert res is not None
+    assert res.created_coaching is None
+    assert res.saved_review_snapshot is None
+    submit_buttons = {
+        b["key"]: b["disabled"]
+        for b in rec["buttons"]
+        if b["key"] in ("coaching_create_submit_btn", "coaching_save_frozen_review_btn")
+    }
+    assert submit_buttons["coaching_create_submit_btn"] is True
+    assert submit_buttons["coaching_save_frozen_review_btn"] is True
+
+    with pytest.raises(RuntimeError, match="degraded"):
+        coach_mod.submit_create_coaching_record(
+            driver_key="scheduler:alex",
+            projection=proj,
+            coaching_date=_TODAY,
+            agreed_objectives="Blocked objective",
+            db_degraded=True,
+            auth_context=_MGR,
+            session_factory=sf,
+        )
+    with pytest.raises(RuntimeError, match="degraded"):
+        coach_mod.submit_update_coaching_record(
+            coaching_id=1,
+            expected_version=1,
+            driver_key="scheduler:alex",
+            projection=proj,
+            status=CoachingStatus.COMPLETED,
+            db_degraded=True,
+            auth_context=_MGR,
+            session_factory=sf,
+        )
+    with pytest.raises(RuntimeError, match="degraded"):
+        coach_mod.submit_save_frozen_review(
+            driver_key="scheduler:alex",
+            projection=proj,
+            as_of_date=_TODAY,
+            db_degraded=True,
+            auth_context=_MGR,
+            session_factory=sf,
+        )
+
     assert sql_count == 0
