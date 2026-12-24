@@ -16,7 +16,7 @@ import os
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import PurePosixPath, PureWindowsPath
 from zoneinfo import ZoneInfo
@@ -49,6 +49,24 @@ _INT_RE = re.compile(r"^\d+$")
 _PERCENT_RE = re.compile(r"^(?P<num>[+-]?(?:\d+(?:\.\d+)?|\.\d+))\s*%?$")
 _WS_RE = re.compile(r"\s+")
 _CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_WALL_TIME_24_RE = re.compile(r"^(?P<h>\d{1,2}):(?P<m>\d{2})(?::(?P<s>\d{2}))?$")
+_WALL_TIME_12_RE = re.compile(
+    r"^(?P<h>\d{1,2}):(?P<m>\d{2})(?::(?P<s>\d{2}))?\s*(?P<ampm>AM|PM)$",
+    re.IGNORECASE,
+)
+_NAIVE_DATE_TIME_RE = re.compile(
+    r"^(?P<d>\d{4}-\d{2}-\d{2})[ T](?P<h>\d{2}):(?P<m>\d{2})(?::(?P<s>\d{2}))?$"
+)
+_INCOMPLETE_DUTY_NOTE_PATTERNS: tuple[str, ...] = (
+    "incomplete on/off-duty",
+    "incomplete duty",
+    "duty log incomplete",
+    "missing on/off-duty",
+    "missing duty",
+    "missing off-duty",
+    "missing on-duty",
+    "incomplete shift log",
+)
 
 
 @dataclass(frozen=True)
@@ -551,6 +569,248 @@ def _parse_nonneg_int(raw_value: str) -> int:
     if not _INT_RE.match(text):
         raise ValueError(f"Expected non-negative integer, got {raw_value!r}")
     return int(text)
+
+
+def _is_incomplete_duty_note(note: str | None) -> bool:
+    if not note:
+        return False
+    low = note.lower()
+    return any(pat in low for pat in _INCOMPLETE_DUTY_NOTE_PATTERNS)
+
+
+def _parse_yes_no_optional(raw_value: str) -> bool | None:
+    text = raw_value.strip().lower()
+    if not text:
+        return None
+    if text in {"yes", "true", "1", "y"}:
+        return True
+    if text in {"no", "false", "0", "n"}:
+        return False
+    raise ValueError(f"Expected Yes/No boolean value, got {raw_value!r}")
+
+
+@dataclass(frozen=True)
+class _ResolvedTimestamp:
+    utc_dt: datetime | None
+    local_date: date | None
+    local_time: time | None
+    is_overnight: bool = False
+    is_ambiguous: bool = False
+    is_nonexistent: bool = False
+    error_reason: str | None = None
+
+
+def _resolve_naive_pt_datetime(
+    naive_dt: datetime,
+    *,
+    prev_utc: datetime | None,
+) -> _ResolvedTimestamp:
+    """Resolves a naive Pacific Time datetime, detecting DST spring-forward gaps & fall-back folds."""
+    dt0 = naive_dt.replace(tzinfo=HUB_TZ, fold=0)
+    rt0 = dt0.astimezone(UTC).astimezone(HUB_TZ)
+    if rt0.replace(tzinfo=None) != naive_dt:
+        return _ResolvedTimestamp(
+            utc_dt=None,
+            local_date=naive_dt.date(),
+            local_time=naive_dt.time(),
+            is_nonexistent=True,
+            error_reason=(
+                f"Nonexistent Pacific local time during DST spring-forward gap: "
+                f"{naive_dt.strftime('%Y-%m-%d %H:%M:%S')} PT."
+            ),
+        )
+
+    dt1 = naive_dt.replace(tzinfo=HUB_TZ, fold=1)
+    utc0 = dt0.astimezone(UTC)
+    utc1 = dt1.astimezone(UTC)
+    is_ambiguous = dt0.utcoffset() != dt1.utcoffset()
+
+    if is_ambiguous:
+        # If previous event already passed fold=0 (PDT), only fold=1 (PST) is valid.
+        if prev_utc is not None and utc0 < prev_utc <= utc1:
+            return _ResolvedTimestamp(
+                utc_dt=utc1,
+                local_date=naive_dt.date(),
+                local_time=naive_dt.time(),
+                is_ambiguous=True,
+                error_reason=None,
+            )
+        # Both folds are valid without an explicit UTC offset -> flag ambiguous.
+        return _ResolvedTimestamp(
+            utc_dt=utc0,
+            local_date=naive_dt.date(),
+            local_time=naive_dt.time(),
+            is_ambiguous=True,
+            error_reason=(
+                f"Ambiguous Pacific local time during DST fall-back fold: "
+                f"{naive_dt.strftime('%Y-%m-%d %H:%M:%S')} PT (provide ISO-8601 offset)."
+            ),
+        )
+
+    return _ResolvedTimestamp(
+        utc_dt=utc0,
+        local_date=naive_dt.date(),
+        local_time=naive_dt.time(),
+    )
+
+
+def parse_pacific_shift_timestamp(
+    raw_value: str,
+    *,
+    shift_date: date,
+    prev_utc: datetime | None = None,
+    prev_local_date: date | None = None,
+    prev_local_time: time | None = None,
+) -> _ResolvedTimestamp:
+    """Parses either an ISO-8601 timezone-aware timestamp or a legacy PT wall time.
+
+    For legacy wall times (`HH:MM`, `HH:MM:SS`, `H:MM AM/PM`), anchors to `shift_date`
+    (or `prev_local_date`) and resolves overnight rollover when the wall clock moves
+    backward relative to the previous event (except during a DST fall-back fold where
+    `fold=1` on the same date is chronologically later in UTC).
+    """
+    text = raw_value.strip()
+    if not text:
+        return _ResolvedTimestamp(utc_dt=None, local_date=None, local_time=None)
+
+    # 1. Try ISO-8601 timezone-aware timestamp first (must carry explicit offset or Z).
+    if (
+        "T" in text
+        or text.endswith(("Z", "z"))
+        or (len(text) > 10 and ("+" in text[10:] or "-" in text[10:]))
+    ):
+        iso_candidate = f"{text[:-1]}+00:00" if text.endswith(("Z", "z")) else text
+        try:
+            parsed_dt = datetime.fromisoformat(iso_candidate)
+        except ValueError:
+            parsed_dt = None
+        if parsed_dt is not None:
+            if parsed_dt.tzinfo is None or parsed_dt.utcoffset() is None:
+                return _ResolvedTimestamp(
+                    utc_dt=None,
+                    local_date=None,
+                    local_time=None,
+                    error_reason=(
+                        f"ISO-8601 timestamp is missing timezone offset: {raw_value!r}"
+                    ),
+                )
+            utc_dt = parsed_dt.astimezone(UTC)
+            pt_dt = utc_dt.astimezone(HUB_TZ)
+            return _ResolvedTimestamp(
+                utc_dt=utc_dt,
+                local_date=pt_dt.date(),
+                local_time=pt_dt.time(),
+                is_overnight=pt_dt.date() > shift_date,
+            )
+
+    # 2. Naive YYYY-MM-DD HH:MM(:SS) in PT.
+    m_dt = _NAIVE_DATE_TIME_RE.match(text)
+    if m_dt:
+        try:
+            d_part = date.fromisoformat(m_dt.group("d"))
+            h_val = int(m_dt.group("h"))
+            m_val = int(m_dt.group("m"))
+            s_val = int(m_dt.group("s")) if m_dt.group("s") is not None else 0
+            naive = datetime(d_part.year, d_part.month, d_part.day, h_val, m_val, s_val)
+        except ValueError:
+            return _ResolvedTimestamp(
+                utc_dt=None,
+                local_date=None,
+                local_time=None,
+                error_reason=f"Invalid Pacific date/time value: {raw_value!r}",
+            )
+        resolved = _resolve_naive_pt_datetime(naive, prev_utc=prev_utc)
+        return _ResolvedTimestamp(
+            utc_dt=resolved.utc_dt,
+            local_date=resolved.local_date,
+            local_time=resolved.local_time,
+            is_overnight=d_part > shift_date,
+            is_ambiguous=resolved.is_ambiguous,
+            is_nonexistent=resolved.is_nonexistent,
+            error_reason=resolved.error_reason,
+        )
+
+    # 3. Legacy wall time: 24-hour HH:MM(:SS) or 12-hour H:MM(:SS) AM/PM.
+    wall_time: time | None = None
+    m24 = _WALL_TIME_24_RE.match(text)
+    if m24:
+        h_val = int(m24.group("h"))
+        m_val = int(m24.group("m"))
+        s_val = int(m24.group("s")) if m24.group("s") is not None else 0
+        if 0 <= h_val <= 23 and 0 <= m_val <= 59 and 0 <= s_val <= 59:
+            wall_time = time(h_val, m_val, s_val)
+    else:
+        m12 = _WALL_TIME_12_RE.match(text)
+        if m12:
+            h_val = int(m12.group("h"))
+            m_val = int(m12.group("m"))
+            s_val = int(m12.group("s")) if m12.group("s") is not None else 0
+            ampm = m12.group("ampm").upper()
+            if 1 <= h_val <= 12 and 0 <= m_val <= 59 and 0 <= s_val <= 59:
+                if ampm == "AM":
+                    h_24 = 0 if h_val == 12 else h_val
+                else:
+                    h_24 = 12 if h_val == 12 else h_val + 12
+                wall_time = time(h_24, m_val, s_val)
+
+    if wall_time is None:
+        return _ResolvedTimestamp(
+            utc_dt=None,
+            local_date=None,
+            local_time=None,
+            error_reason=f"Invalid time value: {raw_value!r}",
+        )
+
+    anchor_date = prev_local_date if prev_local_date is not None else shift_date
+    overnight = anchor_date > shift_date
+
+    if prev_local_time is not None and wall_time < prev_local_time:
+        # Before rolling to next day, check if same-day DST fall-back fold=1 makes it >= prev_utc.
+        same_day_naive = datetime.combine(anchor_date, wall_time)
+        same_day_dt0 = same_day_naive.replace(tzinfo=HUB_TZ, fold=0)
+        same_day_dt1 = same_day_naive.replace(tzinfo=HUB_TZ, fold=1)
+        if (
+            same_day_dt0.utcoffset() != same_day_dt1.utcoffset()
+            and prev_utc is not None
+            and same_day_dt1.astimezone(UTC) >= prev_utc
+        ):
+            return _ResolvedTimestamp(
+                utc_dt=same_day_dt1.astimezone(UTC),
+                local_date=anchor_date,
+                local_time=wall_time,
+                is_overnight=overnight,
+                is_ambiguous=True,
+                error_reason=None,
+            )
+        anchor_date = anchor_date + timedelta(days=1)
+        overnight = True
+
+    naive_dt = datetime.combine(anchor_date, wall_time)
+    resolved = _resolve_naive_pt_datetime(naive_dt, prev_utc=prev_utc)
+    return _ResolvedTimestamp(
+        utc_dt=resolved.utc_dt,
+        local_date=resolved.local_date,
+        local_time=resolved.local_time,
+        is_overnight=overnight,
+        is_ambiguous=resolved.is_ambiguous,
+        is_nonexistent=resolved.is_nonexistent,
+        error_reason=resolved.error_reason,
+    )
+
+
+def filter_shifts_by_window(
+    shifts: Sequence[ParsedShiftRow],
+    window: DateWindow,
+) -> tuple[tuple[ParsedShiftRow, ...], tuple[ParsedShiftRow, ...]]:
+    """Splits parsed shifts into `(in_window, excluded)` using inclusive PT `shift_date`."""
+    in_win: list[ParsedShiftRow] = []
+    out_win: list[ParsedShiftRow] = []
+    for sh in shifts:
+        if window.contains(sh.shift_date):
+            in_win.append(sh)
+        else:
+            out_win.append(sh)
+    return tuple(in_win), tuple(out_win)
 
 
 # ==============================================================================
@@ -1153,7 +1413,7 @@ def _parse_csv3_rows(
     return tuple(summaries), issues
 
 
-def _parse_csv2_rows_basic(
+def _parse_csv2_rows(
     *,
     filename: str,
     records: Sequence[tuple[int, list[str]]],
@@ -1161,10 +1421,15 @@ def _parse_csv2_rows_basic(
     expected_col_count: int,
     limits: CsvImportLimits,
 ) -> tuple[tuple[ParsedShiftRow, ...], list[PreviewIssue]]:
-    """Parses CSV 2 rows while strictly dropping street-address columns at parse time.
+    """Parses CSV 2 shift rows with strict PT/DST/overnight handling and telemetry quality flags.
 
-    Full Pacific timestamp, overnight, DST, and telemetry-gap semantics are expanded
-    in Task 8.
+    - Explicitly drops street-address columns at parse time (never stored or logged).
+    - Missing/blank duty fields or recognized incomplete duty note -> `on_duty_seconds=None`,
+      `duty_record_incomplete=True`, `ShiftQualityCode.DUTY_LOG_INCOMPLETE` (`GREEN_BLUE`).
+    - Missing `speed_tracked_duration` -> `speed_tracked_seconds=None`,
+      `ShiftQualityCode.MISSING_SPEED_TRACKED_DENOMINATOR` (`YELLOW`).
+    - DST spring-forward gap -> `RED` (`NONEXISTENT_LOCAL_TIME`).
+    - DST fall-back fold without explicit offset/disambiguation -> `RED` + `AMBIGUOUS_LOCAL_TIME`.
     """
     shift_rows: list[ParsedShiftRow] = []
     issues: list[PreviewIssue] = []
@@ -1194,8 +1459,7 @@ def _parse_csv2_rows_basic(
             )
             continue
 
-        # Enforce max_field_length on non-dropped columns (and even dropped columns
-        # to bound memory/work on untrusted uploads without ever logging their value).
+        # Enforce max_field_length on all columns without logging dropped address contents.
         field_too_long = False
         for c_idx, cell in enumerate(row):
             if len(cell) > limits.max_field_length:
@@ -1259,6 +1523,9 @@ def _parse_csv2_rows_basic(
         def _fail(
             field_label: str,
             reason: str,
+            *,
+            code: str = "INVALID_FIELD_VALUE",
+            remedy: str | None = None,
             _phys_row: int = phys_row,
             _drv: str = raw_driver,
         ) -> None:
@@ -1268,19 +1535,20 @@ def _parse_csv2_rows_basic(
                 PreviewIssue(
                     issue_id=_make_issue_id(
                         PreviewSeverity.RED,
-                        "INVALID_FIELD_VALUE",
+                        code,
                         filename,
                         _phys_row,
                         field_label,
                     ),
                     severity=PreviewSeverity.RED,
-                    code="INVALID_FIELD_VALUE",
+                    code=code,
                     filename=filename,
                     physical_row=_phys_row,
                     field_name=field_label,
                     driver_or_shift_alias=_drv,
                     reason=reason,
-                    remedy=f"Correct the value in '{field_label}' and re-upload.",
+                    remedy=remedy
+                    or f"Correct the value in '{field_label}' and re-upload.",
                     source=CsvFileKind.SHIFT_RECORDS,
                 )
             )
@@ -1312,19 +1580,19 @@ def _parse_csv2_rows_basic(
         except ValueError as exc:
             _fail("Total speeding duration (HH:MM)", str(exc))
 
+        raw_on_duty_dur = _cell("total_on_duty_duration")
         on_duty_s: int | None = None
-        if _cell("total_on_duty_duration"):
+        if raw_on_duty_dur:
             try:
-                on_duty_s = parse_duration_to_seconds(_cell("total_on_duty_duration"))
+                on_duty_s = parse_duration_to_seconds(raw_on_duty_dur)
             except ValueError as exc:
                 _fail("Total on-duty duration (HH:MM)", str(exc))
 
+        raw_speed_tracked = _cell("speed_tracked_duration")
         speed_tracked_s: int | None = None
-        if _cell("speed_tracked_duration"):
+        if raw_speed_tracked:
             try:
-                speed_tracked_s = parse_duration_to_seconds(
-                    _cell("speed_tracked_duration")
-                )
+                speed_tracked_s = parse_duration_to_seconds(raw_speed_tracked)
             except ValueError as exc:
                 _fail("Speed-tracked driving duration (HH:MM)", str(exc))
 
@@ -1338,6 +1606,13 @@ def _parse_csv2_rows_basic(
             except ValueError as exc:
                 _fail("Speeding percentage", str(exc))
 
+        target_630: bool | None = None
+        if _cell("target_6h30_achieved"):
+            try:
+                target_630 = _parse_yes_no_optional(_cell("target_6h30_achieved"))
+            except ValueError as exc:
+                _fail("6h30m driving target achieved", str(exc))
+
         if row_failed or shift_dt is None:
             continue
 
@@ -1347,6 +1622,191 @@ def _parse_csv2_rows_basic(
                 f"Speeding duration ({speed_s}s) exceeds speed-tracked duration ({speed_tracked_s}s).",
             )
             continue
+
+        # Parse chronological Pacific shift timestamps with overnight & DST checks.
+        q_codes: list[ShiftQualityCode] = []
+        raw_on_duty_start = _cell("on_duty_start_time")
+        raw_dep = _cell("garage_departure_time")
+        raw_ret = _cell("garage_return_time")
+        raw_off_duty = _cell("off_duty_time")
+
+        ts_fields: tuple[tuple[str, str, str], ...] = (
+            ("on_duty_start_utc", "On-duty start time", raw_on_duty_start),
+            (
+                "first_drive_departure_utc",
+                "Garage departure time (first drive segment start)",
+                raw_dep,
+            ),
+            (
+                "last_drive_return_utc",
+                "Garage return time (last drive segment end)",
+                raw_ret,
+            ),
+            ("off_duty_utc", "Off-duty time", raw_off_duty),
+        )
+        resolved_ts: dict[str, datetime | None] = {
+            "on_duty_start_utc": None,
+            "first_drive_departure_utc": None,
+            "last_drive_return_utc": None,
+            "off_duty_utc": None,
+        }
+        prev_utc: datetime | None = None
+        prev_local_date: date | None = None
+        prev_local_time: time | None = None
+        has_ambiguous_unresolved = False
+
+        for attr_name, field_label, raw_ts in ts_fields:
+            if not raw_ts:
+                continue
+            res_ts = parse_pacific_shift_timestamp(
+                raw_ts,
+                shift_date=shift_dt,
+                prev_utc=prev_utc,
+                prev_local_date=prev_local_date,
+                prev_local_time=prev_local_time,
+            )
+            if res_ts.is_nonexistent:
+                if ShiftQualityCode.NONEXISTENT_LOCAL_TIME not in q_codes:
+                    q_codes.append(ShiftQualityCode.NONEXISTENT_LOCAL_TIME)
+                _fail(
+                    field_label,
+                    res_ts.error_reason
+                    or f"Nonexistent Pacific local time: {raw_ts!r}",
+                    code="NONEXISTENT_LOCAL_TIME",
+                    remedy="Export timezone-aware ISO-8601 timestamps or correct the DST gap time.",
+                )
+                continue
+            if res_ts.is_ambiguous:
+                if ShiftQualityCode.AMBIGUOUS_LOCAL_TIME not in q_codes:
+                    q_codes.append(ShiftQualityCode.AMBIGUOUS_LOCAL_TIME)
+                if res_ts.error_reason is not None:
+                    # Unresolved fall-back fold: emit RED issue so commit blocks until disambiguated,
+                    # while preserving tentative parsed row + AMBIGUOUS_LOCAL_TIME code for inspection.
+                    has_ambiguous_unresolved = True
+                    issues.append(
+                        PreviewIssue(
+                            issue_id=_make_issue_id(
+                                PreviewSeverity.RED,
+                                "AMBIGUOUS_LOCAL_TIME",
+                                filename,
+                                phys_row,
+                                field_label,
+                            ),
+                            severity=PreviewSeverity.RED,
+                            code="AMBIGUOUS_LOCAL_TIME",
+                            filename=filename,
+                            physical_row=phys_row,
+                            field_name=field_label,
+                            driver_or_shift_alias=raw_driver,
+                            reason=res_ts.error_reason,
+                            remedy="Export full ISO-8601 timestamps with explicit UTC offset (-07:00 or -08:00).",
+                            source=CsvFileKind.SHIFT_RECORDS,
+                        )
+                    )
+            elif res_ts.error_reason is not None:
+                _fail(field_label, res_ts.error_reason)
+                continue
+
+            if (
+                res_ts.is_overnight
+                and ShiftQualityCode.OVERNIGHT_RESOLVED not in q_codes
+            ):
+                q_codes.append(ShiftQualityCode.OVERNIGHT_RESOLVED)
+
+            if res_ts.utc_dt is not None:
+                if prev_utc is not None and res_ts.utc_dt < prev_utc:
+                    _fail(
+                        field_label,
+                        f"Timestamp '{raw_ts}' precedes the prior shift event in UTC.",
+                    )
+                    continue
+                resolved_ts[attr_name] = res_ts.utc_dt
+                prev_utc = res_ts.utc_dt
+                prev_local_date = res_ts.local_date
+                prev_local_time = res_ts.local_time
+
+        if row_failed:
+            continue
+
+        # UTC elapsed sanity check across present shift instants (must be <= 24 hours).
+        present_instants = [dt for dt in resolved_ts.values() if dt is not None]
+        if len(present_instants) >= 2:
+            span_seconds = int(
+                (present_instants[-1] - present_instants[0]).total_seconds()
+            )
+            if span_seconds < 0 or span_seconds > 24 * 3600:
+                _fail(
+                    "Off-duty time",
+                    f"Resolved shift span ({span_seconds}s) is outside valid [0, 24h] bounds.",
+                )
+                continue
+
+        # Incomplete duty record classification (`D-014e`): never infer 0!
+        notes = _sanitize_text_note(_cell("data_notes"))
+        duty_incomplete = (
+            on_duty_s is None
+            or not raw_on_duty_start
+            or not raw_off_duty
+            or _is_incomplete_duty_note(notes)
+        )
+        if duty_incomplete:
+            on_duty_s = None
+            if ShiftQualityCode.DUTY_LOG_INCOMPLETE not in q_codes:
+                q_codes.append(ShiftQualityCode.DUTY_LOG_INCOMPLETE)
+            issues.append(
+                PreviewIssue(
+                    issue_id=_make_issue_id(
+                        PreviewSeverity.GREEN_BLUE,
+                        "DUTY_LOG_INCOMPLETE",
+                        filename,
+                        phys_row,
+                        "Total on-duty duration (HH:MM)",
+                    ),
+                    severity=PreviewSeverity.GREEN_BLUE,
+                    code="DUTY_LOG_INCOMPLETE",
+                    filename=filename,
+                    physical_row=phys_row,
+                    field_name="Total on-duty duration (HH:MM)",
+                    driver_or_shift_alias=raw_driver,
+                    reason=(
+                        "Duty log incomplete (blank on/off-duty field or incomplete note); "
+                        "excluded from Avg On-Duty only."
+                    ),
+                    source=CsvFileKind.SHIFT_RECORDS,
+                )
+            )
+
+        # Missing speed-tracked denominator classification (`D-014d`): YELLOW!
+        if speed_tracked_s is None:
+            if ShiftQualityCode.MISSING_SPEED_TRACKED_DENOMINATOR not in q_codes:
+                q_codes.append(ShiftQualityCode.MISSING_SPEED_TRACKED_DENOMINATOR)
+            issues.append(
+                PreviewIssue(
+                    issue_id=_make_issue_id(
+                        PreviewSeverity.YELLOW,
+                        "MISSING_SPEED_TRACKED_DENOMINATOR",
+                        filename,
+                        phys_row,
+                        "Speed-tracked driving duration (HH:MM)",
+                    ),
+                    severity=PreviewSeverity.YELLOW,
+                    code="MISSING_SPEED_TRACKED_DENOMINATOR",
+                    filename=filename,
+                    physical_row=phys_row,
+                    field_name="Speed-tracked driving duration (HH:MM)",
+                    driver_or_shift_alias=raw_driver,
+                    reason=(
+                        "Speed-tracked driving duration is missing; exact shift-level "
+                        "pooled speeding % cannot be computed without a validated CSV 1 bridge."
+                    ),
+                    remedy="Re-export with 'Speed-tracked driving duration (HH:MM)' or acknowledge yellow review.",
+                    source=CsvFileKind.SHIFT_RECORDS,
+                )
+            )
+
+        # Suppress unused variable lint if needed; ambiguous unresolved rows still emit ParsedShiftRow
+        # with AMBIGUOUS_LOCAL_TIME in quality_codes AND RED issue in issues.
+        _ = has_ambiguous_unresolved
 
         shift_rows.append(
             ParsedShiftRow(
@@ -1359,11 +1819,18 @@ def _parse_csv2_rows_basic(
                 speeding_seconds=speed_s,
                 on_duty_seconds=on_duty_s,
                 speed_tracked_seconds=speed_tracked_s,
+                on_duty_start_utc=resolved_ts["on_duty_start_utc"],
+                first_drive_departure_utc=resolved_ts["first_drive_departure_utc"],
+                last_drive_return_utc=resolved_ts["last_drive_return_utc"],
+                off_duty_utc=resolved_ts["off_duty_utc"],
+                duty_record_incomplete=duty_incomplete,
+                quality_codes=tuple(q_codes),
                 external_samsara_id=_cell("samsara_driver_id") or None,
                 samsara_shift_id=_cell("samsara_shift_id") or None,
                 displayed_speeding_pct=disp_pct,
                 displayed_speeding_precision=disp_prec,
-                data_notes_sanitized=_sanitize_text_note(_cell("data_notes")),
+                target_6h30_achieved=target_630,
+                data_notes_sanitized=notes,
             )
         )
 
@@ -1848,7 +2315,7 @@ def parse_samsara_csv_file(
             was_reordered=was_reordered,
         )
 
-    shift_rows, row_issues = _parse_csv2_rows_basic(
+    shift_rows, row_issues = _parse_csv2_rows(
         filename=filename,
         records=data_records,
         col_map=col_map,
@@ -2019,8 +2486,10 @@ __all__ = [
     "compute_file_sha256",
     "detect_csv_kind_from_headers",
     "export_safe_csv",
+    "filter_shifts_by_window",
     "normalize_header_name",
     "parse_duration_to_seconds",
+    "parse_pacific_shift_timestamp",
     "parse_percentage_decimal",
     "parse_samsara_csv_file",
     "parse_samsara_uploads",

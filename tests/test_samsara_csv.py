@@ -5,14 +5,25 @@ from __future__ import annotations
 import ast
 import csv
 import io
-from datetime import date
+from datetime import UTC, date, datetime
+from decimal import Decimal
 from pathlib import Path
 
-from src.performance_models import CsvFileKind, DateWindow, PreviewSeverity
+import pytest
+
+from src.performance_models import (
+    CsvFileKind,
+    DateWindow,
+    PreviewSeverity,
+    ShiftQualityCode,
+)
 from src.samsara_csv import (
     CsvImportLimits,
     RawCsvUpload,
     export_safe_csv,
+    filter_shifts_by_window,
+    parse_duration_to_seconds,
+    parse_percentage_decimal,
     parse_samsara_csv_file,
     parse_samsara_uploads,
 )
@@ -404,3 +415,261 @@ def test_export_safe_csv_neutralizes_formula_injection_including_leading_whitesp
     assert rows[2][1].startswith("'")
     assert rows[2][2] == "-1"
     assert rows[3] == ["Normal Driver", "Safe note", "10"]
+
+
+# ==============================================================================
+# TASK 8: PACIFIC SHIFTS, DURATIONS, DST, AND TELEMETRY GAPS
+# ==============================================================================
+
+
+def test_parse_durations_gt24h_seconds_and_percentage_precision() -> None:
+    """Parses strict HH:MM & HH:MM:SS (>24h included) and preserves Decimal percentage precision."""
+    assert parse_duration_to_seconds("631:10") == 2_272_200
+    assert parse_duration_to_seconds("612:41:05") == 612 * 3600 + 41 * 60 + 5
+    assert parse_duration_to_seconds("00:00") == 0
+    assert parse_duration_to_seconds("00:00:01") == 1
+
+    for bad_dur in ("-01:00", "05:60", "05:00:60", "5:5", "abc", ""):
+        with pytest.raises(ValueError):
+            parse_duration_to_seconds(bad_dur)
+
+    dec2, prec2 = parse_percentage_decimal("0.40%")
+    assert dec2 == Decimal("0.40") and prec2 == 2
+    dec4, prec4 = parse_percentage_decimal("0.4026%")
+    assert dec4 == Decimal("0.4026") and prec4 == 4
+    dec0, prec0 = parse_percentage_decimal("0%")
+    assert dec0 == Decimal(0) and prec0 == 0
+
+    for bad_pct in ("NaN", "Inf", "-1.0%", "100.01%", "abc"):
+        with pytest.raises(ValueError):
+            parse_percentage_decimal(bad_pct)
+
+
+def test_overnight_pacific_shift_and_iso_timestamps() -> None:
+    """Resolves overnight PT wall times by event order with UTC elapsed check, and ISO-8601 offsets."""
+    headers = [*CSV2_HEADERS, "Speed-tracked driving duration (HH:MM:SS)"]
+    row_overnight = [
+        *_sample_csv2_row(
+            shift_date="2026-12-10",
+            on_duty_start="22:30",
+            dep="22:45",
+            ret="04:15",
+            off_duty="04:30",
+            drive="05:00",
+            duty="06:00",
+            brk="01:00",
+            speed="00:00:30",
+            speed_pct="0.17%",
+        ),
+        "04:50:00",
+    ]
+    row_iso = [
+        *_sample_csv2_row(
+            shift_date="2026-12-10",
+            on_duty_start="2026-12-10T14:30:00-08:00",
+            dep="2026-12-10T14:35:00-08:00",
+            ret="2026-12-10T22:04:00-08:00",
+            off_duty="2026-12-10T22:09:00-08:00",
+            drive="06:35:00",
+            duty="07:39:00",
+            brk="01:04:00",
+            speed="00:01:00",
+            speed_pct="0.26%",
+            target="Yes",
+        ),
+        "06:25:00",
+    ]
+    res = parse_samsara_csv_file(
+        RawCsvUpload("shifts.csv", _make_csv_bytes(headers, [row_overnight, row_iso]))
+    )
+    assert not res.has_red_issues
+    assert len(res.shift_rows) == 2
+
+    sh_ov = res.shift_rows[0]
+    assert ShiftQualityCode.OVERNIGHT_RESOLVED in sh_ov.quality_codes
+    assert sh_ov.on_duty_start_utc == datetime(2026, 12, 11, 6, 30, tzinfo=UTC)
+    assert sh_ov.off_duty_utc == datetime(2026, 12, 11, 12, 30, tzinfo=UTC)
+    assert sh_ov.speeding_seconds == 30
+    assert sh_ov.speed_tracked_seconds == 4 * 3600 + 50 * 60
+
+    sh_iso = res.shift_rows[1]
+    assert sh_iso.on_duty_start_utc == datetime(2026, 12, 10, 22, 30, tzinfo=UTC)
+    assert sh_iso.off_duty_utc == datetime(2026, 12, 11, 6, 9, tzinfo=UTC)
+    assert sh_iso.target_6h30_achieved is True
+
+
+def test_dst_spring_forward_gap_and_fall_back_fold_handling() -> None:
+    """Detects DST spring-forward gap (RED) and fall-back fold (ambiguous RED, event-order fold=1, ISO unambiguous)."""
+    headers = [*CSV2_HEADERS, "Speed-tracked driving duration (HH:MM)"]
+
+    # 1. Spring-forward gap: 2026-03-08 02:30 PT does not exist!
+    gap_row = [
+        *_sample_csv2_row(
+            shift_date="2026-03-08",
+            on_duty_start="02:30",
+            dep="03:05",
+            ret="09:30",
+            off_duty="09:40",
+        ),
+        "06:00",
+    ]
+    res_gap = parse_samsara_csv_file(
+        RawCsvUpload("dst_gap.csv", _make_csv_bytes(headers, [gap_row]))
+    )
+    assert res_gap.has_red_issues
+    gap_issue = res_gap.issues[0]
+    assert gap_issue.severity is PreviewSeverity.RED
+    assert gap_issue.code == "NONEXISTENT_LOCAL_TIME"
+    assert gap_issue.physical_row == 2
+    assert gap_issue.field_name == "On-duty start time"
+
+    # 2. Fall-back fold ambiguous legacy wall time: 2026-11-01 01:30 PT (both PDT -07 & PST -08 valid)
+    fold_ambig_row = [
+        *_sample_csv2_row(
+            shift_date="2026-11-01",
+            on_duty_start="01:30",
+            dep="01:35",
+            ret="08:00",
+            off_duty="08:10",
+        ),
+        "06:00",
+    ]
+    res_fold = parse_samsara_csv_file(
+        RawCsvUpload("dst_fold.csv", _make_csv_bytes(headers, [fold_ambig_row]))
+    )
+    assert res_fold.has_red_issues
+    ambig_issues = [i for i in res_fold.issues if i.code == "AMBIGUOUS_LOCAL_TIME"]
+    assert len(ambig_issues) >= 1
+    assert ambig_issues[0].physical_row == 2
+    assert ambig_issues[0].field_name == "On-duty start time"
+    assert len(res_fold.shift_rows) == 1
+    assert ShiftQualityCode.AMBIGUOUS_LOCAL_TIME in res_fold.shift_rows[0].quality_codes
+
+    # 3. Fall-back fold with explicit ISO-8601 offsets (-07:00 PDT then -08:00 PST) -> unambiguous!
+    fold_iso_row = [
+        *_sample_csv2_row(
+            shift_date="2026-11-01",
+            on_duty_start="2026-11-01T01:30:00-07:00",
+            dep="2026-11-01T01:30:00-08:00",
+            ret="2026-11-01T07:30:00-08:00",
+            off_duty="2026-11-01T07:40:00-08:00",
+        ),
+        "06:00",
+    ]
+    res_iso = parse_samsara_csv_file(
+        RawCsvUpload("dst_iso.csv", _make_csv_bytes(headers, [fold_iso_row]))
+    )
+    assert not res_iso.has_red_issues
+    sh = res_iso.shift_rows[0]
+    assert sh.on_duty_start_utc == datetime(2026, 11, 1, 8, 30, tzinfo=UTC)
+    assert sh.first_drive_departure_utc == datetime(2026, 11, 1, 9, 30, tzinfo=UTC)
+
+    # 4. Fall-back fold event-order resolution: 01:45 PDT -> 01:15 PST (30 min later, same date!)
+    fold_order_row = [
+        *_sample_csv2_row(
+            shift_date="2026-11-01",
+            on_duty_start="2026-11-01T01:45:00-07:00",
+            dep="01:15",
+            ret="07:30",
+            off_duty="07:40",
+        ),
+        "06:00",
+    ]
+    res_ord = parse_samsara_csv_file(
+        RawCsvUpload("dst_ord.csv", _make_csv_bytes(headers, [fold_order_row]))
+    )
+    assert not res_ord.has_red_issues
+    sh_ord = res_ord.shift_rows[0]
+    assert sh_ord.on_duty_start_utc == datetime(2026, 11, 1, 8, 45, tzinfo=UTC)
+    assert sh_ord.first_drive_departure_utc == datetime(2026, 11, 1, 9, 15, tzinfo=UTC)
+    assert ShiftQualityCode.AMBIGUOUS_LOCAL_TIME in sh_ord.quality_codes
+
+
+def test_duty_incomplete_missing_tracked_zero_tracked_and_corrupt_time_locations() -> (
+    None
+):
+    """Tests duty_record_incomplete (GREEN_BLUE, never 0), missing tracked (YELLOW), zero tracked, and corrupt times."""
+    # 1. Missing duty fields & recognized incomplete note (never infers 0) + missing speed-tracked (YELLOW)
+    row_blank_duty = _sample_csv2_row(
+        off_duty="", duty="", notes="Incomplete on/off-duty record"
+    )
+    row_note_only_duty = _sample_csv2_row(
+        duty="07:00", notes="Duty log incomplete per ELD sync"
+    )
+    res_gaps = parse_samsara_csv_file(
+        RawCsvUpload(
+            "gaps.csv",
+            _make_csv_bytes(CSV2_HEADERS, [row_blank_duty, row_note_only_duty]),
+        )
+    )
+    assert not res_gaps.has_red_issues
+    assert len(res_gaps.shift_rows) == 2
+    for sh in res_gaps.shift_rows:
+        assert sh.on_duty_seconds is None
+        assert sh.duty_record_incomplete is True
+        assert ShiftQualityCode.DUTY_LOG_INCOMPLETE in sh.quality_codes
+        assert sh.speed_tracked_seconds is None
+        assert ShiftQualityCode.MISSING_SPEED_TRACKED_DENOMINATOR in sh.quality_codes
+    assert any(
+        i.severity is PreviewSeverity.GREEN_BLUE and i.code == "DUTY_LOG_INCOMPLETE"
+        for i in res_gaps.issues
+    )
+    assert any(
+        i.severity is PreviewSeverity.YELLOW
+        and i.code == "MISSING_SPEED_TRACKED_DENOMINATOR"
+        for i in res_gaps.issues
+    )
+
+    # 2. Zero tracked time (00:00 with 00:00 speeding -> valid 0; 00:00 with 00:01 speeding -> RED)
+    headers_trk = [*CSV2_HEADERS, "Speed-tracked driving duration (HH:MM)"]
+    row_zero_ok = [*_sample_csv2_row(speed="00:00", speed_pct="0.00%"), "00:00"]
+    row_zero_bad = [*_sample_csv2_row(speed="00:01", speed_pct="0.27%"), "00:00"]
+    row_corrupt_time = [*_sample_csv2_row(dep="25:99"), "06:00"]
+    res_edge = parse_samsara_csv_file(
+        RawCsvUpload(
+            "edges.csv",
+            _make_csv_bytes(headers_trk, [row_zero_ok, row_zero_bad, row_corrupt_time]),
+        )
+    )
+    assert len(res_edge.shift_rows) == 1
+    assert res_edge.shift_rows[0].speed_tracked_seconds == 0
+    reds = [i for i in res_edge.issues if i.severity is PreviewSeverity.RED]
+    assert len(reds) == 2
+    assert reds[0].physical_row == 3
+    assert reds[0].field_name == "Total speeding duration (HH:MM)"
+    assert reds[1].physical_row == 4
+    assert reds[1].field_name == "Garage departure time (first drive segment start)"
+
+
+def test_exact_parsing_of_104_shift_scorecard_fixture_and_boundary_dates() -> None:
+    """Parses all three fixture CSVs and verifies exact totals, 99/104 duty split, and Dec 8 / Dec 23 exclusion."""
+    win = DateWindow(date(2026, 12, 9), date(2026, 12, 22))
+    bundle = parse_samsara_uploads(
+        [
+            RawCsvUpload("drivers.csv", DRIVERS_CSV.read_bytes()),
+            RawCsvUpload("shifts.csv", SHIFTS_CSV.read_bytes()),
+            RawCsvUpload("hub.csv", HUB_CSV.read_bytes()),
+        ],
+        reporting_window=win,
+    )
+    assert not bundle.has_red_issues
+    assert len(bundle.yellow_issues) == 0  # fixture includes Speed-tracked column
+    assert len(bundle.driver_summaries) == 38
+    assert len(bundle.shift_rows) == 106
+    assert len(bundle.hub_summaries) == 15
+
+    in_win, excluded = filter_shifts_by_window(bundle.shift_rows, win)
+    assert len(in_win) == 104
+    assert sorted(s.samsara_shift_id or "" for s in excluded) == ["S105", "S106"]
+    assert {s.shift_date for s in excluded} == {date(2026, 12, 8), date(2026, 12, 23)}
+
+    assert sum(s.driving_seconds for s in in_win) == 2_272_200
+    complete_duty = [s for s in in_win if not s.duty_record_incomplete]
+    incomplete_duty = [s for s in in_win if s.duty_record_incomplete]
+    assert len(complete_duty) == 99
+    assert len(incomplete_duty) == 5
+    assert all(s.on_duty_seconds is None for s in incomplete_duty)
+    assert sum(s.on_duty_seconds or 0 for s in complete_duty) == 2_548_260
+    assert sum(s.break_seconds for s in in_win) == 399_360
+    assert sum(s.speeding_seconds for s in in_win) == 8_880
+    assert sum(s.speed_tracked_seconds or 0 for s in in_win) == 2_205_660
