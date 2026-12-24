@@ -1228,3 +1228,283 @@ async def test_shift_link_rejects_conflicting_identities_atomically_on_create_an
     assert (
         edited.linked_shift_record_id is None and edited.linked_logical_shift_key == k2
     )
+
+
+@pytest.mark.asyncio
+async def test_reclassify_attendance_incident_by_natural_key_both_types_on_second_session(
+    file_sqlite_db: tuple[
+        AsyncEngine,
+        async_sessionmaker[AsyncSession],
+        AsyncEngine,
+        async_sessionmaker[AsyncSession],
+    ],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Proves natural-key (`record_id=None`) callout & tardiness reclassification without duplicates."""
+    _, writer, _, reader = file_sqlite_db
+
+    # Seed one existing CallOutRecordORM and one existing TardinessRecordORM.
+    async with writer() as db:
+        co = CallOutRecordORM(
+            week_of="2026-12-07",
+            day_idx=2,
+            day_label="Wed 9th",
+            calendar_date="2026-12-09",
+            vehicle="V1",
+            shift="Morning",
+            driver="Alex",
+            vacated_to_open=False,
+            is_excused=False,
+            incident_category="unexcused_callout",
+            notes="Original natural-key callout",
+        )
+        td = TardinessRecordORM(
+            week_of="2026-12-07",
+            day_idx=4,
+            day_label="Fri 11th",
+            calendar_date="2026-12-11",
+            vehicle="V1",
+            shift="Morning",
+            driver="Alex",
+            is_excused=False,
+            incident_category="unexcused_tardy",
+            minutes_late=14,
+            notes="Original natural-key tardy",
+        )
+        db.add_all([co, td])
+        await db.commit()
+        co_id, td_id = int(co.id), int(td.id)
+
+    # 1. Existing call-out reclassified by natural key (`record_id=None`, case-insensitive driver).
+    sched_co = datetime(2026, 12, 9, 14, 0, tzinfo=UTC)
+    canc_co = datetime(2026, 12, 9, 12, 30, tzinfo=UTC)
+    updated_co = await reclassify_attendance_incident(
+        incident_kind="callout",
+        record_id=None,
+        is_excused=True,
+        incident_category="excused_sick",
+        scheduled_start_time=sched_co,
+        cancelled_at=canc_co,
+        notice_minutes=90,
+        notes="Natural-key sick note",
+        calendar_date="2026-12-09",
+        driver_name="alex",
+        vehicle_id="V1",
+        shift_key="Morning",
+        expected_is_excused=False,
+        auth_context=_MGR_1,
+        session_factory=writer,
+    )
+    assert updated_co.event_kind == "callout"
+    assert updated_co.record_id == co_id
+    assert updated_co.is_excused is True
+    assert updated_co.incident_category == "excused_sick"
+    assert updated_co.scheduled_start_utc == sched_co
+    assert updated_co.cancelled_at_utc == canc_co
+    assert updated_co.notice_minutes == 90
+    assert updated_co.notes == "Natural-key sick note"
+
+    # Stale expected_is_excused=False on second session raises PerformanceConflictError without mutation.
+    with pytest.raises(PerformanceConflictError):
+        await reclassify_attendance_incident(
+            incident_kind="callout",
+            record_id=None,
+            is_excused=True,
+            incident_category="excused_pto",
+            notes="Must not overwrite",
+            calendar_date="2026-12-09",
+            driver_name="Alex",
+            vehicle_id="V1",
+            shift_key="Morning",
+            expected_is_excused=False,
+            auth_context=_MGR_2,
+            session_factory=reader,
+        )
+
+    # 2. Grid-only call-out materialized once by natural key (`record_id=None`), then updated in-place.
+    mat_co = await reclassify_attendance_incident(
+        incident_kind="callout",
+        record_id=None,
+        is_excused=True,
+        incident_category="excused_pto",
+        notes="Grid-only materialized",
+        calendar_date="2026-12-10",
+        driver_name="Alex",
+        vehicle_id="V2",
+        shift_key="Afternoon",
+        week_of="2026-12-07",
+        day_idx=3,
+        day_label="Thu 10th",
+        expected_is_excused=False,
+        auth_context=_MGR_1,
+        session_factory=writer,
+    )
+    assert mat_co.record_id is not None
+    assert mat_co.record_id != co_id
+    assert mat_co.is_excused is True
+    assert mat_co.incident_category == "excused_pto"
+
+    # Stale conflict on materialized row from second session rejected.
+    with pytest.raises(PerformanceConflictError):
+        await reclassify_attendance_incident(
+            incident_kind="callout",
+            record_id=None,
+            is_excused=False,
+            incident_category="unexcused_callout",
+            calendar_date="2026-12-10",
+            driver_name="Alex",
+            vehicle_id="V2",
+            shift_key="Afternoon",
+            expected_is_excused=False,
+            auth_context=_MGR_2,
+            session_factory=reader,
+        )
+
+    # Valid follow-up reclassification updates that SAME single materialized row (no duplicate).
+    reupdated_mat = await reclassify_attendance_incident(
+        incident_kind="callout",
+        record_id=None,
+        is_excused=False,
+        incident_category="unexcused_callout",
+        notes="Reclassified unexcused",
+        calendar_date="2026-12-10",
+        driver_name="alex",
+        vehicle_id="V2",
+        shift_key="Afternoon",
+        expected_is_excused=True,
+        auth_context=_MGR_2,
+        session_factory=reader,
+    )
+    assert reupdated_mat.record_id == mat_co.record_id
+    assert reupdated_mat.is_excused is False
+    assert reupdated_mat.incident_category == "unexcused_callout"
+
+    # 3. Existing tardiness reclassified by natural key (`record_id=None`, case-insensitive driver).
+    sched_td = datetime(2026, 12, 11, 14, 0, tzinfo=UTC)
+    arr_td = datetime(2026, 12, 11, 14, 14, tzinfo=UTC)
+    updated_td = await reclassify_attendance_incident(
+        incident_kind="tardiness",
+        record_id=None,
+        is_excused=True,
+        incident_category="excused_tardy",
+        scheduled_start_time=sched_td,
+        actual_arrival_time=arr_td,
+        minutes_late=14,
+        notes="Highway accident verified",
+        calendar_date="2026-12-11",
+        driver_name="ALEX",
+        vehicle_id="V1",
+        shift_key="Morning",
+        expected_is_excused=False,
+        auth_context=_MGR_1,
+        session_factory=writer,
+    )
+    assert updated_td.event_kind == "tardiness"
+    assert updated_td.record_id == td_id
+    assert updated_td.is_excused is True
+    assert updated_td.incident_category == "excused_tardy"
+    assert updated_td.scheduled_start_utc == sched_td
+    assert updated_td.actual_arrival_utc == arr_td
+    assert updated_td.minutes_late == 14
+    assert updated_td.notes == "Highway accident verified"
+
+    # Stale expected_is_excused=False on second session raises PerformanceConflictError without mutation.
+    with pytest.raises(PerformanceConflictError):
+        await reclassify_attendance_incident(
+            incident_kind="tardiness",
+            record_id=None,
+            is_excused=False,
+            incident_category="unexcused_tardy",
+            notes="Must not overwrite tardy",
+            calendar_date="2026-12-11",
+            driver_name="Alex",
+            vehicle_id="V1",
+            shift_key="Morning",
+            expected_is_excused=False,
+            auth_context=_MGR_2,
+            session_factory=reader,
+        )
+
+    # Missing natural-key tardiness row raises PerformanceNotFoundError.
+    with pytest.raises(PerformanceNotFoundError):
+        await reclassify_attendance_incident(
+            incident_kind="tardiness",
+            record_id=None,
+            is_excused=True,
+            calendar_date="2026-12-25",
+            driver_name="Alex",
+            vehicle_id="V1",
+            shift_key="Morning",
+            auth_context=_MGR_1,
+            session_factory=writer,
+        )
+
+    # 4. RBAC fail-closed on natural-key path even with ambient manager in st.session_state.
+    monkeypatch.setattr(
+        st,
+        "session_state",
+        AttrDict({SESSION_MANAGER_EMAIL_KEY: "fleet.manager@example.com"}),
+    )
+    for bad_ctx in (None, _UNAUTH, _DRV_NO_PIN, _DRV_WITH_PIN):
+        with pytest.raises(AuthorizationError):
+            await reclassify_attendance_incident(
+                incident_kind="callout",
+                record_id=None,
+                is_excused=False,
+                calendar_date="2026-12-09",
+                driver_name="Alex",
+                vehicle_id="V1",
+                shift_key="Morning",
+                auth_context=bad_ctx,
+                session_factory=writer,
+            )
+        with pytest.raises(AuthorizationError):
+            await reclassify_attendance_incident(
+                incident_kind="tardiness",
+                record_id=None,
+                is_excused=False,
+                calendar_date="2026-12-11",
+                driver_name="Alex",
+                vehicle_id="V1",
+                shift_key="Morning",
+                auth_context=bad_ctx,
+                session_factory=writer,
+            )
+
+    # 5. Reopen on second independent connection: single owning ledger row per incident, zero exceptions!
+    async with reader() as db:
+        co_rows = (
+            (await db.execute(select(CallOutRecordORM).order_by(CallOutRecordORM.id)))
+            .scalars()
+            .all()
+        )
+        td_rows = (
+            (
+                await db.execute(
+                    select(TardinessRecordORM).order_by(TardinessRecordORM.id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        exc_count = (
+            await db.execute(select(func.count(PerformanceExceptionORM.id)))
+        ).scalar_one()
+
+    assert len(co_rows) == 2
+    assert co_rows[0].id == co_id
+    assert co_rows[0].is_excused is True
+    assert co_rows[0].incident_category == "excused_sick"
+    assert co_rows[0].notes == "Natural-key sick note"
+    assert co_rows[1].id == mat_co.record_id
+    assert co_rows[1].is_excused is False
+    assert co_rows[1].incident_category == "unexcused_callout"
+    assert co_rows[1].notes == "Reclassified unexcused"
+
+    assert len(td_rows) == 1
+    assert td_rows[0].id == td_id
+    assert td_rows[0].is_excused is True
+    assert td_rows[0].incident_category == "excused_tardy"
+    assert td_rows[0].notes == "Highway accident verified"
+
+    assert exc_count == 0
