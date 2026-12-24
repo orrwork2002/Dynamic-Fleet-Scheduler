@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import ast
 import dataclasses
+import re
 from collections.abc import AsyncGenerator
 from datetime import UTC, date, datetime
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 
@@ -54,8 +56,14 @@ from src.performance_models import (
     DriverProductivitySummaryDTO,
     DriverSafetySummaryDTO,
     DriverScorecardProjection,
+    EmployeePrintAttendanceDTO,
     EmployeePrintHubAveragesDTO,
+    EmployeePrintObjectiveDTO,
+    EmployeePrintProductivityDTO,
+    EmployeePrintSafetyDTO,
     EmployeePrintScorecardDTO,
+    EmployeePrintShiftFactDTO,
+    EmployeePrintSignOffDTO,
     ExceptionExclusionFlags,
     PerformanceExceptionCategory,
     SpeedingProvenance,
@@ -64,13 +72,18 @@ from src.performance_service import (
     build_employee_print_projection,
     create_coaching_record,
     create_performance_exception,
+    export_employee_print_document,
 )
 from src.scorecard_export import (
     DEFAULT_REVIEWER_LABEL,
     REDACTED_OTHER_EMPLOYEE_TEXT,
     REDACTED_UNSAFE_CONTENT_TEXT,
+    EmployeePrintDocument,
     build_employee_print_dto,
+    build_employee_print_filename,
     format_employee_speeding_provenance,
+    render_employee_print_html,
+    render_employee_print_html_bytes,
     scrub_employee_free_text,
 )
 from tests.conftest import AttrDict
@@ -918,3 +931,348 @@ def test_speeding_provenance_labels_and_reviewer_label_scrubbing() -> None:
     assert "77" not in dto.safety.provenance_label
     assert dto.sign_off.reviewer_label == DEFAULT_REVIEWER_LABEL
     assert dto.sign_off.review_date == _WINDOW.end_date
+
+
+# ==============================================================================
+# ROW 19b — SAFE SELF-CONTAINED HTML RENDERING & SERVICE EXPORT TESTS
+# ==============================================================================
+
+
+class _HtmlSecurityAuditParser(HTMLParser):
+    """Collects all parsed tags, attributes, and text nodes for strict XSS/remote-fetch audit."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.tags: list[str] = []
+        self.attrs: list[tuple[str, str, str]] = []
+        self.text_chunks: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        self.tags.append(t)
+        for name, val in attrs:
+            self.attrs.append((t, name.lower(), val or ""))
+
+    def handle_data(self, data: str) -> None:
+        self.text_chunks.append(data)
+
+
+def _assert_html_is_self_contained_and_safe(html_text: str) -> _HtmlSecurityAuditParser:
+    parser = _HtmlSecurityAuditParser()
+    parser.feed(html_text)
+    parser.close()
+
+    forbidden_tags = {"script", "iframe", "object", "embed", "link", "base", "applet"}
+    found_forbidden = forbidden_tags.intersection(parser.tags)
+    assert not found_forbidden, f"Forbidden HTML tags present: {found_forbidden}"
+
+    for tag, attr_name, attr_val in parser.attrs:
+        assert not attr_name.startswith("on"), (
+            f"Forbidden event-handler attribute {attr_name!r} on <{tag}>"
+        )
+        if tag == "meta" and attr_name == "http-equiv":
+            assert attr_val.strip().lower() != "refresh", "Forbidden meta refresh"
+        attr_lower = attr_val.lower()
+        for bad_proto in ("http://", "https://", "javascript:", "data:", "//"):
+            assert bad_proto not in attr_lower, (
+                f"Forbidden URL/protocol {bad_proto!r} in attribute {attr_name!r}={attr_val!r}"
+            )
+
+    raw_lower = html_text.lower()
+    for bad_token in (
+        "<script",
+        "<iframe",
+        "<object",
+        "<embed",
+        "<link",
+        "<base",
+        "http://",
+        "https://",
+        "ftp://",
+        "ws://",
+        "wss://",
+        "file://",
+        "javascript:",
+        "vbscript:",
+        "data:text/",
+        "data:image/",
+        "data:;base64",
+        "@import",
+        "url(",
+    ):
+        assert bad_token not in raw_lower, (
+            f"Forbidden active/remote token {bad_token!r} found in rendered HTML"
+        )
+    return parser
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("auth_ctx", "ambient_manager"),
+    [
+        (None, True),
+        (_UNAUTH, False),
+        (_DRV_NO_PIN, False),
+        (_DRV_PIN, False),
+    ],
+)
+async def test_export_employee_print_document_denies_non_managers_before_any_sql(
+    seeded_print_db: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+    monkeypatch: pytest.MonkeyPatch,
+    auth_ctx: AuthContext | None,
+    ambient_manager: bool,
+) -> None:
+    """Every non-manager role fails closed on `export_employee_print_document` before SQL."""
+    engine, factory = seeded_print_db
+    if ambient_manager:
+        monkeypatch.setattr(
+            st,
+            "session_state",
+            AttrDict({SESSION_MANAGER_EMAIL_KEY: "fleet.manager@example.com"}),
+        )
+
+    executed_sql: list[str] = []
+
+    def _track_sql(
+        _conn: Any,
+        _cursor: Any,
+        statement: str,
+        _params: Any,
+        _context: Any,
+        _executemany: Any,
+    ) -> None:
+        executed_sql.append(statement)
+
+    event.listen(engine.sync_engine, "before_cursor_execute", _track_sql)
+    try:
+        with pytest.raises(AuthorizationError):
+            await export_employee_print_document(
+                "scheduler:alex",
+                window=_WINDOW,
+                as_of_date=_AS_OF,
+                auth_context=auth_ctx,
+                session_factory=factory,
+            )
+    finally:
+        event.remove(engine.sync_engine, "before_cursor_execute", _track_sql)
+
+    assert executed_sql == []
+
+
+@pytest.mark.asyncio
+async def test_export_employee_print_document_parity_positive_sections_and_zero_canaries(
+    seeded_print_db: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    """Preview and download return byte-identical self-contained HTML with zero canary leaks."""
+    engine, factory = seeded_print_db
+
+    write_sql: list[str] = []
+
+    def _track_writes(
+        _conn: Any,
+        _cursor: Any,
+        statement: str,
+        _params: Any,
+        _context: Any,
+        _executemany: Any,
+    ) -> None:
+        upper = statement.lstrip().upper()
+        if upper.startswith(("INSERT", "UPDATE", "DELETE")):
+            write_sql.append(statement)
+
+    event.listen(engine.sync_engine, "before_cursor_execute", _track_writes)
+    try:
+        preview_doc = await export_employee_print_document(
+            "scheduler:alex",
+            window=_WINDOW,
+            as_of_date=_AS_OF,
+            auth_context=_MGR,
+            session_factory=factory,
+        )
+        download_doc = await export_employee_print_document(
+            "scheduler:alex",
+            window=_WINDOW,
+            as_of_date=_AS_OF,
+            auth_context=_MGR,
+            session_factory=factory,
+        )
+    finally:
+        event.remove(engine.sync_engine, "before_cursor_execute", _track_writes)
+
+    assert write_sql == []
+    assert isinstance(preview_doc, EmployeePrintDocument)
+    assert isinstance(download_doc, EmployeePrintDocument)
+
+    # Exact byte-for-byte identity across preview & download paths and UTF-8 text view.
+    assert preview_doc.html_bytes == download_doc.html_bytes
+    assert preview_doc.html_text.encode("utf-8") == preview_doc.html_bytes
+    assert preview_doc.html_bytes == render_employee_print_html_bytes(preview_doc.dto)
+    assert preview_doc.filename == "scorecard_alex_2026-12-09_to_2026-12-22.html"
+
+    html_text = preview_doc.html_text
+    assert html_text.startswith("<!DOCTYPE html>")
+    assert "@media print" in html_text
+
+    # Strict HTMLParser DOM/attribute & zero-remote-fetch security audit.
+    _assert_html_is_self_contained_and_safe(html_text)
+
+    # Full raw-HTML byte/text scan (case-insensitive) for ZERO private/other-employee canaries.
+    html_lower = html_text.lower()
+    for canary in (
+        "canary_mgr_note",
+        "canary_other_driver_name",
+        "canary_other_ext_id",
+        "canary_other_alias",
+        "canary_jordan_ext_id",
+        "jordan",
+        "canary_rank_tier",
+        "canary_hard_floor",
+        "canary_raw_reason",
+        "canary_address",
+        "742 evergreen",
+        "999 private",
+        "dispatch@example.com",
+        "fleet.manager@example.com",
+        "postgresql://",
+        "archived:1",
+        "scheduler:alex",
+        "scheduler:jordan",
+    ):
+        assert canary not in html_lower, (
+            f"Private/other-employee canary {canary!r} leaked into rendered print HTML!"
+        )
+
+    # Positive verification of all 7 required employee-facing sections.
+    assert "Alex" in html_text
+    assert "2026-12-09" in html_text and "2026-12-22" in html_text
+    assert "Attendance &amp; Punctuality" in html_text
+    assert "50.0%" in html_text  # on-time %
+    assert "12 min" in html_text  # total / avg minutes late
+    assert "Productivity" in html_text
+    assert "06:00" in html_text  # raw avg driving (360m)
+    assert "07:00" in html_text  # adjusted avg driving (420m)
+    assert "Safety &amp; Speeding" in html_text
+    assert "0.25%" in html_text
+    assert "Exact (Shift-Level)" in html_text
+    assert "Chronological Shift Facts" in html_text
+    assert "Vehicle Issue (Excused)" in html_text
+    assert "Duty log incomplete" in html_text
+    assert "Agreed Coaching Objectives" in html_text
+    assert (
+        "Alex will maintain pre-trip inspection routine and target 6h30m drive time."
+        in html_text
+    )
+    assert "2026-12-29" in html_text
+    assert "Anonymized Hub Averages" in html_text
+    assert "07:30" in html_text  # hub avg on-duty (450m)
+    assert "1-on-1 Sign-Off" in html_text
+    assert "2026-12-23" in html_text
+    assert "Dispatch Manager" in html_text
+    assert "Employee Signature" in html_text
+    assert "Manager Signature" in html_text
+
+
+def test_render_employee_print_html_escapes_xss_redacts_urls_and_sanitizes_filename() -> (
+    None
+):
+    """Active XSS/URL payloads in manual DTO fields are escaped/redacted; filename is path-safe."""
+    hostile_dto = EmployeePrintScorecardDTO(
+        employee_name='../../Alex <script>alert(1)</script> " onmouseover="alert(1)',
+        window=_WINDOW,
+        attendance=EmployeePrintAttendanceDTO(
+            scheduled_shifts=2,
+            unexcused_absences=0,
+            excused_absences=0,
+            unexcused_tardies=0,
+            excused_tardies=0,
+            on_time_pct=100.0,
+        ),
+        productivity=EmployeePrintProductivityDTO(
+            total_shifts=1,
+            raw_avg_driving_seconds=23400.0,
+            adjusted_avg_driving_seconds=23400.0,
+            avg_on_duty_seconds=27000.0,
+            duty_eligible_n=1,
+            avg_break_seconds=1800.0,
+            shifts_gte_target=1,
+            driving_target_minutes=390,
+            shifts_lt_6h=0,
+        ),
+        safety=EmployeePrintSafetyDTO(
+            total_speeding_seconds=0,
+            pooled_speeding_pct=0.0,
+            provenance_label="Exact (Shift-Level)",
+        ),
+        shift_facts=(
+            EmployeePrintShiftFactDTO(
+                shift_date=date(2026, 12, 10),
+                driving_seconds=23400,
+                on_duty_seconds=27000,
+                break_seconds=1800,
+                speeding_seconds=0,
+                status_label='<img src=x onerror="alert(1)"> https://evil.example/leak',
+            ),
+        ),
+        agreed_objectives=(
+            EmployeePrintObjectiveDTO(
+                coaching_date=date(2026, 12, 15),
+                agreed_objectives='<script>alert("xss")</script> Focus on pre-trip checks.',
+                status=CoachingStatus.OPEN,
+                follow_up_date=date(2026, 12, 29),
+            ),
+            EmployeePrintObjectiveDTO(
+                coaching_date=date(2026, 12, 16),
+                agreed_objectives="Visit https://evil.example/leak or javascript:alert(1)",
+                status=CoachingStatus.IN_PROGRESS,
+            ),
+            EmployeePrintObjectiveDTO(
+                coaching_date=date(2026, 12, 17),
+                agreed_objectives="Email secret@example.com with postgresql://u:p@h/db",
+                status=CoachingStatus.OPEN,
+            ),
+            EmployeePrintObjectiveDTO(
+                coaching_date=date(2026, 12, 18),
+                agreed_objectives="Review the data: shift lengths improved.",
+                status=CoachingStatus.OPEN,
+            ),
+            EmployeePrintObjectiveDTO(
+                coaching_date=date(2026, 12, 19),
+                agreed_objectives="Payload data:text/html,<script>alert(1)</script>",
+                status=CoachingStatus.OPEN,
+            ),
+            EmployeePrintObjectiveDTO(
+                coaching_date=date(2026, 12, 20),
+                agreed_objectives="Download ftp://files.example.com/a or vbscript:msgbox(1)",
+                status=CoachingStatus.OPEN,
+            ),
+        ),
+        hub_averages=EmployeePrintHubAveragesDTO(
+            hub_avg_driving_seconds=22800.0,
+            hub_avg_on_duty_seconds=26400.0,
+            hub_avg_break_seconds=1800.0,
+            hub_pooled_speeding_pct=0.35,
+        ),
+        sign_off=EmployeePrintSignOffDTO(
+            review_date=date(2026, 12, 23),
+            reviewer_label='<script>evil()</script> " onclick="steal()',
+        ),
+    )
+
+    rendered = render_employee_print_html(hostile_dto)
+    _assert_html_is_self_contained_and_safe(rendered)
+
+    # Escaped XSS text is inert (no raw <script> or unescaped event attributes).
+    assert "&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;" in rendered
+    assert "Review the data: shift lengths improved." in rendered
+    assert "evil.example" not in rendered.lower()
+    assert "files.example.com" not in rendered.lower()
+    assert "secret@example.com" not in rendered.lower()
+    assert REDACTED_UNSAFE_CONTENT_TEXT in rendered
+
+    # Path traversal and special chars stripped from download filename.
+    filename = build_employee_print_filename(hostile_dto)
+    assert filename.endswith("_2026-12-09_to_2026-12-22.html")
+    assert "/" not in filename
+    assert "\\" not in filename
+    assert ".." not in filename
+    assert re.fullmatch(r"[a-z0-9_.-]+\.html", filename) is not None

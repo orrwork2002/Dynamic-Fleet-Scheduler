@@ -80,7 +80,13 @@ from src.performance_store import (
     update_coaching_record_in_session,
     update_performance_exception_in_session,
 )
-from src.scorecard_export import DEFAULT_REVIEWER_LABEL, build_employee_print_dto
+from src.scorecard_export import (
+    DEFAULT_REVIEWER_LABEL,
+    EmployeePrintDocument,
+    build_employee_print_dto,
+    build_employee_print_filename,
+    render_employee_print_html_bytes,
+)
 from src.swap_routes import AttendanceConflictError, update_call_out_excused
 
 logger = logging.getLogger(__name__)
@@ -1255,8 +1261,44 @@ async def build_employee_print_projection(
     return await _run_read(_op, session_factory=session_factory)
 
 
+async def export_employee_print_document(
+    driver_identity_or_key: CanonicalDriverIdentity | str,
+    *,
+    window: DateWindow,
+    as_of_date: date | None = None,
+    review_date: date | None = None,
+    reviewer_label: str = DEFAULT_REVIEWER_LABEL,
+    include_employee_signature_line: bool = True,
+    include_manager_signature_line: bool = True,
+    auth_context: AuthContext | None = None,
+    session_factory: SessionFactory | None = None,
+) -> EmployeePrintDocument:
+    """Builds the Manager-only self-contained HTML print document (preview & download).
+
+    Reuses `build_employee_print_projection(...)` so explicit manager authorization is
+    enforced before any SQL and both preview and download receive identical UTF-8 bytes.
+    """
+    dto = await build_employee_print_projection(
+        driver_identity_or_key,
+        window=window,
+        as_of_date=as_of_date,
+        review_date=review_date,
+        reviewer_label=reviewer_label,
+        include_employee_signature_line=include_employee_signature_line,
+        include_manager_signature_line=include_manager_signature_line,
+        auth_context=auth_context,
+        session_factory=session_factory,
+    )
+    return EmployeePrintDocument(
+        dto=dto,
+        html_bytes=render_employee_print_html_bytes(dto),
+        filename=build_employee_print_filename(dto),
+    )
+
+
 __all__ = [
     "DailyTrendPointDTO",
+    "EmployeePrintDocument",
     "PerformanceConflictError",
     "PerformanceImmutableError",
     "PerformanceNotFoundError",
@@ -1266,6 +1308,7 @@ __all__ = [
     "build_employee_print_projection",
     "create_coaching_record",
     "create_performance_exception",
+    "export_employee_print_document",
     "get_coaching_record",
     "get_performance_exception",
     "get_performance_exception_audit_logs",
