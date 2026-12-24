@@ -24,6 +24,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from decimal import Decimal
 from enum import StrEnum
 from types import MappingProxyType
 from typing import Any, TypeVar
@@ -1179,6 +1180,16 @@ def _assert_no_provisional_token(value: str, field_name: str) -> None:
         )
 
 
+def _canonical_decimal_snapshot_str(value: Decimal | None) -> str | None:
+    """Formats a persisted `Numeric` Decimal canonically across SQLite/PG round-trips."""
+    if value is None:
+        return None
+    dec = Decimal(str(value))
+    if dec == 0:
+        return "0"
+    return format(dec.normalize(), "f")
+
+
 def serialize_shift_record_snapshot(row: SamsaraShiftRecordORM) -> dict[str, Any]:
     """Serializes a `SamsaraShiftRecordORM` into a canonical JSON-safe revision snapshot."""
 
@@ -1205,10 +1216,8 @@ def serialize_shift_record_snapshot(row: SamsaraShiftRecordORM) -> dict[str, Any
             if row.speed_tracked_seconds is not None
             else None
         ),
-        "displayed_speeding_pct": (
-            str(row.displayed_speeding_pct)
-            if row.displayed_speeding_pct is not None
-            else None
+        "displayed_speeding_pct": _canonical_decimal_snapshot_str(
+            row.displayed_speeding_pct
         ),
         "duty_record_incomplete": bool(row.duty_record_incomplete),
         "quality_codes_json": [str(c) for c in (row.quality_codes_json or ())],
