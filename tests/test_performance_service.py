@@ -14,7 +14,7 @@ from typing import Any
 import pytest
 import pytest_asyncio
 import streamlit as st
-from sqlalchemy import event, func, select
+from sqlalchemy import event, func, select, text
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -55,6 +55,7 @@ from src.performance_models import (
     PerformanceExceptionCategory,
     SamsaraShiftRecordDTO,
     SpeedingProvenance,
+    SummaryValidationResult,
 )
 from src.performance_service import (
     create_performance_exception,
@@ -1206,3 +1207,215 @@ async def test_unified_incidents_diagnose_malformed_dates_without_leaking_pii(
             expected_valid
         )
         assert [r for r in caplog.records if r.levelno == logging.WARNING] == []
+
+
+@pytest.mark.asyncio
+async def test_hub_summary_malformed_validation_state_warns_safely_without_inventing_verified_data(
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession], str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """R11: Invalid persisted hub validation_result emits safe diagnostics and stays UNVALIDATED."""
+    _, factory, _ = sqlite_env
+    canaries = (
+        "BOGUS_CanaryDriverPII_Status",
+        "CanaryDriverPII",
+        "CanaryHubJsonSecret",
+        "CanaryMetricName",
+        "CanaryBasisNoteSecret",
+        "CanaryBoolSecret",
+        "CanaryNonMappingSecret",
+        "NonStringVal",
+        "EmptyStringVal",
+        "NonMappingVal",
+    )
+
+    async with factory() as seed_db:
+        batch = SamsaraImportBatchORM(
+            status="committed",
+            window_start_date=_WINDOW.start_date,
+            window_end_date=_WINDOW.end_date,
+            source_basenames_json=["hub.csv"],
+            file_sha256_hashes_json={"hub.csv": "sha-r11"},
+            content_set_digest="digest-r11",
+            preview_digest="preview-r11",
+            actor="fleet.manager@example.com",
+            committed_at=datetime(2026, 12, 23, 18, 0, tzinfo=UTC),
+        )
+        seed_db.add(batch)
+        await seed_db.flush()
+        batch_id = int(batch.id)
+
+        valid_verified = SamsaraHubSummaryORM(
+            batch_id=batch_id,
+            metric_name="Total Shifts",
+            value_text="12",
+            numeric_value=Decimal(12),
+            unit="shifts",
+            validation_delta_json={
+                "validation_result": "validated",
+                "validation_delta": "0",
+            },
+        )
+        valid_mismatched = SamsaraHubSummaryORM(
+            batch_id=batch_id,
+            metric_name="Avg Drive",
+            value_text="390",
+            numeric_value=Decimal(390),
+            unit="minutes",
+            validation_delta_json={
+                "validation_result": "mismatched",
+                "validation_delta": "1.5",
+            },
+        )
+        valid_absent_key = SamsaraHubSummaryORM(
+            batch_id=batch_id,
+            metric_name="Notes Only",
+            value_text="N/A",
+            validation_delta_json={"delta_seconds": 0},
+        )
+        bad_string_row = SamsaraHubSummaryORM(
+            batch_id=batch_id,
+            metric_name="CanaryMetricName",
+            value_text="42",
+            numeric_value=Decimal(42),
+            basis_note="CanaryBasisNoteSecret",
+            validation_delta_json={
+                "validation_result": "BOGUS_CanaryDriverPII_Status",
+                "notes": "CanaryHubJsonSecret",
+            },
+        )
+        bad_non_string_row = SamsaraHubSummaryORM(
+            batch_id=batch_id,
+            metric_name="NonStringVal",
+            value_text="10",
+            validation_delta_json={
+                "validation_result": False,
+                "secret": "CanaryBoolSecret",
+            },
+        )
+        bad_empty_string_row = SamsaraHubSummaryORM(
+            batch_id=batch_id,
+            metric_name="EmptyStringVal",
+            value_text="5",
+            validation_delta_json={"validation_result": "   "},
+        )
+        bad_non_mapping_row = SamsaraHubSummaryORM(
+            batch_id=batch_id,
+            metric_name="NonMappingVal",
+            value_text="7",
+            validation_delta_json={},
+        )
+        seed_db.add_all(
+            [
+                valid_verified,
+                valid_mismatched,
+                valid_absent_key,
+                bad_string_row,
+                bad_non_string_row,
+                bad_empty_string_row,
+                bad_non_mapping_row,
+            ]
+        )
+        await seed_db.flush()
+        bad_ids = (
+            int(bad_string_row.id),
+            int(bad_non_string_row.id),
+            int(bad_empty_string_row.id),
+            int(bad_non_mapping_row.id),
+        )
+        valid_ids = (
+            int(valid_verified.id),
+            int(valid_mismatched.id),
+            int(valid_absent_key.id),
+        )
+        await seed_db.execute(
+            text(
+                "UPDATE samsara_hub_summaries "
+                "SET validation_delta_json = :raw_json "
+                "WHERE id = :row_id"
+            ),
+            {
+                "raw_json": json.dumps(["CanaryNonMappingSecret"]),
+                "row_id": int(bad_non_mapping_row.id),
+            },
+        )
+        await seed_db.commit()
+
+    def _assert_safe_diagnostics(records: list[logging.LogRecord]) -> None:
+        warns = [rec for rec in records if rec.levelno == logging.WARNING]
+        assert len(warns) == len(bad_ids)
+        assert all(rec.name == "src.performance_store" for rec in warns)
+        msgs = [rec.getMessage() for rec in warns]
+        for bad_id in bad_ids:
+            assert any(
+                "event=invalid_hub_summary_validation_result" in m
+                and "source_table=samsara_hub_summaries" in m
+                and f"record_id={bad_id}" in m
+                for m in msgs
+            ), msgs
+        for valid_id in valid_ids:
+            assert all(f"record_id={valid_id}" not in m for m in msgs), msgs
+        for rec in records:
+            msg = rec.getMessage()
+            for canary in canaries:
+                assert canary not in msg
+
+    # 1. Direct bundle read verifies both DTO projection and safe structured diagnostics
+    async with factory() as read_db:
+        caplog.clear()
+        with caplog.at_level(logging.WARNING):
+            bundle = await load_performance_data_bundle_in_session(
+                read_db,
+                window=_WINDOW,
+                auth_context=_MGR,
+                as_of_date=date(2026, 12, 22),
+                include_previous_window=False,
+                include_coaching_and_reviews=False,
+                seed_defaults=False,
+            )
+        _assert_safe_diagnostics(caplog.records)
+
+    by_metric = {h.metric_name: h for h in bundle.hub_summaries}
+    assert set(by_metric.keys()) == {
+        "Total Shifts",
+        "Avg Drive",
+        "Notes Only",
+        "CanaryMetricName",
+        "NonStringVal",
+        "EmptyStringVal",
+        "NonMappingVal",
+    }
+    # Valid sibling summaries remain completely unchanged
+    assert by_metric["Total Shifts"].validation_result is (
+        SummaryValidationResult.VALIDATED
+    )
+    assert by_metric["Total Shifts"].validation_delta == Decimal(0)
+    assert by_metric["Avg Drive"].validation_result is (
+        SummaryValidationResult.MISMATCHED
+    )
+    assert by_metric["Avg Drive"].validation_delta == Decimal("1.5")
+    assert by_metric["Notes Only"].validation_result is (
+        SummaryValidationResult.UNVALIDATED
+    )
+    # Malformed rows never invent VALIDATED / verified state
+    for bad_metric in (
+        "CanaryMetricName",
+        "NonStringVal",
+        "EmptyStringVal",
+        "NonMappingVal",
+    ):
+        assert by_metric[bad_metric].validation_result is (
+            SummaryValidationResult.UNVALIDATED
+        )
+
+    # 2. Service-layer hub overview read surfaces the same safe diagnostics cleanly
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        overview = await load_hub_overview(
+            window=_WINDOW,
+            as_of_date=date(2026, 12, 22),
+            auth_context=_MGR,
+            session_factory=factory,
+        )
+    assert overview.total_shifts == 0
+    _assert_safe_diagnostics(caplog.records)

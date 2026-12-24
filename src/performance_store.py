@@ -86,6 +86,7 @@ logger = logging.getLogger(__name__)
 _UNSET: Any = object()
 
 VALID_EXCEPTION_UPDATE_ACTIONS: frozenset[str] = frozenset({"update", "reclassify"})
+EVENT_INVALID_HUB_SUMMARY_VALIDATION: str = "invalid_hub_summary_validation_result"
 
 
 # ==============================================================================
@@ -1244,16 +1245,41 @@ def _driver_summary_orm_to_dto(
 
 
 def _hub_summary_orm_to_dto(row: SamsaraHubSummaryORM) -> SamsaraHubSummaryDTO:
-    val_meta = (
-        row.validation_delta_json
-        if isinstance(row.validation_delta_json, Mapping)
-        else {}
+    safe_record_id = (
+        str(row.id)
+        if isinstance(row.id, int) and not isinstance(row.id, bool)
+        else "unknown"
     )
-    raw_result = str(val_meta.get("validation_result") or "unvalidated").strip().lower()
-    try:
-        val_result = SummaryValidationResult(raw_result)
-    except ValueError:
+    malformed_validation = False
+    val_meta: Mapping[str, Any]
+    if row.validation_delta_json is None:
+        val_meta = {}
+    elif isinstance(row.validation_delta_json, Mapping):
+        val_meta = row.validation_delta_json
+    else:
+        malformed_validation = True
+        val_meta = {}
+
+    raw_result_val = val_meta.get("validation_result")
+    if raw_result_val is None:
         val_result = SummaryValidationResult.UNVALIDATED
+    elif not isinstance(raw_result_val, str):
+        malformed_validation = True
+        val_result = SummaryValidationResult.UNVALIDATED
+    else:
+        try:
+            val_result = SummaryValidationResult(raw_result_val.strip().lower())
+        except ValueError:
+            malformed_validation = True
+            val_result = SummaryValidationResult.UNVALIDATED
+
+    if malformed_validation:
+        logger.warning(
+            "event=%s source_table=%s record_id=%s",
+            EVENT_INVALID_HUB_SUMMARY_VALIDATION,
+            "samsara_hub_summaries",
+            safe_record_id,
+        )
     raw_delta = val_meta.get("validation_delta")
     val_delta = Decimal(str(raw_delta)) if raw_delta is not None else None
     raw_dur = val_meta.get("duration_seconds")
@@ -2681,6 +2707,7 @@ async def list_review_snapshots_in_session(
 
 
 __all__ = [
+    "EVENT_INVALID_HUB_SUMMARY_VALIDATION",
     "VALID_EXCEPTION_UPDATE_ACTIONS",
     "PerformanceArchivedDriverDTO",
     "PerformanceConflictError",
