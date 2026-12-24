@@ -76,7 +76,9 @@ from src.schedule_ledger_store import (
     decode_meta_json_payload,
     ingest_serialized_block_dict,
     ingest_serialized_grid_slots,
+    load_schedule_and_attendance_in_session,
     load_schedule_slots_in_session,
+    parse_iso_ledger_date,
 )
 from tests.conftest import AttrDict
 
@@ -1213,8 +1215,16 @@ _FORBIDDEN_DIRECT_SCHEDULE_ORMS: frozenset[str] = frozenset(
 )
 
 
+_FORBIDDEN_DIRECT_ATTENDANCE_ORMS: frozenset[str] = frozenset(
+    {
+        "CallOutRecordORM",
+        "TardinessRecordORM",
+    }
+)
+
+
 def test_schedule_ledger_store_layer_boundaries_and_single_decoder_ownership() -> None:
-    """R07/R08: Enforces strict lower-layer imports, zero commit/rollback, and single slot-loader ownership."""
+    """R07/R08/R09: Enforces strict lower-layer imports, zero commit/rollback, and single ledger ownership."""
     ledger_path = _REPO_ROOT / "src" / "schedule_ledger_store.py"
     assert ledger_path.is_file(), "src/schedule_ledger_store.py must exist"
 
@@ -1242,7 +1252,7 @@ def test_schedule_ledger_store_layer_boundaries_and_single_decoder_ownership() -
         "src/schedule_ledger_store.py must never call .rollback() on a caller-owned session"
     )
 
-    expected_imports = {"load_schedule_slots_in_session"}
+    expected_imports = {"load_schedule_and_attendance_in_session"}
     for store_rel in ("src/ranking_store.py", "src/performance_store.py"):
         store_tree = ast.parse((_REPO_ROOT / store_rel).read_text(encoding="utf-8"))
         defined_funcs = {
@@ -1270,9 +1280,34 @@ def test_schedule_ledger_store_layer_boundaries_and_single_decoder_ownership() -
         )
         direct_schedule_orms = imported_from_db & _FORBIDDEN_DIRECT_SCHEDULE_ORMS
         assert not direct_schedule_orms, (
-            f"{store_rel} must delegate schedule queries to load_schedule_slots_in_session "
+            f"{store_rel} must delegate schedule queries to schedule_ledger_store "
             f"instead of importing {direct_schedule_orms}"
         )
+        if store_rel == "src/ranking_store.py":
+            direct_att_orms = imported_from_db & _FORBIDDEN_DIRECT_ATTENDANCE_ORMS
+            assert not direct_att_orms, (
+                f"{store_rel} must delegate attendance ledger queries to "
+                f"load_schedule_and_attendance_in_session instead of importing {direct_att_orms}"
+            )
+        else:
+            bundle_fn = next(
+                (
+                    node
+                    for node in ast.walk(store_tree)
+                    if isinstance(node, ast.AsyncFunctionDef)
+                    and node.name == "load_performance_data_bundle_in_session"
+                ),
+                None,
+            )
+            assert bundle_fn is not None
+            bundle_names = {
+                n.id for n in ast.walk(bundle_fn) if isinstance(n, ast.Name)
+            }
+            direct_bundle_orms = bundle_names & _FORBIDDEN_DIRECT_ATTENDANCE_ORMS
+            assert not direct_bundle_orms, (
+                "load_performance_data_bundle_in_session must delegate attendance ledger "
+                f"queries to load_schedule_and_attendance_in_session: {direct_bundle_orms}"
+            )
 
 
 @pytest.mark.asyncio
@@ -1911,3 +1946,473 @@ async def test_malformed_assignment_calendar_date_in_range_emits_safe_warning_an
         assert len(caplog.records) == 1
         for canary in canaries:
             assert canary not in caplog.records[0].getMessage()
+
+
+# ==============================================================================
+# R09: UNIFIED ATTENDANCE LEDGER RESOLUTION & MALFORMED DATE DIAGNOSTICS
+# ==============================================================================
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("denied_ctx", [None, _UNAUTH, _DRV_NO_PIN, _DRV_PIN])
+async def test_load_schedule_and_attendance_in_session_fails_closed_before_sql(
+    async_db_engine: AsyncEngine,
+    fake_session_state: AttrDict,
+    denied_ctx: AuthContext | None,
+) -> None:
+    """R09: `load_schedule_and_attendance_in_session` rejects non-managers BEFORE any SQL."""
+    factory = async_sessionmaker(
+        bind=async_db_engine,
+        class_=AsyncSession,
+        expire_on_commit=False,
+        autoflush=False,
+    )
+    executed_sql: list[str] = []
+
+    def _capture_sql(
+        _conn: Any,
+        _cursor: Any,
+        statement: str,
+        _parameters: Any,
+        _context: Any,
+        _executemany: Any,
+    ) -> None:
+        executed_sql.append(statement)
+
+    fake_session_state[SESSION_MANAGER_EMAIL_KEY] = "fleet.manager@example.com"
+    event.listen(async_db_engine.sync_engine, "before_cursor_execute", _capture_sql)
+    try:
+        with (
+            patch.object(st, "session_state", fake_session_state),
+            patch.dict(
+                os.environ,
+                {
+                    "DESIGNATED_MANAGER_EMAILS": "fleet.manager@example.com",
+                    "MANAGER_PIN": "909090",
+                },
+                clear=False,
+            ),
+        ):
+            async with factory() as db:
+                executed_sql.clear()
+                with pytest.raises(AuthorizationError):
+                    await load_schedule_and_attendance_in_session(
+                        db,
+                        start_date=_START_DATE,
+                        end_date=_END_DATE,
+                        auth_context=denied_ctx,
+                    )
+                assert executed_sql == [], (
+                    f"load_schedule_and_attendance_in_session ran SQL on denied auth: {executed_sql}"
+                )
+    finally:
+        event.remove(async_db_engine.sync_engine, "before_cursor_execute", _capture_sql)
+
+
+@pytest.mark.asyncio
+async def test_load_schedule_and_attendance_resolves_tie_breaks_overrides_vacated_and_boundaries_once(
+    async_db_engine: AsyncEngine,
+) -> None:
+    """R09: One shared loader resolves call-outs & tardies once with timing metadata & single-read SQL."""
+    factory = async_sessionmaker(
+        bind=async_db_engine,
+        class_=AsyncSession,
+        expire_on_commit=False,
+        autoflush=False,
+    )
+    co_start_utc = datetime(2026, 12, 13, 14, 0, tzinfo=UTC)
+    co_cancel_utc = datetime(2026, 12, 13, 13, 15, tzinfo=UTC)
+    td_start_utc = datetime(2026, 12, 9, 14, 0, tzinfo=UTC)
+    td_arrival_utc = datetime(2026, 12, 9, 14, 12, tzinfo=UTC)
+
+    async with factory() as seed_db:
+        seeded_ids = await _seed_five_source_db(seed_db)
+        # Attach explicit UTC timing timestamps on winning rows to verify full metadata fidelity.
+        co_vac = await seed_db.get(CallOutRecordORM, seeded_ids["co_vacated_alex_id"])
+        assert co_vac is not None
+        co_vac.scheduled_start_time = co_start_utc
+        co_vac.cancelled_at = co_cancel_utc
+        co_vac.notes = "Vacated timing proof"
+
+        td_row = await seed_db.get(
+            TardinessRecordORM, seeded_ids["td_alex_newer_ts_lower_id"]
+        )
+        assert td_row is not None
+        td_row.scheduled_start_time = td_start_utc
+        td_row.actual_arrival_time = td_arrival_utc
+        td_row.notes = "Tardy timing proof"
+        await seed_db.commit()
+
+    executed_sql: list[str] = []
+
+    def _capture_sql(
+        _conn: Any,
+        _cursor: Any,
+        statement: str,
+        _parameters: Any,
+        _context: Any,
+        _executemany: Any,
+    ) -> None:
+        executed_sql.append(statement)
+
+    def _assert_single_ledger_reads(label: str) -> None:
+        lowered = [s.lower() for s in executed_sql]
+        assert not [s for s in lowered if "historical_driver_stats" in s], label
+        for table_name in (
+            "assignment_records",
+            "active_schedule_metadata",
+            "historical_cycle_records",
+            "call_out_records",
+            "tardiness_records",
+        ):
+            hits = [s for s in lowered if f"from {table_name}" in s]
+            assert len(hits) == 1, (
+                f"{label}: expected 1 read from {table_name}, got {len(hits)}"
+            )
+
+    event.listen(async_db_engine.sync_engine, "before_cursor_execute", _capture_sql)
+    try:
+        async with factory() as direct_db:
+            executed_sql.clear()
+            ledger = await load_schedule_and_attendance_in_session(
+                direct_db,
+                start_date=_START_DATE,
+                end_date=_END_DATE,
+                auth_context=_MGR,
+            )
+            _assert_single_ledger_reads(
+                "direct.load_schedule_and_attendance_in_session"
+            )
+
+        async with factory() as rank_db:
+            executed_sql.clear()
+            rank_sums = await load_db_attendance_summaries(
+                rank_db,
+                lookback_days=_LOOKBACK_DAYS,
+                as_of_date=_END_DATE,
+                auth_context=_MGR,
+            )
+            _assert_single_ledger_reads("ranking_store.load_db_attendance_summaries")
+
+        async with factory() as perf_db:
+            executed_sql.clear()
+            bundle = await load_performance_data_bundle_in_session(
+                perf_db,
+                window=_WINDOW,
+                auth_context=_MGR,
+                as_of_date=_END_DATE,
+                include_previous_window=False,
+                include_coaching_and_reviews=False,
+                seed_defaults=False,
+            )
+            _assert_single_ledger_reads("performance_store.bundle")
+    finally:
+        event.remove(async_db_engine.sync_engine, "before_cursor_execute", _capture_sql)
+
+    # Pin exact resolved events in the shared ledger snapshot:
+    # - Vacated call-out attributed to Alex in scheduled_slots & full timing metadata preserved
+    assert ("2026-12-13", "alex", "Morning") in ledger.scheduled_slots
+    vac_ev = ledger.callout_events_by_slot[("2026-12-13", "alex", "Morning")]
+    assert vac_ev.record_id == seeded_ids["co_vacated_alex_id"]
+    assert vac_ev.is_excused is False
+    assert vac_ev.scheduled_start_utc == co_start_utc
+    assert vac_ev.cancelled_at_utc == co_cancel_utc
+    assert vac_ev.notice_minutes == 45
+    assert vac_ev.notes == "Vacated timing proof"
+
+    # - Grid-only call-out preserved with vehicle & shift detail (record_id=None)
+    grid_ev = ledger.callout_events_by_slot[("2026-12-12", "alex", "Morning")]
+    assert grid_ev.record_id is None
+    assert grid_ev.is_excused is False
+    assert grid_ev.scheduled_vehicle_id == "V1"
+    assert grid_ev.scheduled_shift_key == "Morning"
+
+    # - Excused DB override replaces grid-only call-out on Dec 14 AM
+    override_ev = ledger.callout_events_by_slot[("2026-12-14", "alex", "Morning")]
+    assert override_ev.record_id == seeded_ids["co_override_grid_excused_id"]
+    assert override_ev.is_excused is True
+
+    # - Latest (created_at, id) tie-breaks & timing metadata preserved
+    newer_co = ledger.callout_events_by_slot[("2026-12-18", "alex", "Morning")]
+    assert newer_co.record_id == seeded_ids["co_newer_ts_lower_id"]
+    assert newer_co.is_excused is True
+
+    tie_co = ledger.callout_events_by_slot[("2026-12-21", "alex", "Morning")]
+    assert tie_co.record_id == seeded_ids["co_same_ts_higher_id"]
+    assert tie_co.is_excused is False
+
+    newer_td = ledger.tardiness_events_by_slot[("2026-12-10", "alex", "Afternoon")]
+    assert newer_td.record_id == seeded_ids["td_alex_newer_ts_lower_id"]
+    assert newer_td.is_excused is True
+    assert newer_td.minutes_late == 5
+    assert newer_td.scheduled_start_utc == td_start_utc
+    assert newer_td.actual_arrival_utc == td_arrival_utc
+    assert newer_td.notes == "Tardy timing proof"
+
+    tie_td = ledger.tardiness_events_by_slot[("2026-12-15", "blair", "Afternoon")]
+    assert tie_td.record_id == seeded_ids["td_blair_same_ts_higher_id"]
+    assert tie_td.is_excused is True
+    assert tie_td.minutes_late == 0
+
+    # - Inclusive endpoints included; just-outside rows (Dec 08, Dec 23) excluded
+    assert ("2026-12-09", "alex", "Morning") in ledger.tardiness_events_by_slot
+    assert ("2026-12-22", "blair", "Afternoon") in ledger.callout_events_by_slot
+    assert all(
+        _START_DATE <= ev.shift_date <= _END_DATE
+        for ev in (
+            *ledger.callout_events_by_slot.values(),
+            *ledger.tardiness_events_by_slot.values(),
+        )
+    )
+
+    # - Both consumers agree on projected counts & performance_store preserves timing fields
+    assert rank_sums["alex"].total_scheduled_shifts == 14
+    assert bundle.scheduled_counts_by_driver["scheduler:alex"] == 14
+    perf_vac = next(
+        ev
+        for ev in bundle.attendance_events
+        if ev.event_kind == "callout"
+        and ev.record_id == seeded_ids["co_vacated_alex_id"]
+    )
+    assert perf_vac.scheduled_start_utc == co_start_utc
+    assert perf_vac.cancelled_at_utc == co_cancel_utc
+    perf_td = next(
+        ev
+        for ev in bundle.attendance_events
+        if ev.event_kind == "tardiness"
+        and ev.record_id == seeded_ids["td_alex_newer_ts_lower_id"]
+    )
+    assert perf_td.scheduled_start_utc == td_start_utc
+    assert perf_td.actual_arrival_utc == td_arrival_utc
+
+
+@pytest.mark.asyncio
+async def test_malformed_callout_and_tardiness_dates_in_range_emit_safe_warnings_and_retain_valid_rows(
+    async_db_engine: AsyncEngine,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """R09: In-range malformed call-out (`2026-12-1X`) & tardiness (`2026-12-1Y`) emit PII-free warnings."""
+    factory = async_sessionmaker(
+        bind=async_db_engine,
+        class_=AsyncSession,
+        expire_on_commit=False,
+        autoflush=False,
+    )
+    canaries = (
+        "2026-12-1X",
+        "2026-12-1Y",
+        "CanaryCalloutDriver",
+        "CanaryTardyDriver",
+        "CanaryCalloutNoteSecret",
+        "CanaryTardyNoteSecret",
+        "Alex",
+    )
+
+    async with factory() as seed_db:
+        seed_db.add_all(
+            [
+                VehicleSpecORM(vehicle_id="V1", status="Active", shifts_per_day=2),
+                DriverProfileORM(
+                    name="Alex",
+                    shift_type="Morning",
+                    min_wkly=3,
+                    max_wkly=5,
+                    hard_min_wkly=2,
+                ),
+                CycleDateConfigORM(
+                    id=1, week1_start=_START_DATE, cycle_length_days=_LOOKBACK_DAYS
+                ),
+            ]
+        )
+        await seed_db.flush()
+
+        seed_db.add_all(
+            [
+                AssignmentRecordORM(
+                    day_idx=0,
+                    week_num=1,
+                    day_label="Wed 9th",
+                    calendar_date="2026-12-09",
+                    vehicle="V1",
+                    shift="Morning",
+                    driver="Alex",
+                ),
+                AssignmentRecordORM(
+                    day_idx=13,
+                    week_num=2,
+                    day_label="Tue 22nd",
+                    calendar_date="2026-12-22",
+                    vehicle="V1",
+                    shift="Morning",
+                    driver="Alex",
+                ),
+            ]
+        )
+        good_co = CallOutRecordORM(
+            week_of="2026-12-09",
+            day_idx=0,
+            day_label="Wed 9th",
+            calendar_date="2026-12-09",
+            vehicle="V1",
+            shift="Morning",
+            driver="Alex",
+            vacated_to_open=False,
+            is_excused=False,
+            incident_category="unexcused_callout",
+            created_at=datetime(2026, 12, 9, 10, 0, tzinfo=UTC),
+        )
+        bad_co = CallOutRecordORM(
+            week_of="2026-12-09",
+            day_idx=5,
+            day_label="Mon 14th",
+            calendar_date="2026-12-1X",
+            vehicle="V1",
+            shift="Morning",
+            driver="CanaryCalloutDriver",
+            vacated_to_open=False,
+            is_excused=False,
+            incident_category="unexcused_callout",
+            notes="CanaryCalloutNoteSecret",
+            created_at=datetime(2026, 12, 14, 10, 0, tzinfo=UTC),
+        )
+        good_td = TardinessRecordORM(
+            week_of="2026-12-09",
+            day_idx=13,
+            day_label="Tue 22nd",
+            calendar_date="2026-12-22",
+            vehicle="V1",
+            shift="Morning",
+            driver="Alex",
+            is_excused=False,
+            incident_category="unexcused_tardy",
+            minutes_late=11,
+            created_at=datetime(2026, 12, 22, 14, 11, tzinfo=UTC),
+        )
+        bad_td = TardinessRecordORM(
+            week_of="2026-12-09",
+            day_idx=6,
+            day_label="Tue 15th",
+            calendar_date="2026-12-1Y",
+            vehicle="V1",
+            shift="Morning",
+            driver="CanaryTardyDriver",
+            is_excused=False,
+            incident_category="unexcused_tardy",
+            minutes_late=9,
+            notes="CanaryTardyNoteSecret",
+            created_at=datetime(2026, 12, 15, 14, 9, tzinfo=UTC),
+        )
+        seed_db.add_all([good_co, bad_co, good_td, bad_td])
+        await seed_db.commit()
+        bad_co_id = int(bad_co.id)
+        bad_td_id = int(bad_td.id)
+
+    async with factory() as read_db:
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="src.schedule_ledger_store"):
+            rank_summaries = await load_db_attendance_summaries(
+                read_db,
+                lookback_days=_LOOKBACK_DAYS,
+                as_of_date=_END_DATE,
+                auth_context=_MGR,
+            )
+        rank_warns = [
+            r.getMessage() for r in caplog.records if r.levelno == logging.WARNING
+        ]
+
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="src.schedule_ledger_store"):
+            bundle = await load_performance_data_bundle_in_session(
+                read_db,
+                window=_WINDOW,
+                auth_context=_MGR,
+                as_of_date=_END_DATE,
+                include_previous_window=False,
+                include_coaching_and_reviews=False,
+                seed_defaults=False,
+            )
+        perf_warns = [
+            r.getMessage() for r in caplog.records if r.levelno == logging.WARNING
+        ]
+
+    # Valid rows retained; malformed rows skipped cleanly in both consumers
+    assert list(rank_summaries.keys()) == ["Alex"]
+    assert rank_summaries["Alex"].total_scheduled_shifts == 2
+    assert rank_summaries["Alex"].unexcused_callouts == 1
+    assert rank_summaries["Alex"].unexcused_tardies == 1
+    assert bundle.scheduled_counts_by_driver == {"scheduler:alex": 2}
+    assert len(bundle.attendance_events) == 2
+
+    # Both consumers emitted the exact 2 safe structured warnings without PII or raw values
+    for warns in (rank_warns, perf_warns):
+        assert len(warns) == 2
+        assert any(
+            "event=invalid_callout_date" in m
+            and "source_table=call_out_records" in m
+            and f"record_id={bad_co_id}" in m
+            for m in warns
+        ), warns
+        assert any(
+            "event=invalid_tardiness_date" in m
+            and "source_table=tardiness_records" in m
+            and f"record_id={bad_td_id}" in m
+            for m in warns
+        ), warns
+        for msg in warns:
+            for canary in canaries:
+                assert canary not in msg
+
+    # Direct shared loader + parse_iso_ledger_date contract check
+    async with factory() as direct_db:
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="src.schedule_ledger_store"):
+            ledger = await load_schedule_and_attendance_in_session(
+                direct_db,
+                start_date=_START_DATE,
+                end_date=_END_DATE,
+                auth_context=_MGR,
+            )
+        assert ledger.diagnostic_counts == {
+            "invalid_callout_date": 1,
+            "invalid_tardiness_date": 1,
+        }
+        assert len(caplog.records) == 2
+        for rec in caplog.records:
+            for canary in canaries:
+                assert canary not in rec.getMessage()
+
+    # Reusable date parser directly validates ISO prefix and logs safe diagnostics on bad input
+    diag: dict[str, int] = {}
+    assert parse_iso_ledger_date(
+        "2026-12-15T08:30:00Z",
+        event="invalid_callout_date",
+        source_table="call_out_records",
+        record_id=99,
+        diagnostic_counts=diag,
+    ) == date(2026, 12, 15)
+    assert diag == {}
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="src.schedule_ledger_store"):
+        assert (
+            parse_iso_ledger_date(
+                "2026-12-1X CANARY_RAW",
+                event="invalid_callout_date",
+                source_table="call_out_records",
+                record_id=101,
+                diagnostic_counts=diag,
+            )
+            is None
+        )
+        assert (
+            parse_iso_ledger_date(
+                None,
+                event="invalid_tardiness_date",
+                source_table="tardiness_records",
+                record_id=102,
+                diagnostic_counts=diag,
+            )
+            is None
+        )
+    assert diag == {"invalid_callout_date": 1, "invalid_tardiness_date": 1}
+    assert len(caplog.records) == 2
+    assert all("CANARY_RAW" not in r.getMessage() for r in caplog.records)

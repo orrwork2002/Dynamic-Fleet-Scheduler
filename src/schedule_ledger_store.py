@@ -1,4 +1,4 @@
-"""Lower-layer schedule metadata, decoding & same-session slot loader (`R07`/`R08`).
+"""Lower-layer schedule metadata, decoding & same-session ledger loaders (`R07`–`R09`).
 
 Strict layer contract (`docs/SCORECARD_STEPS.md`):
 - Lives below BOTH `src/ranking_store.py` and `src/performance_store.py`.
@@ -19,12 +19,13 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
-from typing import Any
+from typing import Any, Literal
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import noload, selectinload
 
+from src.attendance_time import coerce_db_utc_datetime
 from src.auth import AuthContext, require_explicit_manager
 from src.database import (
     ARCHIVE_SNAPSHOTS_META_ID,
@@ -33,8 +34,10 @@ from src.database import (
     STACKED_BLOCKS_META_ID,
     ActiveScheduleMetadataORM,
     AssignmentRecordORM,
+    CallOutRecordORM,
     CycleDateConfigORM,
     HistoricalCycleRecordORM,
+    TardinessRecordORM,
 )
 from src.models import (
     _extract_called_out_driver,
@@ -50,7 +53,9 @@ logger = logging.getLogger(__name__)
 SlotKey = tuple[str, str, str]  # (calendar_date_iso, driver_lower, base_shift)
 
 EVENT_INVALID_ASSIGNMENT_DATE: str = "invalid_assignment_date"
+EVENT_INVALID_CALLOUT_DATE: str = "invalid_callout_date"
 EVENT_INVALID_META_JSON_PAYLOAD: str = "invalid_meta_json_payload"
+EVENT_INVALID_TARDINESS_DATE: str = "invalid_tardiness_date"
 EVENT_INVALID_WEEK_START: str = "invalid_week_start"
 
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_.:=\[\]#-]{1,64}$")
@@ -71,6 +76,39 @@ class ScheduleSlotsSnapshot:
 
     scheduled_slots: dict[SlotKey, str]
     grid_callout_slots: dict[SlotKey, GridCallOutSlot]
+    ingested_archive_record_ids: frozenset[str]
+    diagnostic_counts: dict[str, int]
+
+
+@dataclass(frozen=True)
+class ResolvedAttendanceEvent:
+    """Resolved per-slot call-out or tardiness fact from the authoritative ledgers."""
+
+    event_kind: Literal["callout", "tardiness"]
+    driver_name: str
+    shift_date: date
+    base_shift: str
+    is_excused: bool
+    incident_category: str
+    record_id: int | None = None
+    scheduled_vehicle_id: str | None = None
+    scheduled_shift_key: str | None = None
+    scheduled_start_utc: datetime | None = None
+    cancelled_at_utc: datetime | None = None
+    notice_minutes: int | None = None
+    actual_arrival_utc: datetime | None = None
+    minutes_late: int | None = None
+    notes: str | None = None
+
+
+@dataclass(frozen=True)
+class ScheduleAttendanceLedgerSnapshot:
+    """Canonical schedule slots + resolved per-slot call-out & tardiness ledgers."""
+
+    scheduled_slots: dict[SlotKey, str]
+    grid_callout_slots: dict[SlotKey, GridCallOutSlot]
+    callout_events_by_slot: dict[SlotKey, ResolvedAttendanceEvent]
+    tardiness_events_by_slot: dict[SlotKey, ResolvedAttendanceEvent]
     ingested_archive_record_ids: frozenset[str]
     diagnostic_counts: dict[str, int]
 
@@ -104,6 +142,44 @@ def _record_diagnostic_skip(
     )
     if diagnostic_counts is not None:
         diagnostic_counts[safe_event] = diagnostic_counts.get(safe_event, 0) + 1
+
+
+def parse_iso_ledger_date(
+    raw_value: object,
+    *,
+    event: str,
+    source_table: str,
+    record_id: str | int | None,
+    diagnostic_counts: dict[str, int] | None = None,
+) -> date | None:
+    """Parses an ISO `YYYY-MM-DD` date prefix, emitting a safe diagnostic warning on failure."""
+    if not isinstance(raw_value, str):
+        _record_diagnostic_skip(
+            event,
+            source_table=source_table,
+            record_id=record_id,
+            diagnostic_counts=diagnostic_counts,
+        )
+        return None
+    cal_iso = raw_value.strip()[:10]
+    if len(cal_iso) < 10:
+        _record_diagnostic_skip(
+            event,
+            source_table=source_table,
+            record_id=record_id,
+            diagnostic_counts=diagnostic_counts,
+        )
+        return None
+    try:
+        return date.fromisoformat(cal_iso)
+    except ValueError:
+        _record_diagnostic_skip(
+            event,
+            source_table=source_table,
+            record_id=record_id,
+            diagnostic_counts=diagnostic_counts,
+        )
+        return None
 
 
 def decode_meta_json_payload(
@@ -216,24 +292,14 @@ def ingest_serialized_block_dict(
             diagnostic_counts=diagnostic_counts,
         )
         return 1
-    wk_start_raw = cycle_raw.get("week1_start")
-    if not isinstance(wk_start_raw, str) or len(wk_start_raw.strip()) < 10:
-        _record_diagnostic_skip(
-            EVENT_INVALID_WEEK_START,
-            source_table=source_table,
-            record_id=record_id,
-            diagnostic_counts=diagnostic_counts,
-        )
-        return 1
-    try:
-        wk_start = date.fromisoformat(wk_start_raw.strip()[:10])
-    except ValueError:
-        _record_diagnostic_skip(
-            EVENT_INVALID_WEEK_START,
-            source_table=source_table,
-            record_id=record_id,
-            diagnostic_counts=diagnostic_counts,
-        )
+    wk_start = parse_iso_ledger_date(
+        cycle_raw.get("week1_start"),
+        event=EVENT_INVALID_WEEK_START,
+        source_table=source_table,
+        record_id=record_id,
+        diagnostic_counts=diagnostic_counts,
+    )
+    if wk_start is None:
         return 1
 
     grid_raw = block.get("grid_lookup_serialized")
@@ -305,25 +371,14 @@ async def load_schedule_slots_in_session(
         .all()
     )
     for rec in assign_rows:
-        raw_cal = str(rec.calendar_date or "").strip()
-        cal_iso = raw_cal[:10]
-        if len(cal_iso) < 10:
-            _record_diagnostic_skip(
-                EVENT_INVALID_ASSIGNMENT_DATE,
-                source_table="assignment_records",
-                record_id=rec.id,
-                diagnostic_counts=diagnostic_counts,
-            )
-            continue
-        try:
-            cal_dt = date.fromisoformat(cal_iso)
-        except ValueError:
-            _record_diagnostic_skip(
-                EVENT_INVALID_ASSIGNMENT_DATE,
-                source_table="assignment_records",
-                record_id=rec.id,
-                diagnostic_counts=diagnostic_counts,
-            )
+        cal_dt = parse_iso_ledger_date(
+            rec.calendar_date,
+            event=EVENT_INVALID_ASSIGNMENT_DATE,
+            source_table="assignment_records",
+            record_id=rec.id,
+            diagnostic_counts=diagnostic_counts,
+        )
+        if cal_dt is None:
             continue
         if not (start_date <= cal_dt <= end_date):
             continue
@@ -466,15 +521,193 @@ async def load_schedule_slots_in_session(
     )
 
 
+async def load_schedule_and_attendance_in_session(
+    session: AsyncSession,
+    *,
+    start_date: date,
+    end_date: date,
+    auth_context: AuthContext | None,
+) -> ScheduleAttendanceLedgerSnapshot:
+    """Loads canonical schedule slots AND call-out/tardiness ledgers once per session (`R09`).
+
+    - Enforces `require_explicit_manager(auth_context)` BEFORE any SQL query (via
+      `load_schedule_slots_in_session`).
+    - Never commits or rolls back the caller-owned `session`.
+    - Resolves `CallOutRecordORM` and `TardinessRecordORM` ordered by
+      `(created_at.asc(), id.asc())` so latest `(created_at, id)` wins deterministically
+      per `(calendar_date, driver_lower, base_shift)`.
+    - Preserves excused DB overrides over grid-only call-outs, vacated shift attribution,
+      inclusive `[start_date, end_date]` endpoints vs just-outside rows, and full
+      timing/vehicle/shift metadata for consumer projections.
+    - Emits safe structured diagnostics (zero raw values, PII, or notes) on malformed
+      call-out or tardiness `calendar_date` values.
+    """
+    slots_snapshot = await load_schedule_slots_in_session(
+        session,
+        start_date=start_date,
+        end_date=end_date,
+        auth_context=auth_context,
+    )
+    start_iso = start_date.isoformat()
+    end_iso = end_date.isoformat()
+
+    scheduled_slots: dict[SlotKey, str] = dict(slots_snapshot.scheduled_slots)
+    grid_callout_slots = dict(slots_snapshot.grid_callout_slots)
+    diagnostic_counts: dict[str, int] = dict(slots_snapshot.diagnostic_counts)
+
+    # 1. Seed grid-only call-out defaults (overridden below by any authoritative DB row).
+    callout_events_by_slot: dict[SlotKey, ResolvedAttendanceEvent] = {}
+    for slot_key, co_slot in grid_callout_slots.items():
+        cal_iso, _drv_lower, base_shift = slot_key
+        callout_events_by_slot[slot_key] = ResolvedAttendanceEvent(
+            event_kind="callout",
+            driver_name=co_slot.driver_name,
+            shift_date=date.fromisoformat(cal_iso),
+            base_shift=base_shift,
+            is_excused=False,
+            incident_category="unexcused_callout",
+            record_id=None,
+            scheduled_vehicle_id=co_slot.vehicle_id or None,
+            scheduled_shift_key=co_slot.raw_shift or None,
+        )
+
+    # 2. Authoritative DB call-out ledger (oldest -> newest so latest (created_at, id) wins).
+    co_rows = (
+        (
+            await session.execute(
+                select(CallOutRecordORM)
+                .where(
+                    CallOutRecordORM.calendar_date >= start_iso,
+                    CallOutRecordORM.calendar_date <= end_iso,
+                )
+                .order_by(
+                    CallOutRecordORM.created_at.asc(),
+                    CallOutRecordORM.id.asc(),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    for co in co_rows:
+        cal_dt = parse_iso_ledger_date(
+            co.calendar_date,
+            event=EVENT_INVALID_CALLOUT_DATE,
+            source_table="call_out_records",
+            record_id=co.id,
+            diagnostic_counts=diagnostic_counts,
+        )
+        if cal_dt is None or not (start_date <= cal_dt <= end_date):
+            continue
+        norm_drv = normalize_driver_name(co.driver).strip()
+        if not norm_drv:
+            continue
+        base_shift = normalize_raw_shift(co.shift)
+        slot_key = (cal_dt.isoformat(), norm_drv.lower(), base_shift)
+        # Vacated shifts remain attributed to the called-out driver in scheduled_slots.
+        scheduled_slots[slot_key] = norm_drv
+        callout_events_by_slot[slot_key] = ResolvedAttendanceEvent(
+            event_kind="callout",
+            driver_name=norm_drv,
+            shift_date=cal_dt,
+            base_shift=base_shift,
+            is_excused=bool(co.is_excused),
+            incident_category=str(
+                co.incident_category
+                or ("excused_other" if co.is_excused else "unexcused_callout")
+            ),
+            record_id=int(co.id),
+            scheduled_vehicle_id=co.vehicle or None,
+            scheduled_shift_key=co.shift or None,
+            scheduled_start_utc=coerce_db_utc_datetime(co.scheduled_start_time),
+            cancelled_at_utc=coerce_db_utc_datetime(co.cancelled_at),
+            notice_minutes=(
+                int(co.notice_minutes) if co.notice_minutes is not None else None
+            ),
+            notes=co.notes or None,
+        )
+
+    # 3. Authoritative DB tardiness ledger (oldest -> newest so latest (created_at, id) wins).
+    tardiness_events_by_slot: dict[SlotKey, ResolvedAttendanceEvent] = {}
+    td_rows = (
+        (
+            await session.execute(
+                select(TardinessRecordORM)
+                .where(
+                    TardinessRecordORM.calendar_date >= start_iso,
+                    TardinessRecordORM.calendar_date <= end_iso,
+                )
+                .order_by(
+                    TardinessRecordORM.created_at.asc(),
+                    TardinessRecordORM.id.asc(),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    for td in td_rows:
+        cal_dt = parse_iso_ledger_date(
+            td.calendar_date,
+            event=EVENT_INVALID_TARDINESS_DATE,
+            source_table="tardiness_records",
+            record_id=td.id,
+            diagnostic_counts=diagnostic_counts,
+        )
+        if cal_dt is None or not (start_date <= cal_dt <= end_date):
+            continue
+        norm_drv = normalize_driver_name(td.driver).strip()
+        if not norm_drv:
+            continue
+        base_shift = normalize_raw_shift(td.shift)
+        slot_key = (cal_dt.isoformat(), norm_drv.lower(), base_shift)
+        scheduled_slots.setdefault(slot_key, norm_drv)
+        tardiness_events_by_slot[slot_key] = ResolvedAttendanceEvent(
+            event_kind="tardiness",
+            driver_name=norm_drv,
+            shift_date=cal_dt,
+            base_shift=base_shift,
+            is_excused=bool(td.is_excused),
+            incident_category=str(
+                td.incident_category
+                or ("excused_tardy" if td.is_excused else "unexcused_tardy")
+            ),
+            record_id=int(td.id),
+            scheduled_vehicle_id=td.vehicle or None,
+            scheduled_shift_key=td.shift or None,
+            scheduled_start_utc=coerce_db_utc_datetime(td.scheduled_start_time),
+            actual_arrival_utc=coerce_db_utc_datetime(td.actual_arrival_time),
+            minutes_late=(
+                int(td.minutes_late) if td.minutes_late is not None else None
+            ),
+            notes=td.notes or None,
+        )
+
+    return ScheduleAttendanceLedgerSnapshot(
+        scheduled_slots=scheduled_slots,
+        grid_callout_slots=grid_callout_slots,
+        callout_events_by_slot=callout_events_by_slot,
+        tardiness_events_by_slot=tardiness_events_by_slot,
+        ingested_archive_record_ids=slots_snapshot.ingested_archive_record_ids,
+        diagnostic_counts=diagnostic_counts,
+    )
+
+
 __all__ = [
     "EVENT_INVALID_ASSIGNMENT_DATE",
+    "EVENT_INVALID_CALLOUT_DATE",
     "EVENT_INVALID_META_JSON_PAYLOAD",
+    "EVENT_INVALID_TARDINESS_DATE",
     "EVENT_INVALID_WEEK_START",
     "GridCallOutSlot",
+    "ResolvedAttendanceEvent",
+    "ScheduleAttendanceLedgerSnapshot",
     "ScheduleSlotsSnapshot",
     "SlotKey",
     "decode_meta_json_payload",
     "ingest_serialized_block_dict",
     "ingest_serialized_grid_slots",
+    "load_schedule_and_attendance_in_session",
     "load_schedule_slots_in_session",
+    "parse_iso_ledger_date",
 ]

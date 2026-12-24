@@ -26,12 +26,10 @@ from src.auth import (
     require_manager,
 )
 from src.database import (
-    CallOutRecordORM,
     DriverRankingValueORM,
     DriverRankOverrideORM,
     RankingMetricDefinitionORM,
     RankingPolicyConfigORM,
-    TardinessRecordORM,
     get_db_session,
     init_db,
 )
@@ -39,7 +37,6 @@ from src.models import (
     DriverProfile,
     get_hub_today,
     normalize_driver_name,
-    normalize_raw_shift,
 )
 from src.ranking_engine import (
     BUILTIN_METRIC_ATTENDANCE_RELIABILITY,
@@ -58,10 +55,7 @@ from src.ranking_engine import (
     get_default_builtin_metrics,
     get_default_ranking_metrics,
 )
-from src.schedule_ledger_store import (
-    SlotKey,
-    load_schedule_slots_in_session,
-)
+from src.schedule_ledger_store import load_schedule_and_attendance_in_session
 
 logger = logging.getLogger(__name__)
 
@@ -1201,90 +1195,14 @@ async def _load_db_attendance_summaries(
     ctx = _require_explicit_manager(auth_context)
     end_dt = as_of_date if as_of_date is not None else get_hub_today()
     start_dt = end_dt - timedelta(days=max(1, int(lookback_days)) - 1)
-    start_iso = start_dt.isoformat()
-    end_iso = end_dt.isoformat()
 
-    # 1-2. Canonical schedule slots across all 5 DB schedule sources (single session read)
-    slots_snapshot = await load_schedule_slots_in_session(
+    # 1-4. Canonical schedule slots + authoritative call-out & tardiness ledgers
+    ledger = await load_schedule_and_attendance_in_session(
         session,
         start_date=start_dt,
         end_date=end_dt,
         auth_context=ctx,
     )
-    # Keyed by (calendar_date_iso, driver_lower, base_shift) so same-day double shifts
-    # never clobber each other and vacated call-outs remain attributed to the original driver.
-    scheduled_slots: dict[SlotKey, str] = dict(slots_snapshot.scheduled_slots)
-    tardy_slots: dict[SlotKey, bool] = {}
-
-    callout_slots: dict[SlotKey, bool] = {
-        slot_key: False for slot_key in slots_snapshot.grid_callout_slots
-    }
-
-    # 3. Authoritative DB call-out ledger (oldest -> newest so latest decision wins deterministically)
-    co_rows = (
-        (
-            await session.execute(
-                select(CallOutRecordORM)
-                .where(
-                    CallOutRecordORM.calendar_date >= start_iso,
-                    CallOutRecordORM.calendar_date <= end_iso,
-                )
-                .order_by(
-                    CallOutRecordORM.created_at.asc(),
-                    CallOutRecordORM.id.asc(),
-                )
-            )
-        )
-        .scalars()
-        .all()
-    )
-    for co in co_rows:
-        cal_iso = str(co.calendar_date or "")[:10]
-        try:
-            cal_dt = date.fromisoformat(cal_iso)
-        except ValueError:
-            continue
-        if not (start_dt <= cal_dt <= end_dt):
-            continue
-        norm_drv = normalize_driver_name(co.driver).strip()
-        if not norm_drv:
-            continue
-        slot_key = (cal_iso, norm_drv.lower(), normalize_raw_shift(co.shift))
-        scheduled_slots[slot_key] = norm_drv
-        callout_slots[slot_key] = bool(co.is_excused)
-
-    # 4. Authoritative DB tardiness ledger (oldest -> newest so latest decision wins deterministically)
-    td_rows = (
-        (
-            await session.execute(
-                select(TardinessRecordORM)
-                .where(
-                    TardinessRecordORM.calendar_date >= start_iso,
-                    TardinessRecordORM.calendar_date <= end_iso,
-                )
-                .order_by(
-                    TardinessRecordORM.created_at.asc(),
-                    TardinessRecordORM.id.asc(),
-                )
-            )
-        )
-        .scalars()
-        .all()
-    )
-    for td in td_rows:
-        cal_iso = str(td.calendar_date or "")[:10]
-        try:
-            cal_dt = date.fromisoformat(cal_iso)
-        except ValueError:
-            continue
-        if not (start_dt <= cal_dt <= end_dt):
-            continue
-        norm_drv = normalize_driver_name(td.driver).strip()
-        if not norm_drv:
-            continue
-        slot_key = (cal_iso, norm_drv.lower(), normalize_raw_shift(td.shift))
-        scheduled_slots.setdefault(slot_key, norm_drv)
-        tardy_slots[slot_key] = bool(td.is_excused)
 
     # 5. Aggregate per driver
     display_by_lower: dict[str, str] = {}
@@ -1294,18 +1212,18 @@ async def _load_db_attendance_summaries(
     unexcused_td_counts: dict[str, int] = {}
     excused_td_counts: dict[str, int] = {}
 
-    for (_cal_iso, drv_lower, _shf), drv_display in scheduled_slots.items():
+    for (_cal_iso, drv_lower, _shf), drv_display in ledger.scheduled_slots.items():
         display_by_lower.setdefault(drv_lower, drv_display)
         sched_counts[drv_lower] = sched_counts.get(drv_lower, 0) + 1
 
-    for (_cal_iso, drv_lower, _shf), is_excused in callout_slots.items():
-        if is_excused:
+    for (_cal_iso, drv_lower, _shf), co_ev in ledger.callout_events_by_slot.items():
+        if co_ev.is_excused:
             excused_co_counts[drv_lower] = excused_co_counts.get(drv_lower, 0) + 1
         else:
             unexcused_co_counts[drv_lower] = unexcused_co_counts.get(drv_lower, 0) + 1
 
-    for (_cal_iso, drv_lower, _shf), is_excused in tardy_slots.items():
-        if is_excused:
+    for (_cal_iso, drv_lower, _shf), td_ev in ledger.tardiness_events_by_slot.items():
+        if td_ev.is_excused:
             excused_td_counts[drv_lower] = excused_td_counts.get(drv_lower, 0) + 1
         else:
             unexcused_td_counts[drv_lower] = unexcused_td_counts.get(drv_lower, 0) + 1

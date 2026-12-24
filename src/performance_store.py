@@ -44,7 +44,6 @@ from src.models import (
     DriverProfile,
     get_hub_today,
     normalize_driver_name,
-    normalize_raw_shift,
 )
 from src.performance_engine import (
     build_scorecard_metric_inputs,
@@ -75,10 +74,7 @@ from src.performance_models import (
     SummaryValidationResult,
     VerifiedAttendanceEventDTO,
 )
-from src.schedule_ledger_store import (
-    SlotKey,
-    load_schedule_slots_in_session,
-)
+from src.schedule_ledger_store import load_schedule_and_attendance_in_session
 
 logger = logging.getLogger(__name__)
 
@@ -1540,8 +1536,6 @@ async def load_performance_data_bundle_in_session(
     fetch_start = (
         prev_window.start_date if include_previous_window else window.start_date
     )
-    start_iso = window.start_date.isoformat()
-    end_iso = window.end_date.isoformat()
 
     # 1. Ranking policy config (read-only unless seed_defaults=True).
     policy_orm = await session.get(RankingPolicyConfigORM, 1)
@@ -1712,148 +1706,51 @@ async def load_performance_data_bundle_in_session(
     hub_sum_rows = (await session.execute(hub_sum_stmt)).scalars().all()
     hub_summaries = tuple(_hub_summary_orm_to_dto(h) for h in hub_sum_rows)
 
-    # 8. Canonical schedule blocks (active assignments + primary/stacked/archived metadata + historical).
-    slots_snapshot = await load_schedule_slots_in_session(
+    # 8-10. Canonical schedule blocks & authoritative call-out / tardiness ledgers.
+    ledger = await load_schedule_and_attendance_in_session(
         session,
         start_date=window.start_date,
         end_date=window.end_date,
         auth_context=ctx,
     )
-    scheduled_slots: dict[SlotKey, str] = dict(slots_snapshot.scheduled_slots)
-    grid_callout_slots = slots_snapshot.grid_callout_slots
-
-    # 9. Authoritative DB call-outs (oldest -> newest so latest (created_at, id) wins).
-    callout_events_by_slot: dict[SlotKey, VerifiedAttendanceEventDTO] = {}
-    for slot_key, co_slot in grid_callout_slots.items():
-        cal_iso = slot_key[0]
-        display_name = scheduler_display_names.get(
-            co_slot.driver_name.lower(), co_slot.driver_name
-        )
-        callout_events_by_slot[slot_key] = VerifiedAttendanceEventDTO(
-            event_kind="callout",
-            driver_identity=CanonicalDriverIdentity.for_scheduler(display_name),
-            shift_date=date.fromisoformat(cal_iso),
-            is_excused=False,
-            incident_category="unexcused_callout",
-            record_id=None,
-            scheduled_vehicle_id=co_slot.vehicle_id or None,
-            scheduled_shift_key=co_slot.raw_shift or None,
-        )
-
-    co_rows = (
-        (
-            await session.execute(
-                select(CallOutRecordORM)
-                .where(
-                    CallOutRecordORM.calendar_date >= start_iso,
-                    CallOutRecordORM.calendar_date <= end_iso,
-                )
-                .order_by(
-                    CallOutRecordORM.created_at.asc(),
-                    CallOutRecordORM.id.asc(),
-                )
-            )
-        )
-        .scalars()
-        .all()
-    )
-    for co in co_rows:
-        cal_iso = str(co.calendar_date or "")[:10]
-        try:
-            cal_dt = date.fromisoformat(cal_iso)
-        except ValueError:
-            continue
-        if not window.contains(cal_dt):
-            continue
-        norm_drv = normalize_driver_name(co.driver).strip()
-        if not norm_drv:
-            continue
-        display_name = scheduler_display_names.get(norm_drv.lower(), norm_drv)
-        slot_key = (cal_iso, norm_drv.lower(), normalize_raw_shift(co.shift))
-        scheduled_slots[slot_key] = display_name
-        callout_events_by_slot[slot_key] = VerifiedAttendanceEventDTO(
-            event_kind="callout",
-            driver_identity=CanonicalDriverIdentity.for_scheduler(display_name),
-            shift_date=cal_dt,
-            is_excused=bool(co.is_excused),
-            incident_category=str(
-                co.incident_category
-                or ("excused_other" if co.is_excused else "unexcused_callout")
-            ),
-            record_id=int(co.id),
-            scheduled_vehicle_id=co.vehicle or None,
-            scheduled_shift_key=co.shift or None,
-            scheduled_start_utc=coerce_db_utc_datetime(co.scheduled_start_time),
-            cancelled_at_utc=coerce_db_utc_datetime(co.cancelled_at),
-            notice_minutes=(
-                int(co.notice_minutes) if co.notice_minutes is not None else None
-            ),
-            notes=co.notes or None,
-        )
-
-    # 10. Authoritative DB tardiness records (oldest -> newest so latest (created_at, id) wins).
-    tardy_events_by_slot: dict[tuple[str, str, str], VerifiedAttendanceEventDTO] = {}
-    td_rows = (
-        (
-            await session.execute(
-                select(TardinessRecordORM)
-                .where(
-                    TardinessRecordORM.calendar_date >= start_iso,
-                    TardinessRecordORM.calendar_date <= end_iso,
-                )
-                .order_by(
-                    TardinessRecordORM.created_at.asc(),
-                    TardinessRecordORM.id.asc(),
-                )
-            )
-        )
-        .scalars()
-        .all()
-    )
-    for td in td_rows:
-        cal_iso = str(td.calendar_date or "")[:10]
-        try:
-            cal_dt = date.fromisoformat(cal_iso)
-        except ValueError:
-            continue
-        if not window.contains(cal_dt):
-            continue
-        norm_drv = normalize_driver_name(td.driver).strip()
-        if not norm_drv:
-            continue
-        display_name = scheduler_display_names.get(norm_drv.lower(), norm_drv)
-        slot_key = (cal_iso, norm_drv.lower(), normalize_raw_shift(td.shift))
-        scheduled_slots.setdefault(slot_key, display_name)
-        tardy_events_by_slot[slot_key] = VerifiedAttendanceEventDTO(
-            event_kind="tardiness",
-            driver_identity=CanonicalDriverIdentity.for_scheduler(display_name),
-            shift_date=cal_dt,
-            is_excused=bool(td.is_excused),
-            incident_category=str(
-                td.incident_category
-                or ("excused_tardy" if td.is_excused else "unexcused_tardy")
-            ),
-            record_id=int(td.id),
-            scheduled_vehicle_id=td.vehicle or None,
-            scheduled_shift_key=td.shift or None,
-            scheduled_start_utc=coerce_db_utc_datetime(td.scheduled_start_time),
-            actual_arrival_utc=coerce_db_utc_datetime(td.actual_arrival_time),
-            minutes_late=(
-                int(td.minutes_late) if td.minutes_late is not None else None
-            ),
-            notes=td.notes or None,
-        )
 
     scheduled_counts_by_driver: dict[str, int] = {}
-    for _cal_iso, drv_lower, _base_shift in scheduled_slots:
+    for _cal_iso, drv_lower, _base_shift in ledger.scheduled_slots:
         canon_key = f"scheduler:{drv_lower}"
         scheduled_counts_by_driver[canon_key] = (
             scheduled_counts_by_driver.get(canon_key, 0) + 1
         )
 
+    projected_events: list[VerifiedAttendanceEventDTO] = []
+    for ev in (
+        *ledger.callout_events_by_slot.values(),
+        *ledger.tardiness_events_by_slot.values(),
+    ):
+        display_name = scheduler_display_names.get(
+            ev.driver_name.lower(), ev.driver_name
+        )
+        projected_events.append(
+            VerifiedAttendanceEventDTO(
+                event_kind=ev.event_kind,
+                driver_identity=CanonicalDriverIdentity.for_scheduler(display_name),
+                shift_date=ev.shift_date,
+                is_excused=ev.is_excused,
+                incident_category=ev.incident_category,
+                record_id=ev.record_id,
+                scheduled_vehicle_id=ev.scheduled_vehicle_id,
+                scheduled_shift_key=ev.scheduled_shift_key,
+                scheduled_start_utc=ev.scheduled_start_utc,
+                cancelled_at_utc=ev.cancelled_at_utc,
+                notice_minutes=ev.notice_minutes,
+                actual_arrival_utc=ev.actual_arrival_utc,
+                minutes_late=ev.minutes_late,
+                notes=ev.notes,
+            )
+        )
+
     attendance_events = tuple(
         sorted(
-            [*callout_events_by_slot.values(), *tardy_events_by_slot.values()],
+            projected_events,
             key=lambda e: (
                 e.shift_date,
                 e.driver_identity.canonical_key,
