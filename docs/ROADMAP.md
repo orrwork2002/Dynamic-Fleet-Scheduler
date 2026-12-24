@@ -17,11 +17,11 @@
 
 ## Resuming Wave 4B
 
-**Dispatch only one row from [SCORECARD_STEPS.md](SCORECARD_STEPS.md) at a time per eligible track.** Numbered tasks preserve the original acceptance and scenario mapping. They are not work orders. The table gives the narrower file list, proof and budget for each commit. Retain all requirements below, including the Wave 2 correction, privacy matrix, original independent tests, two-stack verification and final browser checks.
+**Dispatch only one row from [SCORECARD_STEPS.md](SCORECARD_STEPS.md) at a time per eligible track.** Numbered tasks preserve the original acceptance and scenario mapping. They are not work orders. Each assignment has one independently testable concern. The table gives permitted paths and required proof. Keep its implementation, affected callers and tests together. Retain all requirements below, including the Wave 2 correction, privacy matrix, original independent tests, two-stack verification and final browser checks.
 
 - The coordinator resumes the same Goal and native board with the existing branch. Never replay setup, reapply fixtures, rewrite history or treat the acceptance hold as a rollback. The approved base stays `62eecbbdfd94b42c8f013a79476d1bfe5081b996`.
 - Read the two Devkit rules on reuse and silent failures. During 4B, run R01 through R15 in table order across Tasks 16–18. Keep the Task 18 tip as the repair base. Only the coordinator can lift the 4B hold after independent review, P2, evidence, scoped receipts and a separate handoff. Do not dispatch 19a while held.
-- Keep the original coordinator and verifier responsibilities. Require a fresh worker at each existing boundary and after at most three related rows. Keep a single writer on shared files. An oversized or out-of-scope diff pauses the affected assignment before commit. Preserve existing changes and replan that assignment where needed.
+- Keep the original coordinator and verifier responsibilities. Require a fresh worker at each existing boundary and after at most three related rows. Keep a single writer on shared files. Treat 50–300 lines as a soft planning guide only. Size alone never triggers a split, stop or exception approval. Require reuse of canonical helpers. Separate unrelated behavior even in a small diff. If a shared owner falls outside the permitted paths, resolve its scope before editing instead of duplicating logic.
 - The full acceptance case and original task tests still apply. Task 43 freezes the builder candidate. Keep Task 44 and A10 open for a separate, owner-initiated blind review.
 
 ## Execution order
