@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 from collections.abc import AsyncGenerator
+from dataclasses import replace
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -35,6 +36,7 @@ from src.database import (
     CycleDateConfigORM,
     DriverProfileORM,
     HistoricalCycleRecordORM,
+    HistoricalDriverStatORM,
     HistoricalGridCellORM,
     PerformanceArchivedDriverORM,
     RankingPolicyConfigORM,
@@ -48,7 +50,16 @@ from src.database import (
     VehicleSpecORM,
 )
 from src.models import DriverProfile, _format_called_out_cell
-from src.performance_engine import compute_covered_row_fingerprint
+from src.performance_engine import (
+    build_hub_overview,
+    build_scorecard_metric_inputs,
+    classify_driver_shift_type,
+    compute_covered_row_fingerprint,
+    compute_daily_trend_points,
+    reduce_attendance,
+    reduce_productivity,
+    resolve_driver_speeding,
+)
 from src.performance_models import (
     CanonicalDriverIdentity,
     DateWindow,
@@ -58,12 +69,14 @@ from src.performance_models import (
     SummaryValidationResult,
 )
 from src.performance_service import (
+    create_coaching_record,
     create_performance_exception,
     list_import_batches,
     list_unified_incidents_and_exceptions,
     load_daily_trend_points,
     load_driver_scorecard,
     load_hub_overview,
+    save_performance_review_snapshot,
 )
 from src.performance_store import (
     get_performance_policy_in_session,
@@ -1419,3 +1432,641 @@ async def test_hub_summary_malformed_validation_state_warns_safely_without_inven
         )
     assert overview.total_shifts == 0
     _assert_safe_diagnostics(caplog.records)
+
+
+def _trace_sql_queries(engine: AsyncEngine) -> tuple[list[str], Any]:
+    """Attaches a `before_cursor_execute` SQL collector to `engine` and returns `(queries, listener)`."""
+    queries: list[str] = []
+
+    def _before_cursor_execute(
+        _conn: Any,
+        _cursor: Any,
+        statement: str,
+        _params: Any,
+        _context: Any,
+        _executemany: bool,
+    ) -> None:
+        queries.append(statement)
+
+    event.listen(engine.sync_engine, "before_cursor_execute", _before_cursor_execute)
+    return queries, _before_cursor_execute
+
+
+def _count_table_queries(queries: list[str], table_name: str) -> int:
+    needle = table_name.lower()
+    return sum(1 for stmt in queries if needle in stmt.lower())
+
+
+@pytest.mark.asyncio
+async def test_r13_skips_swap_requests_for_overview_trend_and_ranking_and_retains_for_detail_and_reviews(
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession], str],
+) -> None:
+    """R13: Overview, trend, and ranking emit ZERO `swap_requests` SQL; detail & reviews keep full history."""
+    engine, factory, _ = sqlite_env
+    await _seed_rich_dataset(factory)
+
+    # Also seed historical_driver_stats so any accidental selectinload would be caught
+    async with factory() as db:
+        db.add(
+            HistoricalDriverStatORM(
+                record_id="hist-only-2",
+                driver_name="Alex",
+                shifts_worked=4,
+                target_shifts=8,
+            )
+        )
+        await db.commit()
+
+    queries, listener = _trace_sql_queries(engine)
+    active_profiles = [
+        _make_driver("Alex", "Morning"),
+        _make_driver("Blair", "Afternoon"),
+    ]
+    try:
+        # 1. Hub Overview -> ZERO swap_requests & ZERO historical_driver_stats queries
+        queries.clear()
+        overview = await load_hub_overview(
+            window=_WINDOW,
+            as_of_date=date(2026, 12, 22),
+            auth_context=_MGR,
+            session_factory=factory,
+        )
+        assert overview.total_shifts == 4
+        assert _count_table_queries(queries, "swap_requests") == 0, queries
+        assert _count_table_queries(queries, "historical_driver_stats") == 0, queries
+
+        # 2. Daily Trend -> ZERO swap_requests & ZERO historical_driver_stats queries
+        queries.clear()
+        trends = await load_daily_trend_points(
+            window=_WINDOW,
+            as_of_date=date(2026, 12, 22),
+            auth_context=_MGR,
+            session_factory=factory,
+        )
+        assert len(trends) == 4
+        assert _count_table_queries(queries, "swap_requests") == 0, queries
+        assert _count_table_queries(queries, "historical_driver_stats") == 0, queries
+
+        # 3. Ranking Inputs -> ZERO swap_requests & ZERO historical_driver_stats queries
+        queries.clear()
+        async with factory() as db:
+            _, ranking_inputs = await load_scorecard_ranking_inputs_in_session(
+                db,
+                drivers=active_profiles,
+                auth_context=_MGR,
+                as_of_date=date(2026, 12, 22),
+                lookback_days=14,
+            )
+        assert set(ranking_inputs.keys()) == {"Alex", "Blair"}
+        assert _count_table_queries(queries, "swap_requests") == 0, queries
+        assert _count_table_queries(queries, "historical_driver_stats") == 0, queries
+
+        # 4. Driver Detail -> MUST still query swap_requests and retain full cancellation history
+        queries.clear()
+        scorecard = await load_driver_scorecard(
+            "scheduler:alex",
+            window=_WINDOW,
+            as_of_date=date(2026, 12, 22),
+            auth_context=_MGR,
+            session_factory=factory,
+        )
+        assert _count_table_queries(queries, "swap_requests") == 1, queries
+        assert _count_table_queries(queries, "historical_driver_stats") == 0, queries
+        assert {c.source_kind for c in scorecard.cancellations} == {
+            "callout",
+            "time_off_request",
+            "giveaway_request",
+        }
+        assert scorecard.attendance.cancellation_count == 3
+
+        # 5. Standalone Review Snapshot -> MUST retain full cancellation_count including swap requests
+        queries.clear()
+        frozen = await save_performance_review_snapshot(
+            "scheduler:alex",
+            window=_WINDOW,
+            as_of_date=date(2026, 12, 22),
+            auth_context=_MGR,
+            session_factory=factory,
+        )
+        assert _count_table_queries(queries, "swap_requests") == 1, queries
+        assert frozen.kpi_payload["attendance"]["cancellation_count"] == 3
+
+        # 6. Coaching with Attached Review -> MUST retain full cancellation_count including swap requests
+        queries.clear()
+        _, attached = await create_coaching_record(
+            driver_identity="scheduler:alex",
+            coaching_date=date(2026, 12, 23),
+            agreed_objectives="Maintain consistency",
+            attach_review_window=_WINDOW,
+            as_of_date=date(2026, 12, 22),
+            auth_context=_MGR,
+            session_factory=factory,
+        )
+        assert attached is not None
+        assert _count_table_queries(queries, "swap_requests") == 1, queries
+        assert attached.kpi_payload["attendance"]["cancellation_count"] == 3
+    finally:
+        event.remove(engine.sync_engine, "before_cursor_execute", listener)
+
+
+@pytest.mark.asyncio
+async def test_r13_sql_volume_2_vs_20_drivers_and_real_worker_thread(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R13: Constant query count for 2 vs 20 drivers, 0 swap_requests/historical_driver_stats, incl. worker thread."""
+
+    async def _seed_and_measure(
+        num_drivers: int,
+    ) -> tuple[int, int, int, int, str, list[DriverProfile]]:
+        db_file = tmp_path / f"r13_scale_{num_drivers}.db"
+        db_url = f"sqlite+aiosqlite:///{db_file.as_posix()}"
+        engine = create_async_engine(db_url)
+        _enable_sqlite_fks(engine)
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        factory = async_sessionmaker(
+            bind=engine, class_=AsyncSession, expire_on_commit=False, autoflush=False
+        )
+        drivers: list[DriverProfile] = []
+        async with factory() as db:
+            batch = SamsaraImportBatchORM(
+                status="committed",
+                window_start_date=_WINDOW.start_date,
+                window_end_date=_WINDOW.end_date,
+                content_set_digest=f"r13-digest-{num_drivers}",
+                preview_digest=f"r13-preview-{num_drivers}",
+                actor="fleet.manager@example.com",
+                committed_at=datetime(2026, 12, 23, 18, 0, tzinfo=UTC),
+            )
+            db.add(batch)
+            await db.flush()
+
+            hist_rec = HistoricalCycleRecordORM(
+                record_id=f"r13-hist-{num_drivers}",
+                cycle_label="2026-12-09 to 2026-12-22",
+                saved_at="2026-12-23T00:00:00",
+            )
+            db.add(hist_rec)
+            await db.flush()
+
+            for idx in range(num_drivers):
+                name = f"Driver{idx:02d}"
+                drivers.append(_make_driver(name, "Morning"))
+                db.add(
+                    DriverProfileORM(
+                        name=name,
+                        shift_type="Morning",
+                        min_wkly=3,
+                        max_wkly=5,
+                        hard_min_wkly=2,
+                    )
+                )
+                db.add(
+                    SamsaraShiftRecordORM(
+                        canonical_driver_key=f"scheduler:{name.lower()}",
+                        shift_date=date(2026, 12, 10),
+                        driving_seconds=390 * 60,
+                        break_seconds=3600,
+                        speeding_seconds=10,
+                        on_duty_seconds=450 * 60,
+                        speed_tracked_seconds=23400,
+                        natural_shift_key=f"{name.lower()}|2026-12-10|1",
+                        source_import_batch_id=int(batch.id),
+                        last_updated_batch_id=int(batch.id),
+                    )
+                )
+                db.add(
+                    HistoricalDriverStatORM(
+                        record_id=hist_rec.record_id,
+                        driver_name=name,
+                        shifts_worked=4,
+                        target_shifts=8,
+                    )
+                )
+                db.add(
+                    HistoricalGridCellORM(
+                        record_id=hist_rec.record_id,
+                        day_idx=1,
+                        vehicle_id=f"V{idx + 1}",
+                        shift="Morning",
+                        assigned_value=name,
+                    )
+                )
+                db.add(
+                    SwapRequest(
+                        id=f"r13-pto-{num_drivers}-{idx}",
+                        submittedAt="2026-12-09",
+                        weekOf="2026-12-09",
+                        driver1=name,
+                        driver2="TIME OFF (PTO)",
+                        driver1DayIdx=3,
+                        driver1Shift="Morning",
+                        openShiftRequestMode="swap",
+                        request_kind="time_off",
+                        pto_day_indices=[3],
+                        status="Pending",
+                    )
+                )
+            await db.commit()
+
+        queries, listener = _trace_sql_queries(engine)
+        try:
+            queries.clear()
+            ov = await load_hub_overview(
+                window=_WINDOW,
+                as_of_date=date(2026, 12, 22),
+                auth_context=_MGR,
+                session_factory=factory,
+            )
+            assert len(ov.rows) == num_drivers
+            assert _count_table_queries(queries, "swap_requests") == 0, queries
+            assert _count_table_queries(queries, "historical_driver_stats") == 0, (
+                queries
+            )
+            hub_q = len(queries)
+
+            queries.clear()
+            tr = await load_daily_trend_points(
+                window=_WINDOW,
+                as_of_date=date(2026, 12, 22),
+                auth_context=_MGR,
+                session_factory=factory,
+            )
+            assert len(tr) == 1
+            assert tr[0].total_shifts == num_drivers
+            assert _count_table_queries(queries, "swap_requests") == 0, queries
+            assert _count_table_queries(queries, "historical_driver_stats") == 0, (
+                queries
+            )
+            trend_q = len(queries)
+
+            queries.clear()
+            async with factory() as db:
+                _, rank_in = await load_scorecard_ranking_inputs_in_session(
+                    db,
+                    drivers=drivers,
+                    auth_context=_MGR,
+                    as_of_date=date(2026, 12, 22),
+                    lookback_days=14,
+                )
+            assert len(rank_in) == num_drivers
+            assert _count_table_queries(queries, "swap_requests") == 0, queries
+            assert _count_table_queries(queries, "historical_driver_stats") == 0, (
+                queries
+            )
+            rank_q = len(queries)
+
+            queries.clear()
+            sc = await load_driver_scorecard(
+                "scheduler:driver00",
+                window=_WINDOW,
+                as_of_date=date(2026, 12, 22),
+                auth_context=_MGR,
+                session_factory=factory,
+            )
+            assert sc.productivity.total_shifts == 1
+            assert sc.attendance.cancellation_count == 1
+            assert _count_table_queries(queries, "swap_requests") == 1, queries
+            assert _count_table_queries(queries, "historical_driver_stats") == 0, (
+                queries
+            )
+            sc_q = len(queries)
+        finally:
+            event.remove(engine.sync_engine, "before_cursor_execute", listener)
+            await engine.dispose()
+
+        return hub_q, trend_q, rank_q, sc_q, db_url, drivers
+
+    hub_2, trend_2, rank_2, sc_2, _url_2, _drivers_2 = await _seed_and_measure(2)
+    hub_20, trend_20, rank_20, sc_20, url_20, drivers_20 = await _seed_and_measure(20)
+
+    # Constant query count independent of driver volume (2 vs 20)
+    assert hub_2 == hub_20 <= 19
+    assert trend_2 == trend_20 <= 19
+    assert rank_2 == rank_20 <= 19
+    assert sc_2 == sc_20 <= 22
+
+    # Execute SQL-traced overview, trend, ranking, and scorecard on a real background worker thread
+    # with poisoned st.session_state!
+    monkeypatch.setattr(st, "session_state", _ForbiddenSessionState())
+
+    def _worker_thread_trace() -> tuple[int, int, int, int]:
+        async def _worker_coro() -> tuple[int, int, int, int]:
+            w_engine = create_async_engine(url_20)
+            _enable_sqlite_fks(w_engine)
+            w_factory = async_sessionmaker(
+                bind=w_engine,
+                class_=AsyncSession,
+                expire_on_commit=False,
+                autoflush=False,
+            )
+            w_queries, w_listener = _trace_sql_queries(w_engine)
+            try:
+                w_queries.clear()
+                w_ov = await load_hub_overview(
+                    window=_WINDOW,
+                    as_of_date=date(2026, 12, 22),
+                    auth_context=_MGR,
+                    session_factory=w_factory,
+                )
+                assert len(w_ov.rows) == 20
+                assert _count_table_queries(w_queries, "swap_requests") == 0
+                assert _count_table_queries(w_queries, "historical_driver_stats") == 0
+                w_hub_q = len(w_queries)
+
+                w_queries.clear()
+                w_tr = await load_daily_trend_points(
+                    window=_WINDOW,
+                    as_of_date=date(2026, 12, 22),
+                    auth_context=_MGR,
+                    session_factory=w_factory,
+                )
+                assert w_tr[0].total_shifts == 20
+                assert _count_table_queries(w_queries, "swap_requests") == 0
+                assert _count_table_queries(w_queries, "historical_driver_stats") == 0
+                w_trend_q = len(w_queries)
+
+                w_queries.clear()
+                async with w_factory() as db:
+                    _, w_rank = await load_scorecard_ranking_inputs_in_session(
+                        db,
+                        drivers=drivers_20,
+                        auth_context=_MGR,
+                        as_of_date=date(2026, 12, 22),
+                        lookback_days=14,
+                    )
+                assert len(w_rank) == 20
+                assert _count_table_queries(w_queries, "swap_requests") == 0
+                assert _count_table_queries(w_queries, "historical_driver_stats") == 0
+                w_rank_q = len(w_queries)
+
+                w_queries.clear()
+                w_sc = await load_driver_scorecard(
+                    "scheduler:driver00",
+                    window=_WINDOW,
+                    as_of_date=date(2026, 12, 22),
+                    auth_context=_MGR,
+                    session_factory=w_factory,
+                )
+                assert w_sc.attendance.cancellation_count == 1
+                assert _count_table_queries(w_queries, "swap_requests") == 1
+                assert _count_table_queries(w_queries, "historical_driver_stats") == 0
+                w_sc_q = len(w_queries)
+                return w_hub_q, w_trend_q, w_rank_q, w_sc_q
+            finally:
+                event.remove(w_engine.sync_engine, "before_cursor_execute", w_listener)
+                await w_engine.dispose()
+
+        return asyncio.run(_worker_coro())
+
+    w_hub_q, w_trend_q, w_rank_q, w_sc_q = await asyncio.to_thread(_worker_thread_trace)
+    assert w_hub_q == hub_20
+    assert w_trend_q == trend_20
+    assert w_rank_q == rank_20
+    assert w_sc_q == sc_20
+
+
+@pytest.mark.asyncio
+async def test_r13_equivalence_with_and_without_swap_cancellations(
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession], str],
+) -> None:
+    """R13: Overview, trend, and ranking outputs are 100% identical with include_swap_cancellations=False vs True."""
+    _, factory, _ = sqlite_env
+    _, alex_s2_id = await _seed_rich_dataset(factory)
+
+    # Seed additional rich SwapRequest rows (approved & pending time_off + giveaway for multiple drivers)
+    async with factory() as db:
+        db.add_all(
+            [
+                SwapRequest(
+                    id="sw-pto-blair-1",
+                    submittedAt="2026-12-09",
+                    weekOf="2026-12-09",
+                    driver1="Blair",
+                    driver2="TIME OFF (PTO)",
+                    driver1DayIdx=5,
+                    driver1Shift="Afternoon",
+                    openShiftRequestMode="swap",
+                    request_kind="time_off",
+                    pto_day_indices=[5, 6],
+                    status="Approved",
+                ),
+                SwapRequest(
+                    id="sw-give-blair-1",
+                    submittedAt="2026-12-10",
+                    weekOf="2026-12-09",
+                    driver1="Blair",
+                    driver2="Alex",
+                    driver1DayIdx=7,
+                    driver1Shift="Afternoon",
+                    openShiftRequestMode="giveaway",
+                    request_kind="giveaway",
+                    status="Pending",
+                ),
+            ]
+        )
+        await db.commit()
+
+    # Add an active exception so adjusted metrics and reasons are also exercised
+    await create_performance_exception(
+        driver_identity=CanonicalDriverIdentity.for_scheduler("Alex"),
+        shift_date=date(2026, 12, 11),
+        category=PerformanceExceptionCategory.VEHICLE_FAILURE,
+        linked_shift_record_id=alex_s2_id,
+        notes="Mechanical breakdown",
+        auth_context=_MGR,
+        session_factory=factory,
+    )
+
+    as_of = date(2026, 12, 22)
+    active_profiles = [
+        _make_driver("Alex", "Morning"),
+        _make_driver("Blair", "Afternoon"),
+    ]
+
+    async with factory() as db:
+        bundle_with = await load_performance_data_bundle_in_session(
+            db,
+            window=_WINDOW,
+            auth_context=_MGR,
+            as_of_date=as_of,
+            include_previous_window=True,
+            include_coaching_and_reviews=False,
+            include_swap_cancellations=True,
+            seed_defaults=False,
+        )
+        bundle_without = await load_performance_data_bundle_in_session(
+            db,
+            window=_WINDOW,
+            auth_context=_MGR,
+            as_of_date=as_of,
+            include_previous_window=True,
+            include_coaching_and_reviews=False,
+            include_swap_cancellations=False,
+            seed_defaults=False,
+        )
+
+        # Confirm rich swap cancellations were actually materialized when True, empty when False,
+        # and EVERY other bundle field is 100% identical.
+        assert len(bundle_with.swap_cancellations) == 5
+        assert {c.source_kind for c in bundle_with.swap_cancellations} == {
+            "time_off_request",
+            "giveaway_request",
+        }
+        assert bundle_without.swap_cancellations == ()
+        assert replace(bundle_with, swap_cancellations=()) == bundle_without
+
+        # 1. Hub Overview equivalence (unfiltered, Morning, and Afternoon)
+        for shift_filter in (None, "Morning", "Afternoon"):
+            expected_ov = build_hub_overview(
+                window=bundle_with.window,
+                shifts=bundle_with.current_shifts,
+                exceptions=bundle_with.current_exceptions,
+                attendance_events=bundle_with.attendance_events,
+                scheduled_counts_by_driver=bundle_with.scheduled_counts_by_driver,
+                driver_summaries_by_key=bundle_with.current_driver_summaries,
+                previous_shifts=bundle_with.previous_shifts,
+                previous_exceptions=bundle_with.previous_exceptions,
+                roster_shift_types=bundle_with.roster_shift_types,
+                active_driver_keys=bundle_with.active_driver_keys,
+                shift_type_filter=shift_filter,
+                policy=bundle_with.policy,
+                as_of_date=bundle_with.as_of_date,
+            )
+            actual_ov = await load_hub_overview(
+                window=_WINDOW,
+                shift_type_filter=shift_filter,
+                as_of_date=as_of,
+                auth_context=_MGR,
+                session_factory=factory,
+            )
+            assert actual_ov == expected_ov
+
+        # 2. Daily Trend equivalence (unfiltered, driver-filtered, shift-type-filtered)
+        expected_all_trends = compute_daily_trend_points(
+            bundle_with.current_shifts, bundle_with.window, policy=bundle_with.policy
+        )
+        actual_all_trends = await load_daily_trend_points(
+            window=_WINDOW,
+            as_of_date=as_of,
+            auth_context=_MGR,
+            session_factory=factory,
+        )
+        assert actual_all_trends == expected_all_trends
+
+        alex_shifts = tuple(
+            s
+            for s in bundle_with.current_shifts
+            if s.driver_identity.canonical_key == "scheduler:alex"
+        )
+        expected_alex_trends = compute_daily_trend_points(
+            alex_shifts, bundle_with.window, policy=bundle_with.policy
+        )
+        actual_alex_trends = await load_daily_trend_points(
+            window=_WINDOW,
+            driver_key="scheduler:alex",
+            as_of_date=as_of,
+            auth_context=_MGR,
+            session_factory=factory,
+        )
+        assert actual_alex_trends == expected_alex_trends
+
+        shifts_by_key: dict[str, list[SamsaraShiftRecordDTO]] = {}
+        for s in bundle_with.current_shifts:
+            shifts_by_key.setdefault(s.driver_identity.canonical_key, []).append(s)
+        pm_keys = {
+            k
+            for k, drv_shifts in shifts_by_key.items()
+            if classify_driver_shift_type(
+                drv_shifts[0].driver_identity,
+                drv_shifts,
+                roster_shift_types=bundle_with.roster_shift_types,
+                policy=bundle_with.policy,
+            )
+            == "Afternoon"
+        }
+        pm_shifts = tuple(
+            s
+            for s in bundle_with.current_shifts
+            if s.driver_identity.canonical_key in pm_keys
+        )
+        expected_pm_trends = compute_daily_trend_points(
+            pm_shifts, bundle_with.window, policy=bundle_with.policy
+        )
+        actual_pm_trends = await load_daily_trend_points(
+            window=_WINDOW,
+            shift_type_filter="Afternoon",
+            as_of_date=as_of,
+            auth_context=_MGR,
+            session_factory=factory,
+        )
+        assert actual_pm_trends == expected_pm_trends
+
+        # 3. Ranking ScorecardMetricInputsDTO equivalence (with swap_cancellations vs without)
+        excs_by_key: dict[str, list[Any]] = {}
+        for exc in bundle_with.current_exceptions:
+            excs_by_key.setdefault(exc.driver_identity.canonical_key, []).append(exc)
+
+        expected_ranking: dict[str, Any] = {}
+        for drv in active_profiles:
+            ident = CanonicalDriverIdentity.for_scheduler(drv.name)
+            c_key = ident.canonical_key
+            d_shifts = shifts_by_key.get(c_key, [])
+            d_excs = excs_by_key.get(c_key, [])
+            prod = reduce_productivity(
+                d_shifts,
+                exceptions=d_excs,
+                policy=bundle_with.policy,
+                window=_WINDOW,
+            )
+            att_with = reduce_attendance(
+                ident,
+                total_scheduled_shifts=bundle_with.scheduled_counts_by_driver.get(
+                    c_key, 0
+                ),
+                attendance_events=bundle_with.attendance_events,
+                exceptions=d_excs,
+                swap_cancellations=bundle_with.swap_cancellations,
+                window=_WINDOW,
+                tardy_weight=bundle_with.tardy_weight,
+            )
+            att_without = reduce_attendance(
+                ident,
+                total_scheduled_shifts=bundle_without.scheduled_counts_by_driver.get(
+                    c_key, 0
+                ),
+                attendance_events=bundle_without.attendance_events,
+                exceptions=d_excs,
+                swap_cancellations=bundle_without.swap_cancellations,
+                window=_WINDOW,
+                tardy_weight=bundle_without.tardy_weight,
+            )
+            # Only cancellation_count differs between att_with and att_without; every
+            # attendance/reliability/punctuality metric stays 100% identical.
+            assert att_with.cancellation_count > att_without.cancellation_count
+            assert replace(att_with, cancellation_count=0) == replace(
+                att_without, cancellation_count=0
+            )
+            safety = resolve_driver_speeding(
+                d_shifts,
+                window=_WINDOW,
+                driver_summary=bundle_with.current_driver_summaries.get(c_key),
+            )
+            expected_ranking[drv.name] = build_scorecard_metric_inputs(
+                drv.name,
+                prod,
+                att_with,
+                safety,
+                policy=bundle_with.policy,
+            )
+
+        actual_policy, actual_ranking = await load_scorecard_ranking_inputs_in_session(
+            db,
+            drivers=active_profiles,
+            auth_context=_MGR,
+            as_of_date=as_of,
+            lookback_days=14,
+        )
+        assert actual_policy == bundle_with.policy
+        assert actual_ranking == expected_ranking

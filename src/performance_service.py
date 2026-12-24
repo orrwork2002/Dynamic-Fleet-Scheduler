@@ -551,6 +551,7 @@ async def load_hub_overview(
             as_of_date=as_of_date,
             include_previous_window=True,
             include_coaching_and_reviews=False,
+            include_swap_cancellations=False,
             seed_defaults=False,
         )
         return build_hub_overview(
@@ -591,6 +592,7 @@ async def load_driver_scorecard(
             as_of_date=as_of_date,
             include_previous_window=True,
             include_coaching_and_reviews=True,
+            include_swap_cancellations=True,
             seed_defaults=False,
         )
         return _project_driver_scorecard_from_bundle(bundle, driver_identity_or_key)
@@ -662,6 +664,7 @@ async def load_daily_trend_points(
             as_of_date=as_of_date,
             include_previous_window=False,
             include_coaching_and_reviews=False,
+            include_swap_cancellations=False,
             seed_defaults=False,
         )
         shifts = bundle.current_shifts
@@ -888,6 +891,7 @@ async def create_coaching_record(
             as_of_date=effective_as_of,
             include_previous_window=True,
             include_coaching_and_reviews=False,
+            include_swap_cancellations=True,
             seed_defaults=False,
         )
         scorecard = _project_driver_scorecard_from_bundle(
@@ -1003,6 +1007,7 @@ async def save_performance_review_snapshot(
             as_of_date=effective_as_of,
             include_previous_window=True,
             include_coaching_and_reviews=False,
+            include_swap_cancellations=True,
             seed_defaults=False,
         )
         scorecard = _project_driver_scorecard_from_bundle(

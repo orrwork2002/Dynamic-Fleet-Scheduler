@@ -1565,6 +1565,7 @@ async def load_performance_data_bundle_in_session(
     as_of_date: date | None = None,
     include_previous_window: bool = True,
     include_coaching_and_reviews: bool = True,
+    include_swap_cancellations: bool = True,
     seed_defaults: bool = False,
 ) -> PerformanceDataBundle:
     """Batch-loads all scorecard inputs in a constant, bounded number of SQL queries.
@@ -1810,22 +1811,25 @@ async def load_performance_data_bundle_in_session(
     )
 
     # 11. Swap / PTO / giveaway requests (NEVER counted as proven absences).
-    swap_rows = (
-        (
-            await session.execute(
-                select(SwapRequest).order_by(
-                    SwapRequest.submittedAt.asc(), SwapRequest.id.asc()
+    # Optional so views that do not display cancellation history skip the table entirely.
+    swap_cancellations: tuple[CancellationEventDTO, ...] = ()
+    if include_swap_cancellations:
+        swap_rows = (
+            (
+                await session.execute(
+                    select(SwapRequest).order_by(
+                        SwapRequest.submittedAt.asc(), SwapRequest.id.asc()
+                    )
                 )
             )
+            .scalars()
+            .all()
         )
-        .scalars()
-        .all()
-    )
-    swap_cancellations = _extract_swap_cancellations_for_window(
-        swap_rows,
-        window=window,
-        scheduler_display_names=scheduler_display_names,
-    )
+        swap_cancellations = _extract_swap_cancellations_for_window(
+            swap_rows,
+            window=window,
+            scheduler_display_names=scheduler_display_names,
+        )
 
     # 12. Active performance exceptions across [fetch_start, window.end_date].
     exc_rows = (
@@ -1987,6 +1991,7 @@ async def load_scorecard_ranking_inputs_in_session(
         as_of_date=end_dt,
         include_previous_window=False,
         include_coaching_and_reviews=False,
+        include_swap_cancellations=False,
         seed_defaults=False,
     )
 
