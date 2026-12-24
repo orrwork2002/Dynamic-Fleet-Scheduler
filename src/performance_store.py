@@ -20,21 +20,13 @@ from typing import Any, Literal
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
 
 from src.attendance_time import coerce_db_utc_datetime, normalize_aware_utc_datetime
 from src.auth import AuthContext, format_manager_actor, require_explicit_manager
 from src.database import (
-    ARCHIVE_SNAPSHOTS_META_ID,
-    PRIMARY_ACTIVE_META_ID,
-    STACKED_BLOCKS_META_ID,
-    ActiveScheduleMetadataORM,
-    AssignmentRecordORM,
     CallOutRecordORM,
-    CycleDateConfigORM,
     DriverCoachingRecordORM,
     DriverProfileORM,
-    HistoricalCycleRecordORM,
     PerformanceArchivedDriverORM,
     PerformanceExceptionAuditLogORM,
     PerformanceExceptionORM,
@@ -51,7 +43,6 @@ from src.database import (
 from src.models import (
     DriverProfile,
     get_hub_today,
-    is_synthetic_slot_status,
     normalize_driver_name,
     normalize_raw_shift,
 )
@@ -85,13 +76,9 @@ from src.performance_models import (
     VerifiedAttendanceEventDTO,
 )
 from src.schedule_ledger_store import (
-    GridCallOutSlot,
     SlotKey,
-    decode_meta_json_payload,
-    ingest_serialized_block_dict,
-    ingest_serialized_grid_slots,
+    load_schedule_slots_in_session,
 )
-from src.serialization import _parse_start_date_from_cycle_label
 
 logger = logging.getLogger(__name__)
 
@@ -1726,142 +1713,14 @@ async def load_performance_data_bundle_in_session(
     hub_summaries = tuple(_hub_summary_orm_to_dto(h) for h in hub_sum_rows)
 
     # 8. Canonical schedule blocks (active assignments + primary/stacked/archived metadata + historical).
-    scheduled_slots: dict[SlotKey, str] = {}
-    grid_callout_slots: dict[SlotKey, GridCallOutSlot] = {}
-
-    assign_rows = (
-        (
-            await session.execute(
-                select(AssignmentRecordORM).where(
-                    AssignmentRecordORM.calendar_date >= start_iso,
-                    AssignmentRecordORM.calendar_date <= end_iso,
-                )
-            )
-        )
-        .scalars()
-        .all()
+    slots_snapshot = await load_schedule_slots_in_session(
+        session,
+        start_date=window.start_date,
+        end_date=window.end_date,
+        auth_context=ctx,
     )
-    for rec in assign_rows:
-        cal_iso = str(rec.calendar_date or "")[:10]
-        try:
-            cal_dt = date.fromisoformat(cal_iso)
-        except ValueError:
-            continue
-        if not window.contains(cal_dt):
-            continue
-        raw_drv = str(rec.driver or "").strip()
-        if not raw_drv or is_synthetic_slot_status(raw_drv):
-            continue
-        norm_drv = normalize_driver_name(raw_drv).strip()
-        if not norm_drv:
-            continue
-        slot_key = (cal_iso, norm_drv.lower(), normalize_raw_shift(rec.shift))
-        scheduled_slots.setdefault(slot_key, norm_drv)
-
-    cycle_cfg = await session.get(CycleDateConfigORM, 1)
-    meta_rows = (
-        (
-            await session.execute(
-                select(ActiveScheduleMetadataORM).where(
-                    ActiveScheduleMetadataORM.id.in_(
-                        (
-                            PRIMARY_ACTIVE_META_ID,
-                            STACKED_BLOCKS_META_ID,
-                            ARCHIVE_SNAPSHOTS_META_ID,
-                        )
-                    )
-                )
-            )
-        )
-        .scalars()
-        .all()
-    )
-    meta_by_id = {int(r.id): r for r in meta_rows}
-
-    primary_meta = meta_by_id.get(PRIMARY_ACTIVE_META_ID)
-    if (
-        primary_meta is not None
-        and cycle_cfg is not None
-        and isinstance(primary_meta.grid_lookup_serialized, Mapping)
-    ):
-        ingest_serialized_grid_slots(
-            primary_meta.grid_lookup_serialized,
-            cycle_cfg.week1_start,
-            start_date=window.start_date,
-            end_date=window.end_date,
-            scheduled_slots=scheduled_slots,
-            grid_callout_slots=grid_callout_slots,
-        )
-
-    stacked_wrapper = decode_meta_json_payload(meta_by_id.get(STACKED_BLOCKS_META_ID))
-    if isinstance(stacked_wrapper, Mapping) and isinstance(
-        stacked_wrapper.get("blocks"), list
-    ):
-        for blk_idx, blk in enumerate(stacked_wrapper["blocks"]):
-            if isinstance(blk, Mapping):
-                ingest_serialized_block_dict(
-                    blk,
-                    start_date=window.start_date,
-                    end_date=window.end_date,
-                    scheduled_slots=scheduled_slots,
-                    grid_callout_slots=grid_callout_slots,
-                    source_table="active_schedule_metadata",
-                    record_id=f"id={STACKED_BLOCKS_META_ID}:block[{blk_idx}]",
-                )
-
-    ingested_archive_ids: set[str] = set()
-    archive_map = decode_meta_json_payload(meta_by_id.get(ARCHIVE_SNAPSHOTS_META_ID))
-    if isinstance(archive_map, Mapping):
-        nested_snapshots = archive_map.get("snapshots")
-        snapshot_entries: Mapping[str, Any] = (
-            nested_snapshots if isinstance(nested_snapshots, Mapping) else archive_map
-        )
-        for rec_id, snap in snapshot_entries.items():
-            if isinstance(snap, Mapping):
-                ingested_archive_ids.add(str(rec_id))
-                ingest_serialized_block_dict(
-                    snap,
-                    start_date=window.start_date,
-                    end_date=window.end_date,
-                    scheduled_slots=scheduled_slots,
-                    grid_callout_slots=grid_callout_slots,
-                    source_table="active_schedule_metadata",
-                    record_id=f"id={ARCHIVE_SNAPSHOTS_META_ID}:{rec_id}",
-                )
-
-    hist_rows = (
-        (
-            await session.execute(
-                select(HistoricalCycleRecordORM).options(
-                    selectinload(HistoricalCycleRecordORM.grid_cell_rows)
-                )
-            )
-        )
-        .scalars()
-        .all()
-    )
-    for hist in hist_rows:
-        if hist.record_id in ingested_archive_ids:
-            continue
-        hist_grid: dict[str, str] = (
-            {
-                f"{c.day_idx}|{c.vehicle_id}|{c.shift}": c.assigned_value
-                for c in hist.grid_cell_rows
-            }
-            if hist.grid_cell_rows
-            else dict(hist.grid_lookup_serialized or {})
-        )
-        if not hist_grid:
-            continue
-        hist_start = _parse_start_date_from_cycle_label(hist.cycle_label, hist.saved_at)
-        ingest_serialized_grid_slots(
-            hist_grid,
-            hist_start,
-            start_date=window.start_date,
-            end_date=window.end_date,
-            scheduled_slots=scheduled_slots,
-            grid_callout_slots=grid_callout_slots,
-        )
+    scheduled_slots: dict[SlotKey, str] = dict(slots_snapshot.scheduled_slots)
+    grid_callout_slots = slots_snapshot.grid_callout_slots
 
     # 9. Authoritative DB call-outs (oldest -> newest so latest (created_at, id) wins).
     callout_events_by_slot: dict[SlotKey, VerifiedAttendanceEventDTO] = {}

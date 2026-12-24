@@ -79,6 +79,7 @@ from src.ranking_store import (
     _execute_upsert_driver_rank_override,
     _execute_upsert_driver_ranking_value,
     _execute_upsert_ranking_metric,
+    _load_db_attendance_summaries,
     bulk_upsert_driver_ranking_values,
     compute_live_ranking_snapshots_db,
     delete_driver_rank_override,
@@ -341,6 +342,8 @@ async def test_ranking_store_denies_non_managers_and_none_context_across_all_api
                 await _execute_delete_driver_rank_override(
                     session, "Alex", auth_context=ctx
                 )
+            with pytest.raises(AuthorizationError):
+                await _load_db_attendance_summaries(session, auth_context=ctx)
 
 
 @pytest.mark.asyncio

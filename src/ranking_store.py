@@ -13,7 +13,7 @@ import math
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
 from datetime import UTC, date, datetime, timedelta
-from typing import Any, TypeVar
+from typing import TypeVar
 
 from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
@@ -26,16 +26,9 @@ from src.auth import (
     require_manager,
 )
 from src.database import (
-    ARCHIVE_SNAPSHOTS_META_ID,
-    PRIMARY_ACTIVE_META_ID,
-    STACKED_BLOCKS_META_ID,
-    ActiveScheduleMetadataORM,
-    AssignmentRecordORM,
     CallOutRecordORM,
-    CycleDateConfigORM,
     DriverRankingValueORM,
     DriverRankOverrideORM,
-    HistoricalCycleRecordORM,
     RankingMetricDefinitionORM,
     RankingPolicyConfigORM,
     TardinessRecordORM,
@@ -45,7 +38,6 @@ from src.database import (
 from src.models import (
     DriverProfile,
     get_hub_today,
-    is_synthetic_slot_status,
     normalize_driver_name,
     normalize_raw_shift,
 )
@@ -67,13 +59,9 @@ from src.ranking_engine import (
     get_default_ranking_metrics,
 )
 from src.schedule_ledger_store import (
-    GridCallOutSlot,
     SlotKey,
-    decode_meta_json_payload,
-    ingest_serialized_block_dict,
-    ingest_serialized_grid_slots,
+    load_schedule_slots_in_session,
 )
-from src.serialization import _parse_start_date_from_cycle_label
 
 logger = logging.getLogger(__name__)
 
@@ -1200,157 +1188,36 @@ async def _load_db_attendance_summaries(
     *,
     lookback_days: int = 60,
     as_of_date: date | None = None,
+    auth_context: AuthContext | None = None,
 ) -> dict[str, DriverAttendanceSummary]:
     """
     Aggregates per-driver attendance counts directly from DB tables (`D-013d`).
 
     Evaluates completed/current shifts strictly within `[end_dt - (lookback_days - 1), end_dt]`
     where `end_dt = as_of_date or get_hub_today()` (`include_future_cycle_days=False`).
+    Enforces fail-closed explicit manager authorization BEFORE any SQL query.
     Zero `st.session_state` access and zero nested `run_async()` calls.
     """
+    ctx = _require_explicit_manager(auth_context)
     end_dt = as_of_date if as_of_date is not None else get_hub_today()
     start_dt = end_dt - timedelta(days=max(1, int(lookback_days)) - 1)
     start_iso = start_dt.isoformat()
     end_iso = end_dt.isoformat()
 
+    # 1-2. Canonical schedule slots across all 5 DB schedule sources (single session read)
+    slots_snapshot = await load_schedule_slots_in_session(
+        session,
+        start_date=start_dt,
+        end_date=end_dt,
+        auth_context=ctx,
+    )
     # Keyed by (calendar_date_iso, driver_lower, base_shift) so same-day double shifts
     # never clobber each other and vacated call-outs remain attributed to the original driver.
-    scheduled_slots: dict[SlotKey, str] = {}
-    grid_callout_slots: dict[SlotKey, GridCallOutSlot] = {}
+    scheduled_slots: dict[SlotKey, str] = dict(slots_snapshot.scheduled_slots)
     tardy_slots: dict[SlotKey, bool] = {}
 
-    # 1. Primary active schedule assignments
-    assign_rows = (
-        (
-            await session.execute(
-                select(AssignmentRecordORM).where(
-                    AssignmentRecordORM.calendar_date >= start_iso,
-                    AssignmentRecordORM.calendar_date <= end_iso,
-                )
-            )
-        )
-        .scalars()
-        .all()
-    )
-    for rec in assign_rows:
-        cal_iso = str(rec.calendar_date or "")[:10]
-        try:
-            cal_dt = date.fromisoformat(cal_iso)
-        except ValueError:
-            continue
-        if not (start_dt <= cal_dt <= end_dt):
-            continue
-        raw_drv = str(rec.driver or "").strip()
-        if not raw_drv or is_synthetic_slot_status(raw_drv):
-            continue
-        norm_drv = normalize_driver_name(raw_drv).strip()
-        if not norm_drv:
-            continue
-        slot_key = (cal_iso, norm_drv.lower(), normalize_raw_shift(rec.shift))
-        scheduled_slots.setdefault(slot_key, norm_drv)
-
-    # 2. Primary grid metadata (captures grid-only Called Out cells & non-table grid entries),
-    #    stacked published blocks, and archived cycle snapshots
-    cycle_cfg = await session.get(CycleDateConfigORM, 1)
-    meta_rows = (
-        (
-            await session.execute(
-                select(ActiveScheduleMetadataORM).where(
-                    ActiveScheduleMetadataORM.id.in_(
-                        (
-                            PRIMARY_ACTIVE_META_ID,
-                            STACKED_BLOCKS_META_ID,
-                            ARCHIVE_SNAPSHOTS_META_ID,
-                        )
-                    )
-                )
-            )
-        )
-        .scalars()
-        .all()
-    )
-    meta_by_id = {int(r.id): r for r in meta_rows}
-
-    primary_meta = meta_by_id.get(PRIMARY_ACTIVE_META_ID)
-    if (
-        primary_meta is not None
-        and cycle_cfg is not None
-        and isinstance(primary_meta.grid_lookup_serialized, Mapping)
-    ):
-        ingest_serialized_grid_slots(
-            primary_meta.grid_lookup_serialized,
-            cycle_cfg.week1_start,
-            start_date=start_dt,
-            end_date=end_dt,
-            scheduled_slots=scheduled_slots,
-            grid_callout_slots=grid_callout_slots,
-        )
-
-    stacked_wrapper = decode_meta_json_payload(meta_by_id.get(STACKED_BLOCKS_META_ID))
-    if isinstance(stacked_wrapper, Mapping) and isinstance(
-        stacked_wrapper.get("blocks"), list
-    ):
-        for blk_idx, blk in enumerate(stacked_wrapper["blocks"]):
-            if isinstance(blk, Mapping):
-                ingest_serialized_block_dict(
-                    blk,
-                    start_date=start_dt,
-                    end_date=end_dt,
-                    scheduled_slots=scheduled_slots,
-                    grid_callout_slots=grid_callout_slots,
-                    source_table="active_schedule_metadata",
-                    record_id=f"id={STACKED_BLOCKS_META_ID}:block[{blk_idx}]",
-                )
-
-    ingested_archive_record_ids: set[str] = set()
-    archive_map = decode_meta_json_payload(meta_by_id.get(ARCHIVE_SNAPSHOTS_META_ID))
-    if isinstance(archive_map, Mapping):
-        nested_snapshots = archive_map.get("snapshots")
-        snapshot_entries: Mapping[str, Any] = (
-            nested_snapshots if isinstance(nested_snapshots, Mapping) else archive_map
-        )
-        for rec_id, snap in snapshot_entries.items():
-            if isinstance(snap, Mapping):
-                ingested_archive_record_ids.add(str(rec_id))
-                ingest_serialized_block_dict(
-                    snap,
-                    start_date=start_dt,
-                    end_date=end_dt,
-                    scheduled_slots=scheduled_slots,
-                    grid_callout_slots=grid_callout_slots,
-                    source_table="active_schedule_metadata",
-                    record_id=f"id={ARCHIVE_SNAPSHOTS_META_ID}:{rec_id}",
-                )
-
-    # 2b. HistoricalCycleRecordORM fallback for archived cycles without an `id=4` snapshot
-    hist_rows = (
-        (await session.execute(select(HistoricalCycleRecordORM))).scalars().all()
-    )
-    for hist in hist_rows:
-        if hist.record_id in ingested_archive_record_ids:
-            continue
-        hist_grid: dict[str, str] = (
-            {
-                f"{c.day_idx}|{c.vehicle_id}|{c.shift}": c.assigned_value
-                for c in hist.grid_cell_rows
-            }
-            if hist.grid_cell_rows
-            else dict(hist.grid_lookup_serialized or {})
-        )
-        if not hist_grid:
-            continue
-        hist_start = _parse_start_date_from_cycle_label(hist.cycle_label, hist.saved_at)
-        ingest_serialized_grid_slots(
-            hist_grid,
-            hist_start,
-            start_date=start_dt,
-            end_date=end_dt,
-            scheduled_slots=scheduled_slots,
-            grid_callout_slots=grid_callout_slots,
-        )
-
     callout_slots: dict[SlotKey, bool] = {
-        slot_key: False for slot_key in grid_callout_slots
+        slot_key: False for slot_key in slots_snapshot.grid_callout_slots
     }
 
     # 3. Authoritative DB call-out ledger (oldest -> newest so latest decision wins deterministically)
@@ -1465,11 +1332,14 @@ async def load_db_attendance_summaries(
     session_factory: SessionFactory | None = None,
 ) -> dict[str, DriverAttendanceSummary]:
     """Manager-only `_bg_loop`-safe loader for lookback DB attendance summaries (`D-013d`)."""
-    _require_explicit_manager(auth_context)
+    ctx = _require_explicit_manager(auth_context)
 
     async def _op(db: AsyncSession) -> dict[str, DriverAttendanceSummary]:
         return await _load_db_attendance_summaries(
-            db, lookback_days=lookback_days, as_of_date=as_of_date
+            db,
+            lookback_days=lookback_days,
+            as_of_date=as_of_date,
+            auth_context=ctx,
         )
 
     return await _run_read(_op, session=session, session_factory=session_factory)
@@ -1522,6 +1392,7 @@ async def compute_live_ranking_snapshots_db(
                 db,
                 lookback_days=policy.lookback_days,
                 as_of_date=as_of_date,
+                auth_context=ctx,
             )
         )
         return evaluate_driver_rankings(
@@ -1605,7 +1476,10 @@ async def load_rankings_bundle_db(
         custom_values = await _execute_list_driver_ranking_values(db, auth_context=ctx)
         overrides = await _execute_list_driver_rank_overrides(db, auth_context=ctx)
         attendance = await _load_db_attendance_summaries(
-            db, lookback_days=policy.lookback_days, as_of_date=as_of_date
+            db,
+            lookback_days=policy.lookback_days,
+            as_of_date=as_of_date,
+            auth_context=ctx,
         )
         snapshots = evaluate_driver_rankings(
             driver_list,

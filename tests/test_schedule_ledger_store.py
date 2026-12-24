@@ -20,15 +20,23 @@ from __future__ import annotations
 import ast
 import json
 import logging
+import os
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
+import streamlit as st
+from sqlalchemy import event
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
-from src.auth import AuthContext, AuthorizationError
+from src.auth import (
+    SESSION_MANAGER_EMAIL_KEY,
+    AuthContext,
+    AuthorizationError,
+)
 from src.database import (
     ARCHIVE_SNAPSHOTS_META_ID,
     PAYLOAD_JSON_KEY,
@@ -40,6 +48,7 @@ from src.database import (
     CycleDateConfigORM,
     DriverProfileORM,
     HistoricalCycleRecordORM,
+    HistoricalDriverStatORM,
     HistoricalGridCellORM,
     PerformanceExceptionORM,
     TardinessRecordORM,
@@ -67,7 +76,9 @@ from src.schedule_ledger_store import (
     decode_meta_json_payload,
     ingest_serialized_block_dict,
     ingest_serialized_grid_slots,
+    load_schedule_slots_in_session,
 )
+from tests.conftest import AttrDict
 
 _MGR = AuthContext.manager("fleet.manager@example.com")
 _UNAUTH = AuthContext.unauthenticated()
@@ -868,6 +879,7 @@ async def test_both_db_readers_match_independent_oracle_across_five_sources(
             read_db,
             lookback_days=_LOOKBACK_DAYS,
             as_of_date=_END_DATE,
+            auth_context=_MGR,
         )
         ranking_public = await load_db_attendance_summaries(
             read_db,
@@ -1191,31 +1203,46 @@ _FORBIDDEN_DUPLICATE_DECODERS: frozenset[str] = frozenset(
 )
 
 
+_FORBIDDEN_DIRECT_SCHEDULE_ORMS: frozenset[str] = frozenset(
+    {
+        "AssignmentRecordORM",
+        "ActiveScheduleMetadataORM",
+        "CycleDateConfigORM",
+        "HistoricalCycleRecordORM",
+    }
+)
+
+
 def test_schedule_ledger_store_layer_boundaries_and_single_decoder_ownership() -> None:
-    """R07: Enforces strict lower-layer imports and eliminates duplicate decoders in both stores."""
+    """R07/R08: Enforces strict lower-layer imports, zero commit/rollback, and single slot-loader ownership."""
     ledger_path = _REPO_ROOT / "src" / "schedule_ledger_store.py"
     assert ledger_path.is_file(), "src/schedule_ledger_store.py must exist"
 
     ledger_tree = ast.parse(ledger_path.read_text(encoding="utf-8"))
     imported_modules: set[str] = set()
+    called_methods: set[str] = set()
     for node in ast.walk(ledger_tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 imported_modules.add(alias.name)
         elif isinstance(node, ast.ImportFrom) and node.module:
             imported_modules.add(node.module)
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            called_methods.add(node.func.attr)
 
     for mod in imported_modules:
         for forbidden in _FORBIDDEN_LEDGER_IMPORT_PREFIXES:
             assert not mod.startswith(forbidden), (
                 f"Forbidden reverse/upper-layer import {mod!r} in src/schedule_ledger_store.py"
             )
+    assert "commit" not in called_methods, (
+        "src/schedule_ledger_store.py must never call .commit() on a caller-owned session"
+    )
+    assert "rollback" not in called_methods, (
+        "src/schedule_ledger_store.py must never call .rollback() on a caller-owned session"
+    )
 
-    expected_imports = {
-        "decode_meta_json_payload",
-        "ingest_serialized_block_dict",
-        "ingest_serialized_grid_slots",
-    }
+    expected_imports = {"load_schedule_slots_in_session"}
     for store_rel in ("src/ranking_store.py", "src/performance_store.py"):
         store_tree = ast.parse((_REPO_ROOT / store_rel).read_text(encoding="utf-8"))
         defined_funcs = {
@@ -1229,14 +1256,22 @@ def test_schedule_ledger_store_layer_boundaries_and_single_decoder_ownership() -
         )
 
         imported_from_ledger: set[str] = set()
+        imported_from_db: set[str] = set()
         for node in ast.walk(store_tree):
             if (
                 isinstance(node, ast.ImportFrom)
                 and node.module == "src.schedule_ledger_store"
             ):
                 imported_from_ledger.update(alias.name for alias in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.module == "src.database":
+                imported_from_db.update(alias.name for alias in node.names)
         assert expected_imports.issubset(imported_from_ledger), (
             f"{store_rel} must import {expected_imports} from src.schedule_ledger_store"
+        )
+        direct_schedule_orms = imported_from_db & _FORBIDDEN_DIRECT_SCHEDULE_ORMS
+        assert not direct_schedule_orms, (
+            f"{store_rel} must delegate schedule queries to load_schedule_slots_in_session "
+            f"instead of importing {direct_schedule_orms}"
         )
 
 
@@ -1521,3 +1556,358 @@ def test_shared_schedule_decoders_preserve_grid_callout_detail_and_skip_counts(
     assert diagnostics["invalid_meta_json_payload"] == 1
     assert len(caplog.records) == 1
     assert "CANARY_BAD_JSON" not in caplog.records[0].getMessage()
+
+
+# ==============================================================================
+# R08: SHARED SAME-SESSION SLOT LOADER, ZERO STATS SQL & ASSIGNMENT DATE WARNINGS
+# ==============================================================================
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("denied_ctx", [None, _UNAUTH, _DRV_NO_PIN, _DRV_PIN])
+async def test_load_schedule_slots_in_session_fails_closed_before_sql(
+    async_db_engine: AsyncEngine,
+    fake_session_state: AttrDict,
+    denied_ctx: AuthContext | None,
+) -> None:
+    """R08: Both `load_schedule_slots_in_session` and `_load_db_attendance_summaries` deny non-managers BEFORE any SQL."""
+    factory = async_sessionmaker(
+        bind=async_db_engine,
+        class_=AsyncSession,
+        expire_on_commit=False,
+        autoflush=False,
+    )
+    executed_sql: list[str] = []
+
+    def _capture_sql(
+        _conn: Any,
+        _cursor: Any,
+        statement: str,
+        _parameters: Any,
+        _context: Any,
+        _executemany: Any,
+    ) -> None:
+        executed_sql.append(statement)
+
+    # Even with an ambient Manager session in st.session_state, None/non-manager MUST fail closed.
+    fake_session_state[SESSION_MANAGER_EMAIL_KEY] = "fleet.manager@example.com"
+    event.listen(async_db_engine.sync_engine, "before_cursor_execute", _capture_sql)
+    try:
+        with (
+            patch.object(st, "session_state", fake_session_state),
+            patch.dict(
+                os.environ,
+                {
+                    "DESIGNATED_MANAGER_EMAILS": "fleet.manager@example.com",
+                    "MANAGER_PIN": "909090",
+                },
+                clear=False,
+            ),
+        ):
+            async with factory() as db:
+                executed_sql.clear()
+                with pytest.raises(AuthorizationError):
+                    await load_schedule_slots_in_session(
+                        db,
+                        start_date=_START_DATE,
+                        end_date=_END_DATE,
+                        auth_context=denied_ctx,
+                    )
+                assert executed_sql == [], (
+                    f"load_schedule_slots_in_session ran SQL on denied auth: {executed_sql}"
+                )
+
+                executed_sql.clear()
+                with pytest.raises(AuthorizationError):
+                    await _load_db_attendance_summaries(
+                        db,
+                        lookback_days=_LOOKBACK_DAYS,
+                        as_of_date=_END_DATE,
+                        auth_context=denied_ctx,
+                    )
+                assert executed_sql == [], (
+                    f"_load_db_attendance_summaries ran SQL on denied auth: {executed_sql}"
+                )
+    finally:
+        event.remove(async_db_engine.sync_engine, "before_cursor_execute", _capture_sql)
+
+
+@pytest.mark.asyncio
+async def test_both_stores_share_slot_loader_with_zero_historical_driver_stats_queries(
+    async_db_engine: AsyncEngine,
+) -> None:
+    """R08: Both stores share one same-session slot read with ZERO `historical_driver_stats` SQL."""
+    factory = async_sessionmaker(
+        bind=async_db_engine,
+        class_=AsyncSession,
+        expire_on_commit=False,
+        autoflush=False,
+    )
+    async with factory() as seed_db:
+        await _seed_five_source_db(seed_db)
+        # Seed HistoricalDriverStatORM rows on BOTH archived-overlap and fallback records so
+        # any unguarded selectinload on `driver_stat_rows` would fire `historical_driver_stats` SQL.
+        seed_db.add_all(
+            [
+                HistoricalDriverStatORM(
+                    record_id="rec-1",
+                    driver_name="Alex",
+                    shifts_worked=6,
+                    target_shifts=8,
+                ),
+                HistoricalDriverStatORM(
+                    record_id="rec-2",
+                    driver_name="Alex",
+                    shifts_worked=7,
+                    target_shifts=8,
+                ),
+                HistoricalDriverStatORM(
+                    record_id="rec-3",
+                    driver_name="Blair",
+                    shifts_worked=5,
+                    target_shifts=8,
+                ),
+            ]
+        )
+        await seed_db.commit()
+
+    executed_sql: list[str] = []
+
+    def _capture_sql(
+        _conn: Any,
+        _cursor: Any,
+        statement: str,
+        _parameters: Any,
+        _context: Any,
+        _executemany: Any,
+    ) -> None:
+        executed_sql.append(statement)
+
+    def _assert_zero_stats_and_single_schedule_read(label: str) -> None:
+        lowered = [stmt.lower() for stmt in executed_sql]
+        stats_queries = [s for s in lowered if "historical_driver_stats" in s]
+        assert not stats_queries, (
+            f"{label} unexpectedly queried historical_driver_stats: {stats_queries}"
+        )
+        for table_name in (
+            "assignment_records",
+            "active_schedule_metadata",
+            "historical_cycle_records",
+        ):
+            table_queries = [s for s in lowered if f"from {table_name}" in s]
+            assert len(table_queries) == 1, (
+                f"{label} expected exactly 1 read from {table_name}, got {len(table_queries)}: "
+                f"{table_queries}"
+            )
+
+    drivers = [
+        _make_driver("Alex", "Morning"),
+        _make_driver("Blair", "Afternoon"),
+        _make_driver("Casey", "Morning"),
+    ]
+
+    event.listen(async_db_engine.sync_engine, "before_cursor_execute", _capture_sql)
+    try:
+        # 1. Ranking store path
+        async with factory() as rank_db:
+            executed_sql.clear()
+            rank_summaries = await load_db_attendance_summaries(
+                rank_db,
+                lookback_days=_LOOKBACK_DAYS,
+                as_of_date=_END_DATE,
+                auth_context=_MGR,
+            )
+            _assert_zero_stats_and_single_schedule_read("ranking_store")
+            assert rank_summaries["alex"].total_scheduled_shifts == 14
+            assert rank_summaries["Blair"].total_scheduled_shifts == 6
+            assert rank_summaries["Casey"].total_scheduled_shifts == 4
+
+        # 2. Performance store bundle path
+        async with factory() as perf_db:
+            executed_sql.clear()
+            bundle = await load_performance_data_bundle_in_session(
+                perf_db,
+                window=_WINDOW,
+                auth_context=_MGR,
+                as_of_date=_END_DATE,
+                include_previous_window=False,
+                include_coaching_and_reviews=False,
+                seed_defaults=False,
+            )
+            _assert_zero_stats_and_single_schedule_read("performance_store.bundle")
+            assert bundle.scheduled_counts_by_driver == {
+                "scheduler:alex": 14,
+                "scheduler:blair": 6,
+                "scheduler:casey": 4,
+            }
+
+        # 3. Performance store scorecard ranking inputs path
+        async with factory() as sc_db:
+            executed_sql.clear()
+            _pol, sc_inputs = await load_scorecard_ranking_inputs_in_session(
+                sc_db,
+                drivers=drivers,
+                auth_context=_MGR,
+                as_of_date=_END_DATE,
+                lookback_days=_LOOKBACK_DAYS,
+                tardy_weight_override=_TARDY_WEIGHT,
+            )
+            _assert_zero_stats_and_single_schedule_read(
+                "performance_store.scorecard_ranking_inputs"
+            )
+            assert sc_inputs["Alex"].on_time_pct.raw_n == 14
+
+        # 4. Direct shared loader contract: first-seen labels, grid call-out detail & archive precedence
+        async with factory() as direct_db:
+            executed_sql.clear()
+            snap = await load_schedule_slots_in_session(
+                direct_db,
+                start_date=_START_DATE,
+                end_date=_END_DATE,
+                auth_context=_MGR,
+            )
+            _assert_zero_stats_and_single_schedule_read(
+                "schedule_ledger_store.load_schedule_slots_in_session"
+            )
+            assert snap.ingested_archive_record_ids == frozenset({"rec-1"})
+            assert snap.scheduled_slots[("2026-12-09", "alex", "Morning")] == "alex"
+            assert snap.grid_callout_slots[
+                ("2026-12-12", "alex", "Morning")
+            ] == GridCallOutSlot(
+                driver_name="Alex",
+                vehicle_id="V1",
+                raw_shift="Morning",
+            )
+            # Sentinels from rec-1 in HistoricalCycleRecordORM must NOT leak in
+            assert ("2026-12-18", "alex", "Afternoon") not in snap.scheduled_slots
+            assert ("2026-12-17", "casey", "Afternoon") not in snap.scheduled_slots
+    finally:
+        event.remove(async_db_engine.sync_engine, "before_cursor_execute", _capture_sql)
+
+
+@pytest.mark.asyncio
+async def test_malformed_assignment_calendar_date_in_range_emits_safe_warning_and_retains_valid_rows(
+    async_db_engine: AsyncEngine,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """R08: In-range malformed `AssignmentRecordORM.calendar_date` logs safe warning without PII."""
+    factory = async_sessionmaker(
+        bind=async_db_engine,
+        class_=AsyncSession,
+        expire_on_commit=False,
+        autoflush=False,
+    )
+    canaries = (
+        "2026-12-1X",
+        "CanarySecretDriver",
+        "CanaryDayLabel",
+        "Alex",
+    )
+
+    async with factory() as seed_db:
+        seed_db.add_all(
+            [
+                VehicleSpecORM(vehicle_id="V1", status="Active", shifts_per_day=2),
+                DriverProfileORM(
+                    name="Alex",
+                    shift_type="Morning",
+                    min_wkly=3,
+                    max_wkly=5,
+                    hard_min_wkly=2,
+                ),
+                CycleDateConfigORM(
+                    id=1, week1_start=_START_DATE, cycle_length_days=_LOOKBACK_DAYS
+                ),
+            ]
+        )
+        await seed_db.flush()
+
+        good_start = AssignmentRecordORM(
+            day_idx=0,
+            week_num=1,
+            day_label="Wed 9th",
+            calendar_date="2026-12-09",
+            vehicle="V1",
+            shift="Morning",
+            driver="Alex",
+        )
+        # Lexicographically in ["2026-12-09", "2026-12-22"] so SQL returns it to Python!
+        bad_in_range = AssignmentRecordORM(
+            day_idx=5,
+            week_num=1,
+            day_label="CanaryDayLabel",
+            calendar_date="2026-12-1X",
+            vehicle="V1",
+            shift="Morning",
+            driver="CanarySecretDriver",
+        )
+        good_end = AssignmentRecordORM(
+            day_idx=13,
+            week_num=2,
+            day_label="Tue 22nd",
+            calendar_date="2026-12-22",
+            vehicle="V1",
+            shift="Morning",
+            driver="Alex",
+        )
+        seed_db.add_all([good_start, bad_in_range, good_end])
+        await seed_db.commit()
+        bad_row_id = int(bad_in_range.id)
+
+    async with factory() as read_db:
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="src.schedule_ledger_store"):
+            rank_summaries = await load_db_attendance_summaries(
+                read_db,
+                lookback_days=_LOOKBACK_DAYS,
+                as_of_date=_END_DATE,
+                auth_context=_MGR,
+            )
+        rank_warns = [
+            r.getMessage() for r in caplog.records if r.levelno == logging.WARNING
+        ]
+
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="src.schedule_ledger_store"):
+            bundle = await load_performance_data_bundle_in_session(
+                read_db,
+                window=_WINDOW,
+                auth_context=_MGR,
+                as_of_date=_END_DATE,
+                include_previous_window=False,
+                include_coaching_and_reviews=False,
+                seed_defaults=False,
+            )
+        perf_warns = [
+            r.getMessage() for r in caplog.records if r.levelno == logging.WARNING
+        ]
+
+    # Valid rows retained; malformed row skipped cleanly
+    assert list(rank_summaries.keys()) == ["Alex"]
+    assert rank_summaries["Alex"].total_scheduled_shifts == 2
+    assert bundle.scheduled_counts_by_driver == {"scheduler:alex": 2}
+
+    # Both consumers emitted the exact safe diagnostic warning without raw values or PII
+    for warns in (rank_warns, perf_warns):
+        assert len(warns) == 1
+        msg = warns[0]
+        assert "event=invalid_assignment_date" in msg
+        assert "source_table=assignment_records" in msg
+        assert f"record_id={bad_row_id}" in msg
+        for canary in canaries:
+            assert canary not in msg
+
+    # Direct shared loader also reports structured diagnostic_counts
+    async with factory() as direct_db:
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="src.schedule_ledger_store"):
+            snap = await load_schedule_slots_in_session(
+                direct_db,
+                start_date=_START_DATE,
+                end_date=_END_DATE,
+                auth_context=_MGR,
+            )
+        assert snap.diagnostic_counts == {"invalid_assignment_date": 1}
+        assert len(caplog.records) == 1
+        for canary in canaries:
+            assert canary not in caplog.records[0].getMessage()

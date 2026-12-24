@@ -1,10 +1,12 @@
-"""Lower-layer schedule metadata & serialized grid decoding (`R07`).
+"""Lower-layer schedule metadata, decoding & same-session slot loader (`R07`/`R08`).
 
 Strict layer contract (`docs/SCORECARD_STEPS.md`):
 - Lives below BOTH `src/ranking_store.py` and `src/performance_store.py`.
 - Zero `streamlit`, zero `src/ranking_*`, zero `src/performance_*`, zero
   `src/swap_routes`, zero `src/attendance_service`, zero `src/ui`, and zero `app`
   imports.
+- Never commits or rolls back a caller-owned `AsyncSession`.
+- Enforces `require_explicit_manager(auth_context)` BEFORE any SQL query.
 - Emits structured diagnostics with ONLY event type, source table, and a safe
   identifier (never raw field values, raw JSON payloads, driver names, or notes).
 """
@@ -16,10 +18,24 @@ import logging
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any
 
-from src.database import PAYLOAD_JSON_KEY, ActiveScheduleMetadataORM
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import noload, selectinload
+
+from src.auth import AuthContext, require_explicit_manager
+from src.database import (
+    ARCHIVE_SNAPSHOTS_META_ID,
+    PAYLOAD_JSON_KEY,
+    PRIMARY_ACTIVE_META_ID,
+    STACKED_BLOCKS_META_ID,
+    ActiveScheduleMetadataORM,
+    AssignmentRecordORM,
+    CycleDateConfigORM,
+    HistoricalCycleRecordORM,
+)
 from src.models import (
     _extract_called_out_driver,
     _is_called_out_cell,
@@ -27,11 +43,13 @@ from src.models import (
     normalize_driver_name,
     normalize_raw_shift,
 )
+from src.serialization import _parse_start_date_from_cycle_label
 
 logger = logging.getLogger(__name__)
 
 SlotKey = tuple[str, str, str]  # (calendar_date_iso, driver_lower, base_shift)
 
+EVENT_INVALID_ASSIGNMENT_DATE: str = "invalid_assignment_date"
 EVENT_INVALID_META_JSON_PAYLOAD: str = "invalid_meta_json_payload"
 EVENT_INVALID_WEEK_START: str = "invalid_week_start"
 
@@ -45,6 +63,16 @@ class GridCallOutSlot:
     driver_name: str
     vehicle_id: str
     raw_shift: str
+
+
+@dataclass(frozen=True)
+class ScheduleSlotsSnapshot:
+    """Canonical schedule slots collected across all 5 DB schedule sources."""
+
+    scheduled_slots: dict[SlotKey, str]
+    grid_callout_slots: dict[SlotKey, GridCallOutSlot]
+    ingested_archive_record_ids: frozenset[str]
+    diagnostic_counts: dict[str, int]
 
 
 def _safe_diagnostic_identifier(value: str | int | None) -> str:
@@ -221,12 +249,232 @@ def ingest_serialized_block_dict(
     return 0
 
 
+async def load_schedule_slots_in_session(
+    session: AsyncSession,
+    *,
+    start_date: date,
+    end_date: date,
+    auth_context: AuthContext | None,
+) -> ScheduleSlotsSnapshot:
+    """Loads canonical schedule slots across all 5 DB sources in one session (`R08`).
+
+    - Enforces `require_explicit_manager(auth_context)` BEFORE any SQL query.
+    - Never commits or rolls back the caller-owned `session`.
+    - Loads `AssignmentRecordORM`, `CycleDateConfigORM(1)`, `ActiveScheduleMetadataORM(1, 3, 4)`,
+      and `HistoricalCycleRecordORM` fallback once per read, using
+      `selectinload(grid_cell_rows)` + `noload(driver_stat_rows)` so ZERO
+      `historical_driver_stats` queries fire.
+    - Preserves inclusive `[start_date, end_date]` boundaries, first-seen display labels,
+      `GridCallOutSlot` vehicle/shift details, and `id=4` archive precedence.
+    - Emits safe structured diagnostics (zero raw field values or PII) on malformed
+      `AssignmentRecordORM.calendar_date` or metadata payloads.
+    """
+    require_explicit_manager(auth_context)
+    if (
+        not isinstance(start_date, date)
+        or isinstance(start_date, datetime)
+        or not isinstance(end_date, date)
+        or isinstance(end_date, datetime)
+    ):
+        raise TypeError("start_date and end_date must be datetime.date instances.")
+    if start_date > end_date:
+        raise ValueError(
+            f"start_date ({start_date.isoformat()}) must be <= "
+            f"end_date ({end_date.isoformat()})."
+        )
+
+    start_iso = start_date.isoformat()
+    end_iso = end_date.isoformat()
+    scheduled_slots: dict[SlotKey, str] = {}
+    grid_callout_slots: dict[SlotKey, GridCallOutSlot] = {}
+    diagnostic_counts: dict[str, int] = {}
+
+    # 1. Primary active schedule assignments
+    assign_rows = (
+        (
+            await session.execute(
+                select(AssignmentRecordORM)
+                .where(
+                    AssignmentRecordORM.calendar_date >= start_iso,
+                    AssignmentRecordORM.calendar_date <= end_iso,
+                )
+                .order_by(AssignmentRecordORM.id.asc())
+            )
+        )
+        .scalars()
+        .all()
+    )
+    for rec in assign_rows:
+        raw_cal = str(rec.calendar_date or "").strip()
+        cal_iso = raw_cal[:10]
+        if len(cal_iso) < 10:
+            _record_diagnostic_skip(
+                EVENT_INVALID_ASSIGNMENT_DATE,
+                source_table="assignment_records",
+                record_id=rec.id,
+                diagnostic_counts=diagnostic_counts,
+            )
+            continue
+        try:
+            cal_dt = date.fromisoformat(cal_iso)
+        except ValueError:
+            _record_diagnostic_skip(
+                EVENT_INVALID_ASSIGNMENT_DATE,
+                source_table="assignment_records",
+                record_id=rec.id,
+                diagnostic_counts=diagnostic_counts,
+            )
+            continue
+        if not (start_date <= cal_dt <= end_date):
+            continue
+        raw_drv = str(rec.driver or "").strip()
+        if not raw_drv or is_synthetic_slot_status(raw_drv):
+            continue
+        norm_drv = normalize_driver_name(raw_drv).strip()
+        if not norm_drv:
+            continue
+        slot_key: SlotKey = (
+            cal_dt.isoformat(),
+            norm_drv.lower(),
+            normalize_raw_shift(rec.shift),
+        )
+        scheduled_slots.setdefault(slot_key, norm_drv)
+
+    # 2. Primary grid metadata (id=1), stacked published blocks (id=3), and
+    #    archived cycle snapshots (id=4)
+    cycle_cfg = await session.get(CycleDateConfigORM, 1)
+    meta_rows = (
+        (
+            await session.execute(
+                select(ActiveScheduleMetadataORM).where(
+                    ActiveScheduleMetadataORM.id.in_(
+                        (
+                            PRIMARY_ACTIVE_META_ID,
+                            STACKED_BLOCKS_META_ID,
+                            ARCHIVE_SNAPSHOTS_META_ID,
+                        )
+                    )
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    meta_by_id = {int(r.id): r for r in meta_rows}
+
+    primary_meta = meta_by_id.get(PRIMARY_ACTIVE_META_ID)
+    if (
+        primary_meta is not None
+        and cycle_cfg is not None
+        and isinstance(primary_meta.grid_lookup_serialized, Mapping)
+    ):
+        ingest_serialized_grid_slots(
+            primary_meta.grid_lookup_serialized,
+            cycle_cfg.week1_start,
+            start_date=start_date,
+            end_date=end_date,
+            scheduled_slots=scheduled_slots,
+            grid_callout_slots=grid_callout_slots,
+        )
+
+    stacked_wrapper = decode_meta_json_payload(
+        meta_by_id.get(STACKED_BLOCKS_META_ID),
+        diagnostic_counts=diagnostic_counts,
+    )
+    if isinstance(stacked_wrapper, Mapping) and isinstance(
+        stacked_wrapper.get("blocks"), list
+    ):
+        for blk_idx, blk in enumerate(stacked_wrapper["blocks"]):
+            if isinstance(blk, Mapping):
+                ingest_serialized_block_dict(
+                    blk,
+                    start_date=start_date,
+                    end_date=end_date,
+                    scheduled_slots=scheduled_slots,
+                    grid_callout_slots=grid_callout_slots,
+                    source_table="active_schedule_metadata",
+                    record_id=f"id={STACKED_BLOCKS_META_ID}:block[{blk_idx}]",
+                    diagnostic_counts=diagnostic_counts,
+                )
+
+    ingested_archive_record_ids: set[str] = set()
+    archive_map = decode_meta_json_payload(
+        meta_by_id.get(ARCHIVE_SNAPSHOTS_META_ID),
+        diagnostic_counts=diagnostic_counts,
+    )
+    if isinstance(archive_map, Mapping):
+        nested_snapshots = archive_map.get("snapshots")
+        snapshot_entries: Mapping[str, Any] = (
+            nested_snapshots if isinstance(nested_snapshots, Mapping) else archive_map
+        )
+        for rec_id, snap in snapshot_entries.items():
+            if isinstance(snap, Mapping):
+                ingested_archive_record_ids.add(str(rec_id))
+                ingest_serialized_block_dict(
+                    snap,
+                    start_date=start_date,
+                    end_date=end_date,
+                    scheduled_slots=scheduled_slots,
+                    grid_callout_slots=grid_callout_slots,
+                    source_table="active_schedule_metadata",
+                    record_id=f"id={ARCHIVE_SNAPSHOTS_META_ID}:{rec_id}",
+                    diagnostic_counts=diagnostic_counts,
+                )
+
+    # 3. HistoricalCycleRecordORM fallback for archived cycles without an id=4 snapshot.
+    # Suppress `driver_stat_rows` selectinload so ZERO `historical_driver_stats` SQL fires.
+    hist_stmt = select(HistoricalCycleRecordORM).options(
+        selectinload(HistoricalCycleRecordORM.grid_cell_rows),
+        noload(HistoricalCycleRecordORM.driver_stat_rows),
+    )
+    if ingested_archive_record_ids:
+        hist_stmt = hist_stmt.where(
+            HistoricalCycleRecordORM.record_id.not_in(
+                sorted(ingested_archive_record_ids)
+            )
+        )
+    hist_stmt = hist_stmt.order_by(HistoricalCycleRecordORM.record_id.asc())
+    hist_rows = (await session.execute(hist_stmt)).scalars().all()
+    for hist in hist_rows:
+        if hist.record_id in ingested_archive_record_ids:
+            continue
+        hist_grid: dict[str, str] = (
+            {
+                f"{c.day_idx}|{c.vehicle_id}|{c.shift}": c.assigned_value
+                for c in hist.grid_cell_rows
+            }
+            if hist.grid_cell_rows
+            else dict(hist.grid_lookup_serialized or {})
+        )
+        if not hist_grid:
+            continue
+        hist_start = _parse_start_date_from_cycle_label(hist.cycle_label, hist.saved_at)
+        ingest_serialized_grid_slots(
+            hist_grid,
+            hist_start,
+            start_date=start_date,
+            end_date=end_date,
+            scheduled_slots=scheduled_slots,
+            grid_callout_slots=grid_callout_slots,
+        )
+
+    return ScheduleSlotsSnapshot(
+        scheduled_slots=scheduled_slots,
+        grid_callout_slots=grid_callout_slots,
+        ingested_archive_record_ids=frozenset(ingested_archive_record_ids),
+        diagnostic_counts=diagnostic_counts,
+    )
+
+
 __all__ = [
+    "EVENT_INVALID_ASSIGNMENT_DATE",
     "EVENT_INVALID_META_JSON_PAYLOAD",
     "EVENT_INVALID_WEEK_START",
     "GridCallOutSlot",
+    "ScheduleSlotsSnapshot",
     "SlotKey",
     "decode_meta_json_payload",
     "ingest_serialized_block_dict",
     "ingest_serialized_grid_slots",
+    "load_schedule_slots_in_session",
 ]

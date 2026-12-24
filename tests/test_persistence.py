@@ -1401,6 +1401,15 @@ def test_conflicting_attendance_records_match_between_attendance_ui_and_ranking_
     async def _load_rank_summary() -> Any:
         async with maker() as s:
             return await rs_mod._load_db_attendance_summaries(
+                s,
+                lookback_days=60,
+                as_of_date=date(2026, 10, 29),
+                auth_context=mgr_ctx,
+            )
+
+    async def _load_rank_summary_denied() -> Any:
+        async with maker() as s:
+            return await rs_mod._load_db_attendance_summaries(
                 s, lookback_days=60, as_of_date=date(2026, 10, 29)
             )
 
@@ -1413,6 +1422,8 @@ def test_conflicting_attendance_records_match_between_attendance_ui_and_ranking_
         patch.object(att_mod, "get_db_session", _db_ctx),
         patch.object(att_mod, "run_async", side_effect=asyncio.run),
     ):
+        with pytest.raises(AuthorizationError):
+            asyncio.run(_load_rank_summary_denied())
         ui_metrics = att_mod._compute_rolling_callout_metrics(
             window_days=60, include_future_cycle_days=False, auth_context=mgr_ctx
         )
