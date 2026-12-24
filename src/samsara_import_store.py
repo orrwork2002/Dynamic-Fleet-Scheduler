@@ -1,4 +1,4 @@
-"""Read-only Samsara import reference loader (`D-014h`, Row 25a).
+"""Read-only Samsara import reference loader & session-bound write primitives (`D-014h`, Tasks 25–26).
 
 Loads all persisted reference state needed to resolve a Samsara CSV import proposal in
 ONE bounded, read-only SQLAlchemy 2.0 async session (zero writes, `seed_defaults=False`):
@@ -18,6 +18,7 @@ Every public entry point enforces `require_explicit_manager(auth_context)` BEFOR
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
@@ -97,6 +98,7 @@ class ImportBatchStatus(StrEnum):
 
 __all__ = [
     "CommittedBatchDigestRef",
+    "FinalizedImportBatchResult",
     "IdentityWriteOperation",
     "IdentityWritePlan",
     "ImportBatchStatus",
@@ -105,6 +107,7 @@ __all__ = [
     "StagedIdentityWritesResult",
     "StagedShiftRevisionsWriteResult",
     "StagedSummariesWriteResult",
+    "finalize_import_batch_in_session",
     "find_active_committed_batch_by_digest_in_session",
     "load_import_reference_state",
     "load_import_reference_state_in_session",
@@ -1563,4 +1566,162 @@ async def stage_import_summaries_in_session(
     return StagedSummariesWriteResult(
         driver_summary_ids=tuple(int(r.id) for r in drv_rows),
         hub_summary_ids=tuple(int(r.id) for r in hub_rows),
+    )
+
+
+# ==============================================================================
+# ROW 26d — SESSION-BOUND BATCH FINALIZATION (FLUSH ONLY)
+# ==============================================================================
+
+
+def _coerce_json_safe_value(value: object) -> Any:
+    """Recursively converts tuples/mappings into plain JSON-serializable structures."""
+    if isinstance(value, Mapping):
+        out: dict[str, Any] = {}
+        for raw_key, item in value.items():
+            if not isinstance(raw_key, str) or not raw_key.strip():
+                raise ValueError("JSON object keys must be non-empty strings.")
+            out[raw_key.strip()] = _coerce_json_safe_value(item)
+        return out
+    if isinstance(value, tuple):
+        return [_coerce_json_safe_value(item) for item in value]
+    if isinstance(value, list):
+        return [_coerce_json_safe_value(item) for item in value]
+    return value
+
+
+def _sanitize_yellow_acknowledgements_payload(
+    payload: Mapping[str, object] | None,
+) -> dict[str, Any]:
+    """Validates and converts yellow acknowledgement metadata to a strict JSON dict."""
+    if payload is None:
+        return {}
+    if not isinstance(payload, Mapping):
+        raise TypeError(
+            "yellow_acknowledgements_payload must be a Mapping or None, "
+            f"got {type(payload).__name__}."
+        )
+    coerced = _coerce_json_safe_value(payload)
+    assert isinstance(coerced, dict)
+    try:
+        json.dumps(coerced, allow_nan=False)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            "yellow_acknowledgements_payload must be strictly JSON-serializable "
+            f"without NaN/Inf: {exc}"
+        ) from exc
+    return coerced
+
+
+def _require_non_negative_optional_count(
+    value: int | None,
+    field_name: str,
+) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(
+            f"{field_name} must be an int or None, got {type(value).__name__}."
+        )
+    if value < 0:
+        raise ValueError(f"{field_name} must be >= 0, got {value}.")
+    return value
+
+
+@dataclass(frozen=True)
+class FinalizedImportBatchResult:
+    """Flushed (uncommitted) finalized batch metadata for Row `26d`."""
+
+    batch_id: int
+    status: str
+    committed_at_utc: datetime
+    version: int
+    yellow_acknowledgements: Mapping[str, object] = field(
+        default_factory=lambda: MappingProxyType({})
+    )
+
+
+async def finalize_import_batch_in_session(
+    session: AsyncSession,
+    *,
+    batch_id: int,
+    committed_at_utc: datetime,
+    yellow_acknowledgements_payload: Mapping[str, object] | None = None,
+    inserted_shift_count: int | None = None,
+    updated_shift_count: int | None = None,
+    unchanged_shift_count: int | None = None,
+    skipped_shift_count: int | None = None,
+    auth_context: AuthContext | None,
+) -> FinalizedImportBatchResult:
+    """Transitions a staged `preview` batch row to `committed` inside `session` (flush only).
+
+    - Enforces `require_explicit_manager(auth_context)` BEFORE ANY SQL.
+    - Locks the target `SamsaraImportBatchORM` row (`with_for_update()`), verifies it is in
+      `status='preview'`, sets `status='committed'`, `committed_at`, and non-null
+      `yellow_acknowledgements_json` (`{}` when no yellow issues existed), and flushes so
+      `uq_samsara_import_batches_active_committed` is enforced and committed summaries are
+      visible to `append_ranking_snapshot_in_session` inside the same transaction.
+    - NEVER commits on its own.
+    """
+    require_explicit_manager(auth_context)
+    valid_batch_id = _require_positive_batch_id(batch_id)
+    if not isinstance(committed_at_utc, datetime):
+        raise TypeError(
+            "committed_at_utc must be a timezone-aware datetime, "
+            f"got {type(committed_at_utc).__name__}."
+        )
+    if committed_at_utc.tzinfo is None or committed_at_utc.utcoffset() is None:
+        raise ValueError("committed_at_utc must be timezone-aware.")
+    normalized_committed_at = committed_at_utc.astimezone(UTC)
+
+    clean_yellow = _sanitize_yellow_acknowledgements_payload(
+        yellow_acknowledgements_payload
+    )
+    ins_cnt = _require_non_negative_optional_count(
+        inserted_shift_count, "inserted_shift_count"
+    )
+    upd_cnt = _require_non_negative_optional_count(
+        updated_shift_count, "updated_shift_count"
+    )
+    unch_cnt = _require_non_negative_optional_count(
+        unchanged_shift_count, "unchanged_shift_count"
+    )
+    skip_cnt = _require_non_negative_optional_count(
+        skipped_shift_count, "skipped_shift_count"
+    )
+
+    stmt = (
+        select(SamsaraImportBatchORM)
+        .where(SamsaraImportBatchORM.id == valid_batch_id)
+        .with_for_update()
+    )
+    batch_row = (await session.execute(stmt)).scalars().first()
+    if batch_row is None:
+        raise ValueError(f"SamsaraImportBatchORM id={valid_batch_id} not found.")
+    if batch_row.status != ImportBatchStatus.PREVIEW.value:
+        raise ValueError(
+            f"Cannot finalize SamsaraImportBatchORM id={valid_batch_id} from "
+            f"status={batch_row.status!r}; expected 'preview'."
+        )
+
+    batch_row.status = ImportBatchStatus.COMMITTED.value
+    batch_row.committed_at = normalized_committed_at
+    batch_row.yellow_acknowledgements_json = clean_yellow
+    if ins_cnt is not None:
+        batch_row.inserted_shift_count = ins_cnt
+    if upd_cnt is not None:
+        batch_row.updated_shift_count = upd_cnt
+    if unch_cnt is not None:
+        batch_row.unchanged_shift_count = unch_cnt
+    if skip_cnt is not None:
+        batch_row.skipped_shift_count = skip_cnt
+
+    await session.flush()
+
+    return FinalizedImportBatchResult(
+        batch_id=int(batch_row.id),
+        status=str(batch_row.status),
+        committed_at_utc=normalized_committed_at,
+        version=int(batch_row.version),
+        yellow_acknowledgements=MappingProxyType(dict(clean_yellow)),
     )

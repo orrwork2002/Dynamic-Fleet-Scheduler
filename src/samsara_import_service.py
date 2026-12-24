@@ -1,11 +1,8 @@
-"""D-008 guarded Samsara import commit transaction entry & consent gates (Row 26a).
+"""D-008 guarded Samsara import commit orchestration & atomic transaction service (Task 26).
 
-Implements the server-side authorization, D-008 locking, freshness, RED-blocking,
-and YELLOW explicit-acknowledgement gate (`prepare_guarded_import_commit_in_session`)
-that precedes every transactional Samsara import commit (`D-008`, `D-014h`):
-- Enforces `require_explicit_manager(auth_context)` BEFORE ANY SQL.
-- Validates `SamsaraImportAcknowledgement` and `reviewed_preview_fingerprint` via
-  `validate_reviewed_fingerprint` BEFORE ANY SQL.
+Implements the complete server-side authorized, D-008-locked, atomic Samsara import commit
+pipeline (`D-008`, `D-014h`, `D-014i`):
+- Enforces `require_explicit_manager(auth_context)` and input validation BEFORE ANY SQL.
 - Acquires the canonical D-008 outer lock (`_acquire_d008_system_lock` on
   `SystemConstraintParamsORM(1)`) BEFORE rebuilding the fresh preview in the SAME
   session via `build_samsara_import_preview_in_session`.
@@ -18,15 +15,23 @@ that precedes every transactional Samsara import commit (`D-008`, `D-014h`):
   CSV 1 summaries or fabricating missing speed-tracked denominators.
 - Allows GREEN/BLUE-only uploads cleanly with `explicitly_acknowledged=False` and
   `acknowledged_yellow_issue_ids=()`.
+- Treats exact duplicate `(content_set_digest, window)` and all-unchanged uploads as strict
+  no-ops (0 batches, 0 shifts, 0 revisions, 0 summaries, 0 ranking snapshots, and NO
+  post-commit cache invalidation).
+- Commits staged provenance, archived drivers, mappings, shift inserts/updates, immutable
+  revisions, CSV 1 / CSV 3 summaries, finalized batch status/acknowledgements, and a single
+  canonical `CAUSE_SAMSARA_IMPORT` ranking snapshot (`append_ranking_snapshot_in_session`)
+  atomically inside ONE transaction, invalidating cached views (`get_samsara_import_cache_epoch`
+  and optional `on_commit_success` hook) STRICTLY AFTER `commit()` succeeds.
 
-Zero `streamlit` imports. Row `26a` performs ZERO DB writes and intentionally exposes
-NO public commit entrypoint (`commit_samsara_import` belongs to Row `26d`).
+Zero `streamlit` imports.
 """
 
 from __future__ import annotations
 
 import hmac
-from collections.abc import Mapping, Sequence
+import threading
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime
 from types import MappingProxyType
@@ -34,6 +39,7 @@ from types import MappingProxyType
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.auth import AuthContext, format_manager_actor, require_explicit_manager
+from src.database import get_db_session, init_db
 from src.models import DriverProfile
 from src.performance_engine import compute_covered_row_fingerprint
 from src.performance_models import (
@@ -41,9 +47,15 @@ from src.performance_models import (
     DateWindow,
     IdentityDecision,
     ImportPreviewResult,
+    RankingSnapshotDTO,
     SamsaraDriverSummaryDTO,
     SamsaraShiftRecordDTO,
     SummaryValidationResult,
+)
+from src.ranking_history_store import (
+    CAUSE_SAMSARA_IMPORT,
+    MAX_EVENT_ID_LEN,
+    append_ranking_snapshot_in_session,
 )
 from src.ranking_store import _acquire_d008_system_lock
 from src.samsara_csv import (
@@ -54,6 +66,8 @@ from src.samsara_csv import (
     sanitize_upload_filename,
 )
 from src.samsara_import_store import (
+    SessionFactory,
+    finalize_import_batch_in_session,
     find_active_committed_batch_by_digest_in_session,
     plan_identity_decision_writes_in_session,
     stage_identity_write_plan_in_session,
@@ -74,13 +88,34 @@ __all__ = [
     "SamsaraImportAcknowledgementRequiredError",
     "SamsaraImportBlockedError",
     "SamsaraImportCommitError",
+    "SamsaraImportCommitResult",
     "SamsaraImportStalePreviewError",
     "StagedBatchIdentityResult",
     "StagedShiftSummaryResult",
+    "commit_samsara_import",
+    "commit_samsara_import_in_session",
+    "get_samsara_import_cache_epoch",
     "prepare_guarded_import_commit_in_session",
     "stage_import_batch_and_identities_in_session",
     "stage_shift_and_summary_writes_in_session",
 ]
+
+_CACHE_EPOCH_LOCK = threading.Lock()
+_SAMSARA_IMPORT_CACHE_EPOCH: int = 0
+
+
+def get_samsara_import_cache_epoch() -> int:
+    """Returns the monotonic cache epoch incremented STRICTLY AFTER committed imports."""
+    with _CACHE_EPOCH_LOCK:
+        return _SAMSARA_IMPORT_CACHE_EPOCH
+
+
+def _bump_samsara_import_cache_epoch() -> int:
+    with _CACHE_EPOCH_LOCK:
+        global _SAMSARA_IMPORT_CACHE_EPOCH
+        _SAMSARA_IMPORT_CACHE_EPOCH += 1
+        return _SAMSARA_IMPORT_CACHE_EPOCH
+
 
 _REQUIRED_ACK_RECORD_KEYS: frozenset[str] = frozenset(
     {
@@ -853,3 +888,306 @@ async def stage_shift_and_summary_writes_in_session(
         unchanged_shift_count=proposal.shift_match.unchanged_count,
         skipped_shift_count=proposal.shift_match.skipped_count,
     )
+
+
+# ==============================================================================
+# ROW 26d — COMPLETE ATOMIC IMPORT COMMIT & POST-COMMIT CACHE INVALIDATION
+# ==============================================================================
+
+
+@dataclass(frozen=True)
+class SamsaraImportCommitResult:
+    """Immutable result of an atomic Samsara CSV import commit (Row `26d`)."""
+
+    committed: bool
+    is_noop_duplicate: bool
+    actor: str
+    batch_id: int | None
+    existing_committed_batch_id: int | None
+    batch_status: str | None
+    effective_window: DateWindow
+    source_digest: str
+    preview_fingerprint: str
+    committed_at_utc: datetime | None
+    yellow_acknowledgement_record: Mapping[str, object] | None
+    acknowledged_yellow_issue_ids: tuple[str, ...]
+    created_archived_driver_ids: tuple[int, ...] = ()
+    reused_archived_driver_ids: tuple[int, ...] = ()
+    upserted_mapping_ids: tuple[int, ...] = ()
+    staged_basenames: tuple[str, ...] = ()
+    inserted_shift_ids: tuple[int, ...] = ()
+    updated_shift_ids: tuple[int, ...] = ()
+    revision_ids: tuple[int, ...] = ()
+    driver_summary_ids: tuple[int, ...] = ()
+    hub_summary_ids: tuple[int, ...] = ()
+    inserted_shift_count: int = 0
+    updated_shift_count: int = 0
+    unchanged_shift_count: int = 0
+    skipped_shift_count: int = 0
+    ranking_snapshot: RankingSnapshotDTO | None = None
+    cache_epoch: int | None = None
+
+
+def _validate_optional_snapshot_event_id(snapshot_event_id: str | None) -> str | None:
+    """Validates optional `snapshot_event_id` BEFORE ANY SQL executes."""
+    if snapshot_event_id is None:
+        return None
+    if not isinstance(snapshot_event_id, str):
+        raise TypeError(
+            "snapshot_event_id must be a str or None, "
+            f"got {type(snapshot_event_id).__name__}."
+        )
+    cleaned = snapshot_event_id.strip()
+    if not cleaned:
+        raise ValueError("snapshot_event_id must be non-empty when provided.")
+    if len(cleaned) > MAX_EVENT_ID_LEN:
+        raise ValueError(
+            f"snapshot_event_id must be at most {MAX_EVENT_ID_LEN} characters, "
+            f"got {len(cleaned)}."
+        )
+    return cleaned
+
+
+async def commit_samsara_import_in_session(
+    session: AsyncSession,
+    uploads: Sequence[RawCsvUpload],
+    *,
+    acknowledgement: SamsaraImportAcknowledgement,
+    auth_context: AuthContext | None,
+    selected_window: DateWindow | None = None,
+    identity_decisions: Sequence[IdentityDecision] = (),
+    shift_match_decisions: Sequence[ShiftMatchDecision] = (),
+    drivers: Sequence[DriverProfile] | None = None,
+    as_of_date: date | None = None,
+    limits: CsvImportLimits | None = None,
+    extra_aliases: Mapping[str, str] | None = None,
+    snapshot_event_id: str | None = None,
+) -> SamsaraImportCommitResult:
+    """Executes the full D-008 atomic Samsara import pipeline inside a caller-owned session.
+
+    - Enforces `require_explicit_manager(auth_context)` and input checks BEFORE ANY SQL.
+    - Runs `prepare_guarded_import_commit_in_session` ->
+      `stage_import_batch_and_identities_in_session` ->
+      `stage_shift_and_summary_writes_in_session` ->
+      `finalize_import_batch_in_session` ->
+      `append_ranking_snapshot_in_session` inside ONE transaction.
+    - Returns `is_noop_duplicate=True` with 0 writes and `ranking_snapshot=None` on exact
+      committed `(content_set_digest, window)` duplicates or all-unchanged uploads.
+    - Flushes everything without self-committing (`committed=False`, `cache_epoch=None`);
+      the caller owns `session.commit()` / `session.rollback()` and post-commit invalidation.
+    """
+    ctx = require_explicit_manager(auth_context)
+    _validate_acknowledgement_input(acknowledgement)
+    cleaned_event_id = _validate_optional_snapshot_event_id(snapshot_event_id)
+
+    guarded_ctx = await prepare_guarded_import_commit_in_session(
+        session,
+        uploads,
+        acknowledgement=acknowledgement,
+        auth_context=ctx,
+        selected_window=selected_window,
+        identity_decisions=identity_decisions,
+        shift_match_decisions=shift_match_decisions,
+        drivers=drivers,
+        as_of_date=as_of_date,
+        limits=limits,
+        extra_aliases=extra_aliases,
+    )
+
+    staged_batch = await stage_import_batch_and_identities_in_session(
+        session,
+        guarded_ctx,
+        auth_context=ctx,
+    )
+    proposal = guarded_ctx.reconciled.proposal
+
+    if staged_batch.is_noop_duplicate:
+        return SamsaraImportCommitResult(
+            committed=False,
+            is_noop_duplicate=True,
+            actor=guarded_ctx.actor,
+            batch_id=None,
+            existing_committed_batch_id=staged_batch.existing_committed_batch_id,
+            batch_status=None,
+            effective_window=staged_batch.effective_window,
+            source_digest=proposal.source_digest,
+            preview_fingerprint=guarded_ctx.preview.preview_fingerprint,
+            committed_at_utc=None,
+            yellow_acknowledgement_record=None,
+            acknowledged_yellow_issue_ids=(),
+            unchanged_shift_count=proposal.shift_match.unchanged_count,
+            skipped_shift_count=proposal.shift_match.skipped_count,
+            ranking_snapshot=None,
+            cache_epoch=None,
+        )
+
+    assert staged_batch.batch_id is not None
+    staged_shifts = await stage_shift_and_summary_writes_in_session(
+        session,
+        guarded_ctx,
+        staged_batch,
+        auth_context=ctx,
+    )
+
+    committed_at_utc = datetime.now(UTC)
+    finalized_batch = await finalize_import_batch_in_session(
+        session,
+        batch_id=staged_batch.batch_id,
+        committed_at_utc=committed_at_utc,
+        yellow_acknowledgements_payload=guarded_ctx.yellow_acknowledgement_record,
+        inserted_shift_count=staged_shifts.inserted_shift_count,
+        updated_shift_count=staged_shifts.updated_shift_count,
+        unchanged_shift_count=staged_shifts.unchanged_shift_count,
+        skipped_shift_count=staged_shifts.skipped_shift_count,
+        auth_context=ctx,
+    )
+
+    resolved_event_id = (
+        cleaned_event_id
+        if cleaned_event_id is not None
+        else f"{CAUSE_SAMSARA_IMPORT}:batch:{finalized_batch.batch_id}"
+    )
+    ranking_snapshot = await append_ranking_snapshot_in_session(
+        session,
+        cause=CAUSE_SAMSARA_IMPORT,
+        auth_context=ctx,
+        drivers=drivers,
+        as_of_date=guarded_ctx.preview_bundle.as_of_date,
+        event_id=resolved_event_id,
+        import_batch_id=finalized_batch.batch_id,
+        input_summary_extra={
+            "import_batch_id": finalized_batch.batch_id,
+            "source_digest": proposal.source_digest,
+            "preview_fingerprint": guarded_ctx.preview.preview_fingerprint,
+            "inserted_shift_count": staged_shifts.inserted_shift_count,
+            "updated_shift_count": staged_shifts.updated_shift_count,
+            "unchanged_shift_count": staged_shifts.unchanged_shift_count,
+            "skipped_shift_count": staged_shifts.skipped_shift_count,
+        },
+    )
+
+    return SamsaraImportCommitResult(
+        committed=False,
+        is_noop_duplicate=False,
+        actor=guarded_ctx.actor,
+        batch_id=finalized_batch.batch_id,
+        existing_committed_batch_id=None,
+        batch_status=finalized_batch.status,
+        effective_window=staged_batch.effective_window,
+        source_digest=proposal.source_digest,
+        preview_fingerprint=guarded_ctx.preview.preview_fingerprint,
+        committed_at_utc=finalized_batch.committed_at_utc,
+        yellow_acknowledgement_record=guarded_ctx.yellow_acknowledgement_record,
+        acknowledged_yellow_issue_ids=guarded_ctx.acknowledged_yellow_issue_ids,
+        created_archived_driver_ids=staged_batch.created_archived_driver_ids,
+        reused_archived_driver_ids=staged_batch.reused_archived_driver_ids,
+        upserted_mapping_ids=staged_batch.upserted_mapping_ids,
+        staged_basenames=staged_batch.staged_basenames,
+        inserted_shift_ids=staged_shifts.inserted_shift_ids,
+        updated_shift_ids=staged_shifts.updated_shift_ids,
+        revision_ids=staged_shifts.revision_ids,
+        driver_summary_ids=staged_shifts.driver_summary_ids,
+        hub_summary_ids=staged_shifts.hub_summary_ids,
+        inserted_shift_count=staged_shifts.inserted_shift_count,
+        updated_shift_count=staged_shifts.updated_shift_count,
+        unchanged_shift_count=staged_shifts.unchanged_shift_count,
+        skipped_shift_count=staged_shifts.skipped_shift_count,
+        ranking_snapshot=ranking_snapshot,
+        cache_epoch=None,
+    )
+
+
+async def commit_samsara_import(
+    uploads: Sequence[RawCsvUpload],
+    *,
+    acknowledgement: SamsaraImportAcknowledgement,
+    auth_context: AuthContext | None,
+    selected_window: DateWindow | None = None,
+    identity_decisions: Sequence[IdentityDecision] = (),
+    shift_match_decisions: Sequence[ShiftMatchDecision] = (),
+    drivers: Sequence[DriverProfile] | None = None,
+    as_of_date: date | None = None,
+    limits: CsvImportLimits | None = None,
+    extra_aliases: Mapping[str, str] | None = None,
+    snapshot_event_id: str | None = None,
+    session_factory: SessionFactory | None = None,
+    on_commit_success: Callable[[SamsaraImportCommitResult], None] | None = None,
+) -> SamsaraImportCommitResult:
+    """Commits a reviewed Samsara CSV import in ONE atomic transaction with post-commit invalidation.
+
+    - Enforces `require_explicit_manager(auth_context)` and input validation BEFORE opening
+      any database session or executing SQL.
+    - Runs the entire guarded pipeline (`26a` -> `26b` -> `26c` -> finalize batch ->
+      `append_ranking_snapshot_in_session`) inside ONE transaction and commits ONCE.
+    - On exact duplicate / all-unchanged no-op, writes 0 rows/snapshots and does NOT bump
+      the cache epoch or fire `on_commit_success`.
+    - On any validation, lock, DB, or snapshot failure, rolls back the entire transaction
+      and leaves the cache epoch and `on_commit_success` untouched.
+    - Increments `get_samsara_import_cache_epoch()` and invokes `on_commit_success`
+      STRICTLY AFTER `commit()` succeeds.
+    """
+    ctx = require_explicit_manager(auth_context)
+    _validate_acknowledgement_input(acknowledgement)
+    if as_of_date is not None and (
+        not isinstance(as_of_date, date) or isinstance(as_of_date, datetime)
+    ):
+        raise TypeError(
+            f"as_of_date must be datetime.date or None, got {type(as_of_date).__name__}."
+        )
+    cleaned_event_id = _validate_optional_snapshot_event_id(snapshot_event_id)
+    if on_commit_success is not None and not callable(on_commit_success):
+        raise TypeError(
+            "on_commit_success must be callable or None, "
+            f"got {type(on_commit_success).__name__}."
+        )
+
+    async def _run_in_db(db: AsyncSession) -> SamsaraImportCommitResult:
+        try:
+            staged_result = await commit_samsara_import_in_session(
+                db,
+                uploads,
+                acknowledgement=acknowledgement,
+                auth_context=ctx,
+                selected_window=selected_window,
+                identity_decisions=identity_decisions,
+                shift_match_decisions=shift_match_decisions,
+                drivers=drivers,
+                as_of_date=as_of_date,
+                limits=limits,
+                extra_aliases=extra_aliases,
+                snapshot_event_id=cleaned_event_id,
+            )
+            if staged_result.is_noop_duplicate:
+                await db.rollback()
+                return staged_result
+            await db.commit()
+            return staged_result
+        except BaseException:
+            await db.rollback()
+            raise
+
+    if session_factory is not None:
+        async with session_factory() as db:
+            tx_result = await _run_in_db(db)
+    else:
+        await init_db()
+        async with get_db_session() as db:
+            tx_result = await _run_in_db(db)
+
+    if tx_result.is_noop_duplicate:
+        return replace(
+            tx_result,
+            committed=False,
+            cache_epoch=get_samsara_import_cache_epoch(),
+        )
+
+    # Strictly post-commit: DB transaction is now durably committed.
+    new_epoch = _bump_samsara_import_cache_epoch()
+    final_result = replace(
+        tx_result,
+        committed=True,
+        cache_epoch=new_epoch,
+    )
+    if on_commit_success is not None:
+        on_commit_success(final_result)
+    return final_result

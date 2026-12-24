@@ -49,7 +49,7 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 
-from src import samsara_import_service
+from src import performance_service, samsara_import_service, samsara_import_store
 from src.auth import SESSION_MANAGER_EMAIL_KEY, AuthContext, AuthorizationError
 from src.database import (
     Base,
@@ -67,7 +67,10 @@ from src.database import (
     SamsaraShiftRevisionORM,
     SystemConstraintParamsORM,
 )
-from src.performance_engine import compute_covered_row_fingerprint
+from src.performance_engine import (
+    compute_covered_row_fingerprint,
+    format_seconds_hm,
+)
 from src.performance_models import (
     CanonicalDriverIdentity,
     DateWindow,
@@ -79,6 +82,11 @@ from src.performance_models import (
     SummaryValidationResult,
 )
 from src.performance_store import _hub_summary_orm_to_dto, _shift_orm_to_dto
+from src.ranking_history_store import (
+    CAUSE_SAMSARA_IMPORT,
+    MAX_EVENT_ID_LEN,
+    list_ranking_snapshots,
+)
 from src.samsara_csv import (
     RawCsvUpload,
     ShiftMatchDecision,
@@ -90,12 +98,20 @@ from src.samsara_import_service import (
     SamsaraImportAcknowledgementRequiredError,
     SamsaraImportBlockedError,
     SamsaraImportCommitError,
+    SamsaraImportCommitResult,
     SamsaraImportStalePreviewError,
     StagedBatchIdentityResult,
     StagedShiftSummaryResult,
+    commit_samsara_import,
+    commit_samsara_import_in_session,
+    get_samsara_import_cache_epoch,
     prepare_guarded_import_commit_in_session,
     stage_import_batch_and_identities_in_session,
     stage_shift_and_summary_writes_in_session,
+)
+from src.samsara_import_store import (
+    FinalizedImportBatchResult,
+    finalize_import_batch_in_session,
 )
 from src.samsara_preview import build_samsara_import_preview_in_session
 from tests.conftest import AttrDict
@@ -329,31 +345,37 @@ def test_samsara_import_service_has_zero_streamlit_imports() -> None:
             )
 
 
-def test_no_public_commit_entrypoint_exposed_before_26d() -> None:
-    """Row 26a gate: no public commit route may exist until Row 26d."""
-    forbidden_names = (
+def test_public_commit_entrypoints_exposed_in_26d() -> None:
+    """Row 26d gate opened: atomic commit APIs and cache epoch counter are exported."""
+    service_exported = set(getattr(samsara_import_service, "__all__", ()))
+    for name in (
+        "SamsaraImportCommitResult",
         "commit_samsara_import",
         "commit_samsara_import_in_session",
-        "execute_samsara_import_commit",
-        "run_samsara_import_commit",
-        "commit_import_batch",
-    )
-    for name in forbidden_names:
-        assert not hasattr(samsara_import_service, name), (
-            f"Public commit entrypoint '{name}' must not be exposed in Row 26a."
+        "get_samsara_import_cache_epoch",
+        "prepare_guarded_import_commit_in_session",
+        "stage_import_batch_and_identities_in_session",
+        "stage_shift_and_summary_writes_in_session",
+    ):
+        assert hasattr(samsara_import_service, name), (
+            f"Expected Row 26d symbol '{name}' on src.samsara_import_service."
+        )
+        assert name in service_exported, (
+            f"Expected Row 26d symbol '{name}' in samsara_import_service.__all__."
         )
 
-    exported = set(getattr(samsara_import_service, "__all__", ()))
-    public_callables = [
-        name
-        for name, obj in vars(samsara_import_service).items()
-        if not name.startswith("_") and callable(obj) and not isinstance(obj, type)
-    ]
-    for fn_name in public_callables:
-        assert not fn_name.startswith(("commit_", "persist_", "apply_")), (
-            f"Unexpected public mutating entrypoint '{fn_name}' in Row 26a."
+    store_exported = set(getattr(samsara_import_store, "__all__", ()))
+    for name in (
+        "FinalizedImportBatchResult",
+        "finalize_import_batch_in_session",
+    ):
+        assert hasattr(samsara_import_store, name), (
+            f"Expected Row 26d symbol '{name}' on src.samsara_import_store."
         )
-    assert "prepare_guarded_import_commit_in_session" in exported
+        assert name in store_exported, (
+            f"Expected Row 26d symbol '{name}' in samsara_import_store.__all__."
+        )
+
     assert issubclass(SamsaraImportBlockedError, SamsaraImportCommitError)
     assert issubclass(SamsaraImportStalePreviewError, SamsaraImportCommitError)
     assert issubclass(
@@ -3276,5 +3298,1038 @@ async def test_stage_middle_write_trigger_failures_rollback_on_fresh_connection(
             assert len(s_c.driver_summary_ids) == 1
             await session.rollback()
         await _assert_fresh_baseline()
+    finally:
+        await engine.dispose()
+
+
+# ==============================================================================
+# 10. ROW 26d — ATOMIC IMPORT COMMIT, SNAPSHOT, ROLLBACK, RETRY & CACHE EPOCH
+# ==============================================================================
+
+
+async def _build_valid_ack_for_uploads(
+    session_factory: async_sessionmaker[AsyncSession],
+    uploads: list[RawCsvUpload],
+    *,
+    auth: AuthContext = _MGR_A,
+    selected_window: DateWindow | None = _WINDOW,
+    identity_decisions: tuple[IdentityDecision, ...] = (),
+    as_of_date: date = _AS_OF,
+) -> tuple[Any, SamsaraImportAcknowledgement]:
+    async with session_factory() as session:
+        bundle = await build_samsara_import_preview_in_session(
+            session,
+            uploads,
+            auth_context=auth,
+            selected_window=selected_window,
+            identity_decisions=identity_decisions,
+            as_of_date=as_of_date,
+        )
+    has_yellow = bundle.preview.yellow_count > 0
+    ack = SamsaraImportAcknowledgement(
+        reviewed_preview_fingerprint=bundle.preview.preview_fingerprint,
+        explicitly_acknowledged=has_yellow,
+        acknowledged_yellow_issue_ids=(
+            bundle.preview.yellow_issue_ids if has_yellow else ()
+        ),
+    )
+    return bundle, ack
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad_auth",
+    [
+        None,
+        AuthContext.unauthenticated(),
+        AuthContext.driver(passcode_version=1),
+        AuthContext.driver(
+            passcode_version=1,
+            driver_name="Avery",
+            driver_pin_verified=True,
+            driver_pin_version=1,
+        ),
+    ],
+)
+async def test_commit_samsara_import_denies_unauthorized_before_any_sql(
+    db_engine: AsyncEngine,
+    session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    bad_auth: AuthContext | None,
+) -> None:
+    """Row 26d commit entrypoints & finalizer deny unauthorized callers BEFORE ANY SQL."""
+    await _seed_base_db(session_factory)
+    fake_state = AttrDict({SESSION_MANAGER_EMAIL_KEY: "fleet.manager@example.com"})
+    monkeypatch.setattr(st, "session_state", fake_state)
+
+    upload = RawCsvUpload(
+        "shifts.csv",
+        _make_csv_bytes(_CSV2_HEADERS, [_make_shift_row(driver_name="Avery")]),
+    )
+    ack = SamsaraImportAcknowledgement(reviewed_preview_fingerprint=_VALID_DUMMY_FP)
+    epoch_before = get_samsara_import_cache_epoch()
+    cb_calls: list[Any] = []
+
+    executed_sql: list[str] = []
+
+    def _on_sql(
+        _conn: Any, _cursor: Any, statement: str, *_args: Any, **_kwargs: Any
+    ) -> None:
+        executed_sql.append(statement)
+
+    event.listen(db_engine.sync_engine, "before_cursor_execute", _on_sql)
+    try:
+        with pytest.raises(AuthorizationError):
+            await commit_samsara_import(
+                [upload],
+                acknowledgement=ack,
+                auth_context=bad_auth,
+                selected_window=_WINDOW,
+                as_of_date=_AS_OF,
+                session_factory=session_factory,
+                on_commit_success=cb_calls.append,
+            )
+
+        async with session_factory() as session:
+            with pytest.raises(AuthorizationError):
+                await commit_samsara_import_in_session(
+                    session,
+                    [upload],
+                    acknowledgement=ack,
+                    auth_context=bad_auth,
+                    selected_window=_WINDOW,
+                    as_of_date=_AS_OF,
+                )
+            with pytest.raises(AuthorizationError):
+                await finalize_import_batch_in_session(
+                    session,
+                    batch_id=1,
+                    committed_at_utc=datetime.now(UTC),
+                    auth_context=bad_auth,
+                )
+    finally:
+        event.remove(db_engine.sync_engine, "before_cursor_execute", _on_sql)
+
+    assert executed_sql == [], (
+        f"Expected 0 SQL on unauthorized 26d call: {executed_sql}"
+    )
+    assert get_samsara_import_cache_epoch() == epoch_before
+    assert cb_calls == []
+
+
+@pytest.mark.asyncio
+async def test_commit_samsara_import_rejects_malformed_inputs_before_any_sql(
+    db_engine: AsyncEngine,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Invalid acknowledgement, callback, as_of_date, or event_id fail BEFORE ANY SQL."""
+    await _seed_base_db(session_factory)
+    upload = RawCsvUpload(
+        "shifts.csv",
+        _make_csv_bytes(_CSV2_HEADERS, [_make_shift_row(driver_name="Avery")]),
+    )
+    ack = SamsaraImportAcknowledgement(reviewed_preview_fingerprint=_VALID_DUMMY_FP)
+    epoch_before = get_samsara_import_cache_epoch()
+
+    executed_sql: list[str] = []
+
+    def _on_sql(
+        _conn: Any, _cursor: Any, statement: str, *_args: Any, **_kwargs: Any
+    ) -> None:
+        executed_sql.append(statement)
+
+    event.listen(db_engine.sync_engine, "before_cursor_execute", _on_sql)
+    try:
+        with pytest.raises(TypeError):
+            await commit_samsara_import(
+                [upload],
+                acknowledgement=cast(Any, None),
+                auth_context=_MGR_A,
+                session_factory=session_factory,
+            )
+        with pytest.raises(TypeError):
+            await commit_samsara_import(
+                [upload],
+                acknowledgement=ack,
+                auth_context=_MGR_A,
+                on_commit_success=cast(Any, "not-callable"),
+                session_factory=session_factory,
+            )
+        with pytest.raises(TypeError):
+            await commit_samsara_import(
+                [upload],
+                acknowledgement=ack,
+                auth_context=_MGR_A,
+                as_of_date=cast(Any, datetime.now(UTC)),
+                session_factory=session_factory,
+            )
+        with pytest.raises(TypeError):
+            await commit_samsara_import(
+                [upload],
+                acknowledgement=ack,
+                auth_context=_MGR_A,
+                snapshot_event_id=cast(Any, 123),
+                session_factory=session_factory,
+            )
+        for bad_event_id in ("", "   ", "e" * (MAX_EVENT_ID_LEN + 1)):
+            with pytest.raises(ValueError, match="snapshot_event_id"):
+                await commit_samsara_import(
+                    [upload],
+                    acknowledgement=ack,
+                    auth_context=_MGR_A,
+                    snapshot_event_id=bad_event_id,
+                    session_factory=session_factory,
+                )
+        async with session_factory() as session:
+            for bad_event_id in ("", "   ", "e" * (MAX_EVENT_ID_LEN + 1)):
+                with pytest.raises(ValueError, match="snapshot_event_id"):
+                    await commit_samsara_import_in_session(
+                        session,
+                        [upload],
+                        acknowledgement=ack,
+                        auth_context=_MGR_A,
+                        snapshot_event_id=bad_event_id,
+                    )
+    finally:
+        event.remove(db_engine.sync_engine, "before_cursor_execute", _on_sql)
+
+    assert executed_sql == []
+    assert get_samsara_import_cache_epoch() == epoch_before
+
+
+@pytest.mark.asyncio
+async def test_finalize_import_batch_validation_and_unique_committed_index_guard(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """finalize_import_batch_in_session validates state & enforces uq_samsara_import_batches_active_committed."""
+    await _seed_base_db(session_factory)
+    async with session_factory() as session:
+        # Nonexistent batch & naive timestamp fail closed
+        with pytest.raises(ValueError, match="timezone-aware"):
+            await finalize_import_batch_in_session(
+                session,
+                batch_id=1,
+                committed_at_utc=datetime(2026, 12, 22, 12, 0),
+                auth_context=_MGR_A,
+            )
+        with pytest.raises(ValueError, match="not found"):
+            await finalize_import_batch_in_session(
+                session,
+                batch_id=99999,
+                committed_at_utc=datetime.now(UTC),
+                auth_context=_MGR_A,
+            )
+
+        # Two preview batches with identical (content_set_digest, window)
+        digest = "f" * 64
+        b1 = SamsaraImportBatchORM(
+            status="preview",
+            window_start_date=_WINDOW.start_date,
+            window_end_date=_WINDOW.end_date,
+            source_basenames_json=["a.csv"],
+            file_sha256_hashes_json={"a.csv": "e" * 64},
+            content_set_digest=digest,
+            reconciliation_json={},
+            preview_digest="d" * 64,
+            yellow_acknowledgements_json={},
+            actor="fleet.manager@example.com",
+        )
+        b2 = SamsaraImportBatchORM(
+            status="preview",
+            window_start_date=_WINDOW.start_date,
+            window_end_date=_WINDOW.end_date,
+            source_basenames_json=["b.csv"],
+            file_sha256_hashes_json={"b.csv": "e" * 64},
+            content_set_digest=digest,
+            reconciliation_json={},
+            preview_digest="d" * 64,
+            yellow_acknowledgements_json={},
+            actor="fleet.manager@example.com",
+        )
+        session.add_all([b1, b2])
+        await session.flush()
+
+        fin1 = await finalize_import_batch_in_session(
+            session,
+            batch_id=int(b1.id),
+            committed_at_utc=datetime.now(UTC),
+            auth_context=_MGR_A,
+        )
+        assert isinstance(fin1, FinalizedImportBatchResult)
+        assert fin1.status == "committed"
+
+        # Finalizing an already-committed batch fails status check
+        with pytest.raises(ValueError, match="expected 'preview'"):
+            await finalize_import_batch_in_session(
+                session,
+                batch_id=int(b1.id),
+                committed_at_utc=datetime.now(UTC),
+                auth_context=_MGR_A,
+            )
+
+        # Finalizing second preview batch with same (digest, window) hits DB unique index
+        with pytest.raises(IntegrityError):
+            await finalize_import_batch_in_session(
+                session,
+                batch_id=int(b2.id),
+                committed_at_utc=datetime.now(UTC),
+                auth_context=_MGR_A,
+            )
+        await session.rollback()
+
+
+@pytest.mark.asyncio
+async def test_commit_full_104_shift_kit_fixture_end_to_end_and_independent_session_oracle(
+    tmp_path: Path,
+) -> None:
+    """Full 104-shift kit fixture commits atomically, updates cache epoch once, and matches oracle on new session."""
+    db_file = tmp_path / "test_26d_104_fixture.db"
+    db_url = f"sqlite+aiosqlite:///{db_file.as_posix()}"
+
+    engine = create_async_engine(db_url, future=True)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    sf = async_sessionmaker(engine, expire_on_commit=False)
+
+    async with sf() as session:
+        session.add(SystemConstraintParamsORM(id=1))
+        session.add(RankingPolicyConfigORM(id=1))
+        for idx, name in enumerate(_ACTIVE_FIXTURE_NAMES):
+            session.add(
+                DriverProfileORM(
+                    name=name,
+                    shift_type="Morning" if idx % 2 == 0 else "Afternoon",
+                    status="Active",
+                    roster_order=idx,
+                )
+            )
+        await session.commit()
+
+    uploads = [
+        RawCsvUpload("drivers.csv", (_FIXTURE_DIR / "drivers.csv").read_bytes()),
+        RawCsvUpload("shifts.csv", (_FIXTURE_DIR / "shifts.csv").read_bytes()),
+        RawCsvUpload("hub.csv", (_FIXTURE_DIR / "hub.csv").read_bytes()),
+    ]
+    archive_d18 = (
+        IdentityDecision(
+            source_identity_key="id:D18",
+            action=IdentityResolutionAction.ARCHIVE,
+            archived_display_label="Fixture Driver 18",
+            external_samsara_id="D18",
+        ),
+    )
+
+    try:
+        bundle, ack = await _build_valid_ack_for_uploads(
+            sf,
+            uploads,
+            selected_window=_WINDOW,
+            identity_decisions=archive_d18,
+            as_of_date=_AS_OF,
+        )
+        assert bundle.preview.red_count == 0
+
+        epoch_before = get_samsara_import_cache_epoch()
+        cb_results: list[SamsaraImportCommitResult] = []
+        cb_epochs: list[int] = []
+
+        def _on_success(res: SamsaraImportCommitResult) -> None:
+            cb_results.append(res)
+            cb_epochs.append(get_samsara_import_cache_epoch())
+
+        commit_res = await commit_samsara_import(
+            uploads,
+            acknowledgement=ack,
+            auth_context=_MGR_A,
+            selected_window=_WINDOW,
+            identity_decisions=archive_d18,
+            as_of_date=_AS_OF,
+            session_factory=sf,
+            on_commit_success=_on_success,
+        )
+
+        assert isinstance(commit_res, SamsaraImportCommitResult)
+        assert commit_res.committed is True
+        assert commit_res.is_noop_duplicate is False
+        assert commit_res.batch_id is not None
+        assert commit_res.batch_status == "committed"
+        assert commit_res.committed_at_utc is not None
+        assert commit_res.committed_at_utc.tzinfo is not None
+        assert commit_res.inserted_shift_count == 104
+        assert commit_res.updated_shift_count == 0
+        assert len(commit_res.inserted_shift_ids) == 104
+        assert len(commit_res.revision_ids) == 104
+        assert len(commit_res.driver_summary_ids) == 38
+        assert len(commit_res.hub_summary_ids) >= 1
+        assert len(commit_res.created_archived_driver_ids) == 1
+        assert commit_res.ranking_snapshot is not None
+        assert commit_res.ranking_snapshot.cause == CAUSE_SAMSARA_IMPORT
+        assert commit_res.ranking_snapshot.source_import_batch_id == commit_res.batch_id
+        assert commit_res.ranking_snapshot.mode == "legacy"
+        # D18 is archived and must NEVER appear in active ranking snapshot entries
+        snap_names = {e.driver_name for e in commit_res.ranking_snapshot.driver_entries}
+        assert len(snap_names) == 17
+        assert "Fixture Driver 18" not in snap_names
+
+        epoch_after = get_samsara_import_cache_epoch()
+        assert epoch_after == epoch_before + 1
+        assert commit_res.cache_epoch == epoch_after
+        assert len(cb_results) == 1
+        assert cb_results[0] == commit_res
+        assert cb_epochs == [epoch_after]
+    finally:
+        await engine.dispose()
+
+    # Brand-new independent SQLite engine & session verification + 104-shift oracle check
+    fresh_engine = create_async_engine(db_url, future=True)
+    try:
+        fresh_sf = async_sessionmaker(fresh_engine, expire_on_commit=False)
+        async with fresh_sf() as v_sess:
+            counts = await _table_counts(v_sess)
+            assert counts["driver_profiles"] == 17
+            assert counts["performance_archived_drivers"] == 1
+            assert counts["samsara_driver_mappings"] == 1
+            assert counts["samsara_import_batches"] == 1
+            assert counts["samsara_shift_records"] == 104
+            assert counts["samsara_shift_revisions"] == 104
+            assert counts["samsara_driver_summaries"] == 38
+            assert counts["samsara_hub_summaries"] >= 1
+            assert counts["ranking_snapshots"] == 1
+
+            batch_row = await v_sess.get(SamsaraImportBatchORM, commit_res.batch_id)
+            assert batch_row is not None
+            assert batch_row.status == "committed"
+            assert batch_row.committed_at is not None
+            assert batch_row.inserted_shift_count == 104
+            assert batch_row.updated_shift_count == 0
+
+        overview = await performance_service.load_hub_overview(
+            window=_WINDOW,
+            as_of_date=_AS_OF,
+            auth_context=_MGR_A,
+            session_factory=fresh_sf,
+        )
+        assert overview.total_shifts == 104
+        assert overview.total_active_drivers_with_activity == 17
+        assert overview.total_archived_drivers_with_activity == 1
+        assert overview.hub_total_driving_seconds == 2_272_200
+        assert overview.hub_avg_driving_seconds is not None
+        assert format_seconds_hm(round(overview.hub_avg_driving_seconds)) == "06:04"
+        assert overview.hub_duty_eligible_n == 99
+        assert overview.hub_avg_on_duty_seconds is not None
+        assert format_seconds_hm(round(overview.hub_avg_on_duty_seconds)) == "07:09"
+        assert overview.hub_avg_break_seconds is not None
+        assert format_seconds_hm(round(overview.hub_avg_break_seconds)) == "01:04"
+        assert overview.hub_total_speeding_seconds == 8_880
+        assert overview.hub_total_speed_tracked_seconds == 2_205_660
+        assert overview.hub_pooled_speeding_pct is not None
+        assert f"{overview.hub_pooled_speeding_pct:.2f}%" == "0.40%"
+        assert overview.hub_speeding_provenance is SpeedingProvenance.EXACT_SHIFT
+        assert overview.hub_shifts_gte_6h == 80
+        assert overview.hub_shifts_gte_6h30_fixed == 51
+        assert overview.hub_shifts_gte_7h == 10
+        assert overview.hub_shifts_lt_6h == 24
+        assert overview.hub_shifts_lt_4h == 9
+
+        snaps = await list_ranking_snapshots(
+            auth_context=_MGR_A,
+            session_factory=fresh_sf,
+        )
+        assert len(snaps) == 1
+        assert snaps[0].cause == CAUSE_SAMSARA_IMPORT
+        assert snaps[0].source_import_batch_id == commit_res.batch_id
+        snap_blob = json.dumps(
+            {
+                "input_summary": snaps[0].input_summary_payload,
+                "policy": snaps[0].policy_payload,
+                "weights": snaps[0].weights_payload,
+            }
+        )
+        assert "DROP_ORIGIN_CANARY" not in snap_blob
+        assert "DROP_DESTINATION_CANARY" not in snap_blob
+    finally:
+        await fresh_engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_commit_safe_green_only_without_checkbox_and_epoch_increment(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Green/blue-only upload commits cleanly without checkbox, empty yellow_acks, 1 snapshot, epoch +1."""
+    await _seed_base_db(session_factory)
+    green_blue_upload = RawCsvUpload(
+        "shifts_gb.csv",
+        _make_csv_bytes(
+            _CSV2_HEADERS,
+            [
+                _make_shift_row(
+                    driver_name="Avery",
+                    on_duty_start="",
+                    off_duty="",
+                    duty_hm="",
+                    notes="Incomplete duty log",
+                    driver_id="DRV-AVERY",
+                    shift_id="SH-26D-GB-1",
+                    tracked_hm="06:30",
+                )
+            ],
+        ),
+    )
+
+    async with session_factory() as session:
+        preview_bundle = await build_samsara_import_preview_in_session(
+            session,
+            [green_blue_upload],
+            auth_context=_MGR_A,
+            selected_window=_WINDOW,
+            as_of_date=_AS_OF,
+        )
+        assert preview_bundle.preview.red_count == 0
+        assert preview_bundle.preview.yellow_count == 0
+        assert preview_bundle.preview.green_blue_count >= 1
+
+    epoch_before = get_samsara_import_cache_epoch()
+    cb_calls: list[SamsaraImportCommitResult] = []
+    res = await commit_samsara_import(
+        [green_blue_upload],
+        acknowledgement=SamsaraImportAcknowledgement(
+            reviewed_preview_fingerprint=preview_bundle.preview.preview_fingerprint,
+            explicitly_acknowledged=False,
+            acknowledged_yellow_issue_ids=(),
+        ),
+        auth_context=_MGR_A,
+        selected_window=_WINDOW,
+        as_of_date=_AS_OF,
+        session_factory=session_factory,
+        on_commit_success=cb_calls.append,
+    )
+
+    assert res.committed is True
+    assert res.is_noop_duplicate is False
+    assert res.batch_id is not None
+    assert res.batch_status == "committed"
+    assert res.yellow_acknowledgement_record is None
+    assert res.acknowledged_yellow_issue_ids == ()
+    assert res.ranking_snapshot is not None
+    assert res.ranking_snapshot.cause == CAUSE_SAMSARA_IMPORT
+    assert res.ranking_snapshot.source_import_batch_id == res.batch_id
+    assert get_samsara_import_cache_epoch() == epoch_before + 1
+    assert res.cache_epoch == epoch_before + 1
+    assert len(cb_calls) == 1
+
+    async with session_factory() as session:
+        batch_row = await session.get(SamsaraImportBatchORM, res.batch_id)
+        assert batch_row is not None
+        assert batch_row.status == "committed"
+        assert batch_row.committed_at is not None
+        assert batch_row.yellow_acknowledgements_json == {}
+
+
+@pytest.mark.asyncio
+async def test_commit_yellow_acknowledged_persists_ack_and_preserves_mismatched_and_unavailable(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Yellow-acked commit records ack metadata, appends 1 snapshot, keeps CSV1 mismatched & speed UNAVAILABLE."""
+    await _seed_base_db(session_factory)
+    csv1, csv2 = _build_yellow_mismatched_and_missing_tracked_uploads()
+    bundle, ack = await _build_valid_ack_for_uploads(session_factory, [csv1, csv2])
+    assert bundle.preview.yellow_count >= 2
+    assert ack.explicitly_acknowledged is True
+
+    epoch_before = get_samsara_import_cache_epoch()
+    res = await commit_samsara_import(
+        [csv1, csv2],
+        acknowledgement=ack,
+        auth_context=_MGR_A,
+        selected_window=_WINDOW,
+        as_of_date=_AS_OF,
+        session_factory=session_factory,
+    )
+
+    assert res.committed is True
+    assert res.batch_id is not None
+    assert res.yellow_acknowledgement_record is not None
+    assert res.acknowledged_yellow_issue_ids == bundle.preview.yellow_issue_ids
+    assert res.ranking_snapshot is not None
+    assert res.ranking_snapshot.cause == CAUSE_SAMSARA_IMPORT
+    assert res.ranking_snapshot.source_import_batch_id == res.batch_id
+    assert get_samsara_import_cache_epoch() == epoch_before + 1
+
+    async with session_factory() as session:
+        batch_row = await session.get(SamsaraImportBatchORM, res.batch_id)
+        assert batch_row is not None
+        assert batch_row.status == "committed"
+        assert batch_row.committed_at is not None
+        acks_json = batch_row.yellow_acknowledgements_json
+        assert acks_json["actor"] == "fleet.manager@example.com"
+        assert datetime.fromisoformat(str(acks_json["timestamp"])).tzinfo is not None
+        assert acks_json["reviewed_digest"] == bundle.preview.preview_fingerprint
+        assert (
+            tuple(acks_json["acknowledged_issue_ids"])
+            == bundle.preview.yellow_issue_ids
+        )
+
+        ds = await session.get(SamsaraDriverSummaryORM, res.driver_summary_ids[0])
+        assert ds is not None
+        assert ds.validation_result == "mismatched"
+        assert ds.covered_row_fingerprint is None
+
+    # Reload via real performance_service -> Avery's speed MUST remain UNAVAILABLE
+    scorecard = await performance_service.load_driver_scorecard(
+        CanonicalDriverIdentity.for_scheduler("Avery"),
+        window=_WINDOW,
+        as_of_date=_AS_OF,
+        auth_context=_MGR_A,
+        session_factory=session_factory,
+    )
+    assert scorecard.safety.provenance is SpeedingProvenance.UNAVAILABLE
+    assert scorecard.safety.pooled_speeding_pct is None
+
+
+@pytest.mark.asyncio
+async def test_commit_failing_last_write_trigger_rolls_back_atomically_and_clean_retry_succeeds(
+    tmp_path: Path,
+) -> None:
+    """BEFORE INSERT ON ranking_snapshots trigger aborts entire commit -> 0 rows on fresh conn, clean retry succeeds."""
+    db_file = tmp_path / "test_26d_trigger_rollback.db"
+    db_url = f"sqlite+aiosqlite:///{db_file.as_posix()}"
+
+    engine = create_async_engine(db_url, future=True)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    sf = async_sessionmaker(engine, expire_on_commit=False)
+    await _seed_base_db(sf)
+
+    csv2_upload = RawCsvUpload(
+        "retry_shifts.csv",
+        _make_csv_bytes(
+            _CSV2_HEADERS,
+            [
+                _make_shift_row(driver_name="Avery", shift_id="SH-RETRY-AV"),
+                _make_shift_row(
+                    driver_name="Retired Retry Driver",
+                    shift_date="2026-12-11",
+                    on_duty_start="2026-12-11T06:00:00-08:00",
+                    departure="2026-12-11T06:10:00-08:00",
+                    ret="2026-12-11T12:40:00-08:00",
+                    off_duty="2026-12-11T13:34:00-08:00",
+                    driver_id="D-RETRY",
+                    shift_id="SH-RETRY-ARC",
+                ),
+            ],
+        ),
+    )
+    csv1_upload = RawCsvUpload(
+        "retry_drivers.csv",
+        _make_csv_bytes(
+            _CSV1_HEADERS,
+            [
+                [
+                    "Avery",
+                    "Active",
+                    "1",
+                    "06:30",
+                    "06:30",
+                    "07:34",
+                    "06:10",
+                    "12:40",
+                    "01:04",
+                    "0.51%",
+                    "00:02",
+                    "1",
+                    "100.00%",
+                    "0",
+                    "0",
+                    "",
+                    "DRV-A1",
+                ]
+            ],
+        ),
+    )
+    arch_dec = (
+        IdentityDecision(
+            source_identity_key="id:D-RETRY",
+            action=IdentityResolutionAction.ARCHIVE,
+            archived_display_label="Retired Retry Driver",
+            external_samsara_id="D-RETRY",
+        ),
+    )
+
+    try:
+        _bundle, ack = await _build_valid_ack_for_uploads(
+            sf,
+            [csv1_upload, csv2_upload],
+            identity_decisions=arch_dec,
+        )
+
+        # Install BEFORE INSERT trigger on ranking_snapshots (the final write in the transaction)
+        async with engine.begin() as conn:
+            await conn.execute(
+                text(
+                    "CREATE TRIGGER trg_abort_ranking_snapshot_insert "
+                    "BEFORE INSERT ON ranking_snapshots "
+                    "BEGIN SELECT RAISE(ABORT, 'injected final snapshot failure'); END;"
+                )
+            )
+
+        epoch_before = get_samsara_import_cache_epoch()
+        cb_calls: list[SamsaraImportCommitResult] = []
+
+        with pytest.raises((IntegrityError, OperationalError)):
+            await commit_samsara_import(
+                [csv1_upload, csv2_upload],
+                acknowledgement=ack,
+                auth_context=_MGR_A,
+                selected_window=_WINDOW,
+                identity_decisions=arch_dec,
+                as_of_date=_AS_OF,
+                session_factory=sf,
+                on_commit_success=cb_calls.append,
+            )
+
+        # Cache epoch & callback MUST remain unchanged on rollback
+        assert get_samsara_import_cache_epoch() == epoch_before
+        assert cb_calls == []
+
+        # Brand-new independent SQLite connection sees 0 partial writes across ALL tables
+        verify_engine_1 = create_async_engine(db_url, future=True)
+        try:
+            v_sf_1 = async_sessionmaker(verify_engine_1, expire_on_commit=False)
+            async with v_sf_1() as v_sess:
+                counts = await _table_counts(v_sess)
+                assert counts["samsara_import_batches"] == 0
+                assert counts["performance_archived_drivers"] == 0
+                assert counts["samsara_driver_mappings"] == 0
+                assert counts["samsara_shift_records"] == 0
+                assert counts["samsara_shift_revisions"] == 0
+                assert counts["samsara_driver_summaries"] == 0
+                assert counts["samsara_hub_summaries"] == 0
+                assert counts["ranking_snapshots"] == 0
+        finally:
+            await verify_engine_1.dispose()
+
+        # Drop trigger and retry with the EXACT SAME preview acknowledgement
+        async with engine.begin() as conn:
+            await conn.execute(text("DROP TRIGGER trg_abort_ranking_snapshot_insert"))
+
+        retry_res = await commit_samsara_import(
+            [csv1_upload, csv2_upload],
+            acknowledgement=ack,
+            auth_context=_MGR_A,
+            selected_window=_WINDOW,
+            identity_decisions=arch_dec,
+            as_of_date=_AS_OF,
+            session_factory=sf,
+            on_commit_success=cb_calls.append,
+        )
+
+        assert retry_res.committed is True
+        assert retry_res.is_noop_duplicate is False
+        assert retry_res.batch_id is not None
+        assert retry_res.batch_status == "committed"
+        assert retry_res.inserted_shift_count == 2
+        assert len(retry_res.revision_ids) == 2
+        assert len(retry_res.driver_summary_ids) == 1
+        assert len(retry_res.created_archived_driver_ids) == 1
+        assert retry_res.ranking_snapshot is not None
+        assert retry_res.ranking_snapshot.source_import_batch_id == retry_res.batch_id
+        assert get_samsara_import_cache_epoch() == epoch_before + 1
+        assert len(cb_calls) == 1
+
+        # Confirm durable persistence on brand-new independent SQLite connection
+        verify_engine_2 = create_async_engine(db_url, future=True)
+        try:
+            v_sf_2 = async_sessionmaker(verify_engine_2, expire_on_commit=False)
+            async with v_sf_2() as v_sess:
+                counts = await _table_counts(v_sess)
+                assert counts["samsara_import_batches"] == 1
+                assert counts["performance_archived_drivers"] == 1
+                assert counts["samsara_driver_mappings"] == 1
+                assert counts["samsara_shift_records"] == 2
+                assert counts["samsara_shift_revisions"] == 2
+                assert counts["samsara_driver_summaries"] == 1
+                assert counts["ranking_snapshots"] == 1
+        finally:
+            await verify_engine_2.dispose()
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_commit_repeat_and_renamed_duplicate_is_idempotent_noop_and_no_epoch_bump(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Re-submitting identical (even renamed) or all-unchanged upload writes 0 rows/snapshots & keeps epoch."""
+    await _seed_base_db(session_factory)
+    raw_bytes = _make_csv_bytes(
+        _CSV2_HEADERS,
+        [
+            _make_shift_row(driver_name="Avery", shift_id="SH-IDEMP-1"),
+            _make_shift_row(
+                driver_name="Jordan",
+                shift_date="2026-12-11",
+                on_duty_start="2026-12-11T06:00:00-08:00",
+                departure="2026-12-11T06:10:00-08:00",
+                ret="2026-12-11T12:40:00-08:00",
+                off_duty="2026-12-11T13:34:00-08:00",
+                driver_id="DRV-J1",
+                shift_id="SH-IDEMP-2",
+            ),
+        ],
+    )
+    orig_upload = RawCsvUpload("week_export.csv", raw_bytes)
+    renamed_upload = RawCsvUpload("renamed_copy_of_week_export.csv", raw_bytes)
+
+    _b1, ack1 = await _build_valid_ack_for_uploads(session_factory, [orig_upload])
+    epoch_0 = get_samsara_import_cache_epoch()
+    cb_calls: list[SamsaraImportCommitResult] = []
+
+    res1 = await commit_samsara_import(
+        [orig_upload],
+        acknowledgement=ack1,
+        auth_context=_MGR_A,
+        selected_window=_WINDOW,
+        as_of_date=_AS_OF,
+        session_factory=session_factory,
+        on_commit_success=cb_calls.append,
+    )
+    assert res1.committed is True
+    assert res1.batch_id is not None
+    assert get_samsara_import_cache_epoch() == epoch_0 + 1
+    assert len(cb_calls) == 1
+
+    async with session_factory() as session:
+        counts_after_first = await _table_counts(session)
+
+    # 1. Repeat with RENAMED filename -> exact duplicate no-op
+    _b2, ack2 = await _build_valid_ack_for_uploads(session_factory, [renamed_upload])
+    res2 = await commit_samsara_import(
+        [renamed_upload],
+        acknowledgement=ack2,
+        auth_context=_MGR_A,
+        selected_window=_WINDOW,
+        as_of_date=_AS_OF,
+        session_factory=session_factory,
+        on_commit_success=cb_calls.append,
+    )
+    assert res2.committed is False
+    assert res2.is_noop_duplicate is True
+    assert res2.batch_id is None
+    assert res2.existing_committed_batch_id == res1.batch_id
+    assert res2.ranking_snapshot is None
+    assert get_samsara_import_cache_epoch() == epoch_0 + 1
+    assert res2.cache_epoch == epoch_0 + 1
+    assert len(cb_calls) == 1
+
+    # 2. All-unchanged subset upload (different content digest, 0 inserts, 0 updates) -> no-op
+    subset_upload = RawCsvUpload(
+        "subset.csv",
+        _make_csv_bytes(
+            _CSV2_HEADERS,
+            [_make_shift_row(driver_name="Avery", shift_id="SH-IDEMP-1")],
+        ),
+    )
+    _b3, ack3 = await _build_valid_ack_for_uploads(session_factory, [subset_upload])
+    res3 = await commit_samsara_import(
+        [subset_upload],
+        acknowledgement=ack3,
+        auth_context=_MGR_A,
+        selected_window=_WINDOW,
+        as_of_date=_AS_OF,
+        session_factory=session_factory,
+        on_commit_success=cb_calls.append,
+    )
+    assert res3.committed is False
+    assert res3.is_noop_duplicate is True
+    assert res3.batch_id is None
+    assert res3.existing_committed_batch_id is None
+    assert res3.ranking_snapshot is None
+    assert get_samsara_import_cache_epoch() == epoch_0 + 1
+    assert len(cb_calls) == 1
+
+    async with session_factory() as session:
+        assert await _table_counts(session) == counts_after_first
+
+
+@pytest.mark.asyncio
+async def test_commit_rejected_red_unacked_yellow_and_stale_write_zero_and_keep_epoch(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """RED, unacked YELLOW, and stale preview rejections through commit_samsara_import write 0 rows & keep epoch."""
+    await _seed_base_db(session_factory)
+    async with session_factory() as session:
+        baseline_counts = await _table_counts(session)
+
+    epoch_before = get_samsara_import_cache_epoch()
+    cb_calls: list[SamsaraImportCommitResult] = []
+
+    # 1. RED upload rejected even with forged ack
+    red_upload = RawCsvUpload(
+        "red.csv",
+        _make_csv_bytes(
+            _CSV2_HEADERS,
+            [_make_shift_row(driver_name="Unknown Red Ghost", driver_id="RED-1")],
+        ),
+    )
+    async with session_factory() as session:
+        red_bundle = await build_samsara_import_preview_in_session(
+            session,
+            [red_upload],
+            auth_context=_MGR_A,
+            selected_window=_WINDOW,
+            as_of_date=_AS_OF,
+        )
+    with pytest.raises(SamsaraImportBlockedError):
+        await commit_samsara_import(
+            [red_upload],
+            acknowledgement=SamsaraImportAcknowledgement(
+                reviewed_preview_fingerprint=red_bundle.preview.preview_fingerprint,
+                explicitly_acknowledged=True,
+                acknowledged_yellow_issue_ids=tuple(
+                    i.issue_id for i in red_bundle.preview.issues
+                ),
+            ),
+            auth_context=_MGR_A,
+            selected_window=_WINDOW,
+            as_of_date=_AS_OF,
+            session_factory=session_factory,
+            on_commit_success=cb_calls.append,
+        )
+
+    # 2. Unacknowledged YELLOW upload rejected
+    csv1_y, csv2_y = _build_yellow_mismatched_and_missing_tracked_uploads()
+    async with session_factory() as session:
+        yel_bundle = await build_samsara_import_preview_in_session(
+            session,
+            [csv1_y, csv2_y],
+            auth_context=_MGR_A,
+            selected_window=_WINDOW,
+            as_of_date=_AS_OF,
+        )
+    with pytest.raises(SamsaraImportAcknowledgementRequiredError):
+        await commit_samsara_import(
+            [csv1_y, csv2_y],
+            acknowledgement=SamsaraImportAcknowledgement(
+                reviewed_preview_fingerprint=yel_bundle.preview.preview_fingerprint,
+                explicitly_acknowledged=False,
+                acknowledged_yellow_issue_ids=(),
+            ),
+            auth_context=_MGR_A,
+            selected_window=_WINDOW,
+            as_of_date=_AS_OF,
+            session_factory=session_factory,
+            on_commit_success=cb_calls.append,
+        )
+
+    # 3. Stale preview (cross-manager replay) rejected
+    clean_upload = RawCsvUpload(
+        "clean.csv",
+        _make_csv_bytes(_CSV2_HEADERS, [_make_shift_row(driver_name="Avery")]),
+    )
+    _cb, clean_ack_a = await _build_valid_ack_for_uploads(
+        session_factory, [clean_upload], auth=_MGR_A
+    )
+    with pytest.raises(SamsaraImportStalePreviewError):
+        await commit_samsara_import(
+            [clean_upload],
+            acknowledgement=clean_ack_a,
+            auth_context=_MGR_B,
+            selected_window=_WINDOW,
+            as_of_date=_AS_OF,
+            session_factory=session_factory,
+            on_commit_success=cb_calls.append,
+        )
+
+    assert get_samsara_import_cache_epoch() == epoch_before
+    assert cb_calls == []
+    async with session_factory() as session:
+        assert await _table_counts(session) == baseline_counts
+
+
+@pytest.mark.asyncio
+async def test_commit_in_session_flushes_without_self_commit_and_scorecard_snapshot_sees_flushed_shifts(
+    tmp_path: Path,
+) -> None:
+    """commit_samsara_import_in_session never self-commits, and its ranking snapshot sees newly flushed shifts."""
+    db_file = tmp_path / "test_26d_in_session.db"
+    db_url = f"sqlite+aiosqlite:///{db_file.as_posix()}"
+
+    engine = create_async_engine(db_url, future=True)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    sf = async_sessionmaker(engine, expire_on_commit=False)
+
+    async with sf() as session:
+        session.add(SystemConstraintParamsORM(id=1))
+        session.add(
+            RankingPolicyConfigORM(
+                id=1,
+                use_scorecard_ranking_inputs=True,
+                min_performance_shifts=1,
+            )
+        )
+        session.add(
+            DriverProfileORM(
+                name="Avery",
+                shift_type="Morning",
+                status="Active",
+                roster_order=0,
+            )
+        )
+        await session.commit()
+
+    upload = RawCsvUpload(
+        "scorecard_shift.csv",
+        _make_csv_bytes(_CSV2_HEADERS, [_make_shift_row(driver_name="Avery")]),
+    )
+
+    try:
+        _b, ack = await _build_valid_ack_for_uploads(sf, [upload])
+        epoch_before = get_samsara_import_cache_epoch()
+
+        # Call commit_samsara_import_in_session, verify snapshot sees Avery's new shift, then ROLLBACK
+        async with sf() as session:
+            in_sess_res = await commit_samsara_import_in_session(
+                session,
+                [upload],
+                acknowledgement=ack,
+                auth_context=_MGR_A,
+                selected_window=_WINDOW,
+                as_of_date=_AS_OF,
+            )
+            assert in_sess_res.committed is False
+            assert in_sess_res.is_noop_duplicate is False
+            assert in_sess_res.batch_status == "committed"
+            assert in_sess_res.cache_epoch is None
+            assert in_sess_res.ranking_snapshot is not None
+            assert in_sess_res.ranking_snapshot.mode == "scorecard"
+            assert (
+                in_sess_res.ranking_snapshot.input_summary_payload[
+                    "scorecard_driver_count"
+                ]
+                >= 1
+            )
+            avery_entry = next(
+                e
+                for e in in_sess_res.ranking_snapshot.driver_entries
+                if e.driver_name == "Avery"
+            )
+            assert avery_entry.is_insufficient_data is False
+            await session.rollback()
+
+        assert get_samsara_import_cache_epoch() == epoch_before
+
+        # Independent connection confirms caller rollback wiped everything (no self-commit!)
+        v_engine = create_async_engine(db_url, future=True)
+        try:
+            v_sf = async_sessionmaker(v_engine, expire_on_commit=False)
+            async with v_sf() as v_sess:
+                counts = await _table_counts(v_sess)
+                assert counts["samsara_import_batches"] == 0
+                assert counts["samsara_shift_records"] == 0
+                assert counts["samsara_shift_revisions"] == 0
+                assert counts["ranking_snapshots"] == 0
+        finally:
+            await v_engine.dispose()
     finally:
         await engine.dispose()
