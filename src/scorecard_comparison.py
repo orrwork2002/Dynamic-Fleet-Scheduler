@@ -58,12 +58,14 @@ __all__ = [
     "ScorecardModeSwitchResult",
     "StaleActivationComparisonError",
     "activate_scorecard_ranking_inputs",
+    "build_ranking_consent_binding_payload",
     "build_ranking_impact_entries",
     "build_scorecard_mode_comparison",
     "compute_scorecard_mode_comparison",
     "compute_scorecard_mode_comparison_in_session",
     "deactivate_scorecard_ranking_inputs",
     "format_driver_comparison_attribution",
+    "validate_reviewed_fingerprint",
     "verify_activation_comparison",
     "verify_activation_comparison_in_session",
 ]
@@ -73,7 +75,7 @@ _VALID_IMPACT_MODES: frozenset[str] = frozenset({"legacy", "scorecard"})
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
-def _validate_reviewed_fingerprint(reviewed_fingerprint: object) -> str:
+def validate_reviewed_fingerprint(reviewed_fingerprint: object) -> str:
     """Validates that `reviewed_fingerprint` is a 64-char lowercase hex SHA-256 string."""
     if not isinstance(reviewed_fingerprint, str):
         raise TypeError(
@@ -86,6 +88,9 @@ def _validate_reviewed_fingerprint(reviewed_fingerprint: object) -> str:
             "reviewed_fingerprint must be a valid 64-character lowercase hex SHA-256 digest."
         )
     return cleaned
+
+
+_validate_reviewed_fingerprint = validate_reviewed_fingerprint
 
 
 def _serialize_metrics(
@@ -239,6 +244,33 @@ def _serialize_impact_entries(
         }
         for e in entries
     ]
+
+
+def build_ranking_consent_binding_payload(
+    *,
+    policy: RankingPolicyConfig,
+    metrics: Sequence[RankingMetricSpec],
+    custom_values: Mapping[tuple[str, str], float] | None,
+    overrides: Sequence[DriverRankOverride],
+    drivers: Sequence[DriverProfile],
+    attendance_by_driver: Mapping[str, DriverAttendanceSummary] | None,
+    impact_entries: Sequence[RankingImpactEntry],
+) -> dict[str, object]:
+    """Serializes sanitized ranking inputs and impact entries for consent fingerprinting.
+
+    Shared by activation comparison (`Row 23b`) and Samsara import preview (`Row 25c`)
+    so both bind identical policy, metric, override, roster, attendance, and impact state
+    without PII, free-text notes, or addresses.
+    """
+    return {
+        "policy": serialize_ranking_policy(policy),
+        "metrics": _serialize_metrics(metrics),
+        "custom_values": _serialize_custom_values(custom_values or {}),
+        "overrides": _serialize_overrides(overrides),
+        "active_roster": _serialize_active_roster(drivers),
+        "attendance": _serialize_attendance(attendance_by_driver or {}),
+        "impact_entries": _serialize_impact_entries(impact_entries),
+    }
 
 
 def _compute_comparison_fingerprint(

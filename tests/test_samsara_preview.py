@@ -42,14 +42,18 @@ from sqlalchemy.ext.asyncio import (
 from src.auth import SESSION_MANAGER_EMAIL_KEY, AuthContext, AuthorizationError
 from src.database import (
     Base,
+    CallOutRecordORM,
+    DriverCoachingRecordORM,
     DriverProfileORM,
     PerformanceArchivedDriverORM,
+    PerformanceExceptionORM,
     RankingMetricDefinitionORM,
     RankingPolicyConfigORM,
     RankingSnapshotORM,
     SamsaraDriverMappingORM,
     SamsaraImportBatchORM,
     SamsaraShiftRecordORM,
+    TardinessRecordORM,
 )
 from src.performance_engine import format_seconds_hm, round_half_up_pct
 from src.performance_models import (
@@ -59,11 +63,14 @@ from src.performance_models import (
     DriverIdentityKind,
     IdentityDecision,
     IdentityResolutionAction,
+    ImportPreviewResult,
+    MetricSkipReason,
     PreviewSeverity,
     ShiftDiffOperation,
     SpeedingProvenance,
     SummaryValidationResult,
 )
+from src.ranking_engine import SCORECARD_METRIC_POOLED_SPEEDING
 from src.samsara_csv import (
     CsvImportLimits,
     RawCsvUpload,
@@ -78,8 +85,12 @@ from src.samsara_import_store import (
     load_import_reference_state_in_session,
 )
 from src.samsara_preview import (
+    SAMSARA_PREVIEW_RULE_VERSION,
     ImportProposal,
     ReconciledImportProposal,
+    SamsaraImportPreviewBundle,
+    build_samsara_import_preview,
+    build_samsara_import_preview_in_session,
     reconcile_import_proposal,
     resolve_and_reconcile_import_proposal,
     resolve_and_reconcile_import_proposal_in_session,
@@ -2722,3 +2733,587 @@ async def test_reconcile_verifier_counterexamples_untouched_zero_tracked_and_red
         and i.driver_or_shift_alias == "Morgan"
         for i in res_red_yellow.yellow_issues
     )
+
+
+# ==============================================================================
+# 11. ROW 25c — RANKING IMPACT & FULL D-014h PREVIEW FINGERPRINT BINDING
+# ==============================================================================
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad_auth",
+    [
+        None,
+        AuthContext.unauthenticated(),
+        AuthContext.driver(passcode_version=1),
+        AuthContext.driver(
+            passcode_version=1,
+            driver_name="Fixture Driver 01",
+            driver_pin_verified=True,
+            driver_pin_version=1,
+        ),
+    ],
+)
+async def test_preview_binding_fail_closed_rbac_before_any_sql(
+    db_engine: AsyncEngine,
+    session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    bad_auth: AuthContext | None,
+) -> None:
+    fake_state = AttrDict({SESSION_MANAGER_EMAIL_KEY: "fleet.manager@example.com"})
+    monkeypatch.setattr(st, "session_state", fake_state, raising=False)
+
+    _, shifts_up, _ = _load_fixture_uploads()
+    statements, listener = _attach_sql_recorder(db_engine)
+    try:
+        async with session_factory() as session:
+            statements.clear()
+            with pytest.raises(AuthorizationError):
+                await build_samsara_import_preview_in_session(
+                    session,
+                    [shifts_up],
+                    auth_context=bad_auth,
+                    selected_window=FIXTURE_WINDOW,
+                    as_of_date=date(2026, 12, 22),
+                )
+            assert statements == []
+
+        with pytest.raises(AuthorizationError):
+            await build_samsara_import_preview(
+                [shifts_up],
+                auth_context=bad_auth,
+                selected_window=FIXTURE_WINDOW,
+                as_of_date=date(2026, 12, 22),
+                session_factory=session_factory,
+            )
+        assert statements == []
+    finally:
+        event.remove(db_engine.sync_engine, "before_cursor_execute", listener)
+
+
+@pytest.mark.asyncio
+async def test_preview_before_after_ranking_impact_both_modes_bridge_and_zero_writes(
+    db_engine: AsyncEngine,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    async with session_factory() as session:
+        await _seed_fixture_roster(
+            session, include_inactive=True, seed_archived_d18=True
+        )
+        # Set 14-day lookback matching Dec 9..Dec 22 so both exact shifts and CSV 1
+        # speed bridge can be evaluated over the exact reporting window.
+        session.add(
+            RankingPolicyConfigORM(
+                id=1,
+                lookback_days=14,
+                min_performance_shifts=5,
+                updated_by="fleet.manager@example.com",
+            )
+        )
+        # Seed confidential manager notes across tables to prove ZERO canary leakage!
+        d01_ident = CanonicalDriverIdentity.for_scheduler("Fixture Driver 01")
+        session.add(
+            DriverCoachingRecordORM(
+                canonical_driver_key=d01_ident.canonical_key,
+                coaching_date=date(2026, 12, 15),
+                agreed_objectives="Maintain safe following distance",
+                manager_notes="CANARY_MGR_NOTE_COACHING",
+                created_by="fleet.manager@example.com",
+                updated_by="fleet.manager@example.com",
+            )
+        )
+        session.add(
+            PerformanceExceptionORM(
+                canonical_driver_key=d01_ident.canonical_key,
+                shift_date=date(2026, 12, 12),
+                category="vehicle_failure",
+                is_excused=True,
+                exclude_from_attendance=True,
+                exclude_from_punctuality=False,
+                exclude_from_drive_time=False,
+                exclude_from_target_rate=False,
+                exclude_from_incomplete_rate=False,
+                notes="CANARY_MGR_NOTE_EXCEPTION",
+                is_active=True,
+                created_by="fleet.manager@example.com",
+                updated_by="fleet.manager@example.com",
+            )
+        )
+        session.add(
+            CallOutRecordORM(
+                week_of="2026-12-06",
+                day_idx=4,
+                day_label="Thu 10th",
+                calendar_date="2026-12-10",
+                vehicle="101",
+                shift="Morning",
+                driver="Fixture Driver 01",
+                vacated_to_open=False,
+                is_excused=True,
+                incident_category="excused_sick",
+                notes="CANARY_MGR_NOTE_CALLOUT",
+            )
+        )
+        await session.commit()
+        counts_before = await _table_counts(session)
+
+    uploads = list(_load_fixture_uploads())
+
+    statements, listener = _attach_sql_recorder(db_engine)
+    try:
+        bundle = await build_samsara_import_preview(
+            uploads,
+            auth_context=_MGR,
+            selected_window=FIXTURE_WINDOW,
+            as_of_date=date(2026, 12, 22),
+            session_factory=session_factory,
+        )
+        _assert_no_write_sql(statements)
+    finally:
+        event.remove(db_engine.sync_engine, "before_cursor_execute", listener)
+
+    assert isinstance(bundle, SamsaraImportPreviewBundle)
+    preview = bundle.preview
+    assert isinstance(preview, ImportPreviewResult)
+    assert preview.red_count == 0
+    assert preview.yellow_count == 0
+    assert preview.highest_severity is PreviewSeverity.GREEN_BLUE
+    assert preview.actor == "fleet.manager@example.com"
+    assert preview.rule_version == SAMSARA_PREVIEW_RULE_VERSION
+    assert len(preview.preview_fingerprint) == 64
+    assert preview.covered_window == FIXTURE_WINDOW
+    assert set(preview.file_kinds_present) == {
+        CsvFileKind.DRIVER_SUMMARY,
+        CsvFileKind.SHIFT_RECORDS,
+        CsvFileKind.HUB_SUMMARY,
+    }
+
+    # Both modes present; archived D18 and inactive driver strictly excluded from rankings!
+    legacy_entries = [e for e in preview.ranking_impact if e.mode == "legacy"]
+    scorecard_entries = [e for e in preview.ranking_impact if e.mode == "scorecard"]
+    assert len(legacy_entries) == 17
+    assert len(scorecard_entries) == 17
+    ranked_names = {e.driver_name for e in scorecard_entries}
+    assert "Fixture Driver 18" not in ranked_names
+    assert "Inactive Roster Driver" not in ranked_names
+
+    # Legacy mode is 100% unchanged by Samsara shifts (before == after)
+    for entry in legacy_entries:
+        assert entry.before_rank == entry.after_rank
+        assert entry.before_score == entry.after_score
+        assert entry.before_tier == entry.after_tier
+
+    # Scorecard mode moves from insufficient-data neutral 50.0 (0 shifts before) to real
+    # differentiated scores & rank movement after overlaying the 104 shifts!
+    assert all(e.before_score == pytest.approx(50.0) for e in scorecard_entries)
+    assert any(
+        e.after_score is not None and abs(e.after_score - 50.0) > 1.0
+        for e in scorecard_entries
+    )
+    assert any(e.before_rank != e.after_rank for e in scorecard_entries)
+
+    # Zero canary leakage (dropped addresses + confidential manager notes) in ImportPreviewResult!
+    preview_strings = "\n".join(_walk_strings(preview))
+    for canary in (
+        *CANARY_TOKENS,
+        "CANARY_MGR_NOTE_COACHING",
+        "CANARY_MGR_NOTE_EXCEPTION",
+        "CANARY_MGR_NOTE_CALLOUT",
+    ):
+        assert canary not in preview_strings
+
+    # Zero DB writes & zero ranking_snapshots created during preview!
+    async with session_factory() as session:
+        counts_after = await _table_counts(session)
+    assert counts_after == counts_before
+    assert counts_after["ranking_snapshots"] == 0
+
+    # Validated CSV 1 bridge vs mismatched CSV 1 summary in after-import scorecard ranking:
+    shifts_no_tracked = _strip_csv_column(
+        SHIFTS_CSV.read_bytes(), "Speed-tracked driving duration (HH:MM)"
+    )
+    bridged_bundle = await build_samsara_import_preview(
+        [
+            RawCsvUpload("drivers.csv", DRIVERS_CSV.read_bytes()),
+            RawCsvUpload("shifts.csv", shifts_no_tracked),
+        ],
+        auth_context=_MGR,
+        selected_window=FIXTURE_WINDOW,
+        as_of_date=date(2026, 12, 22),
+        session_factory=session_factory,
+    )
+    d01_bridged_snap = bridged_bundle.after_scorecard_snapshots["Fixture Driver 01"]
+    d01_speed_contrib = next(
+        c
+        for c in d01_bridged_snap.metric_contributions
+        if c.metric_key == SCORECARD_METRIC_POOLED_SPEEDING
+    )
+    assert d01_speed_contrib.status == "scored"
+    assert (
+        d01_speed_contrib.provenance == SpeedingProvenance.VALIDATED_CSV1_BRIDGE.value
+    )
+
+    # Mutate D01 total drive by +10 min -> CSV 1 row MISMATCHED -> NEVER supplies speeding score!
+    mut_drivers = _mutate_csv1_cell(
+        DRIVERS_CSV.read_bytes(),
+        samsara_driver_id="D01",
+        column_name="Total drive time (HH:MM)",
+        new_value=_shift_hm("36:28", 10),
+    )
+    mismatched_bundle = await build_samsara_import_preview(
+        [
+            RawCsvUpload("drivers.csv", mut_drivers),
+            RawCsvUpload("shifts.csv", shifts_no_tracked),
+        ],
+        auth_context=_MGR,
+        selected_window=FIXTURE_WINDOW,
+        as_of_date=date(2026, 12, 22),
+        session_factory=session_factory,
+    )
+    d01_mismatch_snap = mismatched_bundle.after_scorecard_snapshots["Fixture Driver 01"]
+    d01_mismatch_speed = next(
+        c
+        for c in d01_mismatch_snap.metric_contributions
+        if c.metric_key == SCORECARD_METRIC_POOLED_SPEEDING
+    )
+    assert d01_mismatch_speed.status == MetricSkipReason.UNAVAILABLE.value
+    assert d01_mismatch_speed.weighted_points == 0.0
+    assert any(
+        k == SCORECARD_METRIC_POOLED_SPEEDING
+        for k, _ in d01_mismatch_snap.skipped_metrics
+    )
+
+
+@pytest.mark.asyncio
+async def test_preview_fingerprint_invalidates_on_every_d014h_input_change(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Proves `preview_fingerprint` changes on EVERY D-014h bound input:
+    1) actor, 2) source content, 3) IdentityDecision & ShiftMatchDecision,
+    4) SamsaraShiftRecordORM version bump & SamsaraDriverMappingORM version bump,
+    5) policy edit, 6) attendance change, 7) roster change,
+    8) performance_exceptions add/edit/soft-delete, 9) window & as_of_date, 10) issue set.
+    """
+    async with session_factory() as session:
+        session.add_all(
+            [
+                DriverProfileORM(
+                    name="Avery", shift_type="Morning", status="Active", roster_order=0
+                ),
+                DriverProfileORM(
+                    name="Taylor",
+                    shift_type="Afternoon",
+                    status="Active",
+                    roster_order=1,
+                ),
+            ]
+        )
+        session.add(
+            RankingPolicyConfigORM(
+                id=1,
+                lookback_days=14,
+                driving_target_minutes=390,
+                updated_by="fleet.manager@example.com",
+            )
+        )
+        mapping = SamsaraDriverMappingORM(
+            source_key="id:MAP_A",
+            source_label="Avery Legacy",
+            samsara_driver_id="MAP_A",
+            scheduler_driver_name="Avery",
+            archived_driver_id=None,
+            actor="fleet.manager@example.com",
+            version=1,
+        )
+        batch = SamsaraImportBatchORM(
+            status="committed",
+            window_start_date=date(2026, 12, 10),
+            window_end_date=date(2026, 12, 10),
+            source_basenames_json=["seed.csv"],
+            file_sha256_hashes_json={"seed.csv": "7" * 64},
+            content_set_digest=compute_batch_source_digest(["7" * 64]),
+            preview_digest="6" * 64,
+            actor="fleet.manager@example.com",
+            committed_at=datetime(2026, 12, 11, 10, 0, tzinfo=UTC),
+        )
+        session.add_all([mapping, batch])
+        await session.flush()
+
+        ident_a = CanonicalDriverIdentity.for_scheduler("Avery")
+        orig_nat_key = compute_natural_shift_key(
+            driver_identity=ident_a,
+            shift_date=date(2026, 12, 10),
+            on_duty_start_utc=datetime(2026, 12, 10, 14, 0, tzinfo=UTC),
+            first_drive_departure_utc=datetime(2026, 12, 10, 14, 5, tzinfo=UTC),
+            last_drive_return_utc=datetime(2026, 12, 10, 20, 30, tzinfo=UTC),
+            off_duty_utc=datetime(2026, 12, 10, 20, 35, tzinfo=UTC),
+            samsara_shift_id=None,
+        )
+        seed_shift = SamsaraShiftRecordORM(
+            canonical_driver_key=ident_a.canonical_key,
+            shift_date=date(2026, 12, 10),
+            on_duty_start_at=datetime(2026, 12, 10, 14, 0, tzinfo=UTC),
+            first_drive_departure_at=datetime(2026, 12, 10, 14, 5, tzinfo=UTC),
+            last_drive_return_at=datetime(2026, 12, 10, 20, 30, tzinfo=UTC),
+            off_duty_at=datetime(2026, 12, 10, 20, 35, tzinfo=UTC),
+            driving_seconds=22500,
+            break_seconds=1800,
+            speeding_seconds=60,
+            on_duty_seconds=24300,
+            speed_tracked_seconds=22000,
+            samsara_shift_id=None,
+            natural_shift_key=orig_nat_key,
+            source_import_batch_id=int(batch.id),
+            last_updated_batch_id=int(batch.id),
+            version=1,
+        )
+        session.add(seed_shift)
+        await session.commit()
+        mapping_id = int(mapping.id)
+        seed_shift_id = int(seed_shift.id)
+
+    win = DateWindow(start_date=date(2026, 12, 10), end_date=date(2026, 12, 15))
+    as_of = date(2026, 12, 15)
+
+    def _base_upload(drive_hm: str = "06:10") -> RawCsvUpload:
+        return RawCsvUpload(
+            "shifts.csv",
+            _make_csv_bytes(
+                _CSV2_HEADERS,
+                [
+                    [
+                        "Avery",
+                        "2026-12-10",
+                        "06:15",
+                        "06:20",
+                        "12:30",
+                        "12:35",
+                        drive_hm,
+                        "06:20",
+                        "00:30",
+                        "00:01",
+                        "0.27%",
+                        "No",
+                        "DROP_ORIGIN_CANARY",
+                        "DROP_DESTINATION_CANARY",
+                        "",
+                        "",
+                        "",
+                        "06:00",
+                    ],
+                    [
+                        "Mystery Driver",
+                        "2026-12-12",
+                        "14:30",
+                        "14:35",
+                        "21:00",
+                        "21:05",
+                        "06:25",
+                        "06:35",
+                        "00:30",
+                        "00:01",
+                        "0.26%",
+                        "No",
+                        "DROP_ORIGIN_CANARY",
+                        "DROP_DESTINATION_CANARY",
+                        "",
+                        "MYST1",
+                        "S-MYST1",
+                        "06:20",
+                    ],
+                ],
+            ),
+        )
+
+    base_id_decisions = [
+        IdentityDecision(
+            source_identity_key="id:MYST1",
+            action=IdentityResolutionAction.MAP,
+            target_scheduler_driver_name="Taylor",
+        )
+    ]
+    base_match_decisions = [
+        ShiftMatchDecision(
+            incoming_row_key="shifts.csv:2",
+            action="match_existing",
+            target_logical_shift_key=orig_nat_key,
+        )
+    ]
+
+    async def _fp(
+        *,
+        auth: AuthContext = _MGR,
+        uploads: list[RawCsvUpload] | None = None,
+        id_decisions: list[IdentityDecision] | None = None,
+        match_decisions: list[ShiftMatchDecision] | None = None,
+        window: DateWindow | None = win,
+        cur_as_of: date = as_of,
+    ) -> str:
+        res = await build_samsara_import_preview(
+            uploads if uploads is not None else [_base_upload()],
+            auth_context=auth,
+            selected_window=window,
+            identity_decisions=id_decisions
+            if id_decisions is not None
+            else base_id_decisions,
+            shift_match_decisions=match_decisions
+            if match_decisions is not None
+            else base_match_decisions,
+            as_of_date=cur_as_of,
+            session_factory=session_factory,
+        )
+        return res.preview.preview_fingerprint
+
+    fp_base = await _fp()
+    # Determinism check: identical state produces identical fingerprint
+    assert await _fp() == fp_base
+
+    # 1. Manager actor change
+    other_mgr = AuthContext.manager("dispatch.lead@example.com")
+    assert await _fp(auth=other_mgr) != fp_base
+
+    # 2. Uploaded source content change
+    assert await _fp(uploads=[_base_upload(drive_hm="06:11")]) != fp_base
+
+    # 3. IdentityDecision & ShiftMatchDecision changes
+    assert (
+        await _fp(
+            id_decisions=[
+                IdentityDecision(
+                    source_identity_key="id:MYST1",
+                    action=IdentityResolutionAction.SKIP,
+                )
+            ]
+        )
+        != fp_base
+    )
+    assert (
+        await _fp(
+            match_decisions=[
+                ShiftMatchDecision(
+                    incoming_row_key="shifts.csv:2",
+                    action="insert_new",
+                )
+            ]
+        )
+        != fp_base
+    )
+
+    # 9. Window and as_of_date changes
+    assert (
+        await _fp(
+            window=DateWindow(start_date=date(2026, 12, 9), end_date=date(2026, 12, 15))
+        )
+        != fp_base
+    )
+    assert await _fp(cur_as_of=date(2026, 12, 16)) != fp_base
+
+    # 10. Preview issue set change (adding a mismatched CSV 3 hub file)
+    bad_hub = RawCsvUpload(
+        "hub.csv",
+        _make_csv_bytes(
+            ["Metric", "Value", "Basis / note"],
+            [["Total shifts", "99", "wrong total"]],
+        ),
+    )
+    assert await _fp(uploads=[_base_upload(), bad_hub]) != fp_base
+
+    # 4a. Concurrent edit/version bump on SamsaraShiftRecordORM
+    async with session_factory() as session:
+        sh = await session.get(SamsaraShiftRecordORM, seed_shift_id)
+        assert sh is not None
+        sh.version = 2
+        await session.commit()
+    fp_after_shift_ver = await _fp()
+    assert fp_after_shift_ver != fp_base
+
+    # 4b. Concurrent edit/version bump on SamsaraDriverMappingORM
+    async with session_factory() as session:
+        mp = await session.get(SamsaraDriverMappingORM, mapping_id)
+        assert mp is not None
+        mp.version = 2
+        await session.commit()
+    fp_after_map_ver = await _fp()
+    assert fp_after_map_ver != fp_after_shift_ver
+
+    # 5. Ranking policy edit
+    async with session_factory() as session:
+        pol = await session.get(RankingPolicyConfigORM, 1)
+        assert pol is not None
+        pol.driving_target_minutes = 400
+        await session.commit()
+    fp_after_policy = await _fp()
+    assert fp_after_policy != fp_after_map_ver
+
+    # 6. Attendance change (new tardiness record)
+    async with session_factory() as session:
+        session.add(
+            TardinessRecordORM(
+                week_of="2026-12-06",
+                day_idx=4,
+                day_label="Thu 10th",
+                calendar_date="2026-12-10",
+                vehicle="101",
+                shift="Morning",
+                driver="Avery",
+                is_excused=False,
+                incident_category="unexcused_tardy",
+                minutes_late=12,
+                notes="CANARY_MGR_NOTE_TARDY",
+            )
+        )
+        await session.commit()
+    fp_after_att = await _fp()
+    assert fp_after_att != fp_after_policy
+
+    # 7. Roster change (shift_type / deactivation)
+    async with session_factory() as session:
+        drv = await session.get(DriverProfileORM, "Taylor")
+        assert drv is not None
+        drv.shift_type = "Morning"
+        await session.commit()
+    fp_after_roster = await _fp()
+    assert fp_after_roster != fp_after_att
+
+    # 8a/8b/8c. PerformanceExceptionORM add, edit (version bump), and soft-delete
+    async with session_factory() as session:
+        exc = PerformanceExceptionORM(
+            canonical_driver_key=ident_a.canonical_key,
+            shift_date=date(2026, 12, 10),
+            category="vehicle_failure",
+            is_excused=True,
+            exclude_from_attendance=True,
+            exclude_from_punctuality=False,
+            exclude_from_drive_time=True,
+            exclude_from_target_rate=True,
+            exclude_from_incomplete_rate=True,
+            notes="CANARY_MGR_NOTE_EXC",
+            is_active=True,
+            version=1,
+            created_by="fleet.manager@example.com",
+            updated_by="fleet.manager@example.com",
+        )
+        session.add(exc)
+        await session.commit()
+        exc_id = int(exc.id)
+    fp_after_exc_add = await _fp()
+    assert fp_after_exc_add != fp_after_roster
+
+    async with session_factory() as session:
+        exc_row = await session.get(PerformanceExceptionORM, exc_id)
+        assert exc_row is not None
+        exc_row.exclude_from_drive_time = False
+        exc_row.version = 2
+        await session.commit()
+    fp_after_exc_edit = await _fp()
+    assert fp_after_exc_edit != fp_after_exc_add
+
+    async with session_factory() as session:
+        exc_row = await session.get(PerformanceExceptionORM, exc_id)
+        assert exc_row is not None
+        exc_row.is_active = False
+        exc_row.version = 3
+        await session.commit()
+    fp_after_exc_soft_delete = await _fp()
+    assert fp_after_exc_soft_delete != fp_after_exc_edit

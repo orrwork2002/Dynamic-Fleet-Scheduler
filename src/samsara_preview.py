@@ -1,42 +1,51 @@
-"""Read-only Samsara import proposal resolution and reconciliation (`D-014h`, Rows 25a/25b).
+"""Read-only Samsara import proposal resolution, reconciliation, and D-014h preview binding (Task 25).
 
 Combines the pure CSV parser/matcher (`src/samsara_csv.py`), pure performance
-calculation engine (`src/performance_engine.py`), and read-only reference loader
-(`src/samsara_import_store.py`) to resolve and reconcile an uploaded batch of 1..N
-Samsara CSV files:
+calculation engine (`src/performance_engine.py`), read-only reference loader
+(`src/samsara_import_store.py`), ranking store (`src/ranking_store.py`), and shadow
+comparison helpers (`src/scorecard_comparison.py`) to build a complete, actor-bound,
+strictly read-only `ImportPreviewResult`:
 - Enforces `require_explicit_manager(auth_context)` BEFORE ANY SQL.
 - Performs ZERO database writes (no roster, mapping, archived driver, shift, batch,
   ranking snapshot, or default-seed mutations).
 - Reuses `parse_samsara_uploads`, `filter_shifts_by_window`, `classify_driver_identities`,
   `match_and_diff_shifts`, `compute_batch_source_digest`, `reduce_productivity`,
-  `resolve_driver_speeding`, `resolve_hub_speeding`, `compare_driver_summary`, and
-  `compare_hub_summaries` directly with zero duplicated arithmetic or matching logic.
-- Overlays accepted inserts/updates in memory under CSV 2 precedence, classifies all
-  three severity tiers (`RED`, `YELLOW`, `GREEN_BLUE`), enriches historical edits with
-  Before -> After deltas, and validates/invalidates CSV 1 speed bridges cleanly.
+  `reduce_attendance`, `resolve_driver_speeding`, `resolve_hub_speeding`,
+  `build_scorecard_metric_inputs`, `compare_driver_summary`, `compare_hub_summaries`,
+  `load_ranking_inputs_in_session`, `evaluate_driver_rankings`,
+  `build_ranking_impact_entries`, and `build_ranking_consent_binding_payload` directly.
+- Overlays accepted inserts/updates and validated CSV 1 summaries in memory, classifies
+  all three severity tiers (`RED`, `YELLOW`, `GREEN_BLUE`), computes before/after ranking
+  impact in both `legacy` and `scorecard` modes, and binds every D-014h input into a
+  deterministic SHA-256 `preview_fingerprint`.
 
-Zero `streamlit` imports. Ranking impact calculation and full D-014h preview binding
-belong to Row 25c.
+Zero `streamlit` imports. Transactional commits belong strictly to Task 26.
 """
 
 from __future__ import annotations
 
 import hashlib
+import json
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import date, datetime
 from types import MappingProxyType
 
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.auth import AuthContext, format_manager_actor, require_explicit_manager
+from src.database import DriverProfileORM, PerformanceExceptionORM
+from src.models import DriverProfile, get_hub_today, normalize_driver_name
 from src.performance_engine import (
     SPEEDING_UNAVAILABLE_LABEL,
+    build_scorecard_metric_inputs,
     compare_driver_summary,
     compare_hub_summaries,
     filter_shifts_in_window,
     format_seconds_hm,
+    reduce_attendance,
     reduce_productivity,
     resolve_driver_speeding,
     resolve_hub_speeding,
@@ -51,18 +60,31 @@ from src.performance_models import (
     DriverValidationStatus,
     IdentityDecision,
     IdentityResolutionAction,
+    ImportPreviewResult,
+    PerformanceExceptionDTO,
     PerformancePolicyConfig,
     PreviewIssue,
     PreviewSeverity,
+    RankingImpactEntry,
     SamsaraDriverSummaryDTO,
     SamsaraHubSummaryDTO,
     SamsaraShiftRecordDTO,
+    ScorecardMetricInputsDTO,
     ShiftDiffOperation,
     ShiftDiffRecord,
     SpeedingProvenance,
     SummaryValidationResult,
 )
-from src.performance_store import get_performance_policy_in_session
+from src.performance_store import (
+    PerformanceDataBundle,
+    get_performance_policy_in_session,
+    load_performance_data_bundle_in_session,
+)
+from src.ranking_engine import DriverRankingSnapshot, evaluate_driver_rankings
+from src.ranking_store import (
+    RankingEvaluationInputs,
+    load_ranking_inputs_in_session,
+)
 from src.samsara_csv import (
     CsvImportLimits,
     IdentityClassificationResult,
@@ -83,16 +105,26 @@ from src.samsara_import_store import (
     load_import_reference_state_in_session,
     run_import_read_session,
 )
+from src.scorecard_comparison import (
+    build_ranking_consent_binding_payload,
+    build_ranking_impact_entries,
+)
 
 __all__ = [
+    "SAMSARA_PREVIEW_RULE_VERSION",
     "ImportProposal",
     "ReconciledImportProposal",
+    "SamsaraImportPreviewBundle",
+    "build_samsara_import_preview",
+    "build_samsara_import_preview_in_session",
     "reconcile_import_proposal",
     "resolve_and_reconcile_import_proposal",
     "resolve_and_reconcile_import_proposal_in_session",
     "resolve_import_proposal",
     "resolve_import_proposal_in_session",
 ]
+
+SAMSARA_PREVIEW_RULE_VERSION: str = "samsara_import_preview.v1"
 
 
 def _make_proposal_issue_id(
@@ -1470,6 +1502,709 @@ async def resolve_and_reconcile_import_proposal(
             limits=limits,
             extra_aliases=extra_aliases,
             policy=policy,
+        )
+
+    return await run_import_read_session(
+        _op,
+        session=session,
+        session_factory=session_factory,
+    )
+
+
+@dataclass(frozen=True)
+class SamsaraImportPreviewBundle:
+    """Complete read-only preview bundle pairing `ImportPreviewResult` with reconciliation state."""
+
+    preview: ImportPreviewResult
+    reconciled: ReconciledImportProposal
+    as_of_date: date
+    ranking_window: DateWindow
+    before_legacy_snapshots: Mapping[str, DriverRankingSnapshot]
+    after_legacy_snapshots: Mapping[str, DriverRankingSnapshot]
+    before_scorecard_snapshots: Mapping[str, DriverRankingSnapshot]
+    after_scorecard_snapshots: Mapping[str, DriverRankingSnapshot]
+
+
+async def _load_exception_state_rows_in_session(
+    session: AsyncSession,
+    *,
+    window: DateWindow,
+) -> tuple[tuple[object, ...], ...]:
+    """Loads O(1)-query scalar exception versions (incl. soft-deleted) with zero notes/PII."""
+    rows = (
+        await session.execute(
+            select(
+                PerformanceExceptionORM.id,
+                PerformanceExceptionORM.canonical_driver_key,
+                PerformanceExceptionORM.shift_date,
+                PerformanceExceptionORM.samsara_shift_record_id,
+                PerformanceExceptionORM.logical_shift_key,
+                PerformanceExceptionORM.category,
+                PerformanceExceptionORM.is_excused,
+                PerformanceExceptionORM.exclude_from_attendance,
+                PerformanceExceptionORM.exclude_from_punctuality,
+                PerformanceExceptionORM.exclude_from_drive_time,
+                PerformanceExceptionORM.exclude_from_target_rate,
+                PerformanceExceptionORM.exclude_from_incomplete_rate,
+                PerformanceExceptionORM.is_active,
+                PerformanceExceptionORM.version,
+            )
+            .where(
+                PerformanceExceptionORM.shift_date >= window.start_date,
+                PerformanceExceptionORM.shift_date <= window.end_date,
+            )
+            .order_by(PerformanceExceptionORM.id.asc())
+        )
+    ).all()
+    return tuple(
+        (
+            int(r[0]),
+            str(r[1]),
+            r[2].isoformat(),
+            int(r[3]) if r[3] is not None else None,
+            str(r[4]) if r[4] is not None else None,
+            str(r[5]),
+            bool(r[6]),
+            bool(r[7]),
+            bool(r[8]),
+            bool(r[9]),
+            bool(r[10]),
+            bool(r[11]),
+            bool(r[12]),
+            int(r[13]),
+        )
+        for r in rows
+    )
+
+
+def _build_after_import_scorecard_inputs(
+    *,
+    drivers: Sequence[DriverProfile],
+    reconciled: ReconciledImportProposal,
+    perf_bundle: PerformanceDataBundle,
+    perf_policy: PerformancePolicyConfig,
+    ranking_window: DateWindow,
+    tardy_weight: float,
+) -> dict[str, ScorecardMetricInputsDTO]:
+    """Computes after-import `ScorecardMetricInputsDTO` in memory for active drivers only."""
+    active_drivers = [
+        drv for drv in drivers if str(drv.status or "").strip().lower() == "active"
+    ]
+    if not active_drivers:
+        return {}
+
+    after_shifts_in_rank_win = filter_shifts_in_window(
+        reconciled.accepted_shifts_all, ranking_window
+    )
+    shifts_by_key: dict[str, list[SamsaraShiftRecordDTO]] = defaultdict(list)
+    for shift in after_shifts_in_rank_win:
+        shifts_by_key[shift.driver_identity.canonical_key].append(shift)
+
+    excs_by_key: dict[str, list[PerformanceExceptionDTO]] = defaultdict(list)
+    for exc in perf_bundle.current_exceptions:
+        excs_by_key[exc.driver_identity.canonical_key].append(exc)
+
+    # Overlay ONLY unambiguous `VALIDATED` CSV 1 summaries; NEVER mismatched/unvalidated.
+    summaries_by_key: dict[str, SamsaraDriverSummaryDTO] = dict(
+        perf_bundle.current_driver_summaries
+    )
+    if reconciled.proposal.has_explicit_reporting_window:
+        grouped_c1: dict[str, list[SamsaraDriverSummaryDTO]] = defaultdict(list)
+        for summary in reconciled.driver_summaries:
+            if summary.resolved_identity is not None:
+                grouped_c1[summary.resolved_identity.canonical_key].append(summary)
+        for c_key, s_rows in grouped_c1.items():
+            if (
+                len(s_rows) == 1
+                and s_rows[0].validation_result is SummaryValidationResult.VALIDATED
+                and s_rows[0].reporting_window == ranking_window
+            ):
+                summaries_by_key[c_key] = s_rows[0]
+            elif any(
+                s.reporting_window == ranking_window
+                and s.validation_result is SummaryValidationResult.MISMATCHED
+                for s in s_rows
+            ):
+                existing_sum = summaries_by_key.get(c_key)
+                if (
+                    existing_sum is not None
+                    and existing_sum.reporting_window == ranking_window
+                ):
+                    summaries_by_key.pop(c_key, None)
+
+    result: dict[str, ScorecardMetricInputsDTO] = {}
+    for drv in active_drivers:
+        ident = CanonicalDriverIdentity.for_scheduler(normalize_driver_name(drv.name))
+        c_key = ident.canonical_key
+        d_shifts = shifts_by_key.get(c_key, [])
+        d_excs = excs_by_key.get(c_key, [])
+        prod = reduce_productivity(
+            d_shifts,
+            exceptions=d_excs,
+            policy=perf_policy,
+            window=ranking_window,
+        )
+        att = reduce_attendance(
+            ident,
+            total_scheduled_shifts=perf_bundle.scheduled_counts_by_driver.get(c_key, 0),
+            attendance_events=perf_bundle.attendance_events,
+            exceptions=d_excs,
+            swap_cancellations=perf_bundle.swap_cancellations,
+            window=ranking_window,
+            tardy_weight=tardy_weight,
+        )
+        safety = resolve_driver_speeding(
+            d_shifts,
+            window=ranking_window,
+            driver_summary=summaries_by_key.get(c_key),
+        )
+        result[drv.name] = build_scorecard_metric_inputs(
+            drv.name,
+            prod,
+            att,
+            safety,
+            policy=perf_policy,
+        )
+    return result
+
+
+def _serialize_shift_diff_for_fingerprint(diff: ShiftDiffRecord) -> dict[str, object]:
+    """Serializes a `ShiftDiffRecord` into canonical JSON-safe primitives (zero notes/addresses)."""
+    after_payload: dict[str, object] | None = None
+    if diff.after is not None:
+        a = diff.after
+        after_payload = {
+            "driver_key": a.driver_identity.canonical_key,
+            "shift_date": a.shift_date.isoformat(),
+            "driving_seconds": a.driving_seconds,
+            "break_seconds": a.break_seconds,
+            "speeding_seconds": a.speeding_seconds,
+            "on_duty_seconds": a.on_duty_seconds,
+            "speed_tracked_seconds": a.speed_tracked_seconds,
+            "on_duty_start_utc": (
+                a.on_duty_start_utc.isoformat()
+                if a.on_duty_start_utc is not None
+                else None
+            ),
+            "first_drive_departure_utc": (
+                a.first_drive_departure_utc.isoformat()
+                if a.first_drive_departure_utc is not None
+                else None
+            ),
+            "last_drive_return_utc": (
+                a.last_drive_return_utc.isoformat()
+                if a.last_drive_return_utc is not None
+                else None
+            ),
+            "off_duty_utc": (
+                a.off_duty_utc.isoformat() if a.off_duty_utc is not None else None
+            ),
+            "duty_record_incomplete": a.duty_record_incomplete,
+            "quality_codes": [c.value for c in a.quality_codes],
+            "samsara_shift_id": a.samsara_shift_id,
+            "displayed_speeding_pct": (
+                str(a.displayed_speeding_pct)
+                if a.displayed_speeding_pct is not None
+                else None
+            ),
+        }
+    return {
+        "logical_shift_key": diff.logical_shift_key,
+        "operation": diff.operation.value,
+        "shift_date": diff.shift_date.isoformat(),
+        "driver_key": (
+            diff.driver_identity.canonical_key
+            if diff.driver_identity is not None
+            else None
+        ),
+        "before_id": (diff.before.shift_record_id if diff.before is not None else None),
+        "before_version": diff.before.version if diff.before is not None else None,
+        "after": after_payload,
+        "changed_fields": list(diff.changed_fields),
+    }
+
+
+def _compute_import_preview_fingerprint(
+    *,
+    rule_version: str,
+    actor: str,
+    reconciled: ReconciledImportProposal,
+    ranking_inputs: RankingEvaluationInputs,
+    drivers: Sequence[DriverProfile],
+    perf_bundle: PerformanceDataBundle,
+    exception_state_rows: Sequence[tuple[object, ...]],
+    ranking_impact: Sequence[RankingImpactEntry],
+) -> str:
+    """Computes the deterministic D-014h SHA-256 preview fingerprint (zero PII/notes/addresses)."""
+    proposal = reconciled.proposal
+    ref = proposal.reference_state
+
+    def _ser_window(win: DateWindow | None) -> dict[str, str] | None:
+        if win is None:
+            return None
+        return {
+            "start_date": win.start_date.isoformat(),
+            "end_date": win.end_date.isoformat(),
+        }
+
+    ranking_binding = build_ranking_consent_binding_payload(
+        policy=ranking_inputs.policy,
+        metrics=ranking_inputs.metrics,
+        custom_values=ranking_inputs.custom_values,
+        overrides=ranking_inputs.overrides,
+        drivers=drivers,
+        attendance_by_driver=ranking_inputs.attendance_by_driver,
+        impact_entries=ranking_impact,
+    )
+
+    payload: dict[str, object] = {
+        "rule_version": rule_version,
+        "actor": actor,
+        "source_digest": proposal.source_digest,
+        "file_kinds_present": [k.value for k in proposal.file_kinds_present],
+        "selected_window": _ser_window(proposal.selected_window),
+        "covered_window": _ser_window(proposal.covered_window),
+        "as_of_date": ranking_inputs.as_of_date.isoformat(),
+        "ranking_window": _ser_window(ranking_inputs.window),
+        "identity_decisions": sorted(
+            [
+                [
+                    d.source_identity_key,
+                    d.action.value,
+                    d.target_scheduler_driver_name,
+                    d.archived_driver_id,
+                    d.archived_display_label,
+                    d.external_samsara_id,
+                ]
+                for d in proposal.identity_decisions
+            ],
+            key=lambda item: str(item[0]),
+        ),
+        "shift_match_decisions": sorted(
+            [
+                [d.incoming_row_key, d.action, d.target_logical_shift_key]
+                for d in proposal.shift_match_decisions
+            ],
+            key=lambda item: str(item[0]),
+        ),
+        "resolved_identities": [
+            [
+                skey,
+                ident.canonical_key,
+                ident.kind.value,
+                ident.scheduler_driver_name,
+                ident.archived_driver_id,
+                ident.external_samsara_id,
+            ]
+            for skey, ident in sorted(
+                proposal.resolved_identities_by_source_key.items()
+            )
+        ],
+        "skipped_source_keys": sorted(
+            proposal.identity_classification.skipped_source_keys
+        ),
+        "provisional_archived_keys": [
+            [
+                skey,
+                ident.canonical_key,
+                ident.display_label,
+                ident.external_samsara_id,
+            ]
+            for skey, ident in sorted(
+                proposal.provisional_archived_identities_by_source_key.items()
+            )
+        ],
+        "shift_diffs": [
+            _serialize_shift_diff_for_fingerprint(d) for d in proposal.shift_match.diffs
+        ],
+        "existing_shift_versions": sorted(
+            [
+                [
+                    s.shift_record_id,
+                    s.natural_shift_key,
+                    s.samsara_shift_id,
+                    s.version,
+                    s.source_import_batch_id,
+                    s.last_updated_batch_id,
+                ]
+                for s in ref.existing_shifts
+            ],
+            key=lambda item: (
+                item[0] if isinstance(item[0], int) else -1,
+                str(item[1]),
+            ),
+        ),
+        "existing_mapping_versions": sorted(
+            [
+                [
+                    m.mapping_id,
+                    m.source_key,
+                    m.samsara_driver_id,
+                    m.scheduler_driver_name,
+                    m.archived_driver_id,
+                    m.version,
+                ]
+                for m in perf_bundle.mappings
+            ],
+            key=lambda item: (item[0], str(item[1])),
+        ),
+        "existing_archived_drivers": [
+            [a.archived_driver_id, a.display_label, a.external_samsara_id]
+            for a in sorted(
+                ref.archived_drivers,
+                key=lambda item: item.archived_driver_id,
+            )
+        ],
+        "committed_batches": [
+            [
+                b.batch_id,
+                b.version,
+                b.content_set_digest,
+                b.window.start_date.isoformat(),
+                b.window.end_date.isoformat(),
+            ]
+            for b in sorted(
+                ref.committed_batches,
+                key=lambda item: item.batch_id,
+            )
+        ],
+        "inactive_roster_names": sorted(ref.inactive_scheduler_names),
+        "ranking_binding": ranking_binding,
+        "verified_attendance_events": sorted(
+            [
+                [
+                    ev.event_kind,
+                    ev.record_id,
+                    ev.driver_identity.canonical_key,
+                    ev.shift_date.isoformat(),
+                    ev.is_excused,
+                    ev.incident_category,
+                    ev.scheduled_vehicle_id,
+                    ev.scheduled_shift_key,
+                    ev.minutes_late,
+                    ev.notice_minutes,
+                ]
+                for ev in perf_bundle.attendance_events
+            ],
+            key=lambda item: (
+                str(item[0]),
+                str(item[3]),
+                str(item[2]),
+                item[1] if isinstance(item[1], int) else -1,
+            ),
+        ),
+        "exception_state_rows": [list(row) for row in exception_state_rows],
+        "scorecard_data_state": {
+            "shift_rows": (
+                [list(row) for row in ranking_inputs.scorecard_data_state.shift_rows]
+                if ranking_inputs.scorecard_data_state is not None
+                else []
+            ),
+            "exception_rows": (
+                [
+                    list(row)
+                    for row in ranking_inputs.scorecard_data_state.exception_rows
+                ]
+                if ranking_inputs.scorecard_data_state is not None
+                else []
+            ),
+            "driver_summary_rows": (
+                [
+                    list(row)
+                    for row in ranking_inputs.scorecard_data_state.driver_summary_rows
+                ]
+                if ranking_inputs.scorecard_data_state is not None
+                else []
+            ),
+        },
+        "issues": [
+            [
+                i.issue_id,
+                i.severity.value,
+                i.code,
+                i.filename,
+                i.physical_row,
+                i.field_name,
+                i.source.value if i.source is not None else None,
+            ]
+            for i in reconciled.issues
+        ],
+        "driver_validations": sorted(
+            [
+                [
+                    v.source_identity_key,
+                    v.validation_result.value,
+                    (
+                        v.resolved_identity.canonical_key
+                        if v.resolved_identity is not None
+                        else None
+                    ),
+                    v.speed_bridge_eligible,
+                ]
+                for v in reconciled.driver_validations
+            ],
+            key=lambda item: str(item[0]),
+        ),
+        "driver_summary_fingerprints": sorted(
+            [
+                [
+                    s.source_identity_key,
+                    s.validation_result.value,
+                    s.covered_row_fingerprint,
+                ]
+                for s in reconciled.driver_summaries
+            ],
+            key=lambda item: str(item[0]),
+        ),
+        "hub_summaries": [
+            [
+                h.metric_name,
+                h.value_text,
+                h.unit,
+                h.validation_result.value,
+                str(h.validation_delta) if h.validation_delta is not None else None,
+            ]
+            for h in reconciled.hub_summaries
+        ],
+    }
+    encoded = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+async def build_samsara_import_preview_in_session(
+    session: AsyncSession,
+    uploads: Sequence[RawCsvUpload],
+    *,
+    auth_context: AuthContext | None,
+    selected_window: DateWindow | None = None,
+    identity_decisions: Sequence[IdentityDecision] = (),
+    shift_match_decisions: Sequence[ShiftMatchDecision] = (),
+    drivers: Sequence[DriverProfile] | None = None,
+    as_of_date: date | None = None,
+    limits: CsvImportLimits | None = None,
+    extra_aliases: Mapping[str, str] | None = None,
+) -> SamsaraImportPreviewBundle:
+    """Builds the full read-only, actor-bound `ImportPreviewResult` inside ONE session.
+
+    - Enforces `require_explicit_manager(auth_context)` BEFORE ANY SQL.
+    - Performs ZERO database writes (`seed_defaults=False`).
+    - Computes before/after rankings in both `legacy` and `scorecard` modes over the
+      accepted shift & validated CSV 1 summary overlay.
+    - Binds every D-014h input into a deterministic SHA-256 `preview_fingerprint`.
+    """
+    ctx = require_explicit_manager(auth_context)
+    actor = format_manager_actor(ctx)
+    if as_of_date is not None and (
+        not isinstance(as_of_date, date) or isinstance(as_of_date, datetime)
+    ):
+        raise TypeError(
+            f"as_of_date must be datetime.date or None, got {type(as_of_date).__name__}"
+        )
+
+    effective_as_of = as_of_date if as_of_date is not None else get_hub_today()
+
+    # 1. Load roster (read-only) if caller did not supply explicit DriverProfile list.
+    if drivers is None:
+        roster_orm_rows = (
+            (
+                await session.execute(
+                    select(DriverProfileORM).order_by(
+                        DriverProfileORM.roster_order.asc(),
+                        DriverProfileORM.name.asc(),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        driver_list = [row.to_domain() for row in roster_orm_rows]
+    else:
+        driver_list = list(drivers)
+
+    # 2. Load ranking inputs (before-import state, read-only, seed_defaults=False).
+    ranking_inputs = await load_ranking_inputs_in_session(
+        session,
+        driver_list,
+        auth_context=ctx,
+        as_of_date=effective_as_of,
+        seed_defaults=False,
+        include_scorecard_inputs=True,
+        include_scorecard_state=True,
+    )
+    perf_policy = ranking_inputs.policy.to_performance_policy()
+    ranking_window = ranking_inputs.window
+
+    # 3. Resolve & reconcile uploaded Samsara CSVs in memory against read-only reference state.
+    proposal = await resolve_import_proposal_in_session(
+        session,
+        uploads,
+        auth_context=ctx,
+        selected_window=selected_window,
+        identity_decisions=identity_decisions,
+        shift_match_decisions=shift_match_decisions,
+        limits=limits,
+        extra_aliases=extra_aliases,
+    )
+    reconciled = reconcile_import_proposal(proposal, policy=perf_policy)
+
+    # 4. Load performance bundle for ranking_window (schedules, attendance, active exceptions,
+    #    committed CSV 1 summaries, and all saved mappings with versions — strictly read-only).
+    perf_bundle = await load_performance_data_bundle_in_session(
+        session,
+        window=ranking_window,
+        auth_context=ctx,
+        as_of_date=effective_as_of,
+        include_previous_window=False,
+        include_coaching_and_reviews=False,
+        include_swap_cancellations=False,
+        seed_defaults=False,
+    )
+
+    # Load scalar exception versions (including soft-deleted rows) over union of ranking
+    # window and import covered window so any exception mutation invalidates the preview.
+    if proposal.covered_window is not None:
+        exc_union_window = DateWindow(
+            start_date=min(
+                ranking_window.start_date, proposal.covered_window.start_date
+            ),
+            end_date=max(ranking_window.end_date, proposal.covered_window.end_date),
+        )
+    else:
+        exc_union_window = ranking_window
+    exception_state_rows = await _load_exception_state_rows_in_session(
+        session, window=exc_union_window
+    )
+
+    # 5. Evaluate before vs after rankings in BOTH `legacy` and `scorecard` modes.
+    legacy_policy = replace(ranking_inputs.policy, use_scorecard_ranking_inputs=False)
+    scorecard_policy = replace(ranking_inputs.policy, use_scorecard_ranking_inputs=True)
+
+    before_legacy = evaluate_driver_rankings(
+        driver_list,
+        policy=legacy_policy,
+        metrics=ranking_inputs.metrics,
+        attendance_by_driver=ranking_inputs.attendance_by_driver,
+        custom_values=ranking_inputs.custom_values,
+        overrides=ranking_inputs.overrides,
+        scorecard_inputs=None,
+    )
+    after_legacy = dict(before_legacy)
+
+    before_scorecard = evaluate_driver_rankings(
+        driver_list,
+        policy=scorecard_policy,
+        metrics=ranking_inputs.metrics,
+        attendance_by_driver=ranking_inputs.attendance_by_driver,
+        custom_values=ranking_inputs.custom_values,
+        overrides=ranking_inputs.overrides,
+        scorecard_inputs=ranking_inputs.scorecard_inputs,
+    )
+    after_scorecard_inputs = _build_after_import_scorecard_inputs(
+        drivers=driver_list,
+        reconciled=reconciled,
+        perf_bundle=perf_bundle,
+        perf_policy=perf_policy,
+        ranking_window=ranking_window,
+        tardy_weight=ranking_inputs.policy.tardy_weight,
+    )
+    after_scorecard = evaluate_driver_rankings(
+        driver_list,
+        policy=scorecard_policy,
+        metrics=ranking_inputs.metrics,
+        attendance_by_driver=ranking_inputs.attendance_by_driver,
+        custom_values=ranking_inputs.custom_values,
+        overrides=ranking_inputs.overrides,
+        scorecard_inputs=after_scorecard_inputs,
+    )
+
+    legacy_impact = build_ranking_impact_entries(
+        before_legacy, after_legacy, mode="legacy"
+    )
+    scorecard_impact = build_ranking_impact_entries(
+        before_scorecard, after_scorecard, mode="scorecard"
+    )
+    ranking_impact = (*legacy_impact, *scorecard_impact)
+
+    # 6. Compute deterministic D-014h preview fingerprint & assemble ImportPreviewResult.
+    preview_fingerprint = _compute_import_preview_fingerprint(
+        rule_version=SAMSARA_PREVIEW_RULE_VERSION,
+        actor=actor,
+        reconciled=reconciled,
+        ranking_inputs=ranking_inputs,
+        drivers=driver_list,
+        perf_bundle=perf_bundle,
+        exception_state_rows=exception_state_rows,
+        ranking_impact=ranking_impact,
+    )
+
+    preview = ImportPreviewResult(
+        issues=reconciled.issues,
+        red_count=reconciled.red_count,
+        yellow_count=reconciled.yellow_count,
+        green_blue_count=reconciled.green_blue_count,
+        highest_severity=reconciled.highest_severity,
+        shift_diffs=proposal.shift_match.diffs,
+        identity_candidates=proposal.identity_classification.candidates,
+        ranking_impact=ranking_impact,
+        driver_validations=reconciled.driver_validations,
+        hub_summaries=reconciled.hub_summaries,
+        covered_window=proposal.covered_window,
+        preview_fingerprint=preview_fingerprint,
+        source_digest=proposal.source_digest,
+        actor=actor,
+        rule_version=SAMSARA_PREVIEW_RULE_VERSION,
+        file_kinds_present=proposal.file_kinds_present,
+    )
+
+    return SamsaraImportPreviewBundle(
+        preview=preview,
+        reconciled=reconciled,
+        as_of_date=effective_as_of,
+        ranking_window=ranking_window,
+        before_legacy_snapshots=MappingProxyType(before_legacy),
+        after_legacy_snapshots=MappingProxyType(after_legacy),
+        before_scorecard_snapshots=MappingProxyType(before_scorecard),
+        after_scorecard_snapshots=MappingProxyType(after_scorecard),
+    )
+
+
+async def build_samsara_import_preview(
+    uploads: Sequence[RawCsvUpload],
+    *,
+    auth_context: AuthContext | None,
+    selected_window: DateWindow | None = None,
+    identity_decisions: Sequence[IdentityDecision] = (),
+    shift_match_decisions: Sequence[ShiftMatchDecision] = (),
+    drivers: Sequence[DriverProfile] | None = None,
+    as_of_date: date | None = None,
+    limits: CsvImportLimits | None = None,
+    extra_aliases: Mapping[str, str] | None = None,
+    session: AsyncSession | None = None,
+    session_factory: SessionFactory | None = None,
+) -> SamsaraImportPreviewBundle:
+    """Standalone read-only wrapper around `build_samsara_import_preview_in_session`.
+
+    Enforces `require_explicit_manager(auth_context)` BEFORE opening any DB session.
+    """
+    ctx = require_explicit_manager(auth_context)
+
+    async def _op(db: AsyncSession) -> SamsaraImportPreviewBundle:
+        return await build_samsara_import_preview_in_session(
+            db,
+            uploads,
+            auth_context=ctx,
+            selected_window=selected_window,
+            identity_decisions=identity_decisions,
+            shift_match_decisions=shift_match_decisions,
+            drivers=drivers,
+            as_of_date=as_of_date,
+            limits=limits,
+            extra_aliases=extra_aliases,
         )
 
     return await run_import_read_session(
