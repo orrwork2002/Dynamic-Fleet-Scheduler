@@ -9,6 +9,8 @@ shared `public` dev data is never modified or polluted.
 from __future__ import annotations
 
 import asyncio
+import csv
+import io
 import json
 import os
 import re
@@ -32,6 +34,7 @@ from sqlalchemy import (
     UniqueConstraint,
     delete,
     event,
+    func,
     inspect,
     select,
     text,
@@ -46,6 +49,7 @@ from sqlalchemy.ext.asyncio import (
 )
 from sqlalchemy.pool import NullPool
 
+import src.performance_service as performance_service_mod
 import src.schedule_manager as schedule_manager_mod
 import src.state_persistence as state_persistence_mod
 import src.swap_routes as swap_routes_mod
@@ -131,6 +135,30 @@ from src.models import (
     VehicleSpec,
     _get_vehicle_crew_size,
 )
+from src.performance_models import (
+    CanonicalDriverIdentity,
+    DateWindow,
+    IdentityDecision,
+    IdentityResolutionAction,
+    PerformanceExceptionCategory,
+    ShiftDiffOperation,
+)
+from src.ranking_engine import RankingPolicyConfig
+from src.ranking_history_store import (
+    CAUSE_POLICY_UPDATE,
+    CAUSE_SAMSARA_IMPORT,
+    list_ranking_snapshots,
+)
+from src.ranking_store import _execute_update_ranking_policy
+from src.samsara_csv import RawCsvUpload
+from src.samsara_import_service import (
+    SamsaraImportAcknowledgement,
+    SamsaraImportCommitResult,
+    SamsaraImportStalePreviewError,
+    commit_samsara_import,
+    get_samsara_import_cache_epoch,
+)
+from src.samsara_preview import build_samsara_import_preview_in_session
 from src.schedule_manager import (
     _activate_schedule_result_as_primary,
     _add_or_update_stacked_schedule_block,
@@ -4649,3 +4677,759 @@ async def test_neon_alembic_0005_logical_backup_and_restore_in_isolated_pg_schem
                 )
         finally:
             await admin_engine.dispose()
+
+
+# ==============================================================================
+# 15. ROW 26e — CONCURRENT SAMSARA IMPORT RACES ON LIVE POSTGRESQL (EPHEMERAL)
+# ==============================================================================
+
+_PG_SAMSARA_WINDOW = DateWindow(
+    start_date=date(2026, 12, 9), end_date=date(2026, 12, 22)
+)
+_PG_SAMSARA_AS_OF = date(2026, 12, 22)
+
+_PG_CSV1_HEADERS: list[str] = [
+    "Driver name",
+    "Driver status",
+    "Total shifts worked",
+    "Total drive time (HH:MM)",
+    "Avg drive time per shift (HH:MM)",
+    "Avg on-duty time per shift (HH:MM)",
+    "Avg garage departure time",
+    "Avg garage return time",
+    "Avg total break time per shift (HH:MM)",
+    "Avg speeding percentage (pooled)",
+    "Total speeding duration (HH:MM)",
+    "Shifts with >=6:00 driving",
+    "% shifts meeting 6:30 target",
+    "Shifts with <6:00 driving",
+    "Shifts with <4:00 driving",
+    "Data notes",
+    "Samsara driver ID",
+]
+
+_PG_CSV2_HEADERS: list[str] = [
+    "Driver name",
+    "Shift date (PT, date shift began)",
+    "On-duty start time",
+    "Garage departure time (first drive segment start)",
+    "Garage return time (last drive segment end)",
+    "Off-duty time",
+    "Total driving duration (HH:MM)",
+    "Total on-duty duration (HH:MM)",
+    "Total break duration (HH:MM)",
+    "Total speeding duration (HH:MM)",
+    "Speeding percentage",
+    "6h30m driving target achieved",
+    "First trip departed from (address)",
+    "Last trip arrived at (address)",
+    "Data notes",
+    "Samsara driver ID",
+    "Shift ID",
+    "Speed-tracked driving duration (HH:MM)",
+]
+
+
+def _make_pg_csv_bytes(headers: list[str], rows: list[list[str]]) -> bytes:
+    buf = io.StringIO(newline="")
+    writer = csv.writer(buf, lineterminator="\n")
+    writer.writerow(headers)
+    for row in rows:
+        writer.writerow(row)
+    return buf.getvalue().encode("utf-8")
+
+
+async def _seed_pg_samsara_roster(
+    factory: async_sessionmaker[AsyncSession],
+) -> None:
+    async with factory() as session:
+        session.add(SystemConstraintParamsORM(id=1))
+        session.add(RankingPolicyConfigORM(id=1))
+        session.add_all(
+            [
+                DriverProfileORM(
+                    name="Avery",
+                    shift_type="Morning",
+                    status="Active",
+                    roster_order=0,
+                ),
+                DriverProfileORM(
+                    name="Jordan",
+                    shift_type="Afternoon",
+                    status="Active",
+                    roster_order=1,
+                ),
+            ]
+        )
+        await session.commit()
+
+
+def _build_pg_samsara_uploads() -> tuple[
+    list[RawCsvUpload], tuple[IdentityDecision, ...]
+]:
+    csv2 = RawCsvUpload(
+        "pg_shifts.csv",
+        _make_pg_csv_bytes(
+            _PG_CSV2_HEADERS,
+            [
+                [
+                    "Avery",
+                    "2026-12-10",
+                    "2026-12-10T06:00:00-08:00",
+                    "2026-12-10T06:10:00-08:00",
+                    "2026-12-10T12:40:00-08:00",
+                    "2026-12-10T13:34:00-08:00",
+                    "06:30",
+                    "07:34",
+                    "01:04",
+                    "00:02",
+                    "0.51%",
+                    "Yes",
+                    "100 DROP_ORIGIN_CANARY Way",
+                    "200 DROP_DESTINATION_CANARY Ave",
+                    "",
+                    "DRV-PG-A1",
+                    "SH-PG-1001",
+                    "06:30",
+                ],
+                [
+                    "Jordan",
+                    "2026-12-11",
+                    "2026-12-11T14:30:00-08:00",
+                    "2026-12-11T14:40:00-08:00",
+                    "2026-12-11T21:10:00-08:00",
+                    "2026-12-11T22:04:00-08:00",
+                    "06:30",
+                    "07:34",
+                    "01:04",
+                    "00:01",
+                    "0.26%",
+                    "Yes",
+                    "100 DROP_ORIGIN_CANARY Way",
+                    "200 DROP_DESTINATION_CANARY Ave",
+                    "",
+                    "DRV-PG-J1",
+                    "SH-PG-1002",
+                    "06:30",
+                ],
+                [
+                    "Retired PG Driver",
+                    "2026-12-12",
+                    "2026-12-12T06:00:00-08:00",
+                    "2026-12-12T06:10:00-08:00",
+                    "2026-12-12T12:40:00-08:00",
+                    "2026-12-12T13:34:00-08:00",
+                    "06:30",
+                    "07:34",
+                    "01:04",
+                    "00:00",
+                    "0.00%",
+                    "Yes",
+                    "100 DROP_ORIGIN_CANARY Way",
+                    "200 DROP_DESTINATION_CANARY Ave",
+                    "",
+                    "DRV-PG-ARCH",
+                    "SH-PG-1003",
+                    "06:30",
+                ],
+            ],
+        ),
+    )
+    csv1 = RawCsvUpload(
+        "pg_drivers.csv",
+        _make_pg_csv_bytes(
+            _PG_CSV1_HEADERS,
+            [
+                [
+                    "Avery",
+                    "Active",
+                    "1",
+                    "06:30",
+                    "06:30",
+                    "07:34",
+                    "06:10",
+                    "12:40",
+                    "01:04",
+                    "0.51%",
+                    "00:02",
+                    "1",
+                    "100.00%",
+                    "0",
+                    "0",
+                    "",
+                    "DRV-PG-A1",
+                ],
+                [
+                    "Jordan",
+                    "Active",
+                    "1",
+                    "06:30",
+                    "06:30",
+                    "07:34",
+                    "14:40",
+                    "21:10",
+                    "01:04",
+                    "0.26%",
+                    "00:01",
+                    "1",
+                    "100.00%",
+                    "0",
+                    "0",
+                    "",
+                    "DRV-PG-J1",
+                ],
+            ],
+        ),
+    )
+    decisions = (
+        IdentityDecision(
+            source_identity_key="id:DRV-PG-ARCH",
+            action=IdentityResolutionAction.ARCHIVE,
+            archived_display_label="Retired PG Driver",
+            external_samsara_id="DRV-PG-ARCH",
+        ),
+    )
+    return [csv1, csv2], decisions
+
+
+@pytest.mark.asyncio
+async def test_neon_samsara_concurrent_identical_commits_single_durable_winner(
+    neon_migrated_factory: tuple[async_sessionmaker[AsyncSession], AsyncEngine, str],
+) -> None:
+    """Race 1 (live PG): two concurrent identical commits produce 1 durable winner & clean stale loser."""
+    factory, schema_engine, schema_name = neon_migrated_factory
+    await _assert_current_schema(schema_engine, schema_name)
+    await _seed_pg_samsara_roster(factory)
+
+    uploads, decisions = _build_pg_samsara_uploads()
+
+    # Build valid previews on two independent PostgreSQL sessions
+    async with factory() as s1:
+        p1 = await build_samsara_import_preview_in_session(
+            s1,
+            uploads,
+            auth_context=_MGR_CTX,
+            selected_window=_PG_SAMSARA_WINDOW,
+            identity_decisions=decisions,
+            as_of_date=_PG_SAMSARA_AS_OF,
+        )
+    async with factory() as s2:
+        p2 = await build_samsara_import_preview_in_session(
+            s2,
+            uploads,
+            auth_context=_MGR_CTX,
+            selected_window=_PG_SAMSARA_WINDOW,
+            identity_decisions=decisions,
+            as_of_date=_PG_SAMSARA_AS_OF,
+        )
+    assert p1.preview.red_count == 0
+    assert p1.preview.preview_fingerprint == p2.preview.preview_fingerprint
+
+    ack1 = SamsaraImportAcknowledgement(
+        reviewed_preview_fingerprint=p1.preview.preview_fingerprint,
+        explicitly_acknowledged=p1.preview.yellow_count > 0,
+        acknowledged_yellow_issue_ids=(
+            p1.preview.yellow_issue_ids if p1.preview.yellow_count > 0 else ()
+        ),
+    )
+    ack2 = SamsaraImportAcknowledgement(
+        reviewed_preview_fingerprint=p2.preview.preview_fingerprint,
+        explicitly_acknowledged=p2.preview.yellow_count > 0,
+        acknowledged_yellow_issue_ids=(
+            p2.preview.yellow_issue_ids if p2.preview.yellow_count > 0 else ()
+        ),
+    )
+
+    epoch_before = get_samsara_import_cache_epoch()
+
+    async def _run_commit(
+        ack: SamsaraImportAcknowledgement,
+    ) -> SamsaraImportCommitResult:
+        return await commit_samsara_import(
+            uploads,
+            acknowledgement=ack,
+            auth_context=_MGR_CTX,
+            selected_window=_PG_SAMSARA_WINDOW,
+            identity_decisions=decisions,
+            as_of_date=_PG_SAMSARA_AS_OF,
+            session_factory=factory,
+        )
+
+    outcomes = await asyncio.gather(
+        _run_commit(ack1),
+        _run_commit(ack2),
+        return_exceptions=True,
+    )
+
+    winners = [
+        o
+        for o in outcomes
+        if isinstance(o, SamsaraImportCommitResult) and o.committed is True
+    ]
+    stale_errors = [
+        o for o in outcomes if isinstance(o, SamsaraImportStalePreviewError)
+    ]
+    noop_results = [
+        o
+        for o in outcomes
+        if isinstance(o, SamsaraImportCommitResult) and o.is_noop_duplicate is True
+    ]
+    unexpected = [
+        o
+        for o in outcomes
+        if o not in winners and o not in stale_errors and o not in noop_results
+    ]
+    assert unexpected == [], f"Unexpected PG race outcome(s): {unexpected!r}"
+    assert len(winners) == 1
+    assert len(stale_errors) + len(noop_results) == 1
+    assert get_samsara_import_cache_epoch() == epoch_before + 1
+
+    winner = winners[0]
+    assert winner.batch_id is not None
+    assert winner.batch_status == "committed"
+    assert winner.inserted_shift_count == 3
+    assert len(winner.revision_ids) == 3
+    assert len(winner.driver_summary_ids) == 2
+    assert len(winner.created_archived_driver_ids) == 1
+    assert winner.ranking_snapshot is not None
+    assert winner.ranking_snapshot.cause == CAUSE_SAMSARA_IMPORT
+    assert winner.ranking_snapshot.source_import_batch_id == winner.batch_id
+
+    # If loser got SamsaraImportStalePreviewError, verify fresh_preview and clean idempotent no-op retry
+    if stale_errors:
+        fresh = stale_errors[0].fresh_preview
+        assert fresh.red_count == 0
+        assert not any(
+            d.operation in (ShiftDiffOperation.INSERT, ShiftDiffOperation.UPDATE)
+            for d in fresh.shift_diffs
+        )
+        retry_noop = await commit_samsara_import(
+            uploads,
+            acknowledgement=SamsaraImportAcknowledgement(
+                reviewed_preview_fingerprint=fresh.preview_fingerprint,
+                explicitly_acknowledged=fresh.yellow_count > 0,
+                acknowledged_yellow_issue_ids=(
+                    fresh.yellow_issue_ids if fresh.yellow_count > 0 else ()
+                ),
+            ),
+            auth_context=_MGR_CTX,
+            selected_window=_PG_SAMSARA_WINDOW,
+            identity_decisions=decisions,
+            as_of_date=_PG_SAMSARA_AS_OF,
+            session_factory=factory,
+        )
+        assert retry_noop.committed is False
+        assert retry_noop.is_noop_duplicate is True
+        assert retry_noop.existing_committed_batch_id == winner.batch_id
+        assert retry_noop.ranking_snapshot is None
+        assert get_samsara_import_cache_epoch() == epoch_before + 1
+
+    # Verify durable PG JSONB, TIMESTAMPTZ, Numeric, and partial unique index on a brand-new PG session
+    async with factory() as v_sess:
+        assert (
+            int(
+                (
+                    await v_sess.scalar(
+                        select(func.count()).select_from(SamsaraImportBatchORM)
+                    )
+                )
+                or 0
+            )
+            == 1
+        )
+        assert (
+            int(
+                (
+                    await v_sess.scalar(
+                        select(func.count()).select_from(PerformanceArchivedDriverORM)
+                    )
+                )
+                or 0
+            )
+            == 1
+        )
+        assert (
+            int(
+                (
+                    await v_sess.scalar(
+                        select(func.count()).select_from(SamsaraDriverMappingORM)
+                    )
+                )
+                or 0
+            )
+            == 1
+        )
+        assert (
+            int(
+                (
+                    await v_sess.scalar(
+                        select(func.count()).select_from(SamsaraShiftRecordORM)
+                    )
+                )
+                or 0
+            )
+            == 3
+        )
+        assert (
+            int(
+                (
+                    await v_sess.scalar(
+                        select(func.count()).select_from(SamsaraShiftRevisionORM)
+                    )
+                )
+                or 0
+            )
+            == 3
+        )
+        assert (
+            int(
+                (
+                    await v_sess.scalar(
+                        select(func.count()).select_from(SamsaraDriverSummaryORM)
+                    )
+                )
+                or 0
+            )
+            == 2
+        )
+        assert (
+            int(
+                (
+                    await v_sess.scalar(
+                        select(func.count()).select_from(RankingSnapshotORM)
+                    )
+                )
+                or 0
+            )
+            == 1
+        )
+
+        batch_row = await v_sess.get(SamsaraImportBatchORM, winner.batch_id)
+        assert batch_row is not None
+        assert batch_row.status == "committed"
+        assert batch_row.committed_at is not None
+        assert batch_row.committed_at.tzinfo is not None
+        assert isinstance(batch_row.reconciliation_json, dict)
+        assert isinstance(batch_row.yellow_acknowledgements_json, dict)
+        assert batch_row.source_basenames_json == ["pg_drivers.csv", "pg_shifts.csv"]
+
+        avery_shift = (
+            await v_sess.execute(
+                select(SamsaraShiftRecordORM).where(
+                    SamsaraShiftRecordORM.samsara_shift_id == "SH-PG-1001"
+                )
+            )
+        ).scalar_one()
+        assert avery_shift.on_duty_start_at is not None
+        assert avery_shift.on_duty_start_at.tzinfo is not None
+        assert avery_shift.displayed_speeding_pct == Decimal("0.51")
+
+        avery_sum = (
+            await v_sess.execute(
+                select(SamsaraDriverSummaryORM).where(
+                    SamsaraDriverSummaryORM.source_identity_key == "id:DRV-PG-A1"
+                )
+            )
+        ).scalar_one()
+        assert avery_sum.pooled_speeding_pct == Decimal("0.51")
+        assert avery_sum.validation_result == "validated"
+
+        # Verify PG uq_samsara_import_batches_active_committed rejects duplicate committed digest+window
+        v_sess.add(
+            SamsaraImportBatchORM(
+                status="committed",
+                window_start_date=_PG_SAMSARA_WINDOW.start_date,
+                window_end_date=_PG_SAMSARA_WINDOW.end_date,
+                content_set_digest=batch_row.content_set_digest,
+                preview_digest="e" * 64,
+                actor="fleet.manager@example.com",
+            )
+        )
+        with pytest.raises(IntegrityError):
+            await v_sess.commit()
+        await v_sess.rollback()
+
+
+@pytest.mark.asyncio
+async def test_neon_samsara_concurrent_input_mutation_deterministic_stale_and_retry(
+    neon_migrated_factory: tuple[async_sessionmaker[AsyncSession], AsyncEngine, str],
+) -> None:
+    """Race 2A (live PG): D-008 lock barrier forces policy edit first -> blocked import fails stale, retry commits."""
+    factory, schema_engine, schema_name = neon_migrated_factory
+    await _assert_current_schema(schema_engine, schema_name)
+    await _seed_pg_samsara_roster(factory)
+
+    uploads, decisions = _build_pg_samsara_uploads()
+    async with factory() as s0:
+        p0 = await build_samsara_import_preview_in_session(
+            s0,
+            uploads,
+            auth_context=_MGR_CTX,
+            selected_window=_PG_SAMSARA_WINDOW,
+            identity_decisions=decisions,
+            as_of_date=_PG_SAMSARA_AS_OF,
+        )
+    assert p0.preview.red_count == 0
+    ack0 = SamsaraImportAcknowledgement(
+        reviewed_preview_fingerprint=p0.preview.preview_fingerprint,
+        explicitly_acknowledged=p0.preview.yellow_count > 0,
+        acknowledged_yellow_issue_ids=(
+            p0.preview.yellow_issue_ids if p0.preview.yellow_count > 0 else ()
+        ),
+    )
+
+    lock_acquired = asyncio.Event()
+    epoch_before = get_samsara_import_cache_epoch()
+
+    async def _policy_mutator_holds_d008_lock() -> None:
+        async with factory() as mut_sess:
+            await mut_sess.execute(
+                select(SystemConstraintParamsORM)
+                .where(SystemConstraintParamsORM.id == 1)
+                .with_for_update()
+            )
+            lock_acquired.set()
+            # Hold D-008 lock briefly so the racing import truly blocks on PG FOR UPDATE
+            await asyncio.sleep(0.15)
+            await _execute_update_ranking_policy(
+                mut_sess,
+                RankingPolicyConfig(driving_target_minutes=405),
+                auth_context=_MGR_CTX,
+                as_of_date=_PG_SAMSARA_AS_OF,
+            )
+            await mut_sess.commit()
+
+    async def _import_racer() -> SamsaraImportCommitResult:
+        await lock_acquired.wait()
+        return await commit_samsara_import(
+            uploads,
+            acknowledgement=ack0,
+            auth_context=_MGR_CTX,
+            selected_window=_PG_SAMSARA_WINDOW,
+            identity_decisions=decisions,
+            as_of_date=_PG_SAMSARA_AS_OF,
+            session_factory=factory,
+        )
+
+    mut_outcome, import_outcome = await asyncio.gather(
+        _policy_mutator_holds_d008_lock(),
+        _import_racer(),
+        return_exceptions=True,
+    )
+    assert mut_outcome is None
+    assert isinstance(import_outcome, SamsaraImportStalePreviewError), (
+        f"Expected SamsaraImportStalePreviewError after policy edit, got: {import_outcome!r}"
+    )
+    assert get_samsara_import_cache_epoch() == epoch_before
+
+    # Verify 0 import rows/import snapshots exist on PG while policy update + its snapshot are durable
+    async with factory() as v_sess:
+        pol = await v_sess.get(RankingPolicyConfigORM, 1)
+        assert pol is not None
+        assert pol.driving_target_minutes == 405
+        assert (
+            int(
+                (
+                    await v_sess.scalar(
+                        select(func.count()).select_from(SamsaraImportBatchORM)
+                    )
+                )
+                or 0
+            )
+            == 0
+        )
+        assert (
+            int(
+                (
+                    await v_sess.scalar(
+                        select(func.count()).select_from(SamsaraShiftRecordORM)
+                    )
+                )
+                or 0
+            )
+            == 0
+        )
+        snaps_before_retry = await list_ranking_snapshots(
+            auth_context=_MGR_CTX, session_factory=factory
+        )
+        assert [s.cause for s in snaps_before_retry] == [CAUSE_POLICY_UPDATE]
+
+    # Retry with refreshed preview fingerprint -> succeeds durably
+    fresh = import_outcome.fresh_preview
+    retry_res = await commit_samsara_import(
+        uploads,
+        acknowledgement=SamsaraImportAcknowledgement(
+            reviewed_preview_fingerprint=fresh.preview_fingerprint,
+            explicitly_acknowledged=fresh.yellow_count > 0,
+            acknowledged_yellow_issue_ids=(
+                fresh.yellow_issue_ids if fresh.yellow_count > 0 else ()
+            ),
+        ),
+        auth_context=_MGR_CTX,
+        selected_window=_PG_SAMSARA_WINDOW,
+        identity_decisions=decisions,
+        as_of_date=_PG_SAMSARA_AS_OF,
+        session_factory=factory,
+    )
+    assert retry_res.committed is True
+    assert retry_res.batch_id is not None
+    assert retry_res.inserted_shift_count == 3
+    assert get_samsara_import_cache_epoch() == epoch_before + 1
+
+    snaps_after_retry = await list_ranking_snapshots(
+        auth_context=_MGR_CTX, session_factory=factory
+    )
+    assert {s.cause for s in snaps_after_retry} == {
+        CAUSE_POLICY_UPDATE,
+        CAUSE_SAMSARA_IMPORT,
+    }
+
+
+@pytest.mark.asyncio
+async def test_neon_samsara_free_race_import_vs_exception_mutation_no_deadlock(
+    neon_migrated_factory: tuple[async_sessionmaker[AsyncSession], AsyncEngine, str],
+) -> None:
+    """Race 2B (live PG): free asyncio.gather race of import commit vs exception write never deadlocks or loses updates."""
+    factory, schema_engine, schema_name = neon_migrated_factory
+    await _assert_current_schema(schema_engine, schema_name)
+    await _seed_pg_samsara_roster(factory)
+
+    uploads, decisions = _build_pg_samsara_uploads()
+    async with factory() as s0:
+        p0 = await build_samsara_import_preview_in_session(
+            s0,
+            uploads,
+            auth_context=_MGR_CTX,
+            selected_window=_PG_SAMSARA_WINDOW,
+            identity_decisions=decisions,
+            as_of_date=_PG_SAMSARA_AS_OF,
+        )
+    ack0 = SamsaraImportAcknowledgement(
+        reviewed_preview_fingerprint=p0.preview.preview_fingerprint,
+        explicitly_acknowledged=p0.preview.yellow_count > 0,
+        acknowledged_yellow_issue_ids=(
+            p0.preview.yellow_issue_ids if p0.preview.yellow_count > 0 else ()
+        ),
+    )
+
+    import_outcome, exc_outcome = await asyncio.gather(
+        commit_samsara_import(
+            uploads,
+            acknowledgement=ack0,
+            auth_context=_MGR_CTX,
+            selected_window=_PG_SAMSARA_WINDOW,
+            identity_decisions=decisions,
+            as_of_date=_PG_SAMSARA_AS_OF,
+            session_factory=factory,
+        ),
+        performance_service_mod.create_performance_exception(
+            driver_identity=CanonicalDriverIdentity.for_scheduler("Avery"),
+            shift_date=date(2026, 12, 10),
+            category=PerformanceExceptionCategory.VEHICLE_FAILURE,
+            auth_context=_MGR_CTX,
+            session_factory=factory,
+        ),
+        return_exceptions=True,
+    )
+
+    # Exception write MUST always succeed without deadlock or lost update
+    assert not isinstance(exc_outcome, BaseException), (
+        f"Exception write failed during PG race: {exc_outcome!r}"
+    )
+
+    if isinstance(import_outcome, SamsaraImportStalePreviewError):
+        # Exception won first -> import wrote 0 rows; re-preview/retry commits cleanly
+        async with factory() as check_sess:
+            assert (
+                int(
+                    (
+                        await check_sess.scalar(
+                            select(func.count()).select_from(SamsaraImportBatchORM)
+                        )
+                    )
+                    or 0
+                )
+                == 0
+            )
+        fresh = import_outcome.fresh_preview
+        final_import = await commit_samsara_import(
+            uploads,
+            acknowledgement=SamsaraImportAcknowledgement(
+                reviewed_preview_fingerprint=fresh.preview_fingerprint,
+                explicitly_acknowledged=fresh.yellow_count > 0,
+                acknowledged_yellow_issue_ids=(
+                    fresh.yellow_issue_ids if fresh.yellow_count > 0 else ()
+                ),
+            ),
+            auth_context=_MGR_CTX,
+            selected_window=_PG_SAMSARA_WINDOW,
+            identity_decisions=decisions,
+            as_of_date=_PG_SAMSARA_AS_OF,
+            session_factory=factory,
+        )
+        assert final_import.committed is True
+    else:
+        assert isinstance(import_outcome, SamsaraImportCommitResult), (
+            f"Unexpected PG race import outcome: {import_outcome!r}"
+        )
+        assert import_outcome.committed is True
+
+    # Final durable PG state in BOTH race orders: 1 batch, 3 shifts, 1 snapshot, 1 exception + 1 audit row
+    async with factory() as v_sess:
+        assert (
+            int(
+                (
+                    await v_sess.scalar(
+                        select(func.count()).select_from(SamsaraImportBatchORM)
+                    )
+                )
+                or 0
+            )
+            == 1
+        )
+        assert (
+            int(
+                (
+                    await v_sess.scalar(
+                        select(func.count()).select_from(SamsaraShiftRecordORM)
+                    )
+                )
+                or 0
+            )
+            == 3
+        )
+        assert (
+            int(
+                (
+                    await v_sess.scalar(
+                        select(func.count()).select_from(RankingSnapshotORM)
+                    )
+                )
+                or 0
+            )
+            == 1
+        )
+        assert (
+            int(
+                (
+                    await v_sess.scalar(
+                        select(func.count()).select_from(PerformanceExceptionORM)
+                    )
+                )
+                or 0
+            )
+            == 1
+        )
+        assert (
+            int(
+                (
+                    await v_sess.scalar(
+                        select(func.count()).select_from(
+                            PerformanceExceptionAuditLogORM
+                        )
+                    )
+                )
+                or 0
+            )
+            == 1
+        )

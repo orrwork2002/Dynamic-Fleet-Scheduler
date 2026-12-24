@@ -77,16 +77,21 @@ from src.performance_models import (
     DriverIdentityKind,
     IdentityDecision,
     IdentityResolutionAction,
+    PerformanceExceptionCategory,
     PreviewSeverity,
+    ShiftDiffOperation,
     SpeedingProvenance,
     SummaryValidationResult,
 )
 from src.performance_store import _hub_summary_orm_to_dto, _shift_orm_to_dto
+from src.ranking_engine import RankingPolicyConfig
 from src.ranking_history_store import (
+    CAUSE_POLICY_UPDATE,
     CAUSE_SAMSARA_IMPORT,
     MAX_EVENT_ID_LEN,
     list_ranking_snapshots,
 )
+from src.ranking_store import update_ranking_policy
 from src.samsara_csv import (
     RawCsvUpload,
     ShiftMatchDecision,
@@ -4329,6 +4334,274 @@ async def test_commit_in_session_flushes_without_self_commit_and_scorecard_snaps
                 assert counts["samsara_shift_records"] == 0
                 assert counts["samsara_shift_revisions"] == 0
                 assert counts["ranking_snapshots"] == 0
+        finally:
+            await v_engine.dispose()
+    finally:
+        await engine.dispose()
+
+
+# ==============================================================================
+# 11. ROW 26e — TWO-SESSION RACE & CONCURRENT MUTATION STALE HANDLING (SQLITE)
+# ==============================================================================
+
+
+@pytest.mark.asyncio
+async def test_two_independent_previews_commit_race_single_winner_and_stale_loser_noop_retry(
+    tmp_path: Path,
+) -> None:
+    """Two independent sessions preview the same upload; #1 wins durably, #2 fails stale then no-op retries."""
+    db_file = tmp_path / "test_26e_two_sessions.db"
+    db_url = f"sqlite+aiosqlite:///{db_file.as_posix()}"
+
+    engine = create_async_engine(db_url, future=True)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    sf = async_sessionmaker(engine, expire_on_commit=False)
+    await _seed_base_db(sf)
+
+    upload = RawCsvUpload(
+        "weekly_shifts.csv",
+        _make_csv_bytes(
+            _CSV2_HEADERS,
+            [
+                _make_shift_row(driver_name="Avery", shift_id="SH-26E-1"),
+                _make_shift_row(
+                    driver_name="Jordan",
+                    shift_date="2026-12-11",
+                    on_duty_start="2026-12-11T06:00:00-08:00",
+                    departure="2026-12-11T06:10:00-08:00",
+                    ret="2026-12-11T12:40:00-08:00",
+                    off_duty="2026-12-11T13:34:00-08:00",
+                    driver_id="DRV-J1",
+                    shift_id="SH-26E-2",
+                ),
+            ],
+        ),
+    )
+
+    try:
+        # Two independent sessions build valid previews before either commits
+        _b1, ack1 = await _build_valid_ack_for_uploads(sf, [upload], auth=_MGR_A)
+        _b2, ack2 = await _build_valid_ack_for_uploads(sf, [upload], auth=_MGR_B)
+
+        epoch_0 = get_samsara_import_cache_epoch()
+        cb_calls: list[SamsaraImportCommitResult] = []
+
+        # Commit #1 wins durably
+        winner = await commit_samsara_import(
+            [upload],
+            acknowledgement=ack1,
+            auth_context=_MGR_A,
+            selected_window=_WINDOW,
+            as_of_date=_AS_OF,
+            session_factory=sf,
+            on_commit_success=cb_calls.append,
+        )
+        assert winner.committed is True
+        assert winner.is_noop_duplicate is False
+        assert winner.batch_id is not None
+        assert winner.inserted_shift_count == 2
+        assert winner.ranking_snapshot is not None
+        assert get_samsara_import_cache_epoch() == epoch_0 + 1
+        assert len(cb_calls) == 1
+
+        # Commit #2 with pre-commit fingerprint is rejected cleanly as stale
+        with pytest.raises(SamsaraImportStalePreviewError) as stale_exc:
+            await commit_samsara_import(
+                [upload],
+                acknowledgement=ack2,
+                auth_context=_MGR_B,
+                selected_window=_WINDOW,
+                as_of_date=_AS_OF,
+                session_factory=sf,
+                on_commit_success=cb_calls.append,
+            )
+        fresh = stale_exc.value.fresh_preview
+        assert fresh.red_count == 0
+        assert not any(
+            d.operation in (ShiftDiffOperation.INSERT, ShiftDiffOperation.UPDATE)
+            for d in fresh.shift_diffs
+        )
+        assert get_samsara_import_cache_epoch() == epoch_0 + 1
+        assert len(cb_calls) == 1
+
+        # Re-submitting Commit #2 with fresh preview fingerprint is an idempotent no-op
+        noop_res = await commit_samsara_import(
+            [upload],
+            acknowledgement=SamsaraImportAcknowledgement(
+                reviewed_preview_fingerprint=fresh.preview_fingerprint,
+                explicitly_acknowledged=fresh.yellow_count > 0,
+                acknowledged_yellow_issue_ids=(
+                    fresh.yellow_issue_ids if fresh.yellow_count > 0 else ()
+                ),
+            ),
+            auth_context=_MGR_B,
+            selected_window=_WINDOW,
+            as_of_date=_AS_OF,
+            session_factory=sf,
+            on_commit_success=cb_calls.append,
+        )
+        assert noop_res.committed is False
+        assert noop_res.is_noop_duplicate is True
+        assert noop_res.batch_id is None
+        assert noop_res.existing_committed_batch_id == winner.batch_id
+        assert noop_res.ranking_snapshot is None
+        assert get_samsara_import_cache_epoch() == epoch_0 + 1
+        assert len(cb_calls) == 1
+
+        # Verify durable single-winner state on a brand-new independent connection
+        v_engine = create_async_engine(db_url, future=True)
+        try:
+            v_sf = async_sessionmaker(v_engine, expire_on_commit=False)
+            async with v_sf() as v_sess:
+                counts = await _table_counts(v_sess)
+                assert counts["samsara_import_batches"] == 1
+                assert counts["samsara_shift_records"] == 2
+                assert counts["samsara_shift_revisions"] == 2
+                assert counts["ranking_snapshots"] == 1
+        finally:
+            await v_engine.dispose()
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_policy_and_exception_mutations_invalidate_preview_zero_writes_then_retry_succeeds(
+    tmp_path: Path,
+) -> None:
+    """Interleaved policy and exception mutations reject stale import with 0 writes; fresh retry commits cleanly."""
+    db_file = tmp_path / "test_26e_concurrent_mutations.db"
+    db_url = f"sqlite+aiosqlite:///{db_file.as_posix()}"
+
+    engine = create_async_engine(db_url, future=True)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    sf = async_sessionmaker(engine, expire_on_commit=False)
+    await _seed_base_db(sf)
+
+    upload = RawCsvUpload(
+        "mut_race_shifts.csv",
+        _make_csv_bytes(
+            _CSV2_HEADERS, [_make_shift_row(driver_name="Avery", shift_id="SH-26E-MUT")]
+        ),
+    )
+
+    try:
+        # 1. Session 1 previews upload; Session 2 mutates ranking policy via real service
+        _b1, ack1 = await _build_valid_ack_for_uploads(sf, [upload], auth=_MGR_A)
+        epoch_0 = get_samsara_import_cache_epoch()
+        cb_calls: list[SamsaraImportCommitResult] = []
+
+        await update_ranking_policy(
+            RankingPolicyConfig(driving_target_minutes=405),
+            auth_context=_MGR_B,
+            as_of_date=_AS_OF,
+            session_factory=sf,
+        )
+
+        # Session 1 commit fails stale -> 0 import rows, 0 import snapshots, epoch unchanged
+        with pytest.raises(SamsaraImportStalePreviewError) as stale_pol:
+            await commit_samsara_import(
+                [upload],
+                acknowledgement=ack1,
+                auth_context=_MGR_A,
+                selected_window=_WINDOW,
+                as_of_date=_AS_OF,
+                session_factory=sf,
+                on_commit_success=cb_calls.append,
+            )
+        assert get_samsara_import_cache_epoch() == epoch_0
+        assert cb_calls == []
+
+        async with sf() as check_sess:
+            counts_after_pol = await _table_counts(check_sess)
+            assert counts_after_pol["samsara_import_batches"] == 0
+            assert counts_after_pol["samsara_shift_records"] == 0
+            assert counts_after_pol["samsara_shift_revisions"] == 0
+            assert counts_after_pol["ranking_snapshots"] == 1  # policy_update only
+
+        # 2. Take refreshed fingerprint, then Session 2 adds a real performance exception
+        fresh_after_pol = stale_pol.value.fresh_preview
+        ack2 = SamsaraImportAcknowledgement(
+            reviewed_preview_fingerprint=fresh_after_pol.preview_fingerprint,
+            explicitly_acknowledged=fresh_after_pol.yellow_count > 0,
+            acknowledged_yellow_issue_ids=(
+                fresh_after_pol.yellow_issue_ids
+                if fresh_after_pol.yellow_count > 0
+                else ()
+            ),
+        )
+        await performance_service.create_performance_exception(
+            driver_identity=CanonicalDriverIdentity.for_scheduler("Avery"),
+            shift_date=date(2026, 12, 10),
+            category=PerformanceExceptionCategory.VEHICLE_FAILURE,
+            auth_context=_MGR_B,
+            session_factory=sf,
+        )
+
+        # Session 1 commit fails stale again -> still 0 import rows/snapshots, epoch unchanged
+        with pytest.raises(SamsaraImportStalePreviewError) as stale_exc:
+            await commit_samsara_import(
+                [upload],
+                acknowledgement=ack2,
+                auth_context=_MGR_A,
+                selected_window=_WINDOW,
+                as_of_date=_AS_OF,
+                session_factory=sf,
+                on_commit_success=cb_calls.append,
+            )
+        assert get_samsara_import_cache_epoch() == epoch_0
+        assert cb_calls == []
+
+        # 3. Retry with latest fresh preview fingerprint -> commits durably!
+        fresh_after_exc = stale_exc.value.fresh_preview
+        ack3 = SamsaraImportAcknowledgement(
+            reviewed_preview_fingerprint=fresh_after_exc.preview_fingerprint,
+            explicitly_acknowledged=fresh_after_exc.yellow_count > 0,
+            acknowledged_yellow_issue_ids=(
+                fresh_after_exc.yellow_issue_ids
+                if fresh_after_exc.yellow_count > 0
+                else ()
+            ),
+        )
+        res = await commit_samsara_import(
+            [upload],
+            acknowledgement=ack3,
+            auth_context=_MGR_A,
+            selected_window=_WINDOW,
+            as_of_date=_AS_OF,
+            session_factory=sf,
+            on_commit_success=cb_calls.append,
+        )
+        assert res.committed is True
+        assert res.batch_id is not None
+        assert res.inserted_shift_count == 1
+        assert res.ranking_snapshot is not None
+        assert res.ranking_snapshot.cause == CAUSE_SAMSARA_IMPORT
+        assert get_samsara_import_cache_epoch() == epoch_0 + 1
+        assert len(cb_calls) == 1
+
+        # Verify on brand-new independent connection that policy, exception, and import all coexist
+        v_engine = create_async_engine(db_url, future=True)
+        try:
+            v_sf = async_sessionmaker(v_engine, expire_on_commit=False)
+            async with v_sf() as v_sess:
+                counts = await _table_counts(v_sess)
+                assert counts["samsara_import_batches"] == 1
+                assert counts["samsara_shift_records"] == 1
+                assert counts["samsara_shift_revisions"] == 1
+                assert counts["performance_exceptions"] == 1
+                assert counts["ranking_snapshots"] == 2
+                pol = await v_sess.get(RankingPolicyConfigORM, 1)
+                assert pol is not None
+                assert pol.driving_target_minutes == 405
+            snaps = await list_ranking_snapshots(
+                auth_context=_MGR_A, session_factory=v_sf
+            )
+            assert {s.cause for s in snaps} == {
+                CAUSE_POLICY_UPDATE,
+                CAUSE_SAMSARA_IMPORT,
+            }
         finally:
             await v_engine.dispose()
     finally:
