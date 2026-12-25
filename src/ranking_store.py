@@ -37,7 +37,6 @@ from src.database import (
     SamsaraDriverSummaryORM,
     SamsaraImportBatchORM,
     SamsaraShiftRecordORM,
-    SystemConstraintParamsORM,
     get_db_session,
     init_db,
 )
@@ -65,7 +64,10 @@ from src.ranking_engine import (
     get_default_builtin_metrics,
     get_default_ranking_metrics,
 )
-from src.schedule_ledger_store import load_schedule_and_attendance_in_session
+from src.schedule_ledger_store import (
+    acquire_d008_system_lock,
+    load_schedule_and_attendance_in_session,
+)
 
 if TYPE_CHECKING:
     from src.performance_models import RankingSnapshotDTO
@@ -207,13 +209,8 @@ async def run_read_session(
     return await _run_read(fn, session=session, session_factory=session_factory)
 
 
-async def _acquire_d008_system_lock(session: AsyncSession) -> None:
-    """Acquires the canonical `D-008` outer lock on `SystemConstraintParamsORM(1)` if present."""
-    await session.execute(
-        select(SystemConstraintParamsORM)
-        .where(SystemConstraintParamsORM.id == 1)
-        .with_for_update()
-    )
+# Canonical D-008 outer lock re-exported for sibling callers (`samsara_import_service`, `samsara_reversal`).
+_acquire_d008_system_lock = acquire_d008_system_lock
 
 
 @asynccontextmanager

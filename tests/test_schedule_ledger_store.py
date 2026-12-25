@@ -2416,3 +2416,115 @@ async def test_malformed_callout_and_tardiness_dates_in_range_emit_safe_warnings
     assert diag == {"invalid_callout_date": 1, "invalid_tardiness_date": 1}
     assert len(caplog.records) == 2
     assert all("CANARY_RAW" not in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_rem01_d008_lock_seeds_system_constraint_row_on_empty_and_reset_db(
+    async_db_engine: AsyncEngine,
+) -> None:
+    """REM-01: D-008 lock seeds SystemConstraintParamsORM(1) on empty DB and after reset."""
+    from sqlalchemy import select
+
+    from src.database import SystemConstraintParamsORM
+    from src.history_store import reset_persistent_app_state
+    from src.performance_service import create_performance_exception
+    from src.ranking_engine import RankingPolicyConfig
+    from src.ranking_store import update_ranking_policy
+
+    factory = async_sessionmaker(
+        bind=async_db_engine, class_=AsyncSession, expire_on_commit=False
+    )
+
+    # Confirm fresh migrated DB starts with zero SystemConstraintParamsORM rows
+    async with factory() as db:
+        initial = (
+            await db.execute(
+                select(SystemConstraintParamsORM).where(
+                    SystemConstraintParamsORM.id == 1
+                )
+            )
+        ).scalar_one_or_none()
+        assert initial is None
+
+    # 1. Performance mutation on empty DB must materialize and lock id=1
+    await create_performance_exception(
+        driver_identity="scheduler:alex",
+        shift_date=date(2026, 12, 15),
+        category=PerformanceExceptionCategory.VEHICLE_FAILURE,
+        auth_context=_MGR,
+        session_factory=factory,
+    )
+    async with factory() as db:
+        row_after_exc = (
+            await db.execute(
+                select(SystemConstraintParamsORM).where(
+                    SystemConstraintParamsORM.id == 1
+                )
+            )
+        ).scalar_one_or_none()
+        assert row_after_exc is not None, (
+            "create_performance_exception must materialize SystemConstraintParamsORM(1) for D-008 lock"
+        )
+
+    # 2. After reset_persistent_app_state() deletes system_constraint_params,
+    # ranking mutations must re-materialize and lock id=1 inside the same transaction.
+    async with factory() as db:
+        await reset_persistent_app_state(session=db, auth_context=_MGR)
+        await db.commit()
+
+    async with factory() as db:
+        after_reset = (
+            await db.execute(
+                select(SystemConstraintParamsORM).where(
+                    SystemConstraintParamsORM.id == 1
+                )
+            )
+        ).scalar_one_or_none()
+        assert after_reset is None
+
+    await update_ranking_policy(
+        RankingPolicyConfig(lookback_days=45),
+        auth_context=_MGR,
+        as_of_date=date(2026, 12, 22),
+        session_factory=factory,
+    )
+    async with factory() as db:
+        row_after_policy = (
+            await db.execute(
+                select(SystemConstraintParamsORM).where(
+                    SystemConstraintParamsORM.id == 1
+                )
+            )
+        ).scalar_one_or_none()
+        assert row_after_policy is not None, (
+            "update_ranking_policy must re-materialize SystemConstraintParamsORM(1) after reset"
+        )
+
+    # 3. Direct canonical helper contract + single-definition AST check
+    from src.schedule_ledger_store import acquire_d008_system_lock
+
+    async with factory() as db:
+        await reset_persistent_app_state(session=db, auth_context=_MGR)
+        await acquire_d008_system_lock(db)
+        row_in_session = (
+            await db.execute(
+                select(SystemConstraintParamsORM).where(
+                    SystemConstraintParamsORM.id == 1
+                )
+            )
+        ).scalar_one_or_none()
+        assert row_in_session is not None
+        # Idempotent second call when row already exists
+        await acquire_d008_system_lock(db)
+        await db.commit()
+
+    for rel_path in ("src/ranking_store.py", "src/performance_service.py"):
+        tree = ast.parse((_REPO_ROOT / rel_path).read_text(encoding="utf-8"))
+        local_defs = {
+            node.name
+            for node in ast.walk(tree)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        }
+        assert "_acquire_d008_system_lock" not in local_defs, (
+            f"Duplicate _acquire_d008_system_lock must be removed from {rel_path}"
+        )

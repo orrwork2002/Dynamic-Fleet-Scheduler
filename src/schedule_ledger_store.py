@@ -22,6 +22,7 @@ from datetime import date, datetime, timedelta
 from typing import Any, Literal
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import noload, selectinload
 
@@ -37,6 +38,7 @@ from src.database import (
     CallOutRecordORM,
     CycleDateConfigORM,
     HistoricalCycleRecordORM,
+    SystemConstraintParamsORM,
     TardinessRecordORM,
 )
 from src.models import (
@@ -693,6 +695,48 @@ async def load_schedule_and_attendance_in_session(
     )
 
 
+async def acquire_d008_system_lock(session: AsyncSession) -> None:
+    """Acquires the canonical `D-008` outer lock on `SystemConstraintParamsORM(1)`.
+
+    Materializes a default `id = 1` row when absent (fresh `0005` DB or after
+    `reset_persistent_app_state()`) inside a dialect-safe savepoint, then
+    re-acquires `SELECT ... WHERE id = 1 FOR UPDATE` so every caller holds a real
+    row lock under PostgreSQL `READ COMMITTED`.
+    """
+    existing = (
+        await session.execute(
+            select(SystemConstraintParamsORM.id)
+            .where(SystemConstraintParamsORM.id == 1)
+            .with_for_update()
+        )
+    ).scalar_one_or_none()
+    if existing is not None:
+        return
+
+    bind = session.get_bind()
+    dialect_name = getattr(getattr(bind, "dialect", None), "name", "")
+    seed_row = SystemConstraintParamsORM(id=1)
+    try:
+        if dialect_name == "sqlite":
+            # Avoid SAVEPOINT before DML on aiosqlite so the outer transaction
+            # never commits prematurely before downstream writes.
+            session.add(seed_row)
+            await session.flush()
+        else:
+            async with session.begin_nested():
+                session.add(seed_row)
+                await session.flush()
+    except IntegrityError:
+        if dialect_name == "sqlite" and seed_row in session:
+            session.expunge(seed_row)
+
+    await session.execute(
+        select(SystemConstraintParamsORM.id)
+        .where(SystemConstraintParamsORM.id == 1)
+        .with_for_update()
+    )
+
+
 __all__ = [
     "EVENT_INVALID_ASSIGNMENT_DATE",
     "EVENT_INVALID_CALLOUT_DATE",
@@ -704,6 +748,7 @@ __all__ = [
     "ScheduleAttendanceLedgerSnapshot",
     "ScheduleSlotsSnapshot",
     "SlotKey",
+    "acquire_d008_system_lock",
     "decode_meta_json_payload",
     "ingest_serialized_block_dict",
     "ingest_serialized_grid_slots",

@@ -20,14 +20,12 @@ from dataclasses import replace
 from datetime import UTC, date, datetime
 from typing import Any, Literal, TypeVar
 
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.attendance_service import update_tardiness_excused
 from src.auth import AuthContext, require_explicit_manager
 from src.database import (
     AsyncSessionLocal,
-    SystemConstraintParamsORM,
     init_db,
 )
 from src.models import DRIVER_NAME_ALIASES, get_hub_today
@@ -80,6 +78,7 @@ from src.performance_store import (
     update_coaching_record_in_session,
     update_performance_exception_in_session,
 )
+from src.schedule_ledger_store import acquire_d008_system_lock
 from src.scorecard_export import (
     DEFAULT_REVIEWER_LABEL,
     EmployeePrintDocument,
@@ -98,15 +97,6 @@ SessionFactory = Callable[[], AbstractAsyncContextManager[AsyncSession]]
 # ==============================================================================
 # 1. TRANSACTION & D-008 LOCK ORDERING HELPERS
 # ==============================================================================
-
-
-async def _acquire_d008_system_lock(session: AsyncSession) -> None:
-    """Acquires the canonical `D-008` outer lock on `SystemConstraintParamsORM(1)` if present."""
-    await session.execute(
-        select(SystemConstraintParamsORM)
-        .where(SystemConstraintParamsORM.id == 1)
-        .with_for_update()
-    )
 
 
 async def _run_read(
@@ -138,7 +128,7 @@ async def _run_write(
     async with factory() as db:
         try:
             if acquire_system_lock:
-                await _acquire_d008_system_lock(db)
+                await acquire_d008_system_lock(db)
             result = await fn(db)
             await db.commit()
             return result
