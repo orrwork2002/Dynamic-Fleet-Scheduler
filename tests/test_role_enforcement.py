@@ -1592,3 +1592,278 @@ async def test_callout_cancellation_details_redacted_for_non_managers_and_exclud
         "Confidential medical timing note",
     ):
         assert forbidden not in combined_mail
+
+
+# ==============================================================================
+# 5. TASK 39a: REVOKED / DOWNGRADED / ABSENT MANAGER ROLE TRANSITION BOUNDARIES
+# ==============================================================================
+
+
+@pytest.mark.parametrize(
+    "transition_kind",
+    [
+        "absent_none_with_mgr_session",
+        "revoked_manager_allowlist",
+        "downgraded_manager_to_driver",
+        "authorized_manager",
+    ],
+)
+@pytest.mark.asyncio
+async def test_role_enforcement_revoked_downgraded_and_absent_context_zero_sql(
+    transition_kind: str,
+    async_db_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Task 39a additive verification on `tests/test_role_enforcement.py`:
+    Exercises absent (`None` with populated Manager `st.session_state`), revoked-allowlist,
+    and post-`logout_manager()` downgraded contexts against `attendance_service`,
+    `swap_routes`, `history_store`, and `board_actions` with a `before_cursor_execute`
+    SQL counter and full-schema row-count assertions.
+    """
+    from sqlalchemy import event, func
+
+    import src.board_actions as board_mod
+    import src.swap_routes as sr_mod
+    from src.auth import (
+        SESSION_MANAGER_EMAIL_KEY,
+        SESSION_PASSCODE_VERIFIED_KEY,
+        SESSION_PASSCODE_VERSION_KEY,
+        authenticate_manager,
+        get_current_auth_context,
+        logout_manager,
+    )
+    from src.auth_store import ensure_app_passcode_seeded
+    from src.database import Base
+    from src.samsara_import_service import get_samsara_import_cache_epoch
+
+    session_factory = async_sessionmaker(
+        bind=async_db_engine, class_=AsyncSession, expire_on_commit=False
+    )
+
+    @asynccontextmanager
+    async def _db_ctx():
+        async with session_factory() as sess:
+            yield sess
+
+    async def _noop_init() -> None:
+        return None
+
+    fleet, drivers, sys_params, cycle_dates, config, res = _make_baseline_bundle()
+    async with session_factory() as seed_sess:
+        await ensure_app_passcode_seeded("role-39a-pass", session=seed_sess)
+        await save_persistent_app_state(
+            fleet,
+            drivers,
+            sys_params,
+            cycle_dates,
+            config,
+            res,
+            session=seed_sess,
+            auth_context=_MGR_CTX,
+        )
+        tardy = await att_mod._db_record_tardiness(
+            "2026-10-25",
+            "Alex",
+            "102",
+            "Morning",
+            day_idx=0,
+            notes="Seed 39a tardy",
+            scheduled_start_time=datetime(2026, 10, 25, 13, 0, tzinfo=UTC),
+            actual_arrival_time=datetime(2026, 10, 25, 13, 10, tzinfo=UTC),
+            minutes_late=10,
+            session=seed_sess,
+            auth_context=_MGR_CTX,
+        )
+        callout = await sr_mod._execute_update_call_out_excused(
+            None,
+            is_excused=False,
+            incident_category="unexcused_callout",
+            notes="Seed 39a callout",
+            scheduled_start_time=datetime(2026, 10, 26, 13, 0, tzinfo=UTC),
+            cancelled_at=datetime(2026, 10, 26, 12, 30, tzinfo=UTC),
+            notice_minutes=30,
+            calendar_date="2026-10-26",
+            driver_name="Alex",
+            vehicle_id="102",
+            shift="Morning",
+            day_idx=1,
+            day_label="Mon 26th",
+            week_of="2026-10-25",
+            session=seed_sess,
+            auth_context=_MGR_CTX,
+        )
+        await seed_sess.commit()
+
+    monkeypatch.setenv(
+        "DESIGNATED_MANAGER_EMAILS",
+        "fleet.manager@example.com,dispatch.lead@example.com",
+    )
+    monkeypatch.setenv("MANAGER_PIN", "556677")
+    monkeypatch.setenv("DEV_DEMO_AUTH", "false")
+
+    state = AttrDict()
+    expected_allowed = False
+    ctx: AuthContext | None
+
+    if transition_kind == "absent_none_with_mgr_session":
+        state[SESSION_MANAGER_EMAIL_KEY] = "fleet.manager@example.com"
+        state[SESSION_PASSCODE_VERIFIED_KEY] = True
+        state[SESSION_PASSCODE_VERSION_KEY] = 1
+        monkeypatch.setattr(st, "session_state", state)
+        assert get_current_auth_context(session_state=state).is_manager is True
+        ctx = None
+    elif transition_kind == "revoked_manager_allowlist":
+        ok, _ = authenticate_manager(
+            "fleet.manager@example.com", "556677", session_state=state
+        )
+        assert ok is True
+        monkeypatch.setenv("DESIGNATED_MANAGER_EMAILS", "dispatch.lead@example.com")
+        monkeypatch.setattr(st, "session_state", state)
+        ctx = get_current_auth_context(session_state=state)
+        assert ctx.is_manager is False
+    elif transition_kind == "downgraded_manager_to_driver":
+        state[SESSION_PASSCODE_VERIFIED_KEY] = True
+        state[SESSION_PASSCODE_VERSION_KEY] = 1
+        ok, _ = authenticate_manager(
+            "fleet.manager@example.com", "556677", session_state=state
+        )
+        assert ok is True
+        logout_manager(session_state=state)
+        monkeypatch.setattr(st, "session_state", state)
+        ctx = get_current_auth_context(session_state=state)
+        assert ctx.is_driver is True and ctx.is_manager is False
+    else:
+        monkeypatch.setattr(st, "session_state", state)
+        ctx = AuthContext.manager("fleet.manager@example.com", passcode_version=1)
+        expected_allowed = True
+
+    sql_log: list[str] = []
+    counting = True
+
+    def _on_exec(_conn, _cur, stmt, _params, _ctx, _many) -> None:
+        if counting:
+            sql_log.append(stmt)
+
+    async def _table_counts() -> dict[str, int]:
+        nonlocal counting
+        counting = False
+        try:
+            out: dict[str, int] = {}
+            async with session_factory() as snap_db:
+                for tbl in Base.metadata.sorted_tables:
+                    val = await snap_db.scalar(select(func.count()).select_from(tbl))
+                    out[tbl.name] = int(val or 0)
+            return out
+        finally:
+            counting = True
+
+    event.listen(async_db_engine.sync_engine, "before_cursor_execute", _on_exec)
+    try:
+        with (
+            patch.object(sr_mod, "init_db", _noop_init),
+            patch.object(sr_mod, "get_db_session", _db_ctx),
+        ):
+            async with session_factory() as db:
+                if not expected_allowed:
+                    for coro_factory in (
+                        lambda: att_mod._db_record_tardiness(
+                            "2026-10-27",
+                            "Alex",
+                            "102",
+                            "Morning",
+                            minutes_late=8,
+                            session=db,
+                            auth_context=ctx,
+                        ),
+                        lambda: att_mod.update_tardiness_excused(
+                            int(tardy["id"]),
+                            is_excused=True,
+                            minutes_late=0,
+                            session=db,
+                            auth_context=ctx,
+                        ),
+                        lambda: att_mod._db_list_incidents_for_date(
+                            "2026-10-25",
+                            session=db,
+                            auth_context=ctx,
+                        ),
+                        lambda: sr_mod._execute_mark_slot_called_out(
+                            2,
+                            "102",
+                            "Morning",
+                            "Alex",
+                            notice_minutes=20,
+                            auth_context=ctx,
+                        ),
+                        lambda: sr_mod.update_call_out_excused(
+                            int(callout.id),
+                            is_excused=True,
+                            incident_category="excused_sick",
+                            notice_minutes=30,
+                            session=db,
+                            auth_context=ctx,
+                        ),
+                        lambda: board_mod.get_draft_schedule_version(
+                            auth_context=ctx, session=db
+                        ),
+                    ):
+                        before_counts = await _table_counts()
+                        before_epoch = get_samsara_import_cache_epoch()
+                        sql_log.clear()
+                        with pytest.raises(AuthorizationError):
+                            await coro_factory()
+                        assert sql_log == []
+                        assert get_samsara_import_cache_epoch() == before_epoch
+                        assert await _table_counts() == before_counts
+
+                    if transition_kind != "absent_none_with_mgr_session":
+                        before_counts = await _table_counts()
+                        sql_log.clear()
+                        with pytest.raises(AuthorizationError):
+                            await archive_current_schedule(
+                                res,
+                                cycle_label="Revoked Archive Attempt",
+                                session=db,
+                                auth_context=ctx,
+                            )
+                        assert sql_log == []
+                        assert await _table_counts() == before_counts
+                else:
+                    recl_td = await att_mod.update_tardiness_excused(
+                        int(tardy["id"]),
+                        is_excused=True,
+                        incident_category="excused_tardy",
+                        minutes_late=0,
+                        session=db,
+                        auth_context=ctx,
+                    )
+                    assert recl_td["isExcused"] is True
+                    assert recl_td["minutesLate"] == 0
+                    recl_co = await sr_mod.update_call_out_excused(
+                        int(callout.id),
+                        is_excused=True,
+                        incident_category="excused_sick",
+                        notice_minutes=30,
+                        session=db,
+                        auth_context=ctx,
+                    )
+                    assert recl_co.isExcused is True
+                    assert recl_co.noticeMinutes == 30
+                    co_rows, td_rows = await att_mod._db_list_incidents_for_date(
+                        "2026-10-25", session=db, auth_context=ctx
+                    )
+                    assert isinstance(co_rows, list) and len(td_rows) == 1
+                    archived = await archive_current_schedule(
+                        res,
+                        cycle_label="Authorized 39a Cycle",
+                        session=db,
+                        auth_context=ctx,
+                    )
+                    assert archived.cycle_label == "Authorized 39a Cycle"
+                    await db.commit()
+    finally:
+        if event.contains(
+            async_db_engine.sync_engine, "before_cursor_execute", _on_exec
+        ):
+            event.remove(async_db_engine.sync_engine, "before_cursor_execute", _on_exec)
