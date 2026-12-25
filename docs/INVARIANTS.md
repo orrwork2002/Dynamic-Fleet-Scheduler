@@ -23,3 +23,6 @@
 - Verified pooled speed only. Omit missing or undersampled inputs per driver, renormalize or use a badged 50. Cap eligible drive per shift before averaging. Maintain Stage 1 priority and the solver snapshot contract.
 - Default source remains legacy. Require manager-reviewed comparison for activation. Preserve custom settings, pins, manual changes and published schedules. Snapshot committed imports and config changes atomically.
 - Print only an escaped allowlist for one employee. No manager notes, other identities, tiers, ranks or bounds. No new dependencies, remote analytics, live personnel data, deployment or automatic activation.
+
+### `D-014` Implementation References
+- **Migration & Lower Store Seam:** Enforced via `0005_driver_scorecards` (`alembic/versions/0005_driver_performance_scorecards.py`) and flush-only lower seam `src/schedule_ledger_store.py` (see [SCORECARD_ARCHITECTURE.md](SCORECARD_ARCHITECTURE.md) and [SCORECARD_MANAGER_GUIDE.md](SCORECARD_MANAGER_GUIDE.md)).

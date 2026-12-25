@@ -90,3 +90,8 @@ Status values: **Accepted**, **Draft**, **Rejected**.
 - **Green / Blue · Handled Automatically.** No extra action for reordered or optional columns, duplicate/unchanged overlap, minor ±1–2 minute or ±0.02% rounding drift, blank on/off-duty fields affecting duty average only, or zero-shift deactivated summaries defaulted to Skip.
 
 Apply the strongest outstanding tier on the server. Bind acknowledgement to the reviewed inputs and changes. See the [roadmap](ROADMAP.md) for executable tolerance boundaries, transaction proofs and the explicit distinction between design approval and release.
+
+### `D-014` Implementation Notes
+- **Schema & Migration:** Implemented in [alembic/versions/0005_driver_performance_scorecards.py](../alembic/versions/0005_driver_performance_scorecards.py) (`revision = "0005_driver_scorecards"`, `down_revision = "0004_driver_rankings_and_excused"`), adding 12 normalized tables and additive columns/checks on `ranking_policy_configs`, `call_out_records`, and `tardiness_records`.
+- **Lower Shared Store Seam:** [src/schedule_ledger_store.py](../src/schedule_ledger_store.py) provides same-session schedule metadata decoding and attendance ledger loaders below both `src/ranking_store.py` and `src/performance_store.py`.
+- **Operator & Architecture Documentation:** See [SCORECARD_MANAGER_GUIDE.md](SCORECARD_MANAGER_GUIDE.md) and [SCORECARD_ARCHITECTURE.md](SCORECARD_ARCHITECTURE.md).
