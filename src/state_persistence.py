@@ -66,6 +66,11 @@ from src.ranking_store import (
     apply_driver_ranking_value_changes,
     compute_live_ranking_snapshots_db,
 )
+from src.schedule_block_windows import (
+    extract_cycle_dates_from_raw_stacked_blocks,
+    find_overlapping_block_windows,
+    format_primary_overlap_error,
+)
 from src.serialization import (
     _rebuild_assignments_and_lookups_from_grid,
     _serialize_schedule_result,
@@ -1170,7 +1175,73 @@ async def _persist_and_sync_state_async(
 
     now_utc = datetime.now(UTC)
     async with _persist_session_scope(session_factory) as session:
-        # 1. Atomic upsert on SystemConstraintParamsORM (id=1)
+        # 0. Strict canonical D-008 ascending lock order before any mutation:
+        #    SystemConstraintParamsORM(1) -> ActiveScheduleMetadataORM(1)
+        #    -> ActiveScheduleMetadataORM(3) -> ActiveScheduleMetadataORM(5).
+        sp_orm = (
+            (
+                await session.execute(
+                    select(SystemConstraintParamsORM)
+                    .where(SystemConstraintParamsORM.id == 1)
+                    .with_for_update()
+                )
+            )
+            .scalars()
+            .first()
+        )
+        meta_orm = (
+            (
+                await session.execute(
+                    select(ActiveScheduleMetadataORM)
+                    .where(ActiveScheduleMetadataORM.id == PRIMARY_ACTIVE_META_ID)
+                    .with_for_update()
+                )
+            )
+            .scalars()
+            .first()
+        )
+        if expected_saved_at is not None:
+            if meta_orm is None:
+                raise LookupError(
+                    f"Primary active schedule metadata (id={PRIMARY_ACTIVE_META_ID}) is missing."
+                )
+            if _normalize_utc_dt(meta_orm.saved_at) != _normalize_utc_dt(
+                expected_saved_at
+            ):
+                raise ValueError(
+                    "Stale active schedule metadata version; reload before saving."
+                )
+
+        stacked_wrapper = await _load_json_meta_row(
+            session, STACKED_BLOCKS_META_ID, for_update=True
+        )
+        raw_stacked_blocks: list[Mapping[str, Any]] = (
+            [b for b in stacked_wrapper["blocks"] if isinstance(b, Mapping)]
+            if isinstance(stacked_wrapper, dict)
+            and isinstance(stacked_wrapper.get("blocks"), list)
+            else []
+        )
+        existing_stacked_windows = extract_cycle_dates_from_raw_stacked_blocks(
+            raw_stacked_blocks
+        )
+        overlapping_stacked = find_overlapping_block_windows(
+            target_cycle_dates, existing_stacked_windows
+        )
+        if overlapping_stacked:
+            action_label = (
+                "re-solve and save the Primary Active schedule"
+                if re_solve
+                else "save the Primary Active schedule"
+            )
+            raise ValueError(
+                format_primary_overlap_error(
+                    target_cycle_dates,
+                    overlapping_stacked,
+                    action_label=action_label,
+                )
+            )
+
+        # 1. Update locked SystemConstraintParamsORM (id=1) or atomic upsert if absent
         sp_vals: dict[str, Any] = {
             "max_shifts_per_driver_day": int(
                 target_sys_params.max_shifts_per_driver_day
@@ -1190,15 +1261,36 @@ async def _persist_and_sync_state_async(
             ),
             "updated_at": now_utc,
         }
-        await session.execute(
-            _build_upsert_stmt(
-                session,
-                SystemConstraintParamsORM,
-                values={"id": 1, **sp_vals},
-                index_elements=["id"],
-                update_values=sp_vals,
+        if sp_orm is not None:
+            sp_orm.max_shifts_per_driver_day = int(
+                target_sys_params.max_shifts_per_driver_day
             )
-        )
+            sp_orm.high_availability_threshold_days = int(
+                target_sys_params.high_availability_threshold_days
+            )
+            sp_orm.target_band_min = int(target_sys_params.target_band_min)
+            sp_orm.target_band_max = int(target_sys_params.target_band_max)
+            sp_orm.fair_share_target_avg = int(target_sys_params.fair_share_target_avg)
+            sp_orm.total_driver_headcount = int(
+                target_sys_params.total_driver_headcount
+            )
+            sp_orm.morning_drivers_headcount = int(
+                target_sys_params.morning_drivers_headcount
+            )
+            sp_orm.afternoon_drivers_headcount = int(
+                target_sys_params.afternoon_drivers_headcount
+            )
+            sp_orm.updated_at = now_utc
+        else:
+            await session.execute(
+                _build_upsert_stmt(
+                    session,
+                    SystemConstraintParamsORM,
+                    values={"id": 1, **sp_vals},
+                    index_elements=["id"],
+                    update_values=sp_vals,
+                )
+            )
 
         # 2. Atomic upsert on CycleDateConfigORM (id=1)
         cd_vals: dict[str, Any] = {
@@ -1392,32 +1484,8 @@ async def _persist_and_sync_state_async(
 
         await session.flush()
 
-        # 6. Lock primary ActiveScheduleMetadataORM (`id=1`) BEFORE `id=5` (canonical order:
-        #    SystemConstraintParamsORM(1) -> ActiveScheduleMetadataORM(1) -> ActiveScheduleMetadataORM(5))
-        meta_orm = (
-            (
-                await session.execute(
-                    select(ActiveScheduleMetadataORM)
-                    .where(ActiveScheduleMetadataORM.id == PRIMARY_ACTIVE_META_ID)
-                    .with_for_update()
-                )
-            )
-            .scalars()
-            .first()
-        )
-
-        if expected_saved_at is not None:
-            if meta_orm is None:
-                raise LookupError(
-                    f"Primary active schedule metadata (id={PRIMARY_ACTIVE_META_ID}) is missing."
-                )
-            if _normalize_utc_dt(meta_orm.saved_at) != _normalize_utc_dt(
-                expected_saved_at
-            ):
-                raise ValueError(
-                    "Stale active schedule metadata version; reload before saving."
-                )
-
+        # 6. Update primary ActiveScheduleMetadataORM (`id=1`, already locked in step 0)
+        #    and `AssignmentRecordORM` before locking `id=5`.
         freeze_cutoff = max(0, int(target_config.freeze_before_day_idx))
 
         if re_solve and solved_res is not None:
