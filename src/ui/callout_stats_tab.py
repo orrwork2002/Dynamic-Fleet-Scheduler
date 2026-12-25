@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from datetime import date, datetime
 from typing import Any
 
 import pandas as pd
@@ -49,6 +50,7 @@ from src.ui.performance_tab import (
     CALLOUT_STATS_TAB_LABEL,
     render_manager_performance_exceptions_shortcut_button,
     render_manager_scorecard_shortcut_button,
+    resolve_scheduler_scorecard_driver_key,
 )
 
 logger = logging.getLogger(__name__)
@@ -260,9 +262,17 @@ def _render_callout_stats_tab() -> None:
         return
 
     db_degraded = bool(st.session_state.get("db_read_error", False))
+    raw_win = st.session_state.get("callout_stats_window_days", 60)
+    intro_window_days = (
+        int(raw_win)
+        if isinstance(raw_win, int)
+        and not isinstance(raw_win, bool)
+        and raw_win in (30, 60, 90)
+        else 60
+    )
     st.markdown("### 📊 Driver Call-Out, Tardiness & Fleet Reliability Analytics")
     st.caption(
-        "Manager-only console to log and track **Call-Outs** and **Tardiness** over a rolling **60-day window**. "
+        f"Manager-only console to log and track **Call-Outs** and **Tardiness** over a rolling **{intro_window_days}-day window**. "
         "Excused absences are excluded from reliability penalties and effective scheduled denominators."
     )
     if db_degraded:
@@ -315,10 +325,13 @@ def _render_callout_stats_tab() -> None:
         with nav_c2:
             if nav_driver:
                 st.write("")
+                nav_driver_canonical = (
+                    resolve_scheduler_scorecard_driver_key(nav_driver) or nav_driver
+                )
                 render_manager_scorecard_shortcut_button(
                     nav_driver,
                     source=CALLOUT_STATS_TAB_LABEL,
-                    button_key="callout_stats_open_scorecard_btn",
+                    button_key=f"callout_stats_open_scorecard_btn_{nav_driver_canonical}",
                     auth_context=auth_ctx,
                     db_degraded=db_degraded,
                 )
@@ -407,12 +420,21 @@ def _render_callout_stats_tab() -> None:
             value=hub_today,
             key="stats_daily_quick_log_date",
         )
-        quick_log_iso = quick_log_dt.isoformat()
+        quick_log_date = (
+            quick_log_dt.date() if isinstance(quick_log_dt, datetime) else quick_log_dt
+        )
+        quick_log_iso = quick_log_date.isoformat()
+        is_future_quick_log_date = quick_log_date > hub_today
         if db_degraded:
             st.info(
                 "Daily Quick-Log is paused while the database connection is degraded."
             )
         else:
+            if is_future_quick_log_date:
+                st.warning(
+                    f"Selected date `{quick_log_iso}` is in the future (after `{hub_today.isoformat()}`). "
+                    "Tardiness cannot be logged for future dates; future Call-Outs remain enabled."
+                )
             qlog_load_failed = False
             try:
                 qlog_co_events, qlog_td_events = run_async(
@@ -446,6 +468,21 @@ def _render_callout_stats_tab() -> None:
                         f"No scheduled shifts found on `{quick_log_iso}` across loaded schedule blocks."
                     )
                 else:
+                    distinct_live_weeks = {
+                        str(r.get("week_of") or "").strip()
+                        for r in qlog_rows
+                        if bool(r.get("is_live", False))
+                        and str(r.get("week_of") or "").strip()
+                    }
+                    distinct_live_sources = {
+                        str(r.get("source_label") or "").strip()
+                        for r in qlog_rows
+                        if bool(r.get("is_live", False))
+                        and str(r.get("source_label") or "").strip()
+                    }
+                    show_source_tag = (
+                        len(distinct_live_weeks) > 1 and len(distinct_live_sources) > 1
+                    )
                     class_labels = list(_QUICK_LOG_CLASSIFICATION_OPTIONS.keys())
                     for row in qlog_rows:
                         rkey = _quick_log_row_key(row)
@@ -455,13 +492,19 @@ def _render_callout_stats_tab() -> None:
                         default_class_idx = _default_quick_log_classification_index(
                             row, class_labels
                         )
+                        source_lbl = str(row.get("source_label") or "").strip()
+                        source_tag = (
+                            f" • `{source_lbl}`"
+                            if (show_source_tag and source_lbl)
+                            else ""
+                        )
                         q_c1, q_c2, q_c3, q_c4, q_c5 = st.columns(
                             [1.8, 1.35, 0.9, 0.8, 0.75]
                         )
                         with q_c1:
                             st.markdown(
                                 f"**{row['driver']}** • `{row['shift_key']}` • "
-                                f"Van {row['vehicle']} — *{row['status']}*"
+                                f"Van {row['vehicle']} — *{row['status']}*{source_tag}"
                             )
                         with q_c2:
                             sel_q_class = str(
@@ -517,11 +560,17 @@ def _render_callout_stats_tab() -> None:
                             q_td_clicked = st.button(
                                 "⏱️ Tardy",
                                 width="stretch",
-                                disabled=db_degraded or has_existing_td,
+                                disabled=db_degraded
+                                or has_existing_td
+                                or is_future_quick_log_date,
                                 help=(
-                                    "Tardy already logged — use 1-Click Reclassification below to edit."
-                                    if has_existing_td
-                                    else None
+                                    "Tardiness cannot be logged for future dates."
+                                    if is_future_quick_log_date
+                                    else (
+                                        "Tardy already logged — use 1-Click Reclassification below to edit."
+                                        if has_existing_td
+                                        else None
+                                    )
                                 ),
                                 key=f"btn_qlog_tardy_{rkey}",
                             )
@@ -567,24 +616,43 @@ def _render_callout_stats_tab() -> None:
                                     key=f"qlog_minutes_late_{rkey}",
                                 )
 
-                        if q_co_clicked:
                             parsed_notice, notice_err = (
                                 _parse_optional_non_negative_int(
                                     q_notice_raw, field_label="Call-Out Notice (min)"
                                 )
                             )
-                            parsed_co_sched, co_sched_err = (
+                            parsed_q_sched, q_sched_err = (
                                 _parse_optional_shift_clock_time(
                                     q_sched_start_raw,
                                     calendar_date_iso=str(row["calendar_date"]),
                                     field_label="Scheduled Start",
                                 )
                             )
-                            if notice_err or co_sched_err:
+                            parsed_td_arr, td_arr_err = (
+                                _parse_optional_shift_clock_time(
+                                    q_actual_arrival_raw,
+                                    calendar_date_iso=str(row["calendar_date"]),
+                                    field_label="Actual Arrival",
+                                )
+                            )
+                            parsed_td_min, td_min_err = (
+                                _parse_optional_non_negative_int(
+                                    q_minutes_late_raw, field_label="Minutes Late"
+                                )
+                            )
+                            for timing_err in (
+                                notice_err,
+                                q_sched_err,
+                                td_arr_err,
+                                td_min_err,
+                            ):
+                                if timing_err:
+                                    st.warning(timing_err)
+
+                        if q_co_clicked:
+                            if notice_err or q_sched_err:
                                 st.error(
-                                    notice_err
-                                    or co_sched_err
-                                    or "Invalid timing input."
+                                    notice_err or q_sched_err or "Invalid timing input."
                                 )
                             else:
                                 try:
@@ -599,7 +667,7 @@ def _render_callout_stats_tab() -> None:
                                             notes="",
                                             is_excused=q_excused,
                                             incident_category=q_co_cat,
-                                            scheduled_start_time=parsed_co_sched,
+                                            scheduled_start_time=parsed_q_sched,
                                             notice_minutes=parsed_notice,
                                             auth_context=auth_ctx,
                                         )
@@ -672,26 +740,7 @@ def _render_callout_stats_tab() -> None:
                                         "Unable to save the call-out right now. Please try again."
                                     )
                         elif q_td_clicked:
-                            parsed_td_sched, td_sched_err = (
-                                _parse_optional_shift_clock_time(
-                                    q_sched_start_raw,
-                                    calendar_date_iso=str(row["calendar_date"]),
-                                    field_label="Scheduled Start",
-                                )
-                            )
-                            parsed_td_arr, td_arr_err = (
-                                _parse_optional_shift_clock_time(
-                                    q_actual_arrival_raw,
-                                    calendar_date_iso=str(row["calendar_date"]),
-                                    field_label="Actual Arrival",
-                                )
-                            )
-                            parsed_td_min, td_min_err = (
-                                _parse_optional_non_negative_int(
-                                    q_minutes_late_raw, field_label="Minutes Late"
-                                )
-                            )
-                            first_td_err = td_sched_err or td_arr_err or td_min_err
+                            first_td_err = q_sched_err or td_arr_err or td_min_err
                             if first_td_err:
                                 st.error(first_td_err)
                             else:
@@ -708,9 +757,10 @@ def _render_callout_stats_tab() -> None:
                                             notes="",
                                             is_excused=q_excused,
                                             incident_category=q_td_cat,
-                                            scheduled_start_time=parsed_td_sched,
+                                            scheduled_start_time=parsed_q_sched,
                                             actual_arrival_time=parsed_td_arr,
                                             minutes_late=parsed_td_min,
+                                            today=hub_today,
                                             auth_context=auth_ctx,
                                         )
                                     )
@@ -939,6 +989,73 @@ def _render_callout_stats_tab() -> None:
                     key="stats_log_sched_start_input",
                 )
 
+        adhoc_cal_iso = (
+            str(resolved_shift_info["calendar_date"])
+            if resolved_shift_info is not None
+            else hub_today.isoformat()
+        )
+        a_sched: datetime | None = None
+        a_sched_err: str | None = None
+        a_arr: datetime | None = None
+        a_arr_err: str | None = None
+        a_min: int | None = None
+        a_min_err: str | None = None
+        a_notice: int | None = None
+        a_notice_err: str | None = None
+        a_co_sched: datetime | None = None
+        a_co_sched_err: str | None = None
+        if incident_mode == "tardy":
+            a_sched, a_sched_err = _parse_optional_shift_clock_time(
+                adhoc_sched_start_raw,
+                calendar_date_iso=adhoc_cal_iso,
+                field_label="Scheduled Start",
+            )
+            a_arr, a_arr_err = _parse_optional_shift_clock_time(
+                adhoc_actual_arrival_raw,
+                calendar_date_iso=adhoc_cal_iso,
+                field_label="Actual Arrival",
+            )
+            a_min, a_min_err = _parse_optional_non_negative_int(
+                adhoc_minutes_late_raw,
+                field_label="Minutes Late",
+            )
+            for timing_err in (a_sched_err, a_arr_err, a_min_err):
+                if timing_err:
+                    st.warning(timing_err)
+        else:
+            a_notice, a_notice_err = _parse_optional_non_negative_int(
+                adhoc_notice_raw,
+                field_label="Notice Given (minutes)",
+            )
+            a_co_sched, a_co_sched_err = _parse_optional_shift_clock_time(
+                adhoc_sched_start_raw,
+                calendar_date_iso=adhoc_cal_iso,
+                field_label="Scheduled Start",
+            )
+            for timing_err in (a_notice_err, a_co_sched_err):
+                if timing_err:
+                    st.warning(timing_err)
+
+        adhoc_selected_date: date | None = None
+        if resolved_shift_info is not None:
+            try:
+                adhoc_selected_date = date.fromisoformat(
+                    str(resolved_shift_info["calendar_date"])[:10]
+                )
+            except ValueError:
+                adhoc_selected_date = None
+        is_future_adhoc_tardy = (
+            incident_mode == "tardy"
+            and adhoc_selected_date is not None
+            and adhoc_selected_date > hub_today
+        )
+        if is_future_adhoc_tardy and adhoc_selected_date is not None:
+            st.warning(
+                f"Selected date `{adhoc_selected_date.isoformat()}` is in the future "
+                f"(after `{hub_today.isoformat()}`). Tardiness cannot be logged for future dates; "
+                "switch to a Call-Out mode if logging an advance call-out."
+            )
+
         is_unmatched_callout = (incident_mode != "tardy") and (
             resolved_shift_info is None
             or not bool(resolved_shift_info.get("is_live", False))
@@ -960,7 +1077,7 @@ def _render_callout_stats_tab() -> None:
                 btn_label,
                 type="primary",
                 width="stretch",
-                disabled=db_degraded or is_unmatched_callout,
+                disabled=db_degraded or is_unmatched_callout or is_future_adhoc_tardy,
                 key="btn_stats_submit_incident",
             )
             and resolved_shift_info is not None
@@ -973,20 +1090,6 @@ def _render_callout_stats_tab() -> None:
 
             try:
                 if incident_mode == "tardy":
-                    a_sched, a_sched_err = _parse_optional_shift_clock_time(
-                        adhoc_sched_start_raw,
-                        calendar_date_iso=c_cal_dt,
-                        field_label="Scheduled Start",
-                    )
-                    a_arr, a_arr_err = _parse_optional_shift_clock_time(
-                        adhoc_actual_arrival_raw,
-                        calendar_date_iso=c_cal_dt,
-                        field_label="Actual Arrival",
-                    )
-                    a_min, a_min_err = _parse_optional_non_negative_int(
-                        adhoc_minutes_late_raw,
-                        field_label="Minutes Late",
-                    )
                     first_adhoc_err = a_sched_err or a_arr_err or a_min_err
                     if first_adhoc_err:
                         st.error(first_adhoc_err)
@@ -1006,6 +1109,7 @@ def _render_callout_stats_tab() -> None:
                                 scheduled_start_time=a_sched,
                                 actual_arrival_time=a_arr,
                                 minutes_late=a_min,
+                                today=hub_today,
                                 auth_context=auth_ctx,
                             )
                         )
@@ -1019,15 +1123,6 @@ def _render_callout_stats_tab() -> None:
                         f"Cannot record a Call-Out for {sel_driver} on {c_cal_dt}: no live scheduled shift matches that date."
                     )
                 else:
-                    a_notice, a_notice_err = _parse_optional_non_negative_int(
-                        adhoc_notice_raw,
-                        field_label="Notice Given (minutes)",
-                    )
-                    a_co_sched, a_co_sched_err = _parse_optional_shift_clock_time(
-                        adhoc_sched_start_raw,
-                        calendar_date_iso=c_cal_dt,
-                        field_label="Scheduled Start",
-                    )
                     if a_notice_err or a_co_sched_err:
                         st.error(
                             a_notice_err or a_co_sched_err or "Invalid timing input."
