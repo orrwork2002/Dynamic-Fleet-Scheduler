@@ -2369,3 +2369,699 @@ def test_task14_email_blast_past_date_guard_and_delivery_status_feedback(
         "dispatched open shift email alert" in s.lower() for s in rec_sent["successes"]
     )
     assert rec_sent["errors"] == []
+
+
+# ---------------------------------------------------------------------------
+# Track 3: Broadcast Error Isolation (High #2) & 2-Crew Seat Fingerprints (Medium #1)
+# ---------------------------------------------------------------------------
+
+
+def _seed_portal_sqlite_db(
+    db_path: Path,
+    res: ScheduleResult,
+) -> tuple[Any, Any]:
+    """Creates an isolated async SQLite DB seeded with a live schedule block."""
+    import asyncio
+
+    from sqlalchemy.ext.asyncio import (
+        AsyncSession,
+        async_sessionmaker,
+        create_async_engine,
+    )
+
+    from src.database import (
+        PRIMARY_ACTIVE_META_ID,
+        ActiveScheduleMetadataORM,
+        AssignmentRecordORM,
+        Base,
+        CycleDateConfigORM,
+        DriverProfileORM,
+        SolverConfigORM,
+        SystemConstraintParamsORM,
+        VehicleSpecORM,
+    )
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}", future=True)
+    maker = async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)
+
+    async def _seed() -> None:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        async with maker() as db:
+            db.add(
+                CycleDateConfigORM(
+                    id=1,
+                    week1_start=res.cycle_dates.week1_start,
+                    cycle_length_days=res.cycle_dates.cycle_length_days,
+                )
+            )
+            db.add(SystemConstraintParamsORM(id=1))
+            db.add(SolverConfigORM(id=1))
+            db.add(
+                ActiveScheduleMetadataORM(
+                    id=PRIMARY_ACTIVE_META_ID,
+                    status=res.status,
+                    objective_value=0.0,
+                    solve_time_seconds=0.0,
+                    grid_lookup_serialized={
+                        f"{day_idx}|{veh_id}|{shf_key}": drv
+                        for (day_idx, veh_id, shf_key), drv in res.grid_lookup.items()
+                    },
+                    driver_lookup_serialized={
+                        f"{drv}|{day_idx}": [val[0], val[1]]
+                        for (drv, day_idx), val in res.driver_lookup.items()
+                    },
+                )
+            )
+            for v in res.fleet:
+                db.add(VehicleSpecORM.from_domain(v))
+            for d in res.driver_profiles:
+                db.add(DriverProfileORM.from_domain(d))
+            day_map = {d[0]: d for d in res.cycle_dates.day_labels}
+            for (day_idx, veh_id, shf_key), drv in res.grid_lookup.items():
+                if not drv or drv.upper().startswith(
+                    ("OPEN", "GROUNDED", "CALLED OUT")
+                ):
+                    continue
+                _, wk_num, day_lbl, iso_dt = day_map[day_idx]
+                db.add(
+                    AssignmentRecordORM(
+                        day_idx=day_idx,
+                        week_num=wk_num,
+                        day_label=day_lbl,
+                        calendar_date=iso_dt,
+                        vehicle=veh_id,
+                        shift=shf_key,
+                        driver=drv,
+                    )
+                )
+            await db.commit()
+
+    asyncio.run(_seed())
+    return engine, maker
+
+
+def test_swap_portal_past_date_callout_vacate_and_mark_open_isolate_broadcast_errors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    High #2: Past-date broadcast ValueError and post-commit SMTP/DB errors during
+    Call-Out+Vacate and Mark Slot OPEN log and surface a warning while confirming the
+    committed DB mutation and calling st.rerun() cleanly.
+    """
+    import asyncio
+    from contextlib import asynccontextmanager
+
+    from sqlalchemy import select
+    from sqlalchemy.exc import SQLAlchemyError
+
+    from src import email_service as email_mod
+    from src import swap_routes as swap_mod
+    from src.database import (
+        PRIMARY_ACTIVE_META_ID,
+        ActiveScheduleMetadataORM,
+        CallOutRecordORM,
+    )
+
+    st.session_state[SESSION_MANAGER_EMAIL_KEY] = "mgr@example.com"
+    sched = _make_schedule()
+    sched.grid_lookup[(0, "101", "Morning")] = "Alice"
+    sched.grid_lookup[(1, "101", "Morning")] = "Bob"
+    sched.grid_lookup[(2, "101", "Morning")] = "Alice"
+    sched.driver_lookup = {
+        ("Alice", 0): ("Morning", "101"),
+        ("Bob", 1): ("Morning", "101"),
+        ("Alice", 2): ("Morning", "101"),
+    }
+    st.session_state["schedule_result"] = sched
+    st.session_state["drivers"] = sched.driver_profiles
+
+    db_file = tmp_path / "swap_portal_broadcast_iso.db"
+    engine, maker = _seed_portal_sqlite_db(db_file, sched)
+
+    async def _noop_init() -> None:
+        return None
+
+    @asynccontextmanager
+    async def _fake_session() -> Any:
+        async with maker() as s:
+            yield s
+
+    monkeypatch.setattr(swap_mod, "init_db", _noop_init)
+    monkeypatch.setattr(swap_mod, "get_db_session", _fake_session)
+    monkeypatch.setattr(portal_mod, "run_async", lambda coro: asyncio.run(coro))
+    monkeypatch.setattr(
+        portal_mod,
+        "_get_smtp_configuration",
+        lambda: {
+            "host": "smtp.gmail.com",
+            "port": 587,
+            "user": "ops@example.com",
+            "password": "",
+            "from_email": "ops@example.com",
+        },
+    )
+
+    async def _empty_swaps(*_a: Any, **_kw: Any) -> list[SwapRequestResponse]:
+        return []
+
+    monkeypatch.setattr(portal_mod, "_execute_list_swaps", _empty_swaps)
+
+    def _sync_blocks(**_kw: Any) -> list[tuple[str, str, ScheduleResult, bool]]:
+        async def _read_grid() -> dict[tuple[int, str, str], str]:
+            async with maker() as s:
+                meta = await s.get(ActiveScheduleMetadataORM, PRIMARY_ACTIVE_META_ID)
+                assert meta is not None
+                out: dict[tuple[int, str, str], str] = {}
+                for k, v in (meta.grid_lookup_serialized or {}).items():
+                    d_s, veh, shf = k.split("|", 2)
+                    out[(int(d_s), veh, shf)] = str(v)
+                return out
+
+        sched.grid_lookup = asyncio.run(_read_grid())
+        st.session_state["schedule_result"] = sched
+        return [(sched.cycle_dates.week1_start.isoformat(), "Cycle", sched, True)]
+
+    monkeypatch.setattr(portal_mod, "_sync_session_schedule_from_db", _sync_blocks)
+
+    rerun_calls: list[int] = []
+    monkeypatch.setattr(st, "rerun", lambda: rerun_calls.append(1))
+
+    # Past hub_today (2026-06-15 > 2026-06-07..09) triggers real ValueError in _notify_eligible_drivers_of_open_shift
+    monkeypatch.setattr(portal_mod, "get_hub_today", lambda: date(2026, 6, 15))
+    monkeypatch.setattr(email_mod, "get_hub_today", lambda: date(2026, 6, 15))
+
+    try:
+        blocks = [(sched.cycle_dates.week1_start.isoformat(), "Cycle", sched, True)]
+
+        # 1. Past-date Call-Out + Vacate -> CallOut persisted, slot vacated, warning surfaced, rerun called
+        rec_co = _install_fake_widgets(
+            monkeypatch,
+            selectbox_overrides={
+                "mgr_callout_block_idx": 0,
+                "mgr_callout_driver_sel": "Alice",
+                "mgr_callout_slot_sel_2026-06-07_Alice": 0,
+                "mgr_callout_slot_mode": "vacate_open",
+            },
+            button_clicks={"btn_mgr_record_callout": True},
+        )
+        portal_mod._render_shift_swap_portal_tab(
+            result=sched, is_manager=True, published_blocks=blocks
+        )
+
+        async def _verify_co() -> tuple[int, str]:
+            async with maker() as s:
+                rows = (await s.execute(select(CallOutRecordORM))).scalars().all()
+                meta = await s.get(ActiveScheduleMetadataORM, PRIMARY_ACTIVE_META_ID)
+                assert meta is not None
+                return len(rows), str(meta.grid_lookup_serialized.get("0|101|Morning"))
+
+        co_count, cell_0 = asyncio.run(_verify_co())
+        assert co_count == 1
+        assert cell_0 == "OPEN (Unfilled)"
+        assert rec_co["errors"] == []
+        assert any(
+            "open-shift" in w.lower() or "email" in w.lower()
+            for w in rec_co["warnings"]
+        )
+        assert any("call-out" in s.lower() for s in rec_co["successes"])
+        assert len(rerun_calls) == 1
+
+        # Simulate rerun: flash warning & success appear once and clear from session_state
+        rec_co_rerun = _install_fake_widgets(monkeypatch)
+        portal_mod._render_shift_swap_portal_tab(
+            result=sched, is_manager=True, published_blocks=blocks
+        )
+        assert any(
+            "open-shift" in w.lower() or "email" in w.lower()
+            for w in rec_co_rerun["warnings"]
+        )
+        assert any("call-out" in s.lower() for s in rec_co_rerun["successes"])
+
+        # 2. Past-date Mark Slot as OPEN -> DB vacated, warning surfaced, no error, rerun called
+        rec_open = _install_fake_widgets(
+            monkeypatch,
+            selectbox_overrides={
+                "mgr_open_slot_block_idx": 0,
+                "mgr_open_slot_day": "Day 1: Mon 8th (W1, 2026-06-08)",
+                "mgr_open_slot_vid": "101",
+                "mgr_open_slot_shift": "Morning",
+            },
+            button_clicks={"btn_mgr_mark_open": True},
+        )
+        portal_mod._render_shift_swap_portal_tab(
+            result=sched, is_manager=True, published_blocks=blocks
+        )
+
+        async def _verify_cell_1() -> str:
+            async with maker() as s:
+                meta = await s.get(ActiveScheduleMetadataORM, PRIMARY_ACTIVE_META_ID)
+                assert meta is not None
+                return str(meta.grid_lookup_serialized.get("1|101|Morning"))
+
+        assert asyncio.run(_verify_cell_1()) == "OPEN (Unfilled)"
+        assert rec_open["errors"] == []
+        assert any(
+            "open-shift" in w.lower() or "email" in w.lower()
+            for w in rec_open["warnings"]
+        )
+        assert any("open" in s.lower() for s in rec_open["successes"])
+        assert len(rerun_calls) == 2
+
+        # 3. Future-date SQLAlchemyError / OSError from broadcast on Mark Slot OPEN -> DB vacated, warning surfaced, rerun called
+        monkeypatch.setattr(portal_mod, "get_hub_today", lambda: date(2026, 6, 7))
+        monkeypatch.setattr(email_mod, "get_hub_today", lambda: date(2026, 6, 7))
+        monkeypatch.setattr(
+            portal_mod,
+            "_notify_eligible_drivers_of_open_shift",
+            MagicMock(side_effect=SQLAlchemyError("email log write failed")),
+        )
+        rec_open_db = _install_fake_widgets(
+            monkeypatch,
+            selectbox_overrides={
+                "mgr_open_slot_block_idx": 0,
+                "mgr_open_slot_day": "Day 2: Tue 9th (W1, 2026-06-09)",
+                "mgr_open_slot_vid": "101",
+                "mgr_open_slot_shift": "Morning",
+            },
+            button_clicks={"btn_mgr_mark_open": True},
+        )
+        portal_mod._render_shift_swap_portal_tab(
+            result=sched, is_manager=True, published_blocks=blocks
+        )
+
+        async def _verify_cell_2() -> str:
+            async with maker() as s:
+                meta = await s.get(ActiveScheduleMetadataORM, PRIMARY_ACTIVE_META_ID)
+                assert meta is not None
+                return str(meta.grid_lookup_serialized.get("2|101|Morning"))
+
+        assert asyncio.run(_verify_cell_2()) == "OPEN (Unfilled)"
+        assert rec_open_db["errors"] == []
+        assert any(
+            "open-shift" in w.lower() or "email" in w.lower()
+            for w in rec_open_db["warnings"]
+        )
+        assert any("open" in s.lower() for s in rec_open_db["successes"])
+        assert len(rerun_calls) == 3
+    finally:
+        asyncio.run(engine.dispose())
+
+
+def test_swap_portal_approve_pto_and_swap_to_open_isolate_broadcast_errors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    High #2: Approving a PTO request or Swap-into-OPEN request that vacates a past/erroring
+    broadcast slot still commits the approval in DB, surfaces a warning, and reruns cleanly.
+    """
+    import asyncio
+    from contextlib import asynccontextmanager
+
+    from src import email_service as email_mod
+    from src import swap_routes as swap_mod
+    from src.database import SwapRequestORM
+
+    st.session_state[SESSION_MANAGER_EMAIL_KEY] = "mgr@example.com"
+    sched = _make_schedule()
+    sched.grid_lookup[(0, "101", "Morning")] = "Alice"
+    sched.grid_lookup[(1, "101", "Morning")] = "Alice"
+    sched.grid_lookup[(2, "101", "Morning")] = "OPEN (Unfilled)"
+    sched.grid_lookup[(3, "101", "Morning")] = "Bob"
+    sched.driver_lookup = {
+        ("Alice", 0): ("Morning", "101"),
+        ("Alice", 1): ("Morning", "101"),
+        ("Bob", 3): ("Morning", "101"),
+    }
+    st.session_state["schedule_result"] = sched
+    st.session_state["drivers"] = sched.driver_profiles
+
+    db_file = tmp_path / "swap_portal_approve_iso.db"
+    engine, maker = _seed_portal_sqlite_db(db_file, sched)
+
+    async def _seed_swaps() -> None:
+        async with maker() as s:
+            s.add(
+                SwapRequestORM(
+                    id="SWP-PTO-1",
+                    week_of="2026-06-07",
+                    driver1="Alice",
+                    driver2=portal_mod.TIME_OFF_PARTNER_KEY,
+                    driver1Day="Sun 7th (W1), Mon 8th (W1)",
+                    driver1DayIdx=0,
+                    driver1Shift="Morning",
+                    driver1Vehicle="101",
+                    driver2Day="Requested Off",
+                    driver2DayIdx=1,
+                    driver2Shift="Time Off / PTO",
+                    driver2Vehicle="",
+                    request_kind="time_off",
+                    openShiftRequestMode="swap",
+                    pto_day_indices=[0, 1],
+                    vacated_slots=[
+                        {"day_idx": 0, "shift": "Morning", "vehicle": "101"},
+                        {"day_idx": 1, "shift": "Morning", "vehicle": "101"},
+                    ],
+                    notes="[TIME OFF REQUEST] Days: Sun 7th (W1), Mon 8th (W1)",
+                    status="Pending",
+                    submitted_at="2026-06-06 08:00",
+                )
+            )
+            s.add(
+                SwapRequestORM(
+                    id="SWP-MOV-1",
+                    week_of="2026-06-07",
+                    driver1="Bob",
+                    driver2=portal_mod.OPEN_SHIFTS_KEY,
+                    driver1Day="Wed 10th (W1)",
+                    driver1DayIdx=3,
+                    driver1Shift="Morning",
+                    driver1Vehicle="101",
+                    driver2Day="Tue 9th (W1)",
+                    driver2DayIdx=2,
+                    driver2Shift="Morning",
+                    driver2Vehicle="101",
+                    request_kind="swap",
+                    openShiftRequestMode="swap",
+                    notes="",
+                    status="Pending",
+                    submitted_at="2026-06-06 09:00",
+                )
+            )
+            await s.commit()
+
+    asyncio.run(_seed_swaps())
+
+    async def _noop_init() -> None:
+        return None
+
+    @asynccontextmanager
+    async def _fake_session() -> Any:
+        async with maker() as s:
+            yield s
+
+    monkeypatch.setattr(swap_mod, "init_db", _noop_init)
+    monkeypatch.setattr(swap_mod, "get_db_session", _fake_session)
+    monkeypatch.setattr(portal_mod, "run_async", lambda coro: asyncio.run(coro))
+    monkeypatch.setattr(
+        portal_mod,
+        "_get_smtp_configuration",
+        lambda: {
+            "host": "smtp.gmail.com",
+            "port": 587,
+            "user": "ops@example.com",
+            "password": "",
+            "from_email": "ops@example.com",
+        },
+    )
+    # Keep queue items eligible on hub_today=2026-06-07, while making broadcast fail
+    monkeypatch.setattr(portal_mod, "get_hub_today", lambda: date(2026, 6, 7))
+    monkeypatch.setattr(email_mod, "get_hub_today", lambda: date(2026, 6, 7))
+    monkeypatch.setattr(swap_mod, "get_hub_today", lambda: date(2026, 6, 7))
+
+    broadcast_calls: list[int] = []
+
+    def _boom_broadcast(*_a: Any, **kw: Any) -> dict[str, Any]:
+        broadcast_calls.append(int(kw["day_idx"]))
+        if int(kw["day_idx"]) == 0:
+            raise ValueError("Cannot broadcast open shift alert for past date")
+        raise OSError("SMTP relay connection reset")
+
+    monkeypatch.setattr(
+        portal_mod, "_notify_eligible_drivers_of_open_shift", _boom_broadcast
+    )
+    monkeypatch.setattr(
+        portal_mod,
+        "_sync_session_schedule_from_db",
+        lambda **_kw: [
+            (sched.cycle_dates.week1_start.isoformat(), "Cycle", sched, True)
+        ],
+    )
+    rerun_calls: list[int] = []
+    monkeypatch.setattr(st, "rerun", lambda: rerun_calls.append(1))
+
+    try:
+        blocks = [(sched.cycle_dates.week1_start.isoformat(), "Cycle", sched, True)]
+
+        # 1. Approve PTO request (2 vacated shifts -> both fail broadcast independently; approval commits!)
+        rec_pto = _install_fake_widgets(
+            monkeypatch,
+            selectbox_overrides={"swap_manager_target_id": "SWP-PTO-1"},
+            button_clicks={"btn_approve_swap_req_SWP-PTO-1": True},
+        )
+        portal_mod._render_shift_swap_portal_tab(
+            result=sched, is_manager=True, published_blocks=blocks
+        )
+        assert broadcast_calls == [0, 1]
+        assert rec_pto["errors"] == []
+        assert any(
+            "open-shift" in w.lower() or "broadcast" in w.lower()
+            for w in rec_pto["warnings"]
+        )
+        assert any("SWP-PTO-1" in s and "Approved" in s for s in rec_pto["successes"])
+        assert len(rerun_calls) == 1
+
+        # 2. Approve Swap-into-OPEN request (vacated driver1 slot broadcast fails -> approval commits!)
+        broadcast_calls.clear()
+        rec_mov = _install_fake_widgets(
+            monkeypatch,
+            selectbox_overrides={"swap_manager_target_id": "SWP-MOV-1"},
+            button_clicks={"btn_approve_swap_req_SWP-MOV-1": True},
+        )
+        portal_mod._render_shift_swap_portal_tab(
+            result=sched, is_manager=True, published_blocks=blocks
+        )
+        assert broadcast_calls == [3]
+        assert rec_mov["errors"] == []
+        assert any(
+            "open-shift" in w.lower() or "broadcast" in w.lower()
+            for w in rec_mov["warnings"]
+        )
+        assert any("SWP-MOV-1" in s and "Approved" in s for s in rec_mov["successes"])
+        assert len(rerun_calls) == 2
+
+        async def _check_statuses() -> tuple[str, str]:
+            async with maker() as s:
+                r1 = await s.get(SwapRequestORM, "SWP-PTO-1")
+                r2 = await s.get(SwapRequestORM, "SWP-MOV-1")
+                assert r1 is not None and r2 is not None
+                return r1.status, r2.status
+
+        assert asyncio.run(_check_statuses()) == ("Approved", "Approved")
+    finally:
+        asyncio.run(engine.dispose())
+
+
+def test_swap_portal_two_crew_seat_preserving_fingerprints_and_independent_approvals(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Medium #1: 2-crew Seat 1 vs Seat 2 requests on the same vehicle/day/shift produce distinct
+    fingerprints and remain independently approvable in the Swap Portal UI, while true
+    identical-seat duplicates still collide.
+    """
+    st.session_state[SESSION_MANAGER_EMAIL_KEY] = "mgr@example.com"
+    cd = CycleDateConfig(week1_start=date(2026, 12, 6), cycle_length_days=14)
+    fleet_2c = [
+        VehicleSpec(vehicle_id="201", status="Active", shifts_per_day=2, crew_size=2)
+    ]
+    drivers_2c = [
+        DriverProfile(
+            name="Alice",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=7,
+            min_wkly=3,
+            max_wkly=5,
+            target_2wk=8,
+            target_w1=4,
+            target_w2=4,
+            available_weekdays=[0, 1, 2, 3, 4, 5, 6],
+            unavailable_days=[],
+            two_person_qualified=True,
+        ),
+        DriverProfile(
+            name="Bob",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=7,
+            min_wkly=3,
+            max_wkly=5,
+            target_2wk=8,
+            target_w1=4,
+            target_w2=4,
+            available_weekdays=[0, 1, 2, 3, 4, 5, 6],
+            unavailable_days=[],
+            two_person_qualified=True,
+        ),
+    ]
+    sched_2c = ScheduleResult(
+        status="OPTIMAL",
+        objective_value=1.0,
+        solve_time_seconds=0.1,
+        assignments=[],
+        grid_lookup={
+            (7, "201", "Morning"): "OPEN (Unfilled)",
+            (7, "201", "Morning (Seat 2)"): "OPEN (Unfilled)",
+        },
+        driver_lookup={},
+        fleet=fleet_2c,
+        driver_profiles=drivers_2c,
+        system_params=SystemConstraintParams(),
+        cycle_dates=cd,
+        config=SolverConfig(),
+    )
+    st.session_state["schedule_result"] = sched_2c
+    st.session_state["drivers"] = drivers_2c
+    blocks = [(cd.week1_start.isoformat(), "Block 1", sched_2c, True)]
+    monkeypatch.setattr(portal_mod, "get_hub_today", lambda: date(2026, 12, 6))
+    monkeypatch.setattr(
+        portal_mod,
+        "_get_smtp_configuration",
+        lambda: {
+            "host": "smtp.gmail.com",
+            "port": 587,
+            "user": "",
+            "password": "",
+            "from_email": "",
+        },
+    )
+
+    # 1. Direct fingerprint check: same driver picking up Seat 1 vs Seat 2 must NOT collide;
+    #    identical-seat variants ("Morning Shift" vs "Morning Shift (Seat 1)") MUST collide.
+    req_alice_s1 = SwapRequestResponse(
+        id="SWP-FP-1",
+        weekOf="2026-12-06",
+        driver1="Alice",
+        driver2="OPEN SHIFTS",
+        driver1DayIdx=None,
+        driver1Day="Pick Up Only",
+        driver1Shift="Extra Shift Pickup",
+        driver1Vehicle="",
+        driver2DayIdx=7,
+        driver2Day="Sun 13th (W2)",
+        driver2Shift="Morning Shift (Seat 1)",
+        driver2Vehicle="201",
+        openShiftRequestMode="pickup",
+        requestKind="pickup",
+        notes="",
+        status="Pending",
+        submittedAt="2026-12-06 08:00",
+    )
+    req_alice_s2 = req_alice_s1.model_copy(
+        update={"id": "SWP-FP-2", "driver2Shift": "Morning Shift (Seat 2)"}
+    )
+    req_alice_s1_dup = req_alice_s1.model_copy(
+        update={
+            "id": "SWP-FP-3",
+            "driver2Shift": "Morning Shift",
+            "submittedAt": "2026-12-06 09:00",
+        }
+    )
+    req_alice_s2_dup = req_alice_s2.model_copy(
+        update={
+            "id": "SWP-FP-4",
+            "driver2Shift": "Morning (Seat 2)",
+            "submittedAt": "2026-12-06 09:30",
+        }
+    )
+    assert portal_mod._swap_request_fingerprint(
+        req_alice_s1, sched_2c
+    ) != portal_mod._swap_request_fingerprint(req_alice_s2, sched_2c)
+    assert portal_mod._swap_request_fingerprint(
+        req_alice_s1, sched_2c
+    ) == portal_mod._swap_request_fingerprint(req_alice_s1_dup, sched_2c)
+    assert portal_mod._swap_request_fingerprint(
+        req_alice_s2, sched_2c
+    ) == portal_mod._swap_request_fingerprint(req_alice_s2_dup, sched_2c)
+
+    # 2. UI queue & independent approval check for Seat 1 vs Seat 2 + identical-seat duplicate collision
+    req_s1 = req_alice_s1.model_copy(update={"id": "SWP-SEAT1"})
+    req_s2 = req_alice_s2.model_copy(update={"id": "SWP-SEAT2", "driver1": "Bob"})
+    # True identical-seat duplicate for Seat 1 (should still collide!)
+    req_s1_dup = req_alice_s1_dup.model_copy(update={"id": "SWP-SEAT1-DUP"})
+
+    pending_queue = [req_s1, req_s2, req_s1_dup]
+
+    async def _list_queue(*_a: Any, **_kw: Any) -> list[SwapRequestResponse]:
+        return list(pending_queue)
+
+    approved_ids: list[str] = []
+
+    async def _fake_approve(req_id: str, payload: Any, **_kw: Any) -> Any:
+        approved_ids.append(req_id)
+        for idx, item in enumerate(pending_queue):
+            if item.id == req_id:
+                pending_queue[idx] = item.model_copy(update={"status": payload.status})
+                return MagicMock(
+                    id=req_id,
+                    status=payload.status,
+                    scheduleUpdated=True,
+                    request=pending_queue[idx],
+                )
+        raise AssertionError(f"Unknown req_id {req_id}")
+
+    monkeypatch.setattr(portal_mod, "_execute_list_swaps", _list_queue)
+    monkeypatch.setattr(portal_mod, "_execute_swap_status_update", _fake_approve)
+    monkeypatch.setattr(
+        portal_mod, "_sync_session_schedule_from_db", lambda **_kw: blocks
+    )
+    monkeypatch.setattr(st, "rerun", lambda: None)
+
+    # Verify queue table & Seat 1 approve button enabled while Seat 1 dup is disabled
+    rec_1 = _install_fake_widgets(
+        monkeypatch,
+        selectbox_overrides={"swap_manager_target_id": "SWP-SEAT1"},
+        button_clicks={"btn_approve_swap_req_SWP-SEAT1": True},
+    )
+    portal_mod._render_shift_swap_portal_tab(
+        result=sched_2c, is_manager=True, published_blocks=blocks
+    )
+    qdf = rec_1["dataframes"][0].data
+    assert "Duplicate" not in str(
+        qdf[qdf["ID"] == "SWP-SEAT1"].iloc[0]["Live Eligibility / Staleness"]
+    )
+    assert "Duplicate" not in str(
+        qdf[qdf["ID"] == "SWP-SEAT2"].iloc[0]["Live Eligibility / Staleness"]
+    )
+    assert "Duplicate" in str(
+        qdf[qdf["ID"] == "SWP-SEAT1-DUP"].iloc[0]["Live Eligibility / Staleness"]
+    )
+    btn_s1 = next(
+        b for b in rec_1["buttons"] if b["key"] == "btn_approve_swap_req_SWP-SEAT1"
+    )
+    assert btn_s1["disabled"] is False
+    assert approved_ids == ["SWP-SEAT1"]
+
+    # Update live grid for Seat 1 only; Seat 2 remains OPEN and independently approvable
+    sched_2c.grid_lookup[(7, "201", "Morning")] = "Alice"
+    rec_2 = _install_fake_widgets(
+        monkeypatch,
+        selectbox_overrides={"swap_manager_target_id": "SWP-SEAT2"},
+        button_clicks={"btn_approve_swap_req_SWP-SEAT2": True},
+    )
+    portal_mod._render_shift_swap_portal_tab(
+        result=sched_2c, is_manager=True, published_blocks=blocks
+    )
+    btn_s2 = next(
+        b for b in rec_2["buttons"] if b["key"] == "btn_approve_swap_req_SWP-SEAT2"
+    )
+    assert btn_s2["disabled"] is False
+    assert approved_ids == ["SWP-SEAT1", "SWP-SEAT2"]
+
+    # Identical-seat duplicate remains blocked from approval
+    rec_dup = _install_fake_widgets(
+        monkeypatch,
+        selectbox_overrides={"swap_manager_target_id": "SWP-SEAT1-DUP"},
+    )
+    portal_mod._render_shift_swap_portal_tab(
+        result=sched_2c, is_manager=True, published_blocks=blocks
+    )
+    btn_dup = next(
+        b
+        for b in rec_dup["buttons"]
+        if b["key"] == "btn_approve_swap_req_SWP-SEAT1-DUP"
+    )
+    assert btn_dup["disabled"] is True

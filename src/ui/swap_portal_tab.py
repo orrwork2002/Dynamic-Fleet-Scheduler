@@ -95,6 +95,7 @@ from src.swap_routes import (
     _execute_swap_status_update,
     _execute_swap_submit,
     _execute_time_off_submit,
+    _normalize_shift_preserving_seat,
 )
 from src.ui.individual_schedule import _render_driver_pin_gate
 
@@ -105,6 +106,8 @@ ALLOWED_EXTERNAL_URL_SCHEMES: frozenset[str] = frozenset({"http", "https", "mail
 SWAP_SUBMIT_RATE_LIMIT_KEY: str = "_swap_submit_timestamps"
 MAX_SWAP_SUBMISSIONS_PER_WINDOW: int = 5
 SWAP_SUBMISSION_WINDOW_SECONDS: float = 60.0
+_MGR_SWAP_PORTAL_FLASH_SUCCESS_KEY: str = "mgr_swap_portal_flash_success"
+_MGR_SWAP_PORTAL_FLASH_WARNING_KEY: str = "mgr_swap_portal_flash_warning"
 
 
 def _is_safe_external_url(raw_url: str | None) -> bool:
@@ -587,10 +590,10 @@ def _swap_request_fingerprint(
         d2_norm,
         d1_idx,
         str(req.driver1Vehicle or "").strip(),
-        normalize_raw_shift(req.driver1Shift) if req.driver1Shift else "",
+        _normalize_shift_preserving_seat(req.driver1Shift) if req.driver1Shift else "",
         d2_idx,
         str(req.driver2Vehicle or "").strip(),
-        normalize_raw_shift(req.driver2Shift) if req.driver2Shift else "",
+        _normalize_shift_preserving_seat(req.driver2Shift) if req.driver2Shift else "",
     )
 
 
@@ -1508,6 +1511,16 @@ def _render_shift_swap_portal_tab(
         else auth_ctx.is_manager
     )
     is_manager = effective_is_manager
+    if is_manager:
+        flash_warn = st.session_state.pop(_MGR_SWAP_PORTAL_FLASH_WARNING_KEY, None)
+        if isinstance(flash_warn, str) and flash_warn.strip():
+            st.warning(flash_warn)
+        flash_ok = st.session_state.pop(_MGR_SWAP_PORTAL_FLASH_SUCCESS_KEY, None)
+        if isinstance(flash_ok, str) and flash_ok.strip():
+            st.success(flash_ok)
+    else:
+        st.session_state.pop(_MGR_SWAP_PORTAL_FLASH_WARNING_KEY, None)
+        st.session_state.pop(_MGR_SWAP_PORTAL_FLASH_SUCCESS_KEY, None)
     db_degraded = bool(st.session_state.get("db_read_error", False))
     if published_blocks is None:
         published_blocks = _get_published_schedule_blocks()
@@ -2592,28 +2605,72 @@ def _render_shift_swap_portal_tab(
                             co_blk_res,
                         )
                         if vacate_bool:
-                            email_blast = _notify_eligible_drivers_of_open_shift(
-                                refreshed_co_blk_res,
-                                day_idx=c_day_idx,
-                                vehicle_id=c_veh_id,
-                                raw_shift=c_shf_key,
-                                reason_context=f"Call-Out Coverage Needed ({co_driver_sel} called out)",
-                                blocks_list=updated_blocks,
-                                auth_context=auth_ctx,
-                                active_roster=list(st.session_state.get("drivers", [])),
-                                **_snapshot_email_runtime_context(),
+                            email_warning: str | None = None
+                            co_email_blast: dict[str, Any] = {}
+                            try:
+                                co_email_blast = _notify_eligible_drivers_of_open_shift(
+                                    refreshed_co_blk_res,
+                                    day_idx=c_day_idx,
+                                    vehicle_id=c_veh_id,
+                                    raw_shift=c_shf_key,
+                                    reason_context=f"Call-Out Coverage Needed ({co_driver_sel} called out)",
+                                    blocks_list=updated_blocks,
+                                    auth_context=auth_ctx,
+                                    active_roster=list(
+                                        st.session_state.get("drivers", [])
+                                    ),
+                                    **_snapshot_email_runtime_context(),
+                                )
+                            except (
+                                ValueError,
+                                OSError,
+                                TimeoutError,
+                                RuntimeError,
+                                SQLAlchemyError,
+                                DatabaseConfigurationError,
+                            ):
+                                logger.exception(
+                                    "Call-out saved for %s on %s, but open-shift broadcast email failed.",
+                                    co_driver_sel,
+                                    co_rec.calendarDate,
+                                )
+                                email_warning = (
+                                    f"Call-out saved for **{co_driver_sel}** on **{co_rec.calendarDate}** and slot vacated to OPEN, "
+                                    "but the open-shift alert email could not be sent."
+                                )
+                            if email_warning:
+                                st.session_state[_MGR_SWAP_PORTAL_FLASH_WARNING_KEY] = (
+                                    email_warning
+                                )
+                                st.warning(email_warning)
+                                success_msg = (
+                                    f"Recorded Call-Out for **{co_driver_sel}** on **{co_rec.calendarDate}** "
+                                    f"(Van {c_veh_id}) and vacated slot to OPEN."
+                                )
+                            else:
+                                elig_str = (
+                                    ", ".join(
+                                        co_email_blast.get("eligible_drivers", [])
+                                    )
+                                    or "None"
+                                )
+                                success_msg = (
+                                    f"Recorded Call-Out for **{co_driver_sel}** on **{co_rec.calendarDate}** "
+                                    f"(Van {c_veh_id}), vacated slot to OPEN, and emailed eligible drivers ({elig_str})!"
+                                )
+                            st.session_state[_MGR_SWAP_PORTAL_FLASH_SUCCESS_KEY] = (
+                                success_msg
                             )
-                            elig_str = (
-                                ", ".join(email_blast.get("eligible_drivers", []))
-                                or "None"
-                            )
-                            st.success(
-                                f"Recorded Call-Out for **{co_driver_sel}** on **{co_rec.calendarDate}** (Van {c_veh_id}), vacated slot to OPEN, and emailed eligible drivers ({elig_str})!"
-                            )
+                            st.success(success_msg)
                         else:
-                            st.success(
-                                f"Marked **{co_driver_sel}** as **🚨 CALLED OUT** on **{co_rec.calendarDate}** ({c_shf_key}, Van {c_veh_id})!"
+                            success_msg = (
+                                f"Marked **{co_driver_sel}** as **🚨 CALLED OUT** on "
+                                f"**{co_rec.calendarDate}** ({c_shf_key}, Van {c_veh_id})!"
                             )
+                            st.session_state[_MGR_SWAP_PORTAL_FLASH_SUCCESS_KEY] = (
+                                success_msg
+                            )
+                            st.success(success_msg)
                         st.rerun()
                     except (AuthorizationError, ValueError, LookupError) as exc:
                         st.error(f"Could not record call-out: {exc}")
@@ -2727,23 +2784,58 @@ def _render_shift_swap_portal_tab(
                             (b[2] for b in updated_blocks if b[0] == mgr_blk_iso),
                             mgr_blk_res,
                         )
-                        email_blast = _notify_eligible_drivers_of_open_shift(
-                            refreshed_mgr_blk_res,
-                            day_idx=target_d_idx,
-                            vehicle_id=open_vid,
-                            raw_shift=open_shf,
-                            reason_context="Manager vacated slot to OPEN SHIFT",
-                            blocks_list=updated_blocks,
-                            auth_context=auth_ctx,
-                            active_roster=list(st.session_state.get("drivers", [])),
-                            **_snapshot_email_runtime_context(),
+                        email_warning_msg: str | None = None
+                        open_email_blast: dict[str, Any] = {}
+                        try:
+                            open_email_blast = _notify_eligible_drivers_of_open_shift(
+                                refreshed_mgr_blk_res,
+                                day_idx=target_d_idx,
+                                vehicle_id=open_vid,
+                                raw_shift=open_shf,
+                                reason_context="Manager vacated slot to OPEN SHIFT",
+                                blocks_list=updated_blocks,
+                                auth_context=auth_ctx,
+                                active_roster=list(st.session_state.get("drivers", [])),
+                                **_snapshot_email_runtime_context(),
+                            )
+                        except (
+                            ValueError,
+                            OSError,
+                            TimeoutError,
+                            RuntimeError,
+                            SQLAlchemyError,
+                            DatabaseConfigurationError,
+                        ):
+                            logger.exception(
+                                "Marked slot open on %s (Day %s, Van %s %s), but open-shift broadcast email failed.",
+                                mgr_blk_iso,
+                                target_d_idx,
+                                open_vid,
+                                open_shf,
+                            )
+                            email_warning_msg = (
+                                f"Marked Day {target_d_idx} {open_shf} (Van {open_vid}) as OPEN on `{mgr_blk_iso}`, "
+                                "but the open-shift alert email could not be sent."
+                            )
+                        if email_warning_msg:
+                            st.session_state[_MGR_SWAP_PORTAL_FLASH_WARNING_KEY] = (
+                                email_warning_msg
+                            )
+                            st.warning(email_warning_msg)
+                            success_msg = f"Marked Day {target_d_idx} {open_shf} (Van {open_vid}) as OPEN on `{mgr_blk_iso}`."
+                        else:
+                            elig_names = (
+                                ", ".join(open_email_blast.get("eligible_drivers", []))
+                                or "None"
+                            )
+                            success_msg = (
+                                f"Marked Day {target_d_idx} {open_shf} (Van {open_vid}) as OPEN on `{mgr_blk_iso}` "
+                                f"and emailed eligible off-duty drivers ({elig_names})!"
+                            )
+                        st.session_state[_MGR_SWAP_PORTAL_FLASH_SUCCESS_KEY] = (
+                            success_msg
                         )
-                        elig_names = (
-                            ", ".join(email_blast.get("eligible_drivers", [])) or "None"
-                        )
-                        st.success(
-                            f"Marked Day {target_d_idx} {open_shf} (Van {open_vid}) as OPEN on `{mgr_blk_iso}` and emailed eligible off-duty drivers ({elig_names})!"
-                        )
+                        st.success(success_msg)
                         st.rerun()
                     except (AuthorizationError, ValueError, LookupError) as exc:
                         st.error(f"Could not mark slot as open: {exc}")
@@ -3445,49 +3537,99 @@ def _render_shift_swap_portal_tab(
                 )
 
                 # If an approved Time-Off / Swap into OPEN SHIFTS vacated a shift, email eligible off-duty drivers!
+                broadcast_failed_slots: list[str] = []
                 if new_status_val == "Approved":
                     post_email_snap = _snapshot_email_runtime_context()
                     post_active_roster = list(st.session_state.get("drivers", []))
                     if _is_time_off_request(req_obj, req_obj.notes):
                         _, vac_map = _extract_pto_days_and_slots(req_obj)
                         for v_day_idx, (v_shf, v_vid) in vac_map.items():
-                            _notify_eligible_drivers_of_open_shift(
-                                target_b_res,
-                                day_idx=v_day_idx,
-                                vehicle_id=v_vid,
-                                raw_shift=v_shf,
-                                reason_context=f"Vacated via approved Time-Off ({req_obj.id})",
-                                blocks_list=updated_blocks,
-                                auth_context=auth_ctx,
-                                active_roster=post_active_roster,
-                                **post_email_snap,
-                            )
+                            try:
+                                _notify_eligible_drivers_of_open_shift(
+                                    target_b_res,
+                                    day_idx=v_day_idx,
+                                    vehicle_id=v_vid,
+                                    raw_shift=v_shf,
+                                    reason_context=f"Vacated via approved Time-Off ({req_obj.id})",
+                                    blocks_list=updated_blocks,
+                                    auth_context=auth_ctx,
+                                    active_roster=post_active_roster,
+                                    **post_email_snap,
+                                )
+                            except (
+                                ValueError,
+                                OSError,
+                                TimeoutError,
+                                RuntimeError,
+                                SQLAlchemyError,
+                                DatabaseConfigurationError,
+                            ):
+                                logger.exception(
+                                    "Approved %s, but open-shift broadcast email failed for Day %s Van %s (%s).",
+                                    req_obj.id,
+                                    v_day_idx,
+                                    v_vid,
+                                    v_shf,
+                                )
+                                broadcast_failed_slots.append(
+                                    f"Day {v_day_idx} Van {v_vid} {v_shf}"
+                                )
                     elif (
                         is_open_shift_entity(req_obj.driver2)
                         and req_obj.openShiftRequestMode == "swap"
                         and req_obj.driver1DayIdx is not None
                         and req_obj.driver1Vehicle
                     ):
-                        _notify_eligible_drivers_of_open_shift(
-                            target_b_res,
-                            day_idx=int(req_obj.driver1DayIdx),
-                            vehicle_id=req_obj.driver1Vehicle,
-                            raw_shift=normalize_raw_shift(req_obj.driver1Shift),
-                            reason_context=f"Vacated via approved shift move ({req_obj.id})",
-                            blocks_list=updated_blocks,
-                            auth_context=auth_ctx,
-                            active_roster=post_active_roster,
-                            **post_email_snap,
-                        )
+                        try:
+                            _notify_eligible_drivers_of_open_shift(
+                                target_b_res,
+                                day_idx=int(req_obj.driver1DayIdx),
+                                vehicle_id=req_obj.driver1Vehicle,
+                                raw_shift=normalize_raw_shift(req_obj.driver1Shift),
+                                reason_context=f"Vacated via approved shift move ({req_obj.id})",
+                                blocks_list=updated_blocks,
+                                auth_context=auth_ctx,
+                                active_roster=post_active_roster,
+                                **post_email_snap,
+                            )
+                        except (
+                            ValueError,
+                            OSError,
+                            TimeoutError,
+                            RuntimeError,
+                            SQLAlchemyError,
+                            DatabaseConfigurationError,
+                        ):
+                            logger.exception(
+                                "Approved %s, but open-shift broadcast email failed for Day %s Van %s.",
+                                req_obj.id,
+                                req_obj.driver1DayIdx,
+                                req_obj.driver1Vehicle,
+                            )
+                            broadcast_failed_slots.append(
+                                f"Day {req_obj.driver1DayIdx} Van {req_obj.driver1Vehicle}"
+                            )
 
                 sched_msg = (
                     f" & updated live schedule block (`{mut_res.request.weekOf}`)"
                     if mut_res.scheduleUpdated
                     else ""
                 )
-                st.success(
-                    f"Request **{mut_res.id}** marked as **{mut_res.status}**{sched_msg} and email notifications dispatched!"
-                )
+                if broadcast_failed_slots:
+                    warn_msg = (
+                        f"Request **{mut_res.id}** was approved, but the open-shift broadcast email "
+                        f"could not be sent ({', '.join(broadcast_failed_slots)})."
+                    )
+                    st.session_state[_MGR_SWAP_PORTAL_FLASH_WARNING_KEY] = warn_msg
+                    st.warning(warn_msg)
+                    success_msg = f"Request **{mut_res.id}** marked as **{mut_res.status}**{sched_msg}."
+                else:
+                    success_msg = (
+                        f"Request **{mut_res.id}** marked as **{mut_res.status}**{sched_msg} "
+                        "and email notifications dispatched!"
+                    )
+                st.session_state[_MGR_SWAP_PORTAL_FLASH_SUCCESS_KEY] = success_msg
+                st.success(success_msg)
                 st.rerun()
             except (
                 AuthorizationError,
