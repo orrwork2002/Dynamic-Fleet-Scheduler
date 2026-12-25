@@ -150,18 +150,26 @@ def _detect_same_day_swap_conflicts(
             )
     elif open_mode == "giveaway" and chosen_d1_slot is not None:
         d1_day = int(chosen_d1_slot["day_idx"])
-        d2_on_d1 = active_block_res.driver_lookup.get((effective_partner, d1_day), ("OFF", "—"))
+        d2_on_d1 = active_block_res.driver_lookup.get(
+            (effective_partner, d1_day), ("OFF", "—")
+        )
         if is_worked_driver_lookup_entry(d2_on_d1):
             conflicts.append(
                 f"🚫 **Same-Day Conflict:** {effective_partner} is already scheduled on "
                 f"**{chosen_d1_slot['day_str']}** ({d2_on_d1[0]}, Van {d2_on_d1[1]}). "
                 "A driver cannot take over a second shift on a day they are already working."
             )
-    elif open_mode == "swap" and chosen_d1_slot is not None and chosen_d2_slot is not None:
+    elif (
+        open_mode == "swap"
+        and chosen_d1_slot is not None
+        and chosen_d2_slot is not None
+    ):
         d1_day = int(chosen_d1_slot["day_idx"])
         d2_day = int(chosen_d2_slot["day_idx"])
         if d1_day != d2_day:
-            d1_on_d2 = active_block_res.driver_lookup.get((selected_d1, d2_day), ("OFF", "—"))
+            d1_on_d2 = active_block_res.driver_lookup.get(
+                (selected_d1, d2_day), ("OFF", "—")
+            )
             if is_worked_driver_lookup_entry(d1_on_d2):
                 conflicts.append(
                     f"🚫 **Same-Day Conflict:** {selected_d1} is already working on "
@@ -312,7 +320,8 @@ def _format_co_driver_label(
         if (
             verified_driver_name
             and co_drv
-            and co_drv.lower() == normalize_driver_name(verified_driver_name).strip().lower()
+            and co_drv.lower()
+            == normalize_driver_name(verified_driver_name).strip().lower()
         ):
             return raw_partner
         return "🚨 CALLED OUT"
@@ -340,17 +349,31 @@ def _get_entity_scheduled_slots(
                     continue
                 v_id = v_spec.vehicle_id
                 c_size = _get_vehicle_crew_size(v_spec, result=result)
-                seat_defs = [(1, shift), (2, f"{shift}{SEAT_2_SUFFIX}")] if c_size == 2 else [(1, shift)]
+                seat_defs = (
+                    [(1, shift), (2, f"{shift}{SEAT_2_SUFFIX}")]
+                    if c_size == 2
+                    else [(1, shift)]
+                )
 
                 for seat_num, s_key in seat_defs:
-                    occ = str(result.grid_lookup.get((day_idx, v_id, s_key), "OPEN (Unfilled)")).strip()
+                    occ = str(
+                        result.grid_lookup.get(
+                            (day_idx, v_id, s_key), "OPEN (Unfilled)"
+                        )
+                    ).strip()
                     if occ == "GROUNDED":
                         continue
                     occ_is_open = _is_open_or_unassigned_cell(occ)
 
-                    other_seat_key = f"{shift}{SEAT_2_SUFFIX}" if seat_num == 1 else shift
+                    other_seat_key = (
+                        f"{shift}{SEAT_2_SUFFIX}" if seat_num == 1 else shift
+                    )
                     other_raw = (
-                        str(result.grid_lookup.get((day_idx, v_id, other_seat_key), OPEN_SHIFT_LABEL)).strip()
+                        str(
+                            result.grid_lookup.get(
+                                (day_idx, v_id, other_seat_key), OPEN_SHIFT_LABEL
+                            )
+                        ).strip()
                         if c_size == 2
                         else ""
                     )
@@ -363,7 +386,11 @@ def _get_entity_scheduled_slots(
                         if c_size == 2
                         else None
                     )
-                    shift_label = f"{shift} Shift (Seat {seat_num})" if c_size == 2 else f"{shift} Shift"
+                    shift_label = (
+                        f"{shift} Shift (Seat {seat_num})"
+                        if c_size == 2
+                        else f"{shift} Shift"
+                    )
 
                     if is_open_target and occ_is_open:
                         van_disp = (
@@ -512,12 +539,21 @@ def _render_ai_swap_assistant_box(
                         g_wk = int(sl_c["week_num"]) + (b_idx_num * 2)
                         sl_c["week_of"] = b_wk_iso
                         sl_c["block_res"] = b_res_item
-                        sl_c["day_str"] = f"{str(sl_c['day_str']).split(' (')[0]} (W{g_wk})"
+                        sl_c["day_str"] = (
+                            f"{str(sl_c['day_str']).split(' (')[0]} (W{g_wk})"
+                        )
                         driver_slots.append(sl_c)
 
-                    for d_idx, wk_num, d_lbl, iso_dt in b_res_item.cycle_dates.day_labels:
+                    for (
+                        d_idx,
+                        wk_num,
+                        d_lbl,
+                        iso_dt,
+                    ) in b_res_item.cycle_dates.day_labels:
                         g_wk = wk_num + (b_idx_num * 2)
-                        shf_w, veh_w = b_res_item.driver_lookup.get((selected_d1, d_idx), ("OFF", "—"))
+                        shf_w, veh_w = b_res_item.driver_lookup.get(
+                            (selected_d1, d_idx), ("OFF", "—")
+                        )
                         available_days.append(
                             {
                                 "key": f"{b_wk_iso}|{d_idx}",
@@ -542,7 +578,9 @@ def _render_ai_swap_assistant_box(
                             sl_c["driver"] = tm_name
                             sl_c["week_of"] = b_wk_iso
                             sl_c["block_res"] = b_res_item
-                            sl_c["day_str"] = f"{str(sl_c['day_str']).split(' (')[0]} (W{g_wk})"
+                            sl_c["day_str"] = (
+                                f"{str(sl_c['day_str']).split(' (')[0]} (W{g_wk})"
+                            )
                             teammate_slots.append(sl_c)
 
                 try:
@@ -574,8 +612,12 @@ def _render_ai_swap_assistant_box(
                     TimeoutError,
                     OSError,
                 ):
-                    logger.exception("Gemini AI swap parsing failed for driver %s.", selected_d1)
-                    st.error("Could not parse request with AI right now. Please use the manual form below.")
+                    logger.exception(
+                        "Gemini AI swap parsing failed for driver %s.", selected_d1
+                    )
+                    st.error(
+                        "Could not parse request with AI right now. Please use the manual form below."
+                    )
 
         proposal = st.session_state.get("ai_swap_proposal")
         if not proposal or proposal.get("driver") != selected_d1:
@@ -583,7 +625,10 @@ def _render_ai_swap_assistant_box(
 
         parsed_obj: ParsedSwapIntent = proposal["parsed"]
         if parsed_obj.action_type == "clarify":
-            st.warning(parsed_obj.clarification_question or "Please clarify your request with a specific date or teammate.")
+            st.warning(
+                parsed_obj.clarification_question
+                or "Please clarify your request with a specific date or teammate."
+            )
             return
 
         action_badges = {
@@ -598,7 +643,9 @@ def _render_ai_swap_assistant_box(
         t_slots: list[dict[str, Any]] = list(proposal.get("teammate_slots", []))
         o_slots: list[dict[str, Any]] = list(proposal.get("open_slots", []))
 
-        def _safe_slot(pool: list[dict[str, Any]], idx: int | None) -> dict[str, Any] | None:
+        def _safe_slot(
+            pool: list[dict[str, Any]], idx: int | None
+        ) -> dict[str, Any] | None:
             if not isinstance(idx, int) or idx < 0 or idx >= len(pool):
                 return None
             return pool[idx]
@@ -608,18 +655,26 @@ def _render_ai_swap_assistant_box(
             detail_lines.append(parsed_obj.summary)
 
         if parsed_obj.action_type == "time_off":
-            picked_days = [day_lookup[k] for k in parsed_obj.time_off_day_keys if k in day_lookup]
+            picked_days = [
+                day_lookup[k] for k in parsed_obj.time_off_day_keys if k in day_lookup
+            ]
             if not picked_days:
                 st.session_state.pop("ai_swap_proposal", None)
-                st.warning("AI suggestion referenced stale schedule dates. Please parse your request again.")
+                st.warning(
+                    "AI suggestion referenced stale schedule dates. Please parse your request again."
+                )
                 return
-            date_list = ", ".join(f"{d['day_str']} ({d['iso_date']})" for d in picked_days)
+            date_list = ", ".join(
+                f"{d['day_str']} ({d['iso_date']})" for d in picked_days
+            )
             detail_lines.append(f"**Days Off:** {date_list}")
         elif parsed_obj.action_type == "give_shift":
             src = _safe_slot(d_slots, parsed_obj.source_slot_idx)
             if src is None:
                 st.session_state.pop("ai_swap_proposal", None)
-                st.warning("AI suggestion referenced a stale shift slot. Please parse your request again.")
+                st.warning(
+                    "AI suggestion referenced a stale shift slot. Please parse your request again."
+                )
                 return
             detail_lines.append(
                 f"**Giving Shift:** {src['day_str']} ({src['iso_date']}) • {src['shift']} • Van {src['vehicle']} ➔ **{parsed_obj.target_driver}**"
@@ -629,7 +684,9 @@ def _render_ai_swap_assistant_box(
             tgt = _safe_slot(t_slots, parsed_obj.target_slot_idx)
             if src is None or tgt is None:
                 st.session_state.pop("ai_swap_proposal", None)
-                st.warning("AI suggestion referenced stale shift slots. Please parse your request again.")
+                st.warning(
+                    "AI suggestion referenced stale shift slots. Please parse your request again."
+                )
                 return
             if str(src.get("week_of", "")) != str(tgt.get("week_of", "")):
                 st.session_state.pop("ai_swap_proposal", None)
@@ -646,7 +703,9 @@ def _render_ai_swap_assistant_box(
             tgt = _safe_slot(o_slots, parsed_obj.target_slot_idx)
             if tgt is None:
                 st.session_state.pop("ai_swap_proposal", None)
-                st.warning("AI suggestion referenced a stale open slot. Please parse your request again.")
+                st.warning(
+                    "AI suggestion referenced a stale open slot. Please parse your request again."
+                )
                 return
             detail_lines.append(
                 f"**Claiming Open Slot:** {tgt['day_str']} ({tgt['iso_date']}) • {tgt['shift']} • Van {tgt['vehicle']}"
@@ -681,7 +740,9 @@ def _render_ai_swap_assistant_box(
 
         if confirm_btn:
             if not _can_submit_for_driver(selected_d1, resolved_auth_ctx):
-                st.error(f"Verify your personal Driver PIN for {selected_d1} before submitting.")
+                st.error(
+                    f"Verify your personal Driver PIN for {selected_d1} before submitting."
+                )
                 return
             if not resolved_auth_ctx.is_manager:
                 rate_ok, rate_msg = _check_swap_submission_rate_limit()
@@ -713,19 +774,25 @@ def _render_ai_swap_assistant_box(
                                 auth_context=resolved_auth_ctx,
                             )
                         )
-                        _notify_on_new_driver_request(pto_res, blocks_list, **email_snap)
+                        _notify_on_new_driver_request(
+                            pto_res, blocks_list, **email_snap
+                        )
                         created_ids.append(pto_res.id)
 
                     _record_swap_submission()
                     _sync_session_schedule_from_db(auth_context=resolved_auth_ctx)
                     st.session_state.pop("ai_swap_proposal", None)
-                    st.success(f"Submitted Time-Off request ({', '.join(created_ids)}) for {selected_d1}!")
+                    st.success(
+                        f"Submitted Time-Off request ({', '.join(created_ids)}) for {selected_d1}!"
+                    )
                     st.rerun()
 
                 elif parsed_obj.action_type == "give_shift":
                     src = _safe_slot(d_slots, parsed_obj.source_slot_idx)
                     if src is None:
-                        st.error("Selected shift slot is no longer valid. Please try again.")
+                        st.error(
+                            "Selected shift slot is no longer valid. Please try again."
+                        )
                         return
                     payload = SwapRequestCreatePayload(
                         weekOf=str(src["week_of"]),
@@ -743,7 +810,9 @@ def _render_ai_swap_assistant_box(
                         notes=ai_notes.strip(),
                         status="Pending",
                     )
-                    submit_res = run_async(_execute_swap_submit(payload, auth_context=resolved_auth_ctx))
+                    submit_res = run_async(
+                        _execute_swap_submit(payload, auth_context=resolved_auth_ctx)
+                    )
                     _notify_on_new_driver_request(
                         submit_res.request,
                         blocks_list,
@@ -752,14 +821,18 @@ def _render_ai_swap_assistant_box(
                     _record_swap_submission()
                     _sync_session_schedule_from_db(auth_context=resolved_auth_ctx)
                     st.session_state.pop("ai_swap_proposal", None)
-                    st.success(f"Submitted giveaway request **{submit_res.id}** ({selected_d1} ➔ {parsed_obj.target_driver})!")
+                    st.success(
+                        f"Submitted giveaway request **{submit_res.id}** ({selected_d1} ➔ {parsed_obj.target_driver})!"
+                    )
                     st.rerun()
 
                 elif parsed_obj.action_type == "two_way_swap":
                     src = _safe_slot(d_slots, parsed_obj.source_slot_idx)
                     tgt = _safe_slot(t_slots, parsed_obj.target_slot_idx)
                     if src is None or tgt is None:
-                        st.error("Selected shift slots are no longer valid. Please try again.")
+                        st.error(
+                            "Selected shift slots are no longer valid. Please try again."
+                        )
                         return
                     if str(src.get("week_of", "")) != str(tgt.get("week_of", "")):
                         st.session_state.pop("ai_swap_proposal", None)
@@ -784,7 +857,9 @@ def _render_ai_swap_assistant_box(
                         notes=ai_notes.strip(),
                         status="Pending",
                     )
-                    submit_res = run_async(_execute_swap_submit(payload, auth_context=resolved_auth_ctx))
+                    submit_res = run_async(
+                        _execute_swap_submit(payload, auth_context=resolved_auth_ctx)
+                    )
                     _notify_on_new_driver_request(
                         submit_res.request,
                         blocks_list,
@@ -793,13 +868,17 @@ def _render_ai_swap_assistant_box(
                     _record_swap_submission()
                     _sync_session_schedule_from_db(auth_context=resolved_auth_ctx)
                     st.session_state.pop("ai_swap_proposal", None)
-                    st.success(f"Submitted 2-way swap request **{submit_res.id}** ({selected_d1} ⇄ {parsed_obj.target_driver})!")
+                    st.success(
+                        f"Submitted 2-way swap request **{submit_res.id}** ({selected_d1} ⇄ {parsed_obj.target_driver})!"
+                    )
                     st.rerun()
 
                 elif parsed_obj.action_type == "claim_open_shift":
                     tgt = _safe_slot(o_slots, parsed_obj.target_slot_idx)
                     if tgt is None:
-                        st.error("Selected open slot is no longer valid. Please try again.")
+                        st.error(
+                            "Selected open slot is no longer valid. Please try again."
+                        )
                         return
                     payload = SwapRequestCreatePayload(
                         weekOf=str(tgt["week_of"]),
@@ -817,7 +896,9 @@ def _render_ai_swap_assistant_box(
                         notes=ai_notes.strip(),
                         status="Pending",
                     )
-                    submit_res = run_async(_execute_swap_submit(payload, auth_context=resolved_auth_ctx))
+                    submit_res = run_async(
+                        _execute_swap_submit(payload, auth_context=resolved_auth_ctx)
+                    )
                     _notify_on_new_driver_request(
                         submit_res.request,
                         blocks_list,
@@ -826,13 +907,30 @@ def _render_ai_swap_assistant_box(
                     _record_swap_submission()
                     _sync_session_schedule_from_db(auth_context=resolved_auth_ctx)
                     st.session_state.pop("ai_swap_proposal", None)
-                    st.success(f"Submitted open-shift claim **{submit_res.id}** for {selected_d1}!")
+                    st.success(
+                        f"Submitted open-shift claim **{submit_res.id}** for {selected_d1}!"
+                    )
                     st.rerun()
-            except (AuthorizationError, SwapConflictError, ValueError, LookupError) as exc:
+            except (
+                AuthorizationError,
+                SwapConflictError,
+                ValueError,
+                LookupError,
+            ) as exc:
                 st.error(f"Could not submit request: {exc}")
-            except (SQLAlchemyError, DatabaseConfigurationError, OSError, TimeoutError, RuntimeError):
-                logger.exception("AI swap request submission failed for %s.", selected_d1)
-                st.error("Could not submit request due to a server error. Please try again.")
+            except (
+                SQLAlchemyError,
+                DatabaseConfigurationError,
+                OSError,
+                TimeoutError,
+                RuntimeError,
+            ):
+                logger.exception(
+                    "AI swap request submission failed for %s.", selected_d1
+                )
+                st.error(
+                    "Could not submit request due to a server error. Please try again."
+                )
 
 
 def _render_shift_swap_portal_tab(
@@ -849,7 +947,9 @@ def _render_shift_swap_portal_tab(
     """
     auth_ctx = get_current_auth_context()
     if not auth_ctx.has_app_access:
-        st.warning("Shared app access passcode verification is required to use the Shift Swap Portal.")
+        st.warning(
+            "Shared app access passcode verification is required to use the Shift Swap Portal."
+        )
         return
 
     result = result if result is not None else st.session_state.schedule_result
@@ -874,7 +974,9 @@ def _render_shift_swap_portal_tab(
     }
 
     with st.container(border=True):
-        st.markdown("#### 🔀 Request Time Off / Days Off, Give a Shift, Shift Swaps & Open Shift Claims")
+        st.markdown(
+            "#### 🔀 Request Time Off / Days Off, Give a Shift, Shift Swaps & Open Shift Claims"
+        )
         st.caption(
             "Select the **2-Week Schedule Block**, choose your name, and pick **🎁 GIVE A SHIFT TO SOMEONE ELSE** "
             "(for another driver to pick up/cover your shift in one step), **🏖️ REQUEST TIME OFF / DAYS OFF** "
@@ -937,7 +1039,9 @@ def _render_shift_swap_portal_tab(
         )
         driver_names: list[str] = sorted({str(d.name) for d in active_roster})
         if not driver_names:
-            st.info("No active drivers on the roster are available for swap or time-off requests.")
+            st.info(
+                "No active drivers on the roster are available for swap or time-off requests."
+            )
             return
         open_slots_all: list[dict[str, Any]] = []
         for b_idx_num, _b_wk_id, _, b_res_item, _ in scoped_blocks_with_idx:
@@ -953,8 +1057,12 @@ def _render_shift_swap_portal_tab(
                 sl_copy["week_of"] = b_wk_iso
                 sl_copy["block_idx"] = b_idx_num
                 sl_copy["global_week_num"] = g_wk
-                sl_copy["day_str"] = f"{str(sl_copy['day_str']).split(' (')[0]} (W{g_wk})"
-                prefix_b = f"[B{b_idx_num + 1} • W{g_wk}] " if len(blocks_list) > 1 else ""
+                sl_copy["day_str"] = (
+                    f"{str(sl_copy['day_str']).split(' (')[0]} (W{g_wk})"
+                )
+                prefix_b = (
+                    f"[B{b_idx_num + 1} • W{g_wk}] " if len(blocks_list) > 1 else ""
+                )
                 sl_copy["display"] = f"{prefix_b}{sl['display']}"
                 open_slots_all.append(sl_copy)
 
@@ -967,10 +1075,11 @@ def _render_shift_swap_portal_tab(
             )
         teammate_names = [d for d in driver_names if d != selected_d1]
         with sel_col2:
-            d2_options = (
-                [GIVE_SHIFT_PARTNER_KEY, TIME_OFF_PARTNER_KEY, OPEN_SHIFTS_KEY]
-                + teammate_names
-            )
+            d2_options = [
+                GIVE_SHIFT_PARTNER_KEY,
+                TIME_OFF_PARTNER_KEY,
+                OPEN_SHIFTS_KEY,
+            ] + teammate_names
             selected_d2 = st.selectbox(
                 "2. Action / Trade Partner / Open Shifts",
                 options=d2_options,
@@ -1011,7 +1120,9 @@ def _render_shift_swap_portal_tab(
                 effective_partner = st.selectbox(
                     "3. Driver Picking Up / Covering Shift",
                     options=teammate_names,
-                    format_func=lambda d_name: f"👤 {d_name} (Will Take Over Your Shift)",
+                    format_func=lambda d_name: (
+                        f"👤 {d_name} (Will Take Over Your Shift)"
+                    ),
                     key="swap_portal_giveaway_recipient_select",
                 )
                 open_mode = "giveaway"
@@ -1078,9 +1189,20 @@ def _render_shift_swap_portal_tab(
                 for d_idx, wk_num, d_lbl, iso_dt in b_res_item.cycle_dates.day_labels:
                     g_wk = wk_num + (b_idx_num * 2)
                     composite_key = f"{b_wk_iso}|{d_idx}"
-                    shf_w, veh_w = b_res_item.driver_lookup.get((selected_d1, d_idx), ("OFF", "—"))
-                    blk_prefix = f"[B{b_idx_num + 1} • W{g_wk}] " if len(blocks_list) > 1 else f"W{g_wk} • "
-                    day_meta_map[composite_key] = (b_wk_iso, d_idx, f"{d_lbl} (W{g_wk})", b_res_item)
+                    shf_w, veh_w = b_res_item.driver_lookup.get(
+                        (selected_d1, d_idx), ("OFF", "—")
+                    )
+                    blk_prefix = (
+                        f"[B{b_idx_num + 1} • W{g_wk}] "
+                        if len(blocks_list) > 1
+                        else f"W{g_wk} • "
+                    )
+                    day_meta_map[composite_key] = (
+                        b_wk_iso,
+                        d_idx,
+                        f"{d_lbl} (W{g_wk})",
+                        b_res_item,
+                    )
                     if is_worked_driver_lookup_entry(shf_w, veh_w):
                         scheduled_day_keys.append(composite_key)
                         co_drv = _get_co_driver_on_slot(
@@ -1090,7 +1212,9 @@ def _render_shift_swap_portal_tab(
                             mask_callout_names=mask_callouts,
                             verified_driver_name=verified_driver_name,
                         )
-                        seat_info = _get_driver_exact_seat_key_on_day(b_res_item, selected_d1, d_idx)
+                        seat_info = _get_driver_exact_seat_key_on_day(
+                            b_res_item, selected_d1, d_idx
+                        )
                         seat_num_p = seat_info[2] if seat_info else 1
                         partner_note = (
                             f" (Seat {seat_num_p} • Partner {co_drv} stays on shift; only your seat vacates to OPEN)"
@@ -1180,7 +1304,9 @@ def _render_shift_swap_portal_tab(
 
             if submit_pto_btn:
                 if not _can_submit_for_driver(selected_d1, auth_ctx):
-                    st.error(f"Verify your personal Driver PIN for {selected_d1} before submitting.")
+                    st.error(
+                        f"Verify your personal Driver PIN for {selected_d1} before submitting."
+                    )
                 elif not selected_pto_keys:
                     st.error("Please select at least one day you need off.")
                 else:
@@ -1191,10 +1317,15 @@ def _render_shift_swap_portal_tab(
                             return
                     try:
                         # Group selected PTO days by their explicit 2-week block `week1_start.isoformat()`
-                        grouped_by_block: dict[str, tuple[list[int], ScheduleResult]] = {}
+                        grouped_by_block: dict[
+                            str, tuple[list[int], ScheduleResult]
+                        ] = {}
                         for k in selected_pto_keys:
                             b_wk_iso, d_idx, _, b_res_item = day_meta_map[k]
-                            resolved_wk_iso = b_res_item.cycle_dates.week1_start.isoformat() or b_wk_iso
+                            resolved_wk_iso = (
+                                b_res_item.cycle_dates.week1_start.isoformat()
+                                or b_wk_iso
+                            )
                             if resolved_wk_iso not in grouped_by_block:
                                 grouped_by_block[resolved_wk_iso] = ([], b_res_item)
                             grouped_by_block[resolved_wk_iso][0].append(d_idx)
@@ -1202,7 +1333,10 @@ def _render_shift_swap_portal_tab(
                         email_snap = _snapshot_email_runtime_context()
                         created_ids: list[str] = []
                         total_emailed = 0
-                        for b_wk_iso, (day_idx_list, b_res_item) in grouped_by_block.items():
+                        for b_wk_iso, (
+                            day_idx_list,
+                            b_res_item,
+                        ) in grouped_by_block.items():
                             pto_res = run_async(
                                 _execute_time_off_submit(
                                     driver_name=selected_d1,
@@ -1219,7 +1353,9 @@ def _render_shift_swap_portal_tab(
                                 **email_snap,
                             )
                             created_ids.append(pto_res.id)
-                            total_emailed = max(total_emailed, len(email_res.get("recipients", [])))
+                            total_emailed = max(
+                                total_emailed, len(email_res.get("recipients", []))
+                            )
 
                         _record_swap_submission()
                         _sync_session_schedule_from_db(auth_context=auth_ctx)
@@ -1227,11 +1363,26 @@ def _render_shift_swap_portal_tab(
                             f"Submitted Time-Off request ({', '.join(created_ids)}) for {selected_d1} and notified dispatch ({total_emailed} email recipient(s))!"
                         )
                         st.rerun()
-                    except (AuthorizationError, SwapConflictError, ValueError, LookupError) as exc:
+                    except (
+                        AuthorizationError,
+                        SwapConflictError,
+                        ValueError,
+                        LookupError,
+                    ) as exc:
                         st.error(f"Could not submit time-off request: {exc}")
-                    except (SQLAlchemyError, DatabaseConfigurationError, OSError, TimeoutError, RuntimeError):
-                        logger.exception("Time-off submission failed for %s.", selected_d1)
-                        st.error("Could not submit time-off request due to a server error. Please try again.")
+                    except (
+                        SQLAlchemyError,
+                        DatabaseConfigurationError,
+                        OSError,
+                        TimeoutError,
+                        RuntimeError,
+                    ):
+                        logger.exception(
+                            "Time-off submission failed for %s.", selected_d1
+                        )
+                        st.error(
+                            "Could not submit time-off request due to a server error. Please try again."
+                        )
 
         else:
             # Build multi-block shift pools across all `scoped_blocks_with_idx`
@@ -1255,8 +1406,14 @@ def _render_shift_swap_portal_tab(
                     sl_c["day_str"] = f"{str(sl_c['day_str']).split(' (')[0]} (W{g_wk})"
                     c_sz = int(sl_c.get("crew_size", 1) or 1)
                     co_d = sl_c.get("co_driver")
-                    van_lbl_1 = f"👥 Van {sl_c['vehicle']} (2-Crew • Partner: {co_d})" if c_sz == 2 else f"Van {sl_c['vehicle']}"
-                    sl_c["display"] = f"{prefix_b}{sl_c['day_str']} ({sl_c['iso_date']}) • {sl_c['shift']} • {van_lbl_1}"
+                    van_lbl_1 = (
+                        f"👥 Van {sl_c['vehicle']} (2-Crew • Partner: {co_d})"
+                        if c_sz == 2
+                        else f"Van {sl_c['vehicle']}"
+                    )
+                    sl_c["display"] = (
+                        f"{prefix_b}{sl_c['day_str']} ({sl_c['iso_date']}) • {sl_c['shift']} • {van_lbl_1}"
+                    )
                     d1_slots.append(sl_c)
 
                 if open_mode != "giveaway":
@@ -1270,14 +1427,26 @@ def _render_shift_swap_portal_tab(
                         g_wk = int(sl_c["week_num"]) + (b_idx_num * 2)
                         sl_c["week_of"] = b_wk_iso
                         sl_c["block_res"] = b_res_item
-                        sl_c["day_str"] = f"{str(sl_c['day_str']).split(' (')[0]} (W{g_wk})"
+                        sl_c["day_str"] = (
+                            f"{str(sl_c['day_str']).split(' (')[0]} (W{g_wk})"
+                        )
                         c_sz = int(sl_c.get("crew_size", 1) or 1)
                         co_d = sl_c.get("co_driver")
                         if effective_partner == OPEN_SHIFTS_KEY:
-                            van_lbl = f"👥 OPEN Van {sl_c['vehicle']} (2-Crew • Partner: {co_d})" if c_sz == 2 else f"OPEN Van {sl_c['vehicle']}"
+                            van_lbl = (
+                                f"👥 OPEN Van {sl_c['vehicle']} (2-Crew • Partner: {co_d})"
+                                if c_sz == 2
+                                else f"OPEN Van {sl_c['vehicle']}"
+                            )
                         else:
-                            van_lbl = f"👥 Van {sl_c['vehicle']} (2-Crew • Partner: {co_d})" if c_sz == 2 else f"Van {sl_c['vehicle']}"
-                        sl_c["display"] = f"{prefix_b}{sl_c['day_str']} ({sl_c['iso_date']}) • {sl_c['shift']} • {van_lbl}"
+                            van_lbl = (
+                                f"👥 Van {sl_c['vehicle']} (2-Crew • Partner: {co_d})"
+                                if c_sz == 2
+                                else f"Van {sl_c['vehicle']}"
+                            )
+                        sl_c["display"] = (
+                            f"{prefix_b}{sl_c['day_str']} ({sl_c['iso_date']}) • {sl_c['shift']} • {van_lbl}"
+                        )
                         d2_slots.append(sl_c)
 
                 for d_idx, wk_num, d_lbl, iso_dt in b_res_item.cycle_dates.day_labels:
@@ -1338,7 +1507,11 @@ def _render_shift_swap_portal_tab(
                     raw_d2_pool = d2_slots if d2_slots else all_cycle_fallback_slots
                     # If performing a 2-way swap, prefer target shifts in the same 2-week block as chosen_d1_slot
                     if open_mode == "swap" and chosen_d1_slot is not None:
-                        same_blk_d2 = [s for s in raw_d2_pool if s.get("week_of") == chosen_d1_slot.get("week_of")]
+                        same_blk_d2 = [
+                            s
+                            for s in raw_d2_pool
+                            if s.get("week_of") == chosen_d1_slot.get("week_of")
+                        ]
                         d2_pool = same_blk_d2 if same_blk_d2 else raw_d2_pool
                     else:
                         d2_pool = raw_d2_pool
@@ -1362,11 +1535,14 @@ def _render_shift_swap_portal_tab(
                 if open_mode in ("swap", "giveaway")
                 else (chosen_d2_slot or chosen_d1_slot)
             )
-            if slot_for_blk is not None and isinstance(slot_for_blk.get("block_res"), ScheduleResult):
+            if slot_for_blk is not None and isinstance(
+                slot_for_blk.get("block_res"), ScheduleResult
+            ):
                 active_block_res = slot_for_blk["block_res"]
                 active_block_cd = active_block_res.cycle_dates
                 target_block_id = str(
-                    slot_for_blk.get("week_of") or active_block_cd.week1_start.isoformat()
+                    slot_for_blk.get("week_of")
+                    or active_block_cd.week1_start.isoformat()
                 )
             else:
                 target_block_id = active_block_cd.week1_start.isoformat()
@@ -1401,7 +1577,11 @@ def _render_shift_swap_portal_tab(
                     right_main = f"👤 {html.escape(effective_partner)}"
                     right_sub = "Select a shift on the left to give away"
             elif chosen_d2_slot is not None:
-                partner_lbl = "★ OPEN SHIFT" if effective_partner == OPEN_SHIFTS_KEY else f"👤 {effective_partner}"
+                partner_lbl = (
+                    "★ OPEN SHIFT"
+                    if effective_partner == OPEN_SHIFTS_KEY
+                    else f"👤 {effective_partner}"
+                )
                 right_main = f"{html.escape(partner_lbl)} • {html.escape(str(chosen_d2_slot['day_str']))}"
                 right_sub = f"{html.escape(str(chosen_d2_slot['shift']))} • 🚐 Van {html.escape(str(chosen_d2_slot['vehicle']))}"
             else:
@@ -1437,9 +1617,10 @@ def _render_shift_swap_portal_tab(
             portal_qual_alerts: list[str] = []
             if open_mode != "giveaway" and chosen_d2_slot is not None:
                 v2_check = str(chosen_d2_slot["vehicle"])
-                if (
-                    _get_vehicle_crew_size(v2_check, result=active_block_res) == 2
-                    and not _is_driver_two_person_qualified(selected_d1, result=active_block_res)
+                if _get_vehicle_crew_size(
+                    v2_check, result=active_block_res
+                ) == 2 and not _is_driver_two_person_qualified(
+                    selected_d1, result=active_block_res
                 ):
                     portal_qual_alerts.append(
                         f"🚫 Qualification Alert: {selected_d1} is not flagged as 2-Person Qualified for Van {v2_check}"
@@ -1450,15 +1631,18 @@ def _render_shift_swap_portal_tab(
                 and effective_partner not in (OPEN_SHIFTS_KEY, TIME_OFF_PARTNER_KEY)
             ):
                 v1_check = str(chosen_d1_slot["vehicle"])
-                if (
-                    _get_vehicle_crew_size(v1_check, result=active_block_res) == 2
-                    and not _is_driver_two_person_qualified(effective_partner, result=active_block_res)
+                if _get_vehicle_crew_size(
+                    v1_check, result=active_block_res
+                ) == 2 and not _is_driver_two_person_qualified(
+                    effective_partner, result=active_block_res
                 ):
                     portal_qual_alerts.append(
                         f"🚫 Qualification Alert: {effective_partner} is not flagged as 2-Person Qualified for Van {v1_check}"
                     )
             for q_alert in portal_qual_alerts:
-                st.error(f"**{q_alert}** — Only drivers with **2-Person Qualified 👥** enabled should be assigned to or swap into 2-person crew vehicles.")
+                st.error(
+                    f"**{q_alert}** — Only drivers with **2-Person Qualified 👥** enabled should be assigned to or swap into 2-person crew vehicles."
+                )
 
             # 1) Blocking same-day double-booking conflict check & 2) >6 Consecutive Working Days Guardrail Flag
             same_day_conflicts = _detect_same_day_swap_conflicts(
@@ -1496,7 +1680,11 @@ def _render_shift_swap_portal_tab(
                     st.warning(
                         f"🚨 **>6 Consecutive Working Days Flag:** Taking over **{chosen_d1_slot['day_str']}** schedules **{effective_partner}** for **{max_s2} consecutive working days** ({over_w2[0][0]} to {over_w2[0][1]}), exceeding the 6-day consecutive limit!"
                     )
-            elif open_mode == "swap" and chosen_d1_slot is not None and chosen_d2_slot is not None:
+            elif (
+                open_mode == "swap"
+                and chosen_d1_slot is not None
+                and chosen_d2_slot is not None
+            ):
                 d1_day = int(chosen_d1_slot["day_idx"])
                 d2_day = int(chosen_d2_slot["day_idx"])
 
@@ -1543,13 +1731,17 @@ def _render_shift_swap_portal_tab(
                     submit_btn_label,
                     type="primary",
                     width="stretch",
-                    disabled=(not can_submit_as_d1) or db_degraded or has_same_day_conflict,
+                    disabled=(not can_submit_as_d1)
+                    or db_degraded
+                    or has_same_day_conflict,
                     key="btn_submit_swap_request",
                 )
 
             if submit_swap_btn:
                 if not _can_submit_for_driver(selected_d1, auth_ctx):
-                    st.error(f"Verify your personal Driver PIN for {selected_d1} before submitting.")
+                    st.error(
+                        f"Verify your personal Driver PIN for {selected_d1} before submitting."
+                    )
                 elif has_same_day_conflict:
                     st.error(same_day_conflicts[0])
                 elif open_mode == "giveaway" and chosen_d1_slot is None:
@@ -1567,8 +1759,18 @@ def _render_shift_swap_portal_tab(
                     try:
                         # Explicitly resolve the selected schedule block's `week1_start.isoformat()`
                         week_of_iso = str(
-                            (chosen_d1_slot.get("week_of") if (open_mode in ("swap", "giveaway") and chosen_d1_slot) else None)
-                            or (chosen_d2_slot.get("week_of") if chosen_d2_slot else None)
+                            (
+                                chosen_d1_slot.get("week_of")
+                                if (
+                                    open_mode in ("swap", "giveaway") and chosen_d1_slot
+                                )
+                                else None
+                            )
+                            or (
+                                chosen_d2_slot.get("week_of")
+                                if chosen_d2_slot
+                                else None
+                            )
                             or active_block_cd.week1_start.isoformat()
                         )
                         if open_mode == "pickup" and chosen_d2_slot is not None:
@@ -1623,10 +1825,14 @@ def _render_shift_swap_portal_tab(
                                 status="Pending",
                             )
                         else:
-                            st.error("Please select valid shift slots before submitting.")
+                            st.error(
+                                "Please select valid shift slots before submitting."
+                            )
                             return
 
-                        submit_res = run_async(_execute_swap_submit(payload, auth_context=auth_ctx))
+                        submit_res = run_async(
+                            _execute_swap_submit(payload, auth_context=auth_ctx)
+                        )
                         email_res = _notify_on_new_driver_request(
                             submit_res.request,
                             blocks_list,
@@ -1639,30 +1845,52 @@ def _render_shift_swap_portal_tab(
                             f"Submitted request **{submit_res.id}** ({submit_res.request.driver1} {action_sym} {submit_res.request.driver2} for cycle `{week_of_iso}`) and notified {len(email_res.get('recipients', []))} recipient(s)!"
                         )
                         st.rerun()
-                    except (AuthorizationError, SwapConflictError, ValueError, LookupError) as exc:
+                    except (
+                        AuthorizationError,
+                        SwapConflictError,
+                        ValueError,
+                        LookupError,
+                    ) as exc:
                         st.error(f"Could not submit shift swap request: {exc}")
-                    except (SQLAlchemyError, DatabaseConfigurationError, OSError, TimeoutError, RuntimeError):
-                        logger.exception("Shift swap submission failed for %s.", selected_d1)
-                        st.error("Could not submit shift swap request due to a server error. Please try again.")
+                    except (
+                        SQLAlchemyError,
+                        DatabaseConfigurationError,
+                        OSError,
+                        TimeoutError,
+                        RuntimeError,
+                    ):
+                        logger.exception(
+                            "Shift swap submission failed for %s.", selected_d1
+                        )
+                        st.error(
+                            "Could not submit shift swap request due to a server error. Please try again."
+                        )
 
     # --------------------------------------------------------------------------
     # Section B: Submitted Requests Log (Read-Only for Drivers; Actionable for Managers)
     # --------------------------------------------------------------------------
     if is_manager:
-        with st.expander("🚨 Mark a Scheduled Shift as CALLED OUT (Tracks Driver Call-Out + Optional Open Shift Broadcast)", expanded=True):
+        with st.expander(
+            "🚨 Mark a Scheduled Shift as CALLED OUT (Tracks Driver Call-Out + Optional Open Shift Broadcast)",
+            expanded=True,
+        ):
             st.caption(
                 "Marks a driver's scheduled shift as **Called Out** so it still counts toward their scheduled shifts "
                 "and logs a Call-Out in the **📊 Call-Out & Reliability Stats** tab."
             )
             hub_today = get_hub_today()
-            default_co_blk_idx = find_default_block_index_for_date(blocks_list, hub_today)
+            default_co_blk_idx = find_default_block_index_for_date(
+                blocks_list, hub_today
+            )
             co_c0, co_c1, co_c2, co_c3 = st.columns([1.15, 1.15, 1.5, 1.2])
             with co_c0:
                 co_blk_idx = st.selectbox(
                     "Schedule Block:",
                     options=list(range(len(blocks_list))),
                     index=default_co_blk_idx,
-                    format_func=lambda i: f"B{i + 1}: {blocks_list[i][2].cycle_dates.window_summary}",
+                    format_func=lambda i: (
+                        f"B{i + 1}: {blocks_list[i][2].cycle_dates.window_summary}"
+                    ),
                     key="mgr_callout_block_idx",
                 )
             _co_blk_id, _, co_blk_res, _ = blocks_list[co_blk_idx]
@@ -1745,7 +1973,9 @@ def _render_shift_swap_portal_tab(
                                 auth_context=auth_ctx,
                             )
                         )
-                        updated_blocks = _sync_session_schedule_from_db(auth_context=auth_ctx)
+                        updated_blocks = _sync_session_schedule_from_db(
+                            auth_context=auth_ctx
+                        )
                         refreshed_co_blk_res = next(
                             (b[2] for b in updated_blocks if b[0] == co_blk_iso),
                             co_blk_res,
@@ -1762,7 +1992,10 @@ def _render_shift_swap_portal_tab(
                                 active_roster=list(st.session_state.get("drivers", [])),
                                 **_snapshot_email_runtime_context(),
                             )
-                            elig_str = ", ".join(email_blast.get("eligible_drivers", [])) or "None"
+                            elig_str = (
+                                ", ".join(email_blast.get("eligible_drivers", []))
+                                or "None"
+                            )
                             st.success(
                                 f"Recorded Call-Out for **{co_driver_sel}** on **{co_rec.calendarDate}** (Van {c_veh_id}), vacated slot to OPEN, and emailed eligible drivers ({elig_str})!"
                             )
@@ -1773,18 +2006,35 @@ def _render_shift_swap_portal_tab(
                         st.rerun()
                     except (AuthorizationError, ValueError, LookupError) as exc:
                         st.error(f"Could not record call-out: {exc}")
-                    except (SQLAlchemyError, DatabaseConfigurationError, OSError, TimeoutError, RuntimeError):
-                        logger.exception("Failed to record call-out for %s.", co_driver_sel)
-                        st.error("Could not record call-out due to a server error. Please try again.")
+                    except (
+                        SQLAlchemyError,
+                        DatabaseConfigurationError,
+                        OSError,
+                        TimeoutError,
+                        RuntimeError,
+                    ):
+                        logger.exception(
+                            "Failed to record call-out for %s.", co_driver_sel
+                        )
+                        st.error(
+                            "Could not record call-out due to a server error. Please try again."
+                        )
 
         st.markdown("#### 🛠️ Manager Dispatch Tools & Request Approval Queue")
-        with st.expander("🟢 Post / Vacate a Vehicle Slot as OPEN SHIFT (Call-Outs / Unassigned Vans)", expanded=False):
-            m_col0, m_col1, m_col2, m_col3, m_col4 = st.columns([1.3, 1.3, 0.9, 0.9, 0.95])
+        with st.expander(
+            "🟢 Post / Vacate a Vehicle Slot as OPEN SHIFT (Call-Outs / Unassigned Vans)",
+            expanded=False,
+        ):
+            m_col0, m_col1, m_col2, m_col3, m_col4 = st.columns(
+                [1.3, 1.3, 0.9, 0.9, 0.95]
+            )
             with m_col0:
                 mgr_open_blk_idx = st.selectbox(
                     "Schedule Block:",
                     options=list(range(len(blocks_list))),
-                    format_func=lambda i: f"B{i + 1}: {blocks_list[i][2].cycle_dates.window_summary}",
+                    format_func=lambda i: (
+                        f"B{i + 1}: {blocks_list[i][2].cycle_dates.window_summary}"
+                    ),
                     key="mgr_open_slot_block_idx",
                 )
             _mgr_blk_id, _, mgr_blk_res, _ = blocks_list[mgr_open_blk_idx]
@@ -1817,14 +2067,26 @@ def _render_shift_swap_portal_tab(
                 )
             with m_col2:
                 shift_opts_for_open = (
-                    ["Morning", f"Morning{SEAT_2_SUFFIX}", "Afternoon", f"Afternoon{SEAT_2_SUFFIX}"]
+                    [
+                        "Morning",
+                        f"Morning{SEAT_2_SUFFIX}",
+                        "Afternoon",
+                        f"Afternoon{SEAT_2_SUFFIX}",
+                    ]
                     if _get_vehicle_crew_size(open_vid, result=mgr_blk_res) == 2
                     else ["Morning", "Afternoon"]
                 )
                 open_shf = st.selectbox(
                     "Shift Window / Seat:",
                     options=shift_opts_for_open,
-                    format_func=lambda s: f"{s} (Seat 1)" if (s in ("Morning", "Afternoon") and len(shift_opts_for_open) == 4) else s,
+                    format_func=lambda s: (
+                        f"{s} (Seat 1)"
+                        if (
+                            s in ("Morning", "Afternoon")
+                            and len(shift_opts_for_open) == 4
+                        )
+                        else s
+                    ),
                     key="mgr_open_slot_shift",
                 )
             with m_col4:
@@ -1847,7 +2109,9 @@ def _render_shift_swap_portal_tab(
                                 auth_context=auth_ctx,
                             )
                         )
-                        updated_blocks = _sync_session_schedule_from_db(auth_context=auth_ctx)
+                        updated_blocks = _sync_session_schedule_from_db(
+                            auth_context=auth_ctx
+                        )
                         refreshed_mgr_blk_res = next(
                             (b[2] for b in updated_blocks if b[0] == mgr_blk_iso),
                             mgr_blk_res,
@@ -1863,18 +2127,31 @@ def _render_shift_swap_portal_tab(
                             active_roster=list(st.session_state.get("drivers", [])),
                             **_snapshot_email_runtime_context(),
                         )
-                        elig_names = ", ".join(email_blast.get("eligible_drivers", [])) or "None"
+                        elig_names = (
+                            ", ".join(email_blast.get("eligible_drivers", [])) or "None"
+                        )
                         st.success(
                             f"Marked Day {target_d_idx} {open_shf} (Van {open_vid}) as OPEN on `{mgr_blk_iso}` and emailed eligible off-duty drivers ({elig_names})!"
                         )
                         st.rerun()
                     except (AuthorizationError, ValueError, LookupError) as exc:
                         st.error(f"Could not mark slot as open: {exc}")
-                    except (SQLAlchemyError, DatabaseConfigurationError, OSError, TimeoutError, RuntimeError):
+                    except (
+                        SQLAlchemyError,
+                        DatabaseConfigurationError,
+                        OSError,
+                        TimeoutError,
+                        RuntimeError,
+                    ):
                         logger.exception("Failed to mark slot open on %s.", mgr_blk_iso)
-                        st.error("Could not mark slot as open due to a server error. Please try again.")
+                        st.error(
+                            "Could not mark slot as open due to a server error. Please try again."
+                        )
 
-        with st.expander("📧 Email Alert Center: Broadcast Open Shifts, View Sent Log & Configure SMTP", expanded=False):
+        with st.expander(
+            "📧 Email Alert Center: Broadcast Open Shifts, View Sent Log & Configure SMTP",
+            expanded=False,
+        ):
             em_tab_blast, em_tab_log, em_tab_cfg = st.tabs(
                 [
                     "📣 Broadcast Open Shift Email Alert",
@@ -1883,13 +2160,17 @@ def _render_shift_swap_portal_tab(
                 ]
             )
             with em_tab_blast:
-                st.caption("Select any open vehicle slot across your published schedule blocks to email all eligible, available off-duty drivers (automatically filtering out drivers who would exceed 6 consecutive working days).")
+                st.caption(
+                    "Select any open vehicle slot across your published schedule blocks to email all eligible, available off-duty drivers (automatically filtering out drivers who would exceed 6 consecutive working days)."
+                )
                 b_col1, b_col2 = st.columns([1.1, 1.9])
                 with b_col1:
                     blast_blk_idx = st.selectbox(
                         "Published Block:",
                         options=list(range(len(blocks_list))),
-                        format_func=lambda i: f"B{i + 1}: {blocks_list[i][2].cycle_dates.window_summary}",
+                        format_func=lambda i: (
+                            f"B{i + 1}: {blocks_list[i][2].cycle_dates.window_summary}"
+                        ),
                         key="email_blast_blk_idx",
                     )
                 _, _, blast_res, _ = blocks_list[blast_blk_idx]
@@ -1901,13 +2182,17 @@ def _render_shift_swap_portal_tab(
                 )
                 with b_col2:
                     if not open_slots_for_blast:
-                        st.info("No open shifts currently in this block. Use 'Post / Vacate a Vehicle Slot as OPEN SHIFT' above to create one.")
+                        st.info(
+                            "No open shifts currently in this block. Use 'Post / Vacate a Vehicle Slot as OPEN SHIFT' above to create one."
+                        )
                         chosen_blast_slot = None
                     else:
                         blast_slot_idx = st.selectbox(
                             "Select Open Shift to Broadcast via Email:",
                             options=list(range(len(open_slots_for_blast))),
-                            format_func=lambda i: str(open_slots_for_blast[i]["display"]),
+                            format_func=lambda i: str(
+                                open_slots_for_blast[i]["display"]
+                            ),
                             key=f"email_blast_slot_select_{blast_blk_iso}",
                         )
                         chosen_blast_slot = open_slots_for_blast[blast_slot_idx]
@@ -1928,14 +2213,20 @@ def _render_shift_swap_portal_tab(
                         active_roster=active_roster_snap,
                         custom_driver_emails=blast_email_snap["custom_driver_emails"],
                     )
-                    safe_names = [f"{d.name} ({em})" for d, em, ex6 in elig_list if not ex6]
-                    flagged_names = [f"{d.name} (⚠️ >6 Consec Days)" for d, _, ex6 in elig_list if ex6]
+                    safe_names = [
+                        f"{d.name} ({em})" for d, em, ex6 in elig_list if not ex6
+                    ]
+                    flagged_names = [
+                        f"{d.name} (⚠️ >6 Consec Days)" for d, _, ex6 in elig_list if ex6
+                    ]
                     st.markdown(
                         f"**Eligible Off-Duty {b_shf} Drivers (≤6 Consecutive Days):** "
                         + (", ".join(safe_names) if safe_names else "None")
                     )
                     if flagged_names:
-                        st.caption(f"Excluded due to >6 consecutive working days guardrail: {', '.join(flagged_names)}")
+                        st.caption(
+                            f"Excluded due to >6 consecutive working days guardrail: {', '.join(flagged_names)}"
+                        )
 
                     custom_blast_note = st.text_input(
                         "Optional Custom Message to Include in Email:",
@@ -1954,7 +2245,8 @@ def _render_shift_swap_portal_tab(
                                 day_idx=b_day,
                                 vehicle_id=b_veh,
                                 raw_shift=b_shf,
-                                reason_context=custom_blast_note.strip() or "Manager Open Shift Broadcast",
+                                reason_context=custom_blast_note.strip()
+                                or "Manager Open Shift Broadcast",
                                 blocks_list=blocks_list,
                                 auth_context=auth_ctx,
                                 active_roster=active_roster_snap,
@@ -1966,23 +2258,40 @@ def _render_shift_swap_portal_tab(
                             st.rerun()
                         except (AuthorizationError, ValueError, LookupError) as exc:
                             st.error(f"Could not send open-shift email alert: {exc}")
-                        except (SQLAlchemyError, DatabaseConfigurationError, OSError, TimeoutError, RuntimeError):
-                            logger.exception("Open shift email broadcast failed for %s.", blast_blk_iso)
-                            st.error("Could not send open-shift email alert right now. Please try again.")
+                        except (
+                            SQLAlchemyError,
+                            DatabaseConfigurationError,
+                            OSError,
+                            TimeoutError,
+                            RuntimeError,
+                        ):
+                            logger.exception(
+                                "Open shift email broadcast failed for %s.",
+                                blast_blk_iso,
+                            )
+                            st.error(
+                                "Could not send open-shift email alert right now. Please try again."
+                            )
 
             with em_tab_log:
                 logs = st.session_state.get("email_dispatch_log", [])
                 if not logs:
-                    st.info("No emails dispatched yet. Submitting requests, approving requests, or posting open shifts will log all email notifications here.")
+                    st.info(
+                        "No emails dispatched yet. Submitting requests, approving requests, or posting open shifts will log all email notifications here."
+                    )
                 else:
                     latest_item = logs[0]
                     g_url = str(latest_item.get("gmail_url", "") or "")
                     m_url = str(latest_item.get("mailto_url", "") or "")
                     safe_links: list[str] = []
                     if _is_safe_external_url(g_url):
-                        safe_links.append(f"[📨 Open Latest Email in Gmail Web Compose]({g_url})")
+                        safe_links.append(
+                            f"[📨 Open Latest Email in Gmail Web Compose]({g_url})"
+                        )
                     if _is_safe_external_url(m_url):
-                        safe_links.append(f"[✉️ Open in Default Email App (`mailto:`)]({m_url})")
+                        safe_links.append(
+                            f"[✉️ Open in Default Email App (`mailto:`)]({m_url})"
+                        )
                     if safe_links:
                         st.markdown(
                             "**Latest Notification Quick-Send Fallback:** "
@@ -2001,7 +2310,9 @@ def _render_shift_swap_portal_tab(
                         ]
                     )
                     st.dataframe(log_df, width="stretch", hide_index=True)
-                    with st.expander("🔍 Inspect Latest Email Message Body", expanded=False):
+                    with st.expander(
+                        "🔍 Inspect Latest Email Message Body", expanded=False
+                    ):
                         st.code(latest_item["body"], language="text")
 
             with em_tab_cfg:
@@ -2015,14 +2326,35 @@ def _render_shift_swap_portal_tab(
                 with st.form("swap_portal_smtp_cfg_form", clear_on_submit=True):
                     s_c1, s_c2, s_c3 = st.columns([1.3, 0.7, 1.0])
                     with s_c1:
-                        smtp_h = st.text_input("SMTP Host:", value=cur_smtp["host"], placeholder="smtp.gmail.com", key="ui_smtp_host")
+                        smtp_h = st.text_input(
+                            "SMTP Host:",
+                            value=cur_smtp["host"],
+                            placeholder="smtp.gmail.com",
+                            key="ui_smtp_host",
+                        )
                     with s_c2:
-                        smtp_p = st.number_input("SMTP Port (587 or 465):", min_value=1, max_value=65535, value=int(cur_smtp["port"]), key="ui_smtp_port")
+                        smtp_p = st.number_input(
+                            "SMTP Port (587 or 465):",
+                            min_value=1,
+                            max_value=65535,
+                            value=int(cur_smtp["port"]),
+                            key="ui_smtp_port",
+                        )
                     with s_c3:
-                        smtp_f = st.text_input("From Email:", value=cur_smtp["from_email"], placeholder="dispatch.lead@example.com", key="ui_smtp_from")
+                        smtp_f = st.text_input(
+                            "From Email:",
+                            value=cur_smtp["from_email"],
+                            placeholder="dispatch.lead@example.com",
+                            key="ui_smtp_from",
+                        )
                     s_c4, s_c5 = st.columns(2)
                     with s_c4:
-                        smtp_u = st.text_input("SMTP Username (Email Address):", value=cur_smtp["user"], placeholder="dispatch.lead@example.com", key="ui_smtp_user")
+                        smtp_u = st.text_input(
+                            "SMTP Username (Email Address):",
+                            value=cur_smtp["user"],
+                            placeholder="dispatch.lead@example.com",
+                            key="ui_smtp_user",
+                        )
                     with s_c5:
                         smtp_pw = st.text_input(
                             "SMTP App Password (leave blank to keep existing):",
@@ -2070,12 +2402,22 @@ def _render_shift_swap_portal_tab(
                         st.session_state["persisted_smtp_config"] = dict(saved_cfg)
                         if smtp_pw.strip():
                             st.session_state["smtp_password"] = smtp_pw.strip()
-                        st.success("Saved SMTP configuration permanently to PostgreSQL!")
+                        st.success(
+                            "Saved SMTP configuration permanently to PostgreSQL!"
+                        )
                     except (AuthorizationError, ValueError) as exc:
                         st.error(str(exc))
-                    except (SQLAlchemyError, DatabaseConfigurationError, OSError, TimeoutError, RuntimeError):
+                    except (
+                        SQLAlchemyError,
+                        DatabaseConfigurationError,
+                        OSError,
+                        TimeoutError,
+                        RuntimeError,
+                    ):
                         logger.exception("Failed to save SMTP configuration.")
-                        st.error("Unable to save SMTP configuration right now. Please try again.")
+                        st.error(
+                            "Unable to save SMTP configuration right now. Please try again."
+                        )
                 elif test_smtp_clicked:
                     new_smtp_dict = {
                         "host": smtp_h.strip() or "smtp.gmail.com",
@@ -2096,12 +2438,28 @@ def _render_shift_swap_portal_tab(
                     except (AuthorizationError, ValueError) as exc:
                         st.error(str(exc))
                         return
-                    except (SQLAlchemyError, DatabaseConfigurationError, OSError, TimeoutError, RuntimeError):
-                        logger.exception("Failed to save SMTP configuration before test send.")
-                        st.error("Unable to save SMTP configuration right now. Please try again.")
+                    except (
+                        SQLAlchemyError,
+                        DatabaseConfigurationError,
+                        OSError,
+                        TimeoutError,
+                        RuntimeError,
+                    ):
+                        logger.exception(
+                            "Failed to save SMTP configuration before test send."
+                        )
+                        st.error(
+                            "Unable to save SMTP configuration right now. Please try again."
+                        )
                         return
-                    test_recip = smtp_u.strip() or st.session_state.get("authenticated_manager_email") or DEFAULT_DESIGNATED_MANAGER_EMAILS[0]
-                    sent_pacific = datetime.now(PACIFIC_TZ).strftime("%Y-%m-%d %H:%M:%S %Z")
+                    test_recip = (
+                        smtp_u.strip()
+                        or st.session_state.get("authenticated_manager_email")
+                        or DEFAULT_DESIGNATED_MANAGER_EMAILS[0]
+                    )
+                    sent_pacific = datetime.now(PACIFIC_TZ).strftime(
+                        "%Y-%m-%d %H:%M:%S %Z"
+                    )
                     test_email_snap = _snapshot_email_runtime_context()
                     try:
                         test_res = _send_hub_email_notification(
@@ -2114,14 +2472,20 @@ def _render_shift_swap_portal_tab(
                             ),
                             category="SMTP Test",
                             persisted_smtp_config=saved_cfg,
-                            ephemeral_smtp_password=test_email_snap["ephemeral_smtp_password"],
+                            ephemeral_smtp_password=test_email_snap[
+                                "ephemeral_smtp_password"
+                            ],
                         )
                     except (ValueError, OSError, TimeoutError, RuntimeError):
                         logger.exception("Failed to dispatch SMTP test email.")
-                        st.error("Unable to send test email right now. Please check your SMTP settings and try again.")
+                        st.error(
+                            "Unable to send test email right now. Please check your SMTP settings and try again."
+                        )
                         return
                     if test_res.get("sent"):
-                        st.success(f"✅ Test email delivered via SMTP to **{test_recip}**!")
+                        st.success(
+                            f"✅ Test email delivered via SMTP to **{test_recip}**!"
+                        )
                     else:
                         g_fallback = str(test_res.get("gmail_url", "") or "")
                         fallback_md = (
@@ -2147,7 +2511,11 @@ def _render_shift_swap_portal_tab(
         queue_block_filter = st.selectbox(
             "Filter by Schedule Block",
             options=block_filter_opts,
-            format_func=lambda w: "All Schedule Blocks" if w == "ALL" else block_label_by_week_of.get(w, f"Week of {w}"),
+            format_func=lambda w: (
+                "All Schedule Blocks"
+                if w == "ALL"
+                else block_label_by_week_of.get(w, f"Week of {w}")
+            ),
             key="swap_queue_block_filter",
         )
     with q_col3:
@@ -2159,13 +2527,26 @@ def _render_shift_swap_portal_tab(
     with q_col4:
         st.write("")
         st.write("")
-        if st.button("🔄 Refresh Queue", width="stretch", disabled=db_degraded, key="btn_refresh_swap_queue"):
+        if st.button(
+            "🔄 Refresh Queue",
+            width="stretch",
+            disabled=db_degraded,
+            key="btn_refresh_swap_queue",
+        ):
             try:
                 _sync_session_schedule_from_db(auth_context=auth_ctx)
                 st.rerun()
-            except (SQLAlchemyError, DatabaseConfigurationError, OSError, TimeoutError, RuntimeError):
+            except (
+                SQLAlchemyError,
+                DatabaseConfigurationError,
+                OSError,
+                TimeoutError,
+                RuntimeError,
+            ):
                 logger.exception("Failed to refresh swap queue from database.")
-                st.warning("Unable to refresh swap queue right now. Please try again in a moment.")
+                st.warning(
+                    "Unable to refresh swap queue right now. Please try again in a moment."
+                )
 
     if db_degraded:
         st.warning(
@@ -2177,14 +2558,24 @@ def _render_shift_swap_portal_tab(
     try:
         swap_list: list[SwapRequestResponse] = run_async(
             _execute_list_swaps(
-                status_filter=None if queue_status_filter == "ALL" else queue_status_filter,
+                status_filter=None
+                if queue_status_filter == "ALL"
+                else queue_status_filter,
                 week_of=None if queue_block_filter == "ALL" else queue_block_filter,
                 auth_context=auth_ctx,
             )
         )
-    except (SQLAlchemyError, DatabaseConfigurationError, OSError, TimeoutError, RuntimeError):
+    except (
+        SQLAlchemyError,
+        DatabaseConfigurationError,
+        OSError,
+        TimeoutError,
+        RuntimeError,
+    ):
         logger.exception("Failed to load swap requests queue.")
-        st.warning("Unable to load submitted swap requests right now. Please try refreshing in a moment.")
+        st.warning(
+            "Unable to load submitted swap requests right now. Please try refreshing in a moment."
+        )
         return
     if queue_search.strip():
         q_low = queue_search.strip().lower()
@@ -2228,14 +2619,20 @@ def _render_shift_swap_portal_tab(
                     else (
                         "🎁 Shift Giveaway"
                         if _is_shift_giveaway_request(r)
-                        else ("➕ Open Pickup" if r.openShiftRequestMode == "pickup" else "🔄 Shift Trade")
+                        else (
+                            "➕ Open Pickup"
+                            if r.openShiftRequestMode == "pickup"
+                            else "🔄 Shift Trade"
+                        )
                     )
                 ),
                 "Requesting Driver": f"{r.driver1} • {r.driver1Day} ({r.driver1Shift}"
                 + (f", Van {r.driver1Vehicle})" if r.driver1Vehicle else ")"),
                 "Target Shift / Partner": f"{r.driver2} • {r.driver2Day} ({r.driver2Shift}"
                 + (f", Van {r.driver2Vehicle})" if r.driver2Vehicle else ")"),
-                "2-Person Qualification Check": q_flag if q_flag else "✅ Qualified / Solo OK",
+                "2-Person Qualification Check": q_flag
+                if q_flag
+                else "✅ Qualified / Solo OK",
                 "Consecutive Days Check": f"🚨 {c_flag}" if c_flag else "✅ ≤6 Days OK",
                 "Notes": _redact_swap_notes_for_viewer(r, auth_ctx),
                 "Submitted": r.submittedAt,
@@ -2263,8 +2660,16 @@ def _render_shift_swap_portal_tab(
                     f"{'➔' if _is_shift_giveaway_request(req_map[rid]) else '⇄'} {req_map[rid].driver2} "
                     f"({req_map[rid].driver1Day if _is_shift_giveaway_request(req_map[rid]) else req_map[rid].driver2Day}, "
                     f"Van {(req_map[rid].driver1Vehicle if _is_shift_giveaway_request(req_map[rid]) else req_map[rid].driver2Vehicle) or 'Auto'})"
-                    + (f" [{qual_flags_by_id[rid]}]" if qual_flags_by_id.get(rid) else "")
-                    + (f" 🚨 [{consec_flags_by_id[rid]}]" if consec_flags_by_id[rid] else "")
+                    + (
+                        f" [{qual_flags_by_id[rid]}]"
+                        if qual_flags_by_id.get(rid)
+                        else ""
+                    )
+                    + (
+                        f" 🚨 [{consec_flags_by_id[rid]}]"
+                        if consec_flags_by_id[rid]
+                        else ""
+                    )
                 ),
                 key="swap_manager_target_id",
             )
@@ -2322,8 +2727,11 @@ def _render_shift_swap_portal_tab(
                         status_payload,
                         auth_context=auth_ctx,
                         allow_revert=bool(pending_clicked and can_reset_pending),
-                        persisted_smtp_config=status_email_snap["persisted_smtp_config"] or None,
-                        ephemeral_smtp_password=status_email_snap["ephemeral_smtp_password"],
+                        persisted_smtp_config=status_email_snap["persisted_smtp_config"]
+                        or None,
+                        ephemeral_smtp_password=status_email_snap[
+                            "ephemeral_smtp_password"
+                        ],
                     )
                 )
                 req_obj = mut_res.request
@@ -2382,8 +2790,23 @@ def _render_shift_swap_portal_tab(
                     f"Request **{mut_res.id}** marked as **{mut_res.status}**{sched_msg} and email notifications dispatched!"
                 )
                 st.rerun()
-            except (AuthorizationError, SwapConflictError, ValueError, LookupError) as exc:
+            except (
+                AuthorizationError,
+                SwapConflictError,
+                ValueError,
+                LookupError,
+            ) as exc:
                 st.error(f"Failed to update status for {selected_req_id}: {exc}")
-            except (SQLAlchemyError, DatabaseConfigurationError, OSError, TimeoutError, RuntimeError):
-                logger.exception("Failed to update swap status for %s.", selected_req_id)
-                st.error(f"Failed to update status for {selected_req_id} due to a server error.")
+            except (
+                SQLAlchemyError,
+                DatabaseConfigurationError,
+                OSError,
+                TimeoutError,
+                RuntimeError,
+            ):
+                logger.exception(
+                    "Failed to update swap status for %s.", selected_req_id
+                )
+                st.error(
+                    f"Failed to update status for {selected_req_id} due to a server error."
+                )
