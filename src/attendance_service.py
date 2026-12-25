@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 import streamlit as st
 from sqlalchemy import and_, delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.attributes import flag_modified
 
 from src.attendance_time import coerce_db_utc_datetime, normalize_aware_utc_datetime
 from src.auth import AuthContext, AuthorizationError, require_manager
@@ -482,6 +483,44 @@ async def _db_update_tardiness_excused(
         await init_db()
 
     async def _run(db: AsyncSession) -> dict[str, Any]:
+        async def _lock_tardy_slot_siblings(
+            cal_iso: str, drv_lower: str, base_shift: str
+        ) -> list[TardinessRecordORM]:
+            sib_rows = (
+                (
+                    await db.execute(
+                        select(TardinessRecordORM)
+                        .where(
+                            and_(
+                                TardinessRecordORM.calendar_date == cal_iso,
+                                func.lower(TardinessRecordORM.driver) == drv_lower,
+                            )
+                        )
+                        .order_by(TardinessRecordORM.id.asc())
+                        .with_for_update()
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            return [
+                r for r in sib_rows if normalize_raw_shift(r.shift) == base_shift
+            ]
+
+        def _tardy_slot_winner(
+            rows: list[TardinessRecordORM],
+        ) -> TardinessRecordORM | None:
+            if not rows:
+                return None
+            return max(
+                rows,
+                key=lambda r: (
+                    coerce_db_utc_datetime(r.created_at)
+                    or datetime.min.replace(tzinfo=UTC),
+                    int(r.id),
+                ),
+            )
+
         if record_id is not None:
             stmt = (
                 select(TardinessRecordORM)
@@ -491,6 +530,11 @@ async def _db_update_tardiness_excused(
             tardy_orm = (await db.execute(stmt)).scalars().first()
             if tardy_orm is None:
                 raise LookupError(f"Tardiness record id={record_id} not found.")
+            siblings = await _lock_tardy_slot_siblings(
+                str(tardy_orm.calendar_date),
+                normalize_driver_name(tardy_orm.driver).strip().lower(),
+                normalize_raw_shift(tardy_orm.shift),
+            )
         else:
             iso_clean = str(calendar_date_iso or "").strip()[:10]
             norm_drv = normalize_driver_name(str(driver_name or "")).strip()
@@ -501,19 +545,17 @@ async def _db_update_tardiness_excused(
                     "calendar_date_iso, driver_name, vehicle_id, and shift_key are required "
                     "when record_id is None."
                 )
-            nat_stmt = (
-                select(TardinessRecordORM)
-                .where(
-                    and_(
-                        TardinessRecordORM.calendar_date == iso_clean,
-                        func.lower(TardinessRecordORM.driver) == norm_drv.lower(),
-                        TardinessRecordORM.vehicle == clean_veh,
-                        TardinessRecordORM.shift == clean_shift,
-                    )
-                )
-                .with_for_update()
+            siblings = await _lock_tardy_slot_siblings(
+                iso_clean, norm_drv.lower(), normalize_raw_shift(clean_shift)
             )
-            tardy_orm = (await db.execute(nat_stmt)).scalars().first()
+            tardy_orm = next(
+                (
+                    r
+                    for r in siblings
+                    if r.vehicle == clean_veh and r.shift == clean_shift
+                ),
+                None,
+            )
             if tardy_orm is None:
                 raise LookupError(
                     f"Tardiness record for ({iso_clean}, {norm_drv}, {clean_veh}, {clean_shift}) not found."
@@ -527,9 +569,30 @@ async def _db_update_tardiness_excused(
                 "was already updated by another session. Refresh to view the current classification."
             )
 
+        winner = _tardy_slot_winner(siblings)
+        is_winner = winner is None or int(winner.id) == int(tardy_orm.id)
+        has_metadata_edit = (
+            notes is not None
+            or norm_sched is not None
+            or norm_arr is not None
+            or norm_minutes is not None
+        )
+        superseded_metadata_only = (
+            not is_winner
+            and bool(tardy_orm.is_excused) == validated_excused
+            and has_metadata_edit
+        )
         tardy_orm.is_excused = validated_excused
         tardy_orm.incident_category = validated_category
-        tardy_orm.created_at = datetime.now(UTC)
+        if not superseded_metadata_only:
+            tardy_orm.created_at = datetime.now(UTC)
+            for sib in siblings:
+                if int(sib.id) != int(tardy_orm.id):
+                    sib.is_excused = validated_excused
+                    sib.incident_category = validated_category
+                    flag_modified(sib, "created_at")
+        else:
+            flag_modified(tardy_orm, "created_at")
         if norm_sched is not None:
             tardy_orm.scheduled_start_time = norm_sched
         if norm_arr is not None:

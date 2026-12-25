@@ -3655,6 +3655,43 @@ async def _execute_update_call_out_excused(
 
     async def _run(db: AsyncSession) -> CallOutRecordResponse:
         now_utc = datetime.now(UTC)
+
+        async def _lock_slot_siblings(
+            cal_iso: str, drv_lower: str, base_shift: str
+        ) -> list[CallOutRecordORM]:
+            sib_rows = (
+                (
+                    await db.execute(
+                        select(CallOutRecordORM)
+                        .where(
+                            and_(
+                                CallOutRecordORM.calendar_date == cal_iso,
+                                func.lower(CallOutRecordORM.driver) == drv_lower,
+                            )
+                        )
+                        .order_by(CallOutRecordORM.id.asc())
+                        .with_for_update()
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            return [
+                r for r in sib_rows if normalize_raw_shift(r.shift) == base_shift
+            ]
+
+        def _slot_winner(rows: list[CallOutRecordORM]) -> CallOutRecordORM | None:
+            if not rows:
+                return None
+            return max(
+                rows,
+                key=lambda r: (
+                    coerce_db_utc_datetime(r.created_at)
+                    or datetime.min.replace(tzinfo=UTC),
+                    int(r.id),
+                ),
+            )
+
         if record_id is not None:
             stmt = (
                 select(CallOutRecordORM)
@@ -3664,6 +3701,12 @@ async def _execute_update_call_out_excused(
             co_orm = (await db.execute(stmt)).scalars().first()
             if co_orm is None:
                 raise LookupError(f"Call-out record id={record_id} not found.")
+            siblings = await _lock_slot_siblings(
+                str(co_orm.calendar_date),
+                normalize_driver_name(co_orm.driver).strip().lower(),
+                normalize_raw_shift(co_orm.shift),
+            )
+            winner = _slot_winner(siblings)
             if expected_is_excused is not None and bool(co_orm.is_excused) != bool(
                 expected_is_excused
             ):
@@ -3671,9 +3714,33 @@ async def _execute_update_call_out_excused(
                     f"Call-out for {co_orm.driver} on {co_orm.calendar_date} was already "
                     "updated by another session. Refresh to view the current classification."
                 )
+            is_winner = winner is None or int(winner.id) == int(co_orm.id)
+            has_metadata_edit = (
+                notes is not None
+                or norm_sched is not None
+                or norm_canc is not None
+                or norm_notice is not None
+            )
+            superseded_metadata_only = (
+                not is_winner
+                and bool(co_orm.is_excused) == validated_excused
+                and has_metadata_edit
+            )
             co_orm.is_excused = validated_excused
             co_orm.incident_category = validated_category
-            co_orm.created_at = now_utc
+            if not superseded_metadata_only:
+                # Reclassification updates the slot winner and aligns sibling rows
+                # so the slot never splits across Scorecard/Ranking readers.
+                co_orm.created_at = now_utc
+                for sib in siblings:
+                    if int(sib.id) != int(co_orm.id):
+                        sib.is_excused = validated_excused
+                        sib.incident_category = validated_category
+                        flag_modified(sib, "created_at")
+            else:
+                # Prevent SQLAlchemy's `onupdate=func.now()` from bumping a superseded
+                # row past the current slot winner on a metadata-only edit.
+                flag_modified(co_orm, "created_at")
             if norm_sched is not None:
                 co_orm.scheduled_start_time = norm_sched
             if norm_canc is not None:
@@ -3695,19 +3762,18 @@ async def _execute_update_call_out_excused(
                     "driver_name, vehicle_id, and shift are required when record_id is None."
                 )
 
-            nat_stmt = (
-                select(CallOutRecordORM)
-                .where(
-                    and_(
-                        CallOutRecordORM.calendar_date == iso_clean,
-                        func.lower(CallOutRecordORM.driver) == norm_drv.lower(),
-                        CallOutRecordORM.vehicle == clean_veh,
-                        CallOutRecordORM.shift == clean_shift,
-                    )
-                )
-                .with_for_update()
+            siblings = await _lock_slot_siblings(
+                iso_clean, norm_drv.lower(), normalize_raw_shift(clean_shift)
             )
-            co_orm = (await db.execute(nat_stmt)).scalars().first()
+            winner = _slot_winner(siblings)
+            co_orm = next(
+                (
+                    r
+                    for r in siblings
+                    if r.vehicle == clean_veh and r.shift == clean_shift
+                ),
+                None,
+            )
             if co_orm is not None:
                 if expected_is_excused is not None and bool(co_orm.is_excused) != bool(
                     expected_is_excused
@@ -3716,9 +3782,29 @@ async def _execute_update_call_out_excused(
                         f"Call-out for {co_orm.driver} on {co_orm.calendar_date} was already "
                         "updated by another session. Refresh to view the current classification."
                     )
+                is_winner = winner is None or int(winner.id) == int(co_orm.id)
+                has_metadata_edit = (
+                    notes is not None
+                    or norm_sched is not None
+                    or norm_canc is not None
+                    or norm_notice is not None
+                )
+                superseded_metadata_only = (
+                    not is_winner
+                    and bool(co_orm.is_excused) == validated_excused
+                    and has_metadata_edit
+                )
                 co_orm.is_excused = validated_excused
                 co_orm.incident_category = validated_category
-                co_orm.created_at = now_utc
+                if not superseded_metadata_only:
+                    co_orm.created_at = now_utc
+                    for sib in siblings:
+                        if int(sib.id) != int(co_orm.id):
+                            sib.is_excused = validated_excused
+                            sib.incident_category = validated_category
+                            flag_modified(sib, "created_at")
+                else:
+                    flag_modified(co_orm, "created_at")
                 if norm_sched is not None:
                     co_orm.scheduled_start_time = norm_sched
                 if norm_canc is not None:
@@ -3766,6 +3852,10 @@ async def _execute_update_call_out_excused(
                     created_at=now_utc,
                 )
                 db.add(co_orm)
+                for sib in siblings:
+                    sib.is_excused = validated_excused
+                    sib.incident_category = validated_category
+                    flag_modified(sib, "created_at")
 
         if session is None:
             await db.commit()

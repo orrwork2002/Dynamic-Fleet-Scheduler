@@ -251,6 +251,21 @@ def format_audit_payload_summary(payload: Mapping[str, Any] | None) -> str:
     return "; ".join(parts) if parts else "—"
 
 
+def _attendance_item_key(item: UnifiedIncidentRecordDTO) -> str:
+    """Returns a stable deterministic key for a DB-backed or grid-only attendance item."""
+    if item.record_id is not None:
+        return f"{item.source_kind}:{int(item.record_id)}"
+    return (
+        f"{item.source_kind}:grid:{item.shift_date.isoformat()}:"
+        f"{item.driver_identity.canonical_key}:"
+        f"{item.scheduled_vehicle_id or ''}:{item.scheduled_shift_key or ''}"
+    )
+
+
+def _incident_record_tag(item: UnifiedIncidentRecordDTO) -> str:
+    return f"#{item.record_id}" if item.record_id is not None else "(Grid)"
+
+
 def filter_unified_incidents(
     items: Sequence[UnifiedIncidentRecordDTO],
     *,
@@ -263,10 +278,10 @@ def filter_unified_incidents(
     if source_filter not in _SOURCE_LABEL_TO_KIND:
         raise ValueError(f"Unsupported source filter: {source_filter!r}")
 
-    seen_keys: set[tuple[str, int]] = set()
+    seen_keys: set[str] = set()
     filtered: list[UnifiedIncidentRecordDTO] = []
     for item in items:
-        dedup_key = (item.source_kind, int(item.record_id))
+        dedup_key = _attendance_item_key(item)
         if dedup_key in seen_keys:
             continue
         seen_keys.add(dedup_key)
@@ -569,11 +584,15 @@ def submit_soft_delete_performance_exception(
 def submit_reclassify_attendance_incident(
     *,
     incident_kind: str,
-    record_id: int,
+    record_id: int | None = None,
     is_excused: bool,
     expected_is_excused: bool | None = None,
     incident_category: str | None = None,
     notes: str | None = None,
+    calendar_date: str | None = None,
+    driver_name: str | None = None,
+    vehicle_id: str | None = None,
+    shift_key: str | None = None,
     auth_context: AuthContext | None = None,
     db_degraded: bool = False,
     session_factory: SessionFactory | None = None,
@@ -607,9 +626,13 @@ def submit_reclassify_attendance_incident(
         reclassify_attendance_incident(
             incident_kind=typed_kind,
             is_excused=excused_bool,
-            record_id=int(record_id),
+            record_id=int(record_id) if record_id is not None else None,
             incident_category=resolved_category,
             notes=clean_notes,
+            calendar_date=calendar_date,
+            driver_name=driver_name,
+            vehicle_id=vehicle_id,
+            shift_key=shift_key,
             expected_is_excused=expected_is_excused,
             auth_context=ctx,
             session_factory=session_factory,
@@ -932,8 +955,15 @@ def _render_edit_and_soft_delete_section(
         st.info("No active performance exceptions in the current view to edit.")
         return None, None, None
 
-    exc_ids = [int(item.record_id) for item in active_exceptions]
-    exc_by_id = {int(item.record_id): item for item in active_exceptions}
+    exc_ids = [int(item.record_id) for item in active_exceptions if item.record_id is not None]
+    exc_by_id = {
+        int(item.record_id): item
+        for item in active_exceptions
+        if item.record_id is not None
+    }
+    if not exc_ids:
+        st.info("No active performance exceptions in the current view to edit.")
+        return None, None, None
 
     if st.session_state.get("perf_exc_edit_target_id") not in exc_by_id:
         st.session_state["perf_exc_edit_target_id"] = exc_ids[0]
@@ -1167,12 +1197,8 @@ def _render_attendance_reclassification_section(
         )
         return None, None
 
-    att_keys = [
-        f"{item.source_kind}:{int(item.record_id)}" for item in attendance_items
-    ]
-    att_by_key = {
-        f"{item.source_kind}:{int(item.record_id)}": item for item in attendance_items
-    }
+    att_keys = [_attendance_item_key(item) for item in attendance_items]
+    att_by_key = {_attendance_item_key(item): item for item in attendance_items}
 
     if st.session_state.get("perf_exc_reclass_target_key") not in att_by_key:
         st.session_state["perf_exc_reclass_target_key"] = att_keys[0]
@@ -1183,7 +1209,7 @@ def _render_attendance_reclassification_section(
             options=att_keys,
             index=0,
             format_func=lambda k: (
-                f"{format_source_badge(att_by_key[str(k)].source_kind)} #{att_by_key[str(k)].record_id} · "
+                f"{format_source_badge(att_by_key[str(k)].source_kind)} {_incident_record_tag(att_by_key[str(k)])} · "
                 f"{att_by_key[str(k)].shift_date.isoformat()} · "
                 f"{format_driver_display_badge(att_by_key[str(k)].driver_identity)} · "
                 f"{'Excused' if att_by_key[str(k)].is_excused else 'Unexcused'}"
@@ -1233,11 +1259,18 @@ def _render_attendance_reclassification_section(
         try:
             updated_att = submit_reclassify_attendance_incident(
                 incident_kind=att_item.source_kind,
-                record_id=int(att_item.record_id),
+                record_id=att_item.record_id,
                 is_excused=reclass_is_excused,
                 expected_is_excused=expected_excused,
                 incident_category=reclass_cat,
                 notes=reclass_notes,
+                calendar_date=att_item.shift_date.isoformat(),
+                driver_name=(
+                    att_item.driver_identity.scheduler_driver_name
+                    or att_item.driver_identity.display_label
+                ),
+                vehicle_id=att_item.scheduled_vehicle_id,
+                shift_key=att_item.scheduled_shift_key,
                 auth_context=ctx,
                 db_degraded=db_degraded,
                 session_factory=session_factory,
@@ -1263,7 +1296,7 @@ def _render_attendance_reclassification_section(
 
         st.session_state.pop("perf_exc_reclass_loaded_key", None)
         status_txt = "Excused" if updated_att.is_excused else "Unexcused"
-        msg = f"Reclassified {format_source_badge(att_item.source_kind)} #{att_item.record_id} to {status_txt}."
+        msg = f"Reclassified {format_source_badge(att_item.source_kind)} {_incident_record_tag(att_item)} to {status_txt}."
         st.success(msg)
         return "reclassified", msg
 
@@ -1454,8 +1487,16 @@ def render_performance_exceptions_view(
                 "No performance exception entries in the current view to inspect audit history."
             )
         else:
-            exc_ids = [int(item.record_id) for item in exception_items]
-            exc_by_id = {int(item.record_id): item for item in exception_items}
+            exc_ids = [
+                int(item.record_id)
+                for item in exception_items
+                if item.record_id is not None
+            ]
+            exc_by_id = {
+                int(item.record_id): item
+                for item in exception_items
+                if item.record_id is not None
+            }
 
             if st.session_state.get("perf_exc_selected_audit_id") not in exc_by_id:
                 st.session_state["perf_exc_selected_audit_id"] = exc_ids[0]

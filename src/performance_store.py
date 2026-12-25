@@ -45,6 +45,7 @@ from src.models import (
     DriverProfile,
     get_hub_today,
     normalize_driver_name,
+    normalize_raw_shift,
 )
 from src.performance_engine import (
     build_scorecard_metric_inputs,
@@ -78,7 +79,9 @@ from src.performance_models import (
 from src.schedule_ledger_store import (
     EVENT_INVALID_CALLOUT_DATE,
     EVENT_INVALID_TARDINESS_DATE,
+    SlotKey,
     load_schedule_and_attendance_in_session,
+    load_schedule_slots_in_session,
     parse_iso_ledger_date,
 )
 
@@ -1030,7 +1033,7 @@ class UnifiedIncidentRecordDTO:
     """Unified read-only projection across call-outs, tardiness, and performance exceptions."""
 
     source_kind: Literal["callout", "tardiness", "performance_exception"]
-    record_id: int
+    record_id: int | None
     driver_identity: CanonicalDriverIdentity
     shift_date: date
     category: str
@@ -2260,7 +2263,7 @@ async def list_unified_incidents_in_session(
     include_inactive: bool = False,
 ) -> tuple[UnifiedIncidentRecordDTO, ...]:
     """Lists verified call-outs, verified tardies, and manual performance exceptions together."""
-    require_explicit_manager(auth_context)
+    ctx = require_explicit_manager(auth_context)
     archived_labels, scheduler_display_names = await _load_identity_display_lookups(
         session
     )
@@ -2317,44 +2320,143 @@ async def list_unified_incidents_in_session(
         "scheduler:"
     )
     if include_attendance:
-        co_stmt = select(CallOutRecordORM)
-        td_stmt = select(TardinessRecordORM)
-        if window is not None:
-            start_iso = window.start_date.isoformat()
-            end_iso = window.end_date.isoformat()
-            co_stmt = co_stmt.where(
-                CallOutRecordORM.calendar_date >= start_iso,
-                CallOutRecordORM.calendar_date <= end_iso,
+        if window is not None and clean_driver_key is None:
+            ledger = await load_schedule_and_attendance_in_session(
+                session,
+                start_date=window.start_date,
+                end_date=window.end_date,
+                auth_context=ctx,
             )
-            td_stmt = td_stmt.where(
-                TardinessRecordORM.calendar_date >= start_iso,
-                TardinessRecordORM.calendar_date <= end_iso,
-            )
+            for ev in ledger.callout_events_by_slot.values():
+                display_name = scheduler_display_names.get(
+                    ev.driver_name.lower(), ev.driver_name
+                )
+                ident = CanonicalDriverIdentity.for_scheduler(display_name)
+                items.append(
+                    UnifiedIncidentRecordDTO(
+                        source_kind="callout",
+                        record_id=ev.record_id,
+                        driver_identity=ident,
+                        shift_date=ev.shift_date,
+                        category=ev.incident_category,
+                        is_excused=ev.is_excused,
+                        is_active=True,
+                        notes=ev.notes or "",
+                        scheduled_vehicle_id=ev.scheduled_vehicle_id,
+                        scheduled_shift_key=ev.scheduled_shift_key,
+                        notice_minutes=ev.notice_minutes,
+                    )
+                )
+            for ev in ledger.tardiness_events_by_slot.values():
+                display_name = scheduler_display_names.get(
+                    ev.driver_name.lower(), ev.driver_name
+                )
+                ident = CanonicalDriverIdentity.for_scheduler(display_name)
+                items.append(
+                    UnifiedIncidentRecordDTO(
+                        source_kind="tardiness",
+                        record_id=ev.record_id,
+                        driver_identity=ident,
+                        shift_date=ev.shift_date,
+                        category=ev.incident_category,
+                        is_excused=ev.is_excused,
+                        is_active=True,
+                        notes=ev.notes or "",
+                        scheduled_vehicle_id=ev.scheduled_vehicle_id,
+                        scheduled_shift_key=ev.scheduled_shift_key,
+                        minutes_late=ev.minutes_late,
+                    )
+                )
+        else:
+            # Per-slot resolution matching `schedule_ledger_store` (oldest -> newest
+            # so latest (created_at, id) wins per (date, driver_lower, base_shift))
+            # while preserving clean_driver_key filtering before date diagnostics.
+            co_by_slot: dict[SlotKey, UnifiedIncidentRecordDTO] = {}
+            if window is not None:
+                slots_snapshot = await load_schedule_slots_in_session(
+                    session,
+                    start_date=window.start_date,
+                    end_date=window.end_date,
+                    auth_context=ctx,
+                )
+                for slot_key, co_slot in slots_snapshot.grid_callout_slots.items():
+                    cal_iso, _drv_lower, _base_shift = slot_key
+                    display_name = scheduler_display_names.get(
+                        co_slot.driver_name.lower(), co_slot.driver_name
+                    )
+                    ident = CanonicalDriverIdentity.for_scheduler(display_name)
+                    if (
+                        clean_driver_key is not None
+                        and ident.canonical_key != clean_driver_key
+                    ):
+                        continue
+                    co_by_slot[slot_key] = UnifiedIncidentRecordDTO(
+                        source_kind="callout",
+                        record_id=None,
+                        driver_identity=ident,
+                        shift_date=date.fromisoformat(cal_iso),
+                        category="unexcused_callout",
+                        is_excused=False,
+                        is_active=True,
+                        notes="",
+                        scheduled_vehicle_id=co_slot.vehicle_id or None,
+                        scheduled_shift_key=co_slot.raw_shift or None,
+                    )
 
-        co_rows = (await session.execute(co_stmt)).scalars().all()
-        for co in co_rows:
-            norm_drv = normalize_driver_name(co.driver).strip()
-            if not norm_drv:
-                continue
-            display_name = scheduler_display_names.get(norm_drv.lower(), norm_drv)
-            ident = CanonicalDriverIdentity.for_scheduler(display_name)
-            if clean_driver_key is not None and ident.canonical_key != clean_driver_key:
-                continue
-            s_dt = parse_iso_ledger_date(
-                co.calendar_date,
-                event=EVENT_INVALID_CALLOUT_DATE,
-                source_table="call_out_records",
-                record_id=co.id,
+            co_stmt = select(CallOutRecordORM).order_by(
+                CallOutRecordORM.created_at.asc(),
+                CallOutRecordORM.id.asc(),
             )
-            if s_dt is None or (window is not None and not window.contains(s_dt)):
-                continue
-            items.append(
-                UnifiedIncidentRecordDTO(
+            td_stmt = select(TardinessRecordORM).order_by(
+                TardinessRecordORM.created_at.asc(),
+                TardinessRecordORM.id.asc(),
+            )
+            if window is not None:
+                start_iso = window.start_date.isoformat()
+                end_iso = window.end_date.isoformat()
+                co_stmt = co_stmt.where(
+                    CallOutRecordORM.calendar_date >= start_iso,
+                    CallOutRecordORM.calendar_date <= end_iso,
+                )
+                td_stmt = td_stmt.where(
+                    TardinessRecordORM.calendar_date >= start_iso,
+                    TardinessRecordORM.calendar_date <= end_iso,
+                )
+
+            co_rows = (await session.execute(co_stmt)).scalars().all()
+            for co in co_rows:
+                norm_drv = normalize_driver_name(co.driver).strip()
+                if not norm_drv:
+                    continue
+                display_name = scheduler_display_names.get(norm_drv.lower(), norm_drv)
+                ident = CanonicalDriverIdentity.for_scheduler(display_name)
+                if (
+                    clean_driver_key is not None
+                    and ident.canonical_key != clean_driver_key
+                ):
+                    continue
+                s_dt = parse_iso_ledger_date(
+                    co.calendar_date,
+                    event=EVENT_INVALID_CALLOUT_DATE,
+                    source_table="call_out_records",
+                    record_id=co.id,
+                )
+                if s_dt is None or (window is not None and not window.contains(s_dt)):
+                    continue
+                slot_key = (
+                    s_dt.isoformat(),
+                    norm_drv.lower(),
+                    normalize_raw_shift(co.shift),
+                )
+                co_by_slot[slot_key] = UnifiedIncidentRecordDTO(
                     source_kind="callout",
                     record_id=int(co.id),
                     driver_identity=ident,
                     shift_date=s_dt,
-                    category=str(co.incident_category),
+                    category=str(
+                        co.incident_category
+                        or ("excused_other" if co.is_excused else "unexcused_callout")
+                    ),
                     is_excused=bool(co.is_excused),
                     is_active=True,
                     notes=co.notes or "",
@@ -2368,32 +2470,42 @@ async def list_unified_incidents_in_session(
                     created_at_utc=coerce_db_utc_datetime(co.created_at),
                     updated_at_utc=coerce_db_utc_datetime(co.created_at),
                 )
-            )
 
-        td_rows = (await session.execute(td_stmt)).scalars().all()
-        for td in td_rows:
-            norm_drv = normalize_driver_name(td.driver).strip()
-            if not norm_drv:
-                continue
-            display_name = scheduler_display_names.get(norm_drv.lower(), norm_drv)
-            ident = CanonicalDriverIdentity.for_scheduler(display_name)
-            if clean_driver_key is not None and ident.canonical_key != clean_driver_key:
-                continue
-            s_dt = parse_iso_ledger_date(
-                td.calendar_date,
-                event=EVENT_INVALID_TARDINESS_DATE,
-                source_table="tardiness_records",
-                record_id=td.id,
-            )
-            if s_dt is None or (window is not None and not window.contains(s_dt)):
-                continue
-            items.append(
-                UnifiedIncidentRecordDTO(
+            td_by_slot: dict[SlotKey, UnifiedIncidentRecordDTO] = {}
+            td_rows = (await session.execute(td_stmt)).scalars().all()
+            for td in td_rows:
+                norm_drv = normalize_driver_name(td.driver).strip()
+                if not norm_drv:
+                    continue
+                display_name = scheduler_display_names.get(norm_drv.lower(), norm_drv)
+                ident = CanonicalDriverIdentity.for_scheduler(display_name)
+                if (
+                    clean_driver_key is not None
+                    and ident.canonical_key != clean_driver_key
+                ):
+                    continue
+                s_dt = parse_iso_ledger_date(
+                    td.calendar_date,
+                    event=EVENT_INVALID_TARDINESS_DATE,
+                    source_table="tardiness_records",
+                    record_id=td.id,
+                )
+                if s_dt is None or (window is not None and not window.contains(s_dt)):
+                    continue
+                slot_key = (
+                    s_dt.isoformat(),
+                    norm_drv.lower(),
+                    normalize_raw_shift(td.shift),
+                )
+                td_by_slot[slot_key] = UnifiedIncidentRecordDTO(
                     source_kind="tardiness",
                     record_id=int(td.id),
                     driver_identity=ident,
                     shift_date=s_dt,
-                    category=str(td.incident_category),
+                    category=str(
+                        td.incident_category
+                        or ("excused_tardy" if td.is_excused else "unexcused_tardy")
+                    ),
                     is_excused=bool(td.is_excused),
                     is_active=True,
                     notes=td.notes or "",
@@ -2405,14 +2517,18 @@ async def list_unified_incidents_in_session(
                     created_at_utc=coerce_db_utc_datetime(td.created_at),
                     updated_at_utc=coerce_db_utc_datetime(td.created_at),
                 )
-            )
+
+            items.extend(co_by_slot.values())
+            items.extend(td_by_slot.values())
 
     items.sort(
         key=lambda i: (
             i.shift_date,
             i.driver_identity.display_label.lower(),
             i.source_kind,
-            i.record_id,
+            i.record_id if i.record_id is not None else -1,
+            i.scheduled_vehicle_id or "",
+            i.scheduled_shift_key or "",
         ),
         reverse=True,
     )

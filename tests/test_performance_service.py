@@ -718,6 +718,28 @@ async def test_single_read_model_blocks_duplicates_exceptions_requests_and_archi
         "tardiness",
         "performance_exception",
     }
+    # Canonical per-slot resolution: Alex's Dec 12 call-out (excused winner) and
+    # Dec 15 / Dec 17 tardies each appear once with their effective classification.
+    alex_unified_co = [
+        u
+        for u in unified
+        if u.source_kind == "callout"
+        and u.driver_identity.canonical_key == "scheduler:alex"
+    ]
+    alex_unified_td = [
+        u
+        for u in unified
+        if u.source_kind == "tardiness"
+        and u.driver_identity.canonical_key == "scheduler:alex"
+    ]
+    assert len(alex_unified_co) == 1
+    assert alex_unified_co[0].shift_date == date(2026, 12, 12)
+    assert alex_unified_co[0].is_excused is True
+    assert len(alex_unified_td) == 2
+    assert {(u.shift_date, u.is_excused) for u in alex_unified_td} == {
+        (date(2026, 12, 15), True),
+        (date(2026, 12, 17), False),
+    }
     batches = await list_import_batches(auth_context=_MGR, session_factory=factory)
     assert len(batches) == 2
     committed_only = await list_import_batches(
@@ -974,7 +996,7 @@ async def test_background_thread_execution_reads_zero_streamlit_session_state(
     )
     assert tot_shifts == 4
     assert alex_shifts == 2
-    assert inc_cnt >= 4
+    assert inc_cnt == 3  # 1 resolved Dec 12 call-out + 2 resolved Dec 15/17 tardies
     assert batch_cnt == 2
     assert rank_cnt == 1
 
@@ -2956,3 +2978,156 @@ async def test_rem02_inactive_roster_driver_excluded_from_active_keys_and_snapsh
         session_factory=factory,
     )
     assert snap.kpi_payload["is_active_roster"] is False
+
+
+@pytest.mark.asyncio
+async def test_rem03_unified_incidents_per_slot_resolution_grid_callout_and_superseded_edit(
+    async_db_engine: AsyncEngine,
+) -> None:
+    """REM-03 (44.1-H2): Unified incidents match canonical per-slot resolution + grid call-outs."""
+    from src.performance_service import reclassify_attendance_incident
+    from src.swap_routes import update_call_out_excused
+
+    factory = async_sessionmaker(
+        bind=async_db_engine, class_=AsyncSession, expire_on_commit=False
+    )
+    win = DateWindow(date(2026, 12, 1), date(2026, 12, 14))
+    async with factory() as db:
+        db.add(
+            DriverProfileORM(
+                name="Alex",
+                shift_type="Morning",
+                status="Active",
+                avail_days_per_wk=5,
+                min_wkly=3,
+                max_wkly=5,
+                target_2wk=8,
+                target_w1=4,
+                target_w2=4,
+                hard_min_wkly=2,
+            )
+        )
+        # Two same-day/same-shift call-outs on 2026-12-01:
+        # Row 1 (V1 Morning, unexcused @ 11:00Z) superseded by Row 2 (V2 Morning, excused @ 14:00Z).
+        co_old = CallOutRecordORM(
+            week_of="2026-12-01",
+            day_idx=0,
+            day_label="Tue 1st",
+            calendar_date="2026-12-01",
+            vehicle="V1",
+            shift="Morning",
+            driver="Alex",
+            is_excused=False,
+            incident_category="unexcused_callout",
+            notes="Initial unexcused row",
+            created_at=datetime(2026, 12, 1, 11, 0, tzinfo=UTC),
+        )
+        co_win = CallOutRecordORM(
+            week_of="2026-12-01",
+            day_idx=0,
+            day_label="Tue 1st",
+            calendar_date="2026-12-01",
+            vehicle="V2",
+            shift="Morning",
+            driver="Alex",
+            is_excused=True,
+            incident_category="excused_sick",
+            notes="Later excused row",
+            created_at=datetime(2026, 12, 1, 14, 0, tzinfo=UTC),
+        )
+        # Grid-only "CALLED OUT: Alex" slot on 2026-12-02 in ActiveScheduleMetadataORM(1)
+        db.add(
+            CycleDateConfigORM(
+                id=1, week1_start=date(2026, 12, 1), cycle_length_days=14
+            )
+        )
+        db.add(
+            ActiveScheduleMetadataORM(
+                id=PRIMARY_ACTIVE_META_ID,
+                status="OPTIMAL",
+                grid_lookup_serialized={
+                    "1|V1|Morning": _format_called_out_cell("Alex"),
+                },
+                driver_lookup_serialized={},
+            )
+        )
+        db.add_all([co_old, co_win])
+        await db.commit()
+        co_old_id = int(co_old.id)
+        co_win_id = int(co_win.id)
+
+    unified = await list_unified_incidents_and_exceptions(
+        window=win, auth_context=_MGR, session_factory=factory
+    )
+    scorecard = await load_driver_scorecard(
+        "scheduler:alex",
+        window=win,
+        as_of_date=date(2026, 12, 14),
+        auth_context=_MGR,
+        session_factory=factory,
+    )
+
+    co_items = [u for u in unified if u.source_kind == "callout"]
+    dec01_items = [u for u in co_items if u.shift_date == date(2026, 12, 1)]
+    dec02_items = [u for u in co_items if u.shift_date == date(2026, 12, 2)]
+
+    # Exactly 1 effective call-out on Dec 1 (excused winner) matching scorecard.attendance
+    assert len(dec01_items) == 1
+    assert dec01_items[0].record_id == co_win_id
+    assert dec01_items[0].is_excused is True
+    assert scorecard.attendance.excused_absences == 1
+
+    # Exactly 1 grid-only call-out on Dec 2 (record_id=None, unexcused)
+    assert len(dec02_items) == 1
+    assert dec02_items[0].record_id is None
+    assert dec02_items[0].is_excused is False
+    assert dec02_items[0].scheduled_vehicle_id == "V1"
+    assert dec02_items[0].scheduled_shift_key == "Morning"
+    assert scorecard.attendance.unexcused_absences == 1
+
+    # Reclassifying the grid-only call-out materializes it as Excused
+    reclass_dto = await reclassify_attendance_incident(
+        incident_kind="callout",
+        is_excused=True,
+        record_id=None,
+        incident_category="excused_other",
+        calendar_date="2026-12-02",
+        driver_name="Alex",
+        vehicle_id="V1",
+        shift_key="Morning",
+        auth_context=_MGR,
+        session_factory=factory,
+    )
+    assert reclass_dto.is_excused is True
+
+    # Editing the superseded Dec 1 row must NOT flip Dec 1 back to Unexcused
+    async with factory() as db:
+        await update_call_out_excused(
+            co_old_id,
+            is_excused=False,
+            incident_category="unexcused_callout",
+            notes="Edited superseded note",
+            session=db,
+            auth_context=_MGR,
+        )
+        await db.commit()
+
+    unified_after = await list_unified_incidents_and_exceptions(
+        window=win, auth_context=_MGR, session_factory=factory
+    )
+    dec01_after = [
+        u
+        for u in unified_after
+        if u.source_kind == "callout" and u.shift_date == date(2026, 12, 1)
+    ]
+    assert len(dec01_after) == 1
+    assert dec01_after[0].is_excused is True
+    scorecard_after = await load_driver_scorecard(
+        "scheduler:alex",
+        window=win,
+        as_of_date=date(2026, 12, 14),
+        auth_context=_MGR,
+        session_factory=factory,
+    )
+    assert scorecard_after.attendance.excused_absences == 2
+    assert scorecard_after.attendance.unexcused_absences == 0
