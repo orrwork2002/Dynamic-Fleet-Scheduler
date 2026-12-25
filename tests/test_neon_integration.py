@@ -71,6 +71,7 @@ from src.auth_store import (
     DriverPinAlreadySetError,
     get_driver_pin_status,
 )
+from src.board_actions import BoardSlotRef, submit_open_shift_pickup_db
 from src.database import (
     ARCHIVE_SNAPSHOTS_META_ID,
     DRAFT_SANDBOX_META_ID,
@@ -125,6 +126,7 @@ from src.history_store import (
     save_persistent_app_state,
 )
 from src.models import (
+    OPEN_SHIFT_LABEL,
     SEAT_2_SUFFIX,
     AssignmentRecord,
     CycleDateConfig,
@@ -5768,3 +5770,103 @@ async def test_neon_swap_concurrency_approve_vs_submit_revalidation_no_deadlock(
             await v_sess.rollback()
         else:
             assert await v_sess.get(SwapRequest, "SWP-113") is None
+
+
+@pytest.mark.asyncio
+async def test_neon_open_shift_pickup_vs_swap_status_update_no_deadlock(
+    neon_migrated_factory: tuple[async_sessionmaker[AsyncSession], AsyncEngine, str],
+) -> None:
+    """Two PG sessions racing update_swap_status_db(Approve SWP-P1) vs submit_open_shift_pickup_db(same slot) never deadlock."""
+    factory, schema_engine, schema_name = neon_migrated_factory
+    await _assert_current_schema(schema_engine, schema_name)
+    fleet, drivers, sys_params, cycle_dates, config, res = _make_two_person_bundle()
+    week_of = cycle_dates.week1_start.isoformat()
+    res.grid_lookup[(3, "102", "Morning")] = OPEN_SHIFT_LABEL
+
+    async with factory() as session:
+        await save_persistent_app_state(
+            fleet,
+            drivers,
+            sys_params,
+            cycle_dates,
+            config,
+            res,
+            session=session,
+            auth_context=_MGR_CTX,
+        )
+        swp_p1 = await submit_swap_request_db(
+            SwapRequestCreatePayload(
+                id="SWP-P1",
+                weekOf=week_of,
+                driver1="Alex",
+                driver2="OPEN SHIFTS",
+                driver2DayIdx=3,
+                driver2Shift="Morning",
+                driver2Vehicle="102",
+                openShiftRequestMode="pickup",
+                requestKind="pickup",
+            ),
+            session,
+            auth_context=_MGR_CTX,
+            today=cycle_dates.week1_start,
+        )
+        await session.commit()
+
+    barrier = asyncio.Barrier(2)
+    target_slot = BoardSlotRef(day_idx=3, vehicle_id="102", shift_key="Morning")
+
+    async def _approve_pickup() -> str:
+        async with factory() as tx_sess:
+            await barrier.wait()
+            out = await update_swap_status_db(
+                swp_p1.id,
+                SwapStatusUpdatePayload(status="Approved"),
+                tx_sess,
+                auth_context=_MGR_CTX,
+                dispatch_email=False,
+                today=cycle_dates.week1_start,
+            )
+            await tx_sess.commit()
+            return f"approved:{out.id}"
+
+    async def _submit_competing_pickup() -> str:
+        async with factory() as tx_sess:
+            await barrier.wait()
+            try:
+                out = await submit_open_shift_pickup_db(
+                    res,
+                    target_slot,
+                    driver_name="Alex",
+                    notes="Competing tap during approval",
+                    auth_context=_MGR_CTX,
+                    today=cycle_dates.week1_start,
+                    session=tx_sess,
+                )
+                await tx_sess.commit()
+                return f"submitted:{out.id}"
+            except SwapConflictError:
+                await tx_sess.rollback()
+                return "pickup_conflict"
+
+    approve_out, pickup_out = await asyncio.gather(
+        _approve_pickup(), _submit_competing_pickup()
+    )
+    assert approve_out == "approved:SWP-P1"
+    assert pickup_out == "pickup_conflict"
+
+    async with factory() as v_sess:
+        slot_row = (
+            await v_sess.execute(
+                select(AssignmentRecordORM).where(
+                    AssignmentRecordORM.day_idx == 3,
+                    AssignmentRecordORM.vehicle == "102",
+                    AssignmentRecordORM.shift == "Morning",
+                )
+            )
+        ).scalar_one()
+        assert slot_row.driver == "Alex"
+
+        all_swaps = (await v_sess.execute(select(SwapRequest))).scalars().all()
+        assert len(all_swaps) == 1
+        assert all_swaps[0].id == "SWP-P1"
+        assert all_swaps[0].status == "Approved"

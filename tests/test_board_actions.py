@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 from sqlalchemy import select
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.auth import AuthContext, AuthorizationError
@@ -1878,3 +1879,106 @@ async def test_submit_open_shift_pickup_db_fresh_locked_revalidation_and_zero_wr
     # Confirm 0 SwapRequest rows were written across all rejected attempts
     rows_after = (await async_db_session.execute(select(SwapRequest))).scalars().all()
     assert len(rows_after) == 0
+
+
+@pytest.mark.asyncio
+async def test_submit_open_shift_pickup_db_lock_order_no_swap_for_update_and_rejects_duplicate(
+    async_db_session: AsyncSession,
+) -> None:
+    """High #1: submit_open_shift_pickup_db locks Meta(1)->Meta(3), never FOR UPDATE on swap_requests, and rejects duplicate Pending pickups."""
+    from src.database import SwapRequest
+
+    res = _make_board_fixture(week1_start=date(2026, 11, 29), freeze_before_day_idx=0)
+    grid = dict(res.grid_lookup)
+    for k_slot, occ_val in list(grid.items()):
+        if k_slot[0] == 3 and str(occ_val).strip().lower() == "alex":
+            grid[k_slot] = OPEN_SHIFT_LABEL
+    grid[(3, "103", "Morning")] = OPEN_SHIFT_LABEL
+    a_new, g_new, dl_new = _rebuild_assignments_and_lookups_from_grid(
+        grid, res.fleet, res.driver_profiles, res.cycle_dates
+    )
+    res.assignments, res.grid_lookup, res.driver_lookup = a_new, g_new, dl_new
+
+    await _seed_primary_schedule_in_db(async_db_session, res)
+    await ensure_app_passcode_seeded("fleet-pass-1", session=async_db_session)
+    await set_driver_pin_if_unset("Alex", "4829", session=async_db_session)
+
+    slot = BoardSlotRef(day_idx=3, vehicle_id="103", shift_key="Morning")
+    pg_trace: list[tuple[str, bool, dict[str, object]]] = []
+    orig_execute = async_db_session.execute
+
+    async def _traced_execute(
+        statement: object, *args: object, **kwargs: object
+    ) -> object:
+        if hasattr(statement, "compile"):
+            compiled = statement.compile(dialect=postgresql.dialect())  # type: ignore[union-attr]
+            pg_sql = " ".join(str(compiled).upper().split())
+            is_for_update = getattr(statement, "_for_update_arg", None) is not None
+            pg_trace.append((pg_sql, is_for_update, dict(compiled.params)))
+        return await orig_execute(statement, *args, **kwargs)  # type: ignore[arg-type]
+
+    async_db_session.execute = _traced_execute  # type: ignore[method-assign]
+    try:
+        # 1. First pickup submission succeeds and acquires Meta(1) -> Meta(3) with zero SwapRequest FOR UPDATE
+        first = await submit_open_shift_pickup_db(
+            res,
+            slot,
+            driver_name="Alex",
+            notes="Can cover morning route",
+            auth_context=_DRV_ALEX_CTX,
+            today=date(2026, 11, 29),
+            session=async_db_session,
+        )
+        assert first.status == "Pending"
+
+        first_meta_locks = [
+            next(iter(params.values()))
+            for sql, fu, params in pg_trace
+            if fu and "FROM ACTIVE_SCHEDULE_METADATA" in sql
+        ]
+        assert first_meta_locks[:2] == [
+            PRIMARY_ACTIVE_META_ID,
+            STACKED_BLOCKS_META_ID,
+        ]
+        first_swap_locks = [
+            sql
+            for sql, fu, _params in pg_trace
+            if "FROM SWAP_REQUESTS" in sql and (fu or "FOR UPDATE" in sql)
+        ]
+        assert first_swap_locks == [], (
+            f"Unexpected FOR UPDATE on swap_requests: {first_swap_locks}"
+        )
+
+        # 2. Duplicate Pending pickup is rejected while still issuing Meta(1) -> Meta(3) and zero SwapRequest FOR UPDATE
+        pg_trace.clear()
+        with pytest.raises(SwapConflictError, match="already exists"):
+            await submit_open_shift_pickup_db(
+                res,
+                slot,
+                driver_name="Alex",
+                notes="Duplicate tap",
+                auth_context=_DRV_ALEX_CTX,
+                today=date(2026, 11, 29),
+                session=async_db_session,
+            )
+
+        dup_meta_locks = [
+            next(iter(params.values()))
+            for sql, fu, params in pg_trace
+            if fu and "FROM ACTIVE_SCHEDULE_METADATA" in sql
+        ]
+        assert dup_meta_locks == [PRIMARY_ACTIVE_META_ID, STACKED_BLOCKS_META_ID]
+        dup_swap_locks = [
+            sql
+            for sql, fu, _params in pg_trace
+            if "FROM SWAP_REQUESTS" in sql and (fu or "FOR UPDATE" in sql)
+        ]
+        assert dup_swap_locks == [], (
+            f"Unexpected FOR UPDATE on swap_requests: {dup_swap_locks}"
+        )
+    finally:
+        async_db_session.execute = orig_execute  # type: ignore[method-assign]
+
+    rows = (await async_db_session.execute(select(SwapRequest))).scalars().all()
+    assert len(rows) == 1
+    assert rows[0].id == first.id
