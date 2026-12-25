@@ -1869,3 +1869,172 @@ def test_rem09_apptest_guards_concurrent_soft_delete_preserves_checkbox_and_refr
     assert asyncio.run(_check_blake_active()) is True, (
         "Concurrent soft-delete of Alex #1 silently soft-deleted Blake #2!"
     )
+
+
+def test_task2b_apptest_future_date_tardiness_guard(
+    tmp_path: Path,
+) -> None:
+    """Task 2b: Selecting Dec 26 on Dec 25 with Tardiness warns & disables Create Exception; non-tardiness or Dec 25 stays enabled."""
+    db_file = tmp_path / "task2b_future_tardy_apptest.db"
+    db_url = f"sqlite+aiosqlite:///{db_file.as_posix()}"
+    dec_25 = date(2026, 12, 25)
+    dec_26 = date(2026, 12, 26)
+
+    async def _seed_driver() -> None:
+        eng = create_async_engine(db_url)
+        _enable_sqlite_fks(eng)
+        async with eng.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        fac = async_sessionmaker(
+            bind=eng, class_=AsyncSession, expire_on_commit=False, autoflush=False
+        )
+        try:
+            async with fac() as db:
+                db.add(
+                    DriverProfileORM(
+                        name="Alex",
+                        shift_type="Morning",
+                        status="Active",
+                        avail_days_per_wk=5,
+                        min_wkly=3,
+                        max_wkly=5,
+                        target_2wk=8,
+                        target_w1=4,
+                        target_w2=4,
+                        hard_min_wkly=2,
+                    )
+                )
+                await db.commit()
+            await create_performance_exception(
+                driver_identity="scheduler:alex",
+                shift_date=date(2026, 12, 20),
+                category=PerformanceExceptionCategory.VEHICLE_FAILURE,
+                notes="Existing past exception",
+                today=dec_25,
+                auth_context=_MGR,
+                session_factory=fac,
+            )
+        finally:
+            await eng.dispose()
+
+    asyncio.run(_seed_driver())
+
+    def _app_script(db_url_arg: str, today_iso: str) -> None:
+        import asyncio as _asyncio
+        from datetime import date as _date
+        from typing import Any as _Any
+
+        from sqlalchemy import event as _event
+        from sqlalchemy.ext.asyncio import (
+            AsyncSession as _AsyncSession,
+        )
+        from sqlalchemy.ext.asyncio import (
+            async_sessionmaker as _async_sessionmaker,
+        )
+        from sqlalchemy.ext.asyncio import (
+            create_async_engine as _create_async_engine,
+        )
+
+        from src.auth import AuthContext as _AuthContext
+        from src.ui import performance_exceptions_view as _view
+
+        _eng = _create_async_engine(db_url_arg)
+
+        @_event.listens_for(_eng.sync_engine, "connect")
+        def _on_conn(dbapi_conn: _Any, _rec: _Any) -> None:
+            cur = dbapi_conn.cursor()
+            cur.execute("PRAGMA foreign_keys=ON")
+            cur.close()
+
+        _fac = _async_sessionmaker(
+            bind=_eng, class_=_AsyncSession, expire_on_commit=False, autoflush=False
+        )
+        _ctx = _AuthContext.manager("fleet.manager@example.com", passcode_version=1)
+        try:
+            _view.render_performance_exceptions_view(
+                auth_context=_ctx,
+                session_factory=_fac,
+                as_of_date=_date.fromisoformat(today_iso),
+                async_runner=_asyncio.run,
+            )
+        finally:
+            _asyncio.run(_eng.dispose())
+
+    at = AppTest.from_function(
+        _app_script,
+        kwargs={"db_url_arg": db_url, "today_iso": dec_25.isoformat()},
+    )
+    at.run(timeout=15)
+    assert list(at.exception) == []
+
+    # 1. Default Dec 25 + Tardiness: Create Exception enabled, no future warning
+    assert at.button(key="perf_exc_btn_create_submit").disabled is False
+    assert not any("future" in str(w.value).lower() for w in at.warning)
+
+    # 2. Select Dec 26 with Tardiness: displays future-date warning & disables Create Exception
+    at.date_input(key="perf_exc_create_shift_date").set_value(dec_26).run(timeout=15)
+    assert list(at.exception) == []
+    assert at.button(key="perf_exc_btn_create_submit").disabled is True
+    assert any(
+        "future" in str(w.value).lower() and "2026-12-26" in str(w.value)
+        for w in at.warning
+    ), f"Expected future-date warning, got {[w.value for w in at.warning]}"
+
+    # 3. Switch to non-tardiness (Absence / Vehicle Failure) on Dec 26: enabled & no future warning
+    absence_idx = list(PerformanceExceptionCategory).index(
+        PerformanceExceptionCategory.ABSENCE
+    )
+    at.selectbox(key="perf_exc_create_category").select_index(absence_idx).run(
+        timeout=15
+    )
+    assert list(at.exception) == []
+    assert at.button(key="perf_exc_btn_create_submit").disabled is False
+    assert not any("future" in str(w.value).lower() for w in at.warning)
+
+    # 4. Switch back to Tardiness on Dec 26 -> disabled again, then back to Dec 25 -> enabled
+    tardy_idx = list(PerformanceExceptionCategory).index(
+        PerformanceExceptionCategory.TARDINESS
+    )
+    at.selectbox(key="perf_exc_create_category").select_index(tardy_idx).run(timeout=15)
+    assert list(at.exception) == []
+    assert at.button(key="perf_exc_btn_create_submit").disabled is True
+
+    at.date_input(key="perf_exc_create_shift_date").set_value(dec_25).run(timeout=15)
+    assert list(at.exception) == []
+    assert at.button(key="perf_exc_btn_create_submit").disabled is False
+    assert not any("future" in str(w.value).lower() for w in at.warning)
+
+    # 5. Create future-dated Absence on Dec 26, switch to All History, and verify Edit guard blocks turning it into Tardiness
+    at.date_input(key="perf_exc_create_shift_date").set_value(dec_26).run(timeout=15)
+    at.selectbox(key="perf_exc_create_category").select_index(absence_idx).run(
+        timeout=15
+    )
+    at.text_input(key="perf_exc_create_notes").input("Future absence allowed").run(
+        timeout=15
+    )
+    at.button(key="perf_exc_btn_create_submit").click().run(timeout=15)
+    assert list(at.exception) == []
+
+    at.selectbox(key="perf_exc_date_mode").select("All History (Outside Rolling)").run(
+        timeout=15
+    )
+    assert list(at.exception) == []
+    assert any(
+        "Future absence allowed" in str(v) for v in at.dataframe[0].value.values.ravel()
+    )
+    edit_sb = at.selectbox(key="perf_exc_edit_target_id")
+    future_idx = next(
+        i for i, opt in enumerate(edit_sb.options) if "2026-12-26" in str(opt)
+    )
+    edit_sb.select_index(future_idx).run(timeout=15)
+    at.selectbox(key="perf_exc_edit_category").select_index(tardy_idx).run(timeout=15)
+    assert list(at.exception) == []
+    save_btns = [
+        b for b in at.button if (b.key or "").startswith("perf_exc_btn_edit_save_")
+    ]
+    assert len(save_btns) == 1
+    assert save_btns[0].disabled is True
+    assert any(
+        "future" in str(w.value).lower() and "2026-12-26" in str(w.value)
+        for w in at.warning
+    )

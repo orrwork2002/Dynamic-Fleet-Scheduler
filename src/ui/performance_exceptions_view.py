@@ -468,6 +468,7 @@ def submit_create_performance_exception(
     duration_minutes: int | None = None,
     custom_reason: str | None = None,
     notes: str | None = None,
+    today: date | None = None,
     auth_context: AuthContext | None = None,
     db_degraded: bool = False,
     session_factory: SessionFactory | None = None,
@@ -498,6 +499,7 @@ def submit_create_performance_exception(
             duration_minutes=duration_minutes,
             custom_reason=clean_reason,
             notes=clean_notes,
+            today=today,
             auth_context=ctx,
             session_factory=session_factory,
         )
@@ -514,6 +516,7 @@ def submit_update_performance_exception(
     duration_minutes: Any = _KEEP,
     custom_reason: Any = _KEEP,
     notes: Any = _KEEP,
+    today: date | None = None,
     auth_context: AuthContext | None = None,
     db_degraded: bool = False,
     session_factory: SessionFactory | None = None,
@@ -535,6 +538,7 @@ def submit_update_performance_exception(
     runner = async_runner if async_runner is not None else run_async
     kwargs: dict[str, Any] = {
         "expected_version": int(expected_version),
+        "today": today,
         "auth_context": ctx,
         "session_factory": session_factory,
     }
@@ -876,10 +880,21 @@ def _render_create_exception_section(
             )
         )
 
+    is_future_tardiness = (
+        cat_enum is PerformanceExceptionCategory.TARDINESS
+        and create_shift_date > ref_today
+    )
+    if is_future_tardiness:
+        st.warning(
+            f"Cannot log a Tardiness exception for future shift date "
+            f"{create_shift_date.isoformat()} (hub today is {ref_today.isoformat()}). "
+            "Select today or a past date, or choose a non-tardiness category."
+        )
+
     if st.button(
         "Create Exception",
         key="perf_exc_btn_create_submit",
-        disabled=db_degraded,
+        disabled=db_degraded or is_future_tardiness,
     ):
         linked_shift = (
             shifts_by_opt.get(selected_shift_opt)
@@ -911,6 +926,7 @@ def _render_create_exception_section(
                 else None,
                 custom_reason=create_custom_reason,
                 notes=create_notes,
+                today=ref_today,
                 auth_context=ctx,
                 db_degraded=db_degraded,
                 session_factory=session_factory,
@@ -920,7 +936,11 @@ def _render_create_exception_section(
             msg = (
                 "Custom reason is required when category is 'Other'."
                 if cat_enum is PerformanceExceptionCategory.OTHER
-                else "Invalid exception input. Please check the form fields and try again."
+                else (
+                    "Tardiness exceptions cannot be logged for future shift dates."
+                    if is_future_tardiness
+                    else "Invalid exception input. Please check the form fields and try again."
+                )
             )
             st.error(msg)
             return "validation_error", msg, None
@@ -950,6 +970,7 @@ def _render_edit_and_soft_delete_section(
     db_degraded: bool,
     session_factory: SessionFactory | None,
     async_runner: Callable[[Awaitable[Any]], Any] | None,
+    ref_today: date | None = None,
 ) -> tuple[str | None, str | None, int | None]:
     """Renders Manager-only Edit and Soft-Delete controls with optimistic-lock conflict handling."""
     st.subheader("✏️ Edit / Soft-Delete Exception")
@@ -1088,12 +1109,23 @@ def _render_edit_and_soft_delete_section(
     with em3:
         edit_notes = str(st.text_input("Manager Notes", key="perf_exc_edit_notes"))
 
+    effective_today = ref_today if ref_today is not None else get_hub_today()
+    is_future_tardiness_edit = (
+        edit_category_val == PerformanceExceptionCategory.TARDINESS.value
+        and target.shift_date > effective_today
+    )
+    if is_future_tardiness_edit:
+        st.warning(
+            f"Cannot reclassify future shift date {target.shift_date.isoformat()} "
+            f"as Tardiness (hub today is {effective_today.isoformat()})."
+        )
+
     b_col1, b_col2 = st.columns(2)
     with b_col1:
         save_clicked = st.button(
             "Save Changes",
             key=f"perf_exc_btn_edit_save_{edit_target_id}",
-            disabled=db_degraded,
+            disabled=db_degraded or is_future_tardiness_edit,
         )
     with b_col2:
         delete_clicked = st.button(
@@ -1128,6 +1160,7 @@ def _render_edit_and_soft_delete_section(
                 duration_minutes=edit_duration_raw if edit_duration_raw > 0 else None,
                 custom_reason=edit_custom_reason,
                 notes=edit_notes,
+                today=effective_today,
                 auth_context=ctx,
                 db_degraded=db_degraded,
                 session_factory=session_factory,
@@ -1634,6 +1667,7 @@ def render_performance_exceptions_view(
         db_degraded=db_degraded,
         session_factory=session_factory,
         async_runner=async_runner,
+        ref_today=ref_today,
     )
     if e_status is not None:
         last_status, last_msg, last_saved_id = e_status, e_msg, e_id

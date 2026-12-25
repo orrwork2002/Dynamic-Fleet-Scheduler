@@ -1715,3 +1715,165 @@ async def test_performance_store_reuses_attendance_time_for_utc_normalization_an
         session_factory=writer,
     )
     assert cleared.occurred_at_utc is None
+
+
+@pytest.mark.asyncio
+async def test_future_date_tardiness_exception_rejected_before_db_write(
+    file_sqlite_db: tuple[
+        AsyncEngine,
+        async_sessionmaker[AsyncSession],
+        AsyncEngine,
+        async_sessionmaker[AsyncSession],
+    ],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Task 2b: Future-dated TARDINESS exceptions raise ValueError with zero DB rows inserted."""
+    _, writer, _, reader = file_sqlite_db
+    ref_today = date(2026, 12, 25)
+    future_date = date(2026, 12, 26)
+    past_date = date(2026, 12, 24)
+
+    async def _count_rows() -> tuple[int, int]:
+        async with reader() as db:
+            exc_cnt = int(
+                (
+                    await db.execute(select(func.count(PerformanceExceptionORM.id)))
+                ).scalar_one()
+            )
+            audit_cnt = int(
+                (
+                    await db.execute(
+                        select(func.count(PerformanceExceptionAuditLogORM.id))
+                    )
+                ).scalar_one()
+            )
+            return exc_cnt, audit_cnt
+
+    # 1. Fail-closed auth still runs before validation/DB work
+    with pytest.raises(AuthorizationError):
+        await create_performance_exception(
+            driver_identity=_ALEX,
+            shift_date=future_date,
+            category=PerformanceExceptionCategory.TARDINESS,
+            today=ref_today,
+            auth_context=_UNAUTH,
+            session_factory=writer,
+        )
+
+    # 2. Service path rejects future TARDINESS with explicit `today`
+    with pytest.raises(ValueError, match="future"):
+        await create_performance_exception(
+            driver_identity=_ALEX,
+            shift_date=future_date,
+            category=PerformanceExceptionCategory.TARDINESS,
+            notes="Should be blocked",
+            today=ref_today,
+            auth_context=_MGR_1,
+            session_factory=writer,
+        )
+
+    # 3. Direct store session path also rejects future TARDINESS before DB write
+    async with writer() as db:
+        with pytest.raises(ValueError, match="future"):
+            await create_performance_exception_in_session(
+                db,
+                driver_identity=_ALEX,
+                shift_date=future_date,
+                category=PerformanceExceptionCategory.TARDINESS,
+                today=ref_today,
+                auth_context=_MGR_1,
+            )
+
+    # 4. Default `today=None` resolves via `get_hub_today()`
+    monkeypatch.setattr("src.performance_store.get_hub_today", lambda: ref_today)
+    with pytest.raises(ValueError, match="future"):
+        await create_performance_exception(
+            driver_identity=_ALEX,
+            shift_date=future_date,
+            category=PerformanceExceptionCategory.TARDINESS,
+            auth_context=_MGR_1,
+            session_factory=writer,
+        )
+
+    assert await _count_rows() == (0, 0)
+
+    # 5. Same-day and past TARDINESS succeed
+    same_day = await create_performance_exception(
+        driver_identity=_ALEX,
+        shift_date=ref_today,
+        category=PerformanceExceptionCategory.TARDINESS,
+        notes="Same-day tardy",
+        today=ref_today,
+        auth_context=_MGR_1,
+        session_factory=writer,
+    )
+    past_day = await create_performance_exception(
+        driver_identity=_ALEX,
+        shift_date=past_date,
+        category=PerformanceExceptionCategory.TARDINESS,
+        notes="Past tardy",
+        today=ref_today,
+        auth_context=_MGR_1,
+        session_factory=writer,
+    )
+    assert same_day.shift_date == ref_today
+    assert same_day.category is PerformanceExceptionCategory.TARDINESS
+    assert past_day.shift_date == past_date
+    assert past_day.category is PerformanceExceptionCategory.TARDINESS
+
+    # 6. Future non-tardiness categories (ABSENCE, OTHER, VEHICLE_FAILURE) succeed
+    future_absence = await create_performance_exception(
+        driver_identity=_ALEX,
+        shift_date=future_date,
+        category=PerformanceExceptionCategory.ABSENCE,
+        notes="Planned future absence",
+        today=ref_today,
+        auth_context=_MGR_1,
+        session_factory=writer,
+    )
+    future_other = await create_performance_exception(
+        driver_identity=_ALEX,
+        shift_date=future_date,
+        category=PerformanceExceptionCategory.OTHER,
+        custom_reason="Scheduled medical clearance",
+        today=ref_today,
+        auth_context=_MGR_1,
+        session_factory=writer,
+    )
+    assert future_absence.exception_id is not None
+    assert future_absence.shift_date == future_date
+    assert future_absence.category is PerformanceExceptionCategory.ABSENCE
+    assert future_other.shift_date == future_date
+    assert future_other.category is PerformanceExceptionCategory.OTHER
+
+    # 7. Update / reclassify cannot turn a future-dated exception into TARDINESS
+    with pytest.raises(ValueError, match="future"):
+        await update_performance_exception(
+            future_absence.exception_id,
+            expected_version=1,
+            category=PerformanceExceptionCategory.TARDINESS,
+            today=ref_today,
+            auth_context=_MGR_1,
+            session_factory=writer,
+        )
+    with pytest.raises(ValueError, match="future"):
+        await reclassify_performance_exception(
+            future_absence.exception_id,
+            expected_version=1,
+            category=PerformanceExceptionCategory.TARDINESS,
+            today=ref_today,
+            auth_context=_MGR_1,
+            session_factory=writer,
+        )
+
+    reopened = await get_performance_exception(
+        future_absence.exception_id, auth_context=_MGR_2, session_factory=reader
+    )
+    assert reopened is not None
+    assert reopened.category is PerformanceExceptionCategory.ABSENCE
+    assert reopened.version == 1
+    audits = await get_performance_exception_audit_logs(
+        future_absence.exception_id, auth_context=_MGR_2, session_factory=reader
+    )
+    assert [a.action for a in audits] == ["create"]
+    assert await _count_rows() == (4, 4)
