@@ -1805,7 +1805,7 @@ async def test_neon_canonical_lock_order_and_concurrent_roster_writes(
             "driver_pins",
         ]
 
-        # 3. `_persist_and_sync_state_async(re_solve=False)`: sys_params:1 -> meta:1 -> meta:5
+        # 3. `_persist_and_sync_state_async(re_solve=False)`: sys_params:1 -> meta:1 -> meta:3 -> meta:5
         lock_events.clear()
         await _persist_and_sync_state_async(
             re_solve=False,
@@ -1819,7 +1819,7 @@ async def test_neon_canonical_lock_order_and_concurrent_roster_writes(
             updated_driver_qual={"Alex": True, "Jordan": True},
             auth_context=_MGR_CTX,
         )
-        assert lock_events == ["sys_params:1", "meta:1", "meta:5"]
+        assert lock_events == ["sys_params:1", "meta:1", "meta:3", "meta:5"]
 
         # 3b. `_execute_swap_status_update()` Case 2 (primary cycle with stacked mirror):
         # MUST acquire PostgreSQL `FOR UPDATE` on `meta:1` strictly BEFORE `meta:3` (D-008).

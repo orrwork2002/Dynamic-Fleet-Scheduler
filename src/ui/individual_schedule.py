@@ -25,6 +25,7 @@ from src.auth_store import DriverPinAlreadySetError, get_driver_pin_status
 from src.calendar_export import (
     _build_google_calendar_event_Links,
     _generate_driver_ics_calendar,
+    build_driver_ics_filename,
 )
 from src.database import DatabaseConfigurationError
 from src.guardrails import _evaluate_driver_consecutive_streak
@@ -801,8 +802,8 @@ def _render_individual_driver_schedule_view(
         additional_blocks if additional_blocks is not None else published_blocks
     )
     blocks_to_render: list[tuple[str, str, ScheduleResult, bool]] = (
-        blocks_arg
-        if blocks_arg and len(blocks_arg) > 1
+        list(blocks_arg)
+        if blocks_arg
         else [
             (
                 result.cycle_dates.week1_start.isoformat(),
@@ -1014,30 +1015,68 @@ def _render_individual_driver_schedule_view(
             f"⚠️ **>6 Consecutive Working Days Flag:** **{driver_name}** is currently scheduled for **{max_streak} consecutive days in a row** ({win_str}), which exceeds the 6-consecutive-day limit."
         )
 
+    active_today = today or get_hub_today()
     verified_self = auth_ctx.driver_name if auth_ctx.driver_pin_verified else None
     mask_callouts = not auth_ctx.is_manager
+    excluded_cal_dates = (
+        set(callouts_map.keys()) if can_view_private and callouts_map else None
+    )
+
+    cal_blocks_selected = blocks_to_render
+    if len(blocks_to_render) > 1:
+        scope_options = list(range(len(blocks_to_render) + 1))
+
+        def _fmt_cal_scope(opt_idx: int) -> str:
+            if opt_idx == 0:
+                return f"All Published Blocks ({coverage_summary.coverage_label})"
+            _b_id, _b_lbl, b_res_opt, is_prim_opt = blocks_to_render[opt_idx - 1]
+            role_opt = classify_block_role_badge(
+                b_res_opt.cycle_dates,
+                is_primary=is_prim_opt,
+                today=active_today,
+            )
+            return (
+                f"Block {opt_idx}: {b_res_opt.cycle_dates.window_summary} ({role_opt})"
+            )
+
+        selected_scope_idx = st.selectbox(
+            "📅 Calendar Export Scope (Primary & Stacked Blocks):",
+            options=scope_options,
+            format_func=_fmt_cal_scope,
+            key=f"{key_prefix}_cal_export_scope_{driver_name}",
+        )
+        if selected_scope_idx and 1 <= int(selected_scope_idx) <= len(blocks_to_render):
+            cal_blocks_selected = [blocks_to_render[int(selected_scope_idx) - 1]]
+
     ics_content = _generate_driver_ics_calendar(
-        blocks_to_render,
+        cal_blocks_selected,
         driver_name,
         mask_callout_names=mask_callouts,
         verified_driver_name=verified_self,
+        excluded_callout_dates=excluded_cal_dates,
     )
     gcal_links = _build_google_calendar_event_Links(
-        blocks_to_render,
+        cal_blocks_selected,
         driver_name,
         mask_callout_names=mask_callouts,
         verified_driver_name=verified_self,
+        excluded_callout_dates=excluded_cal_dates,
     )
     cal_c1, cal_c2 = st.columns([1.25, 1.75])
     with cal_c1:
-        first_wk_iso = blocks_to_render[0][2].cycle_dates.week1_start.isoformat()
+        ics_file_name = build_driver_ics_filename(cal_blocks_selected, driver_name)
+        scope_token = "_".join(b[0] for b in cal_blocks_selected)
         st.download_button(
-            label=f"📅 Add {driver_name}'s Shifts to Calendar (.ics — Google / Apple / Outlook)",
+            label=(
+                f"📅 Add {driver_name}'s Shifts to Calendar "
+                f"(.ics — Google / Apple / Outlook, {len(gcal_links)} "
+                f"Shift{'s' if len(gcal_links) != 1 else ''})"
+            ),
             data=ics_content.encode("utf-8"),
-            file_name=f"Fleet_Hub_{driver_name.replace(' ', '_')}_Shifts_{first_wk_iso}.ics",
+            file_name=ics_file_name,
             mime="text/calendar",
             width="stretch",
-            key=f"{key_prefix}_btn_dl_ics_{driver_name}_{first_wk_iso}_{len(blocks_to_render)}",
+            key=f"{key_prefix}_btn_dl_ics_{driver_name}_{scope_token}_{len(cal_blocks_selected)}",
         )
     with (
         cal_c2,
@@ -1055,7 +1094,6 @@ def _render_individual_driver_schedule_view(
             ]
             st.markdown("\n".join(link_items))
 
-    active_today = today or get_hub_today()
     all_dfs: list[pd.DataFrame] = []
     for b_idx, (_b_id, b_lbl, b_res, is_prim) in enumerate(blocks_to_render):
         wk_offset = b_idx * 2

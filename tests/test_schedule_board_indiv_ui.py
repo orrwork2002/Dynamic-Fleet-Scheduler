@@ -1011,3 +1011,190 @@ def test_master_board_live_edit_caption_uses_persistent_callout_ledger_copy(
     captions = "\n".join(c.value for c in at.caption)
     assert "the persistent call-out ledger" in captions
     assert "60-day call-out ledger" not in captions
+
+
+def test_individual_schedule_stacked_block_calendar_export_scope_and_gcal_links(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Stacked-block .ics & 1-click Google Calendar exports support All Published Blocks and individual stacked blocks."""
+    from datetime import date
+    from typing import Self
+
+    import streamlit as st
+
+    import src.ui.individual_schedule as indiv_mod
+    from src.auth import AuthContext
+    from src.models import (
+        CycleDateConfig,
+        DriverProfile,
+        ScheduleResult,
+        SolverConfig,
+        SystemConstraintParams,
+        VehicleSpec,
+    )
+
+    fleet = [VehicleSpec(vehicle_id="101", status="Active", shifts_per_day=2)]
+    drivers = [
+        DriverProfile(
+            name="Alex",
+            status="Active",
+            shift_type="Morning",
+            avail_days_per_wk=7,
+            target_w1=1,
+            target_w2=1,
+            target_2wk=2,
+            min_wkly=1,
+            max_wkly=5,
+            available_weekdays=(0, 1, 2, 3, 4, 5, 6),
+        )
+    ]
+    sys_params = SystemConstraintParams()
+    cfg = SolverConfig()
+
+    cd_primary = CycleDateConfig(week1_start=date(2026, 12, 6))
+    cd_stacked = CycleDateConfig(week1_start=date(2026, 12, 20))
+
+    primary_res = ScheduleResult(
+        status="OPTIMAL",
+        objective_value=0.0,
+        solve_time_seconds=0.1,
+        cycle_dates=cd_primary,
+        fleet=fleet,
+        driver_profiles=drivers,
+        system_params=sys_params,
+        assignments=[],
+        grid_lookup={(0, "101", "Morning"): "Alex"},
+        driver_lookup={("Alex", 0): ("Morning", "101")},
+        config=cfg,
+    )
+    stacked_res = ScheduleResult(
+        status="OPTIMAL",
+        objective_value=0.0,
+        solve_time_seconds=0.1,
+        cycle_dates=cd_stacked,
+        fleet=fleet,
+        driver_profiles=drivers,
+        system_params=sys_params,
+        assignments=[],
+        grid_lookup={(1, "101", "Morning"): "Alex"},
+        driver_lookup={("Alex", 1): ("Morning", "101")},
+        config=cfg,
+    )
+    published_blocks = [
+        (
+            cd_primary.week1_start.isoformat(),
+            f"Cycle: {cd_primary.window_summary}",
+            primary_res,
+            True,
+        ),
+        (
+            cd_stacked.week1_start.isoformat(),
+            f"Cycle: {cd_stacked.window_summary}",
+            stacked_res,
+            False,
+        ),
+    ]
+
+    class _NoopCtx:
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *_a: object) -> bool:
+            return False
+
+    def _run_render(scope_choice: int | None, blocks_arg: list[Any]) -> dict[str, Any]:
+        captured: dict[str, Any] = {
+            "downloads": [],
+            "markdowns": [],
+            "selectboxes": [],
+        }
+        monkeypatch.setattr(
+            indiv_mod,
+            "get_current_auth_context",
+            lambda: AuthContext.driver(
+                passcode_version=1,
+                driver_name="Alex",
+                driver_pin_verified=True,
+                driver_pin_version=1,
+            ),
+        )
+        monkeypatch.setattr(
+            indiv_mod, "_get_driver_callouts_by_date", lambda *_a, **_kw: {}
+        )
+        monkeypatch.setattr(
+            indiv_mod,
+            "_render_driver_calendar_weeks_html",
+            lambda *_a, **_kw: (1, 0, 1),
+        )
+        monkeypatch.setattr(
+            st,
+            "columns",
+            lambda spec, **_kw: [
+                _NoopCtx()
+                for _ in range(
+                    len(spec) if isinstance(spec, (list, tuple)) else int(spec)
+                )
+            ],
+        )
+        monkeypatch.setattr(st, "expander", lambda *_a, **_kw: _NoopCtx())
+        monkeypatch.setattr(st, "warning", lambda *_a, **_kw: None)
+        monkeypatch.setattr(st, "caption", lambda *_a, **_kw: None)
+        monkeypatch.setattr(st, "button", lambda *_a, **_kw: False)
+        monkeypatch.setattr(st, "checkbox", lambda *_a, **_kw: False)
+        monkeypatch.setattr(
+            st, "markdown", lambda body, **_kw: captured["markdowns"].append(str(body))
+        )
+        monkeypatch.setattr(
+            st,
+            "download_button",
+            lambda **kw: captured["downloads"].append(kw) or False,
+        )
+
+        def _fake_selectbox(label: str, options: list[Any], **kw: Any) -> Any:
+            captured["selectboxes"].append((label, list(options), kw.get("key")))
+            if scope_choice is not None and scope_choice in options:
+                return scope_choice
+            return options[0]
+
+        monkeypatch.setattr(st, "selectbox", _fake_selectbox)
+        indiv_mod._render_individual_driver_schedule_view(
+            result=primary_res,
+            driver_name="Alex",
+            published_blocks=blocks_arg,
+            key_prefix="stk_cal",
+            today=date(2026, 12, 10),
+        )
+        return captured
+
+    # 1. Default "All Published Blocks" includes BOTH Primary (2026-12-06) and Stacked (2026-12-21)
+    cap_all = _run_render(scope_choice=0, blocks_arg=published_blocks)
+    assert any(
+        k == "stk_cal_cal_export_scope_Alex" for _, _, k in cap_all["selectboxes"]
+    )
+    assert len(cap_all["downloads"]) == 1
+    dl_all = cap_all["downloads"][0]
+    ics_all = dl_all["data"].decode("utf-8")
+    assert "20261206T" in ics_all
+    assert "20261221T" in ics_all
+    assert "2026-12-06_to_2027-01-02" in dl_all["file_name"]
+    all_md = "\n".join(cap_all["markdowns"])
+    assert "B1 •" in all_md and "B2 •" in all_md
+
+    # 2. Selecting Stacked Block 2 specifically exports ONLY Block 2's shift (2026-12-21) & filename
+    cap_b2 = _run_render(scope_choice=2, blocks_arg=published_blocks)
+    dl_b2 = cap_b2["downloads"][0]
+    ics_b2 = dl_b2["data"].decode("utf-8")
+    assert "20261221T" in ics_b2
+    assert "20261206T" not in ics_b2
+    assert dl_b2["file_name"] == "Fleet_Hub_Alex_Shifts_2026-12-20.ics"
+    assert dl_b2["key"] != dl_all["key"]
+
+    # 3. Single-element published_blocks=[stacked] respects that stacked block instead of falling back to primary
+    cap_single_stacked = _run_render(
+        scope_choice=None, blocks_arg=[published_blocks[1]]
+    )
+    dl_single = cap_single_stacked["downloads"][0]
+    ics_single = dl_single["data"].decode("utf-8")
+    assert "20261221T" in ics_single
+    assert "20261206T" not in ics_single
+    assert dl_single["file_name"] == "Fleet_Hub_Alex_Shifts_2026-12-20.ics"

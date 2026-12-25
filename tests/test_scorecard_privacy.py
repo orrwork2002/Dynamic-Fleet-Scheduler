@@ -634,6 +634,7 @@ async def _seed_privacy_sqlite_db(engine: AsyncEngine) -> _SeededPrivacyState:
             ),
             db,
             auth_context=zelda_ctx,
+            today=_CYCLE_START,
         )
         alice_swap_mut = await swap_mod.submit_swap_request_db(
             SwapRequestCreatePayload(
@@ -651,6 +652,7 @@ async def _seed_privacy_sqlite_db(engine: AsyncEngine) -> _SeededPrivacyState:
             ),
             db,
             auth_context=alice_ctx,
+            today=_CYCLE_START,
         )
         await db.commit()
 

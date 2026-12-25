@@ -1792,7 +1792,7 @@ async def submit_open_shift_pickup_db(
             status="Pending",
         )
         return await submit_swap_request_db(
-            payload, tx_session, auth_context=verified_ctx
+            payload, tx_session, auth_context=verified_ctx, today=today
         )
 
     if session is not None:
