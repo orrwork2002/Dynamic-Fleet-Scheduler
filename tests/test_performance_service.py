@@ -3129,3 +3129,233 @@ async def test_rem03_unified_incidents_per_slot_resolution_grid_callout_and_supe
     )
     assert scorecard_after.attendance.excused_absences == 2
     assert scorecard_after.attendance.unexcused_absences == 0
+
+
+@pytest.mark.asyncio
+async def test_rem03_all_history_includes_grid_only_callouts_and_timestamp_parity(
+    async_db_engine: AsyncEngine,
+) -> None:
+    """Medium #4 (REM-03): `window=None` includes grid-only call-outs & all branches populate timestamps."""
+    factory = async_sessionmaker(
+        bind=async_db_engine, class_=AsyncSession, expire_on_commit=False
+    )
+    win = DateWindow(date(2026, 12, 1), date(2026, 12, 14))
+    co_dec01_ts = datetime(2026, 12, 1, 13, 15, tzinfo=UTC)
+    co_dec04_ts = datetime(2026, 12, 4, 15, 30, tzinfo=UTC)
+    td_dec02_ts = datetime(2026, 12, 2, 14, 20, tzinfo=UTC)
+
+    async with factory() as db:
+        db.add_all(
+            [
+                DriverProfileORM(
+                    name="Alex",
+                    shift_type="Morning",
+                    status="Active",
+                    avail_days_per_wk=5,
+                    min_wkly=3,
+                    max_wkly=5,
+                    target_2wk=8,
+                    target_w1=4,
+                    target_w2=4,
+                    hard_min_wkly=2,
+                ),
+                DriverProfileORM(
+                    name="Blair",
+                    shift_type="Afternoon",
+                    status="Active",
+                    avail_days_per_wk=5,
+                    min_wkly=3,
+                    max_wkly=5,
+                    target_2wk=8,
+                    target_w1=4,
+                    target_w2=4,
+                    hard_min_wkly=2,
+                ),
+                CycleDateConfigORM(
+                    id=1, week1_start=date(2026, 12, 1), cycle_length_days=14
+                ),
+                ActiveScheduleMetadataORM(
+                    id=PRIMARY_ACTIVE_META_ID,
+                    status="OPTIMAL",
+                    grid_lookup_serialized={
+                        # Grid-only call-out inside `win` (2026-12-03)
+                        "2|V1|Morning": _format_called_out_cell("Alex"),
+                        # Grid-only call-out overridden by excused DB row (2026-12-04)
+                        "3|V1|Morning": _format_called_out_cell("Alex"),
+                    },
+                    driver_lookup_serialized={},
+                ),
+                ActiveScheduleMetadataORM(
+                    id=STACKED_BLOCKS_META_ID,
+                    status="STACKED_BLOCKS (1)",
+                    grid_lookup_serialized={
+                        PAYLOAD_JSON_KEY: json.dumps(
+                            {
+                                "blocks": [
+                                    {
+                                        "block_id": "2026-08-03",
+                                        "cycle_dates": {
+                                            "week1_start": "2026-08-03",
+                                            "cycle_length_days": 14,
+                                        },
+                                        "grid_lookup_serialized": {
+                                            # Outside-window grid-only call-outs (2026-08-10)
+                                            "7|V2|Morning": _format_called_out_cell(
+                                                "Alex"
+                                            ),
+                                            "7|V3|Afternoon": _format_called_out_cell(
+                                                "Blair"
+                                            ),
+                                        },
+                                    }
+                                ]
+                            }
+                        )
+                    },
+                    driver_lookup_serialized={},
+                ),
+            ]
+        )
+        co_dec01 = CallOutRecordORM(
+            week_of="2026-12-01",
+            day_idx=0,
+            day_label="Tue 1st",
+            calendar_date="2026-12-01",
+            vehicle="V1",
+            shift="Morning",
+            driver="Alex",
+            is_excused=False,
+            incident_category="unexcused_callout",
+            notes="DB call-out",
+            created_at=co_dec01_ts,
+        )
+        co_dec04 = CallOutRecordORM(
+            week_of="2026-12-01",
+            day_idx=3,
+            day_label="Fri 4th",
+            calendar_date="2026-12-04",
+            vehicle="V1",
+            shift="Morning",
+            driver="Alex",
+            is_excused=True,
+            incident_category="excused_sick",
+            notes="Excused override over grid cell",
+            created_at=co_dec04_ts,
+        )
+        td_dec02 = TardinessRecordORM(
+            week_of="2026-12-01",
+            day_idx=1,
+            day_label="Wed 2nd",
+            calendar_date="2026-12-02",
+            vehicle="V1",
+            shift="Morning",
+            driver="Alex",
+            is_excused=False,
+            incident_category="unexcused_tardy",
+            minutes_late=11,
+            notes="DB tardy",
+            created_at=td_dec02_ts,
+        )
+        db.add_all([co_dec01, co_dec04, td_dec02])
+        await db.commit()
+        co_dec01_id = int(co_dec01.id)
+        co_dec04_id = int(co_dec04.id)
+        td_dec02_id = int(td_dec02.id)
+
+    # 1. Fail-closed RBAC on `window=None` before any SQL
+    executed_sql: list[str] = []
+
+    def _track_sql(
+        _conn: Any,
+        _cursor: Any,
+        statement: str,
+        _params: Any,
+        _context: Any,
+        _executemany: Any,
+    ) -> None:
+        executed_sql.append(statement)
+
+    event.listen(async_db_engine.sync_engine, "before_cursor_execute", _track_sql)
+    try:
+        for denied_ctx in (None, _UNAUTH, _DRV_NO_PIN, _DRV_PIN):
+            with pytest.raises(AuthorizationError):
+                await list_unified_incidents_and_exceptions(
+                    window=None,
+                    driver_key=None,
+                    auth_context=denied_ctx,
+                    session_factory=factory,
+                )
+    finally:
+        event.remove(async_db_engine.sync_engine, "before_cursor_execute", _track_sql)
+    assert executed_sql == []
+
+    # 2. Query all 4 branches
+    win_unfiltered = await list_unified_incidents_and_exceptions(
+        window=win, driver_key=None, auth_context=_MGR, session_factory=factory
+    )
+    win_alex = await list_unified_incidents_and_exceptions(
+        window=win,
+        driver_key="scheduler:alex",
+        auth_context=_MGR,
+        session_factory=factory,
+    )
+    all_unfiltered = await list_unified_incidents_and_exceptions(
+        window=None, driver_key=None, auth_context=_MGR, session_factory=factory
+    )
+    all_alex = await list_unified_incidents_and_exceptions(
+        window=None,
+        driver_key="scheduler:alex",
+        auth_context=_MGR,
+        session_factory=factory,
+    )
+
+    # 3. Exact parity between `window`-only branch and `window + driver` branch (including timestamps!)
+    assert win_unfiltered == win_alex
+
+    # Verify timestamps populated identically across ALL 4 views
+    for label, view in (
+        ("win_unfiltered", win_unfiltered),
+        ("win_alex", win_alex),
+        ("all_unfiltered", all_unfiltered),
+        ("all_alex", all_alex),
+    ):
+        by_key = {
+            (u.source_kind, u.driver_identity.canonical_key, u.shift_date): u
+            for u in view
+        }
+        co1 = by_key[("callout", "scheduler:alex", date(2026, 12, 1))]
+        assert co1.record_id == co_dec01_id, label
+        assert co1.created_at_utc == co_dec01_ts, label
+        assert co1.updated_at_utc == co_dec01_ts, label
+
+        co4 = by_key[("callout", "scheduler:alex", date(2026, 12, 4))]
+        assert co4.record_id == co_dec04_id, label
+        assert co4.is_excused is True, label
+        assert co4.created_at_utc == co_dec04_ts, label
+        assert co4.updated_at_utc == co_dec04_ts, label
+
+        td2 = by_key[("tardiness", "scheduler:alex", date(2026, 12, 2))]
+        assert td2.record_id == td_dec02_id, label
+        assert td2.created_at_utc == td_dec02_ts, label
+        assert td2.updated_at_utc == td_dec02_ts, label
+
+        # Grid-only Dec 3 call-out present in every view
+        co3 = by_key[("callout", "scheduler:alex", date(2026, 12, 3))]
+        assert co3.record_id is None, label
+        assert co3.is_excused is False, label
+        assert co3.scheduled_vehicle_id == "V1", label
+        assert co3.scheduled_shift_key == "Morning", label
+
+    # 4. `"All History"` (`window=None`) includes off-window grid-only call-outs too
+    all_unfiltered_keys = {
+        (u.source_kind, u.driver_identity.canonical_key, u.shift_date)
+        for u in all_unfiltered
+    }
+    assert ("callout", "scheduler:alex", date(2026, 8, 10)) in all_unfiltered_keys
+    assert ("callout", "scheduler:blair", date(2026, 8, 10)) in all_unfiltered_keys
+
+    all_alex_keys = {
+        (u.source_kind, u.driver_identity.canonical_key, u.shift_date) for u in all_alex
+    }
+    assert ("callout", "scheduler:alex", date(2026, 8, 10)) in all_alex_keys
+    assert ("callout", "scheduler:blair", date(2026, 8, 10)) not in all_alex_keys

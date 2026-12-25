@@ -28,7 +28,13 @@ from src.database import (
     AsyncSessionLocal,
     init_db,
 )
-from src.models import DRIVER_NAME_ALIASES, get_hub_today, normalize_driver_name
+from src.models import (
+    DRIVER_NAME_ALIASES,
+    _extract_called_out_driver,
+    _is_called_out_cell,
+    get_hub_today,
+    normalize_driver_name,
+)
 from src.performance_engine import (
     DailyTrendPointDTO,
     build_driver_scorecard,
@@ -67,6 +73,7 @@ from src.performance_store import (
     get_coaching_record_in_session,
     get_performance_exception_in_session,
     get_review_snapshot_in_session,
+    is_non_human_driver_identifier,
     list_coaching_records_in_session,
     list_exception_audit_logs_in_session,
     list_import_batches_in_session,
@@ -1088,7 +1095,7 @@ def _collect_other_employee_identifiers(
     def _add(value: str | None) -> None:
         if isinstance(value, str):
             cleaned = value.strip()
-            if cleaned:
+            if cleaned and not is_non_human_driver_identifier(cleaned):
                 tokens.add(cleaned)
 
     def _add_canonical_key(key: str) -> None:
@@ -1175,6 +1182,12 @@ def _collect_other_employee_identifiers(
         cleaned = raw_ident.strip()
         if not cleaned:
             continue
+        if _is_called_out_cell(cleaned):
+            cleaned = _extract_called_out_driver(cleaned).strip()
+            if not cleaned:
+                continue
+        if is_non_human_driver_identifier(cleaned):
+            continue
         low = cleaned.lower()
         if low.startswith(("scheduler:", "archived:")):
             if low != selected_key:
@@ -1185,7 +1198,7 @@ def _collect_other_employee_identifiers(
                         other_names_lower.add(suffix)
         else:
             norm_name = normalize_driver_name(cleaned).strip()
-            if not norm_name:
+            if not norm_name or is_non_human_driver_identifier(norm_name):
                 continue
             sched_key = f"scheduler:{norm_name.lower()}"
             if sched_key != selected_key:

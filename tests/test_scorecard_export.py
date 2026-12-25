@@ -1382,3 +1382,517 @@ async def test_rem07_print_scrubs_off_window_departed_driver_and_driver_qualifie
             db, auth_context=_MGR
         )
         assert "scheduler:marcus vance" in allowed_ids
+
+
+@pytest.mark.asyncio
+async def test_rem07_non_human_swap_sentinels_and_synthetic_slots_do_not_poison_print_scrubbing(
+    seeded_print_db: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    """High #1 (REM-07): SwapRequest sentinels & synthetic slots must not redact normal coaching text."""
+    from src.database import SwapRequest
+    from src.models import (
+        GIVE_SHIFT_PARTNER_KEY,
+        OPEN_SHIFTS_KEY,
+        TIME_OFF_PARTNER_KEY,
+        _format_called_out_cell,
+    )
+    from src.performance_service import _collect_other_employee_identifiers
+    from src.performance_store import (
+        load_all_historical_driver_identifiers_in_session,
+        load_performance_data_bundle_in_session,
+    )
+
+    _engine, factory = seeded_print_db
+
+    # Seed SwapRequest rows covering every non-human partner sentinel + a departed human peer,
+    # plus synthetic slot statuses in assignment_records (including a called-out departed peer).
+    async with factory() as db:
+        db.add_all(
+            [
+                SwapRequest(
+                    id="sw-sentinel-pto",
+                    submittedAt="2026-12-09",
+                    weekOf="2026-12-09",
+                    driver1="Alex",
+                    driver2=TIME_OFF_PARTNER_KEY,
+                    driver1DayIdx=1,
+                    driver1Shift="Morning",
+                    openShiftRequestMode="swap",
+                    request_kind="time_off",
+                    status="Pending",
+                ),
+                SwapRequest(
+                    id="sw-sentinel-open",
+                    submittedAt="2026-12-09",
+                    weekOf="2026-12-09",
+                    driver1="Alex",
+                    driver2=OPEN_SHIFTS_KEY,
+                    driver2DayIdx=2,
+                    driver2Shift="Morning",
+                    openShiftRequestMode="pickup",
+                    request_kind="pickup",
+                    status="Pending",
+                ),
+                SwapRequest(
+                    id="sw-sentinel-give",
+                    submittedAt="2026-12-09",
+                    weekOf="2026-12-09",
+                    driver1="Alex",
+                    driver2=GIVE_SHIFT_PARTNER_KEY,
+                    driver1DayIdx=2,
+                    driver1Shift="Morning",
+                    openShiftRequestMode="giveaway",
+                    status="Pending",
+                ),
+                SwapRequest(
+                    id="sw-sentinel-legacy-pto",
+                    submittedAt="2026-12-09",
+                    weekOf="2026-12-09",
+                    driver1="Alex",
+                    driver2="PTO",
+                    driver1DayIdx=3,
+                    driver1Shift="Morning",
+                    openShiftRequestMode="swap",
+                    status="Pending",
+                ),
+                SwapRequest(
+                    id="sw-sentinel-day-off",
+                    submittedAt="2026-12-09",
+                    weekOf="2026-12-09",
+                    driver1="Alex",
+                    driver2="DAY OFF",
+                    driver1DayIdx=3,
+                    driver1Shift="Morning",
+                    openShiftRequestMode="swap",
+                    status="Pending",
+                ),
+                SwapRequest(
+                    id="sw-sentinel-days-off",
+                    submittedAt="2026-12-09",
+                    weekOf="2026-12-09",
+                    driver1="Alex",
+                    driver2="DAYS OFF",
+                    driver1DayIdx=3,
+                    driver1Shift="Morning",
+                    openShiftRequestMode="swap",
+                    status="Pending",
+                ),
+                SwapRequest(
+                    id="sw-sentinel-drop",
+                    submittedAt="2026-12-09",
+                    weekOf="2026-12-09",
+                    driver1="Alex",
+                    driver2="DROP SHIFT",
+                    driver1DayIdx=3,
+                    driver1Shift="Morning",
+                    openShiftRequestMode="swap",
+                    status="Pending",
+                ),
+                SwapRequest(
+                    id="sw-sentinel-callout",
+                    submittedAt="2026-12-09",
+                    weekOf="2026-12-09",
+                    driver1="Alex",
+                    driver2="CALL OUT",
+                    driver1DayIdx=3,
+                    driver1Shift="Morning",
+                    openShiftRequestMode="swap",
+                    status="Pending",
+                ),
+                SwapRequest(
+                    id="sw-sentinel-unavail",
+                    submittedAt="2026-12-09",
+                    weekOf="2026-12-09",
+                    driver1="Alex",
+                    driver2="UNAVAILABLE",
+                    driver1DayIdx=3,
+                    driver1Shift="Morning",
+                    openShiftRequestMode="swap",
+                    status="Pending",
+                ),
+                SwapRequest(
+                    id="sw-departed-peer",
+                    submittedAt="2026-11-15",
+                    weekOf="2026-11-15",
+                    driver1="Alex",
+                    driver2="Elena Gomez",
+                    driver1DayIdx=1,
+                    driver1Shift="Morning",
+                    openShiftRequestMode="swap",
+                    status="Approved",
+                ),
+                AssignmentRecordORM(
+                    day_idx=5,
+                    week_num=1,
+                    day_label="Mon 12/14",
+                    calendar_date="2026-12-14",
+                    vehicle="101",
+                    shift="Morning",
+                    driver="OPEN (Unfilled)",
+                ),
+                AssignmentRecordORM(
+                    day_idx=6,
+                    week_num=1,
+                    day_label="Tue 12/15",
+                    calendar_date="2026-12-15",
+                    vehicle="101",
+                    shift="Morning",
+                    driver="GROUNDED",
+                ),
+                AssignmentRecordORM(
+                    day_idx=7,
+                    week_num=2,
+                    day_label="Wed 12/16",
+                    calendar_date="2026-12-16",
+                    vehicle="101",
+                    shift="Morning",
+                    driver=_format_called_out_cell("Marcus Vance"),
+                ),
+            ]
+        )
+        await db.commit()
+
+    # Add an excused Incomplete Shift exception on Alex's Dec 9 shift so
+    # "Incomplete Shift (Excused)" appears in shift_facts.status_label.
+    await create_performance_exception(
+        driver_identity=_ALEX,
+        shift_date=date(2026, 12, 9),
+        category=PerformanceExceptionCategory.INCOMPLETE_SHIFT,
+        is_excused=True,
+        exclusion_flags=ExceptionExclusionFlags(),
+        notes="CANARY_MGR_NOTE_INCOMPLETE",
+        auth_context=_MGR,
+        session_factory=factory,
+    )
+
+    ordinary_objectives = (
+        (date(2026, 12, 20), "Keep average drive time above 6:30."),
+        (date(2026, 12, 21), "Maintain on-time morning departures."),
+        (date(2026, 12, 22), "Complete all 5 scheduled shifts per week."),
+        (date(2026, 12, 23), "Review safety checklist before signing off."),
+    )
+    for c_dt, obj_text in ordinary_objectives:
+        await create_coaching_record(
+            driver_identity=_ALEX,
+            coaching_date=c_dt,
+            agreed_objectives=obj_text,
+            manager_notes="CANARY_MGR_NOTE_ORDINARY",
+            auth_context=_MGR,
+            session_factory=factory,
+        )
+
+    # Departed peers referenced in coaching objectives must still be scrubbed.
+    await create_coaching_record(
+        driver_identity=_ALEX,
+        coaching_date=date(2026, 12, 24),
+        agreed_objectives="Coordinate morning handoff with Elena Gomez.",
+        manager_notes="CANARY_MGR_NOTE_ELENA",
+        auth_context=_MGR,
+        session_factory=factory,
+    )
+    await create_coaching_record(
+        driver_identity=_ALEX,
+        coaching_date=date(2026, 12, 25),
+        agreed_objectives="Compare break pacing with Marcus Vance.",
+        manager_notes="CANARY_MGR_NOTE_MARCUS",
+        auth_context=_MGR,
+        session_factory=factory,
+    )
+
+    # 1. Verify store-level historical identifier loader excludes non-human sentinels
+    #    while preserving real departed peers.
+    async with factory() as db:
+        hist_ids = await load_all_historical_driver_identifiers_in_session(
+            db, auth_context=_MGR
+        )
+        hist_upper = {item.upper() for item in hist_ids}
+        for sentinel in (
+            OPEN_SHIFTS_KEY,
+            TIME_OFF_PARTNER_KEY,
+            GIVE_SHIFT_PARTNER_KEY,
+            "PTO",
+            "DAY OFF",
+            "DAYS OFF",
+            "DROP SHIFT",
+            "CALL OUT",
+            "UNAVAILABLE",
+            "OPEN (UNFILLED)",
+            "GROUNDED",
+            "CALLED OUT: MARCUS VANCE",
+        ):
+            assert sentinel.upper() not in hist_upper, (
+                f"Non-human sentinel {sentinel!r} leaked into historical identifiers"
+            )
+        assert "Elena Gomez" in hist_ids
+        assert "Marcus Vance" in hist_ids
+
+        # 2. Defense-in-depth negative control on `_collect_other_employee_identifiers`
+        #    when sentinel tokens are passed directly via `extra_historical_identifiers`.
+        bundle = await load_performance_data_bundle_in_session(
+            db,
+            window=_WINDOW,
+            auth_context=_MGR,
+            as_of_date=_AS_OF,
+            include_previous_window=False,
+            include_coaching_and_reviews=False,
+            include_swap_cancellations=False,
+            seed_defaults=False,
+        )
+        collected = _collect_other_employee_identifiers(
+            bundle,
+            selected_key=_ALEX.canonical_key,
+            extra_historical_identifiers=(
+                OPEN_SHIFTS_KEY,
+                TIME_OFF_PARTNER_KEY,
+                GIVE_SHIFT_PARTNER_KEY,
+                "PTO",
+                "DAY OFF",
+                "DAYS OFF",
+                "DROP SHIFT",
+                "CALL OUT",
+                "UNAVAILABLE",
+                "GROUNDED",
+                "OPEN (Unfilled)",
+                "scheduler:open shifts",
+                "scheduler:drop shift",
+                "CALLED OUT: Marcus Vance",
+                "Elena Gomez",
+            ),
+        )
+        collected_upper = {tok.upper() for tok in collected}
+        for sentinel in (
+            OPEN_SHIFTS_KEY,
+            TIME_OFF_PARTNER_KEY,
+            GIVE_SHIFT_PARTNER_KEY,
+            "PTO",
+            "DAY OFF",
+            "DAYS OFF",
+            "DROP SHIFT",
+            "CALL OUT",
+            "UNAVAILABLE",
+            "GROUNDED",
+            "OPEN (UNFILLED)",
+            "SCHEDULER:OPEN SHIFTS",
+            "SCHEDULER:DROP SHIFT",
+            "CALLED OUT: MARCUS VANCE",
+        ):
+            assert sentinel.upper() not in collected_upper
+        assert "Elena Gomez" in collected
+        assert "Marcus Vance" in collected
+
+    # 3. End-to-end export check: ordinary objectives and shift status labels survive intact,
+    #    while departed peer names are scrubbed from both DTO and HTML.
+    doc = await export_employee_print_document(
+        "scheduler:alex",
+        window=_WINDOW,
+        as_of_date=_AS_OF,
+        auth_context=_MGR,
+        session_factory=factory,
+    )
+    html_text = doc.html_bytes.decode("utf-8")
+    obj_by_date = {
+        o.coaching_date: o.agreed_objectives for o in doc.dto.agreed_objectives
+    }
+    for c_dt, expected_text in ordinary_objectives:
+        assert obj_by_date[c_dt] == expected_text
+        assert expected_text in html_text
+
+    # Shift status label "Incomplete Shift (Excused)" survives intact
+    dec09_fact = next(
+        f for f in doc.dto.shift_facts if f.shift_date == date(2026, 12, 9)
+    )
+    assert "Incomplete Shift (Excused)" in dec09_fact.status_label
+    assert "Incomplete Shift (Excused)" in html_text
+
+    # Departed peers remain scrubbed
+    assert obj_by_date[date(2026, 12, 24)] == REDACTED_OTHER_EMPLOYEE_TEXT
+    assert obj_by_date[date(2026, 12, 25)] == REDACTED_OTHER_EMPLOYEE_TEXT
+    dto_lower = "\n".join(_flatten_dto_values(doc.dto)).lower()
+    for leaked in ("elena", "gomez", "marcus", "vance"):
+        assert leaked not in dto_lower
+        assert leaked not in html_text.lower()
+
+
+@pytest.mark.asyncio
+async def test_rem07_sentinel_boundary_preserves_human_surnames_and_filters_all_sentinels(
+    seeded_print_db: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    """High #1 edge cases: human surnames like 'Openshaw'/'Openheimer'/'Offutt' must still be
+    scrubbed while 'UNFILLED', 'DAY(S) OFF', lowercase star labels, and empty prefixes are filtered."""
+    from src.database import SwapRequest
+    from src.models import (
+        GIVE_SHIFT_PARTNER_KEY,
+        OPEN_SHIFTS_KEY,
+        TIME_OFF_PARTNER_KEY,
+        _format_called_out_cell,
+    )
+    from src.performance_store import is_non_human_driver_identifier
+
+    for sentinel in (
+        OPEN_SHIFTS_KEY,
+        OPEN_SHIFTS_KEY.lower(),
+        TIME_OFF_PARTNER_KEY,
+        TIME_OFF_PARTNER_KEY.lower(),
+        GIVE_SHIFT_PARTNER_KEY,
+        GIVE_SHIFT_PARTNER_KEY.lower(),
+        "PTO",
+        "pto",
+        "DAY OFF",
+        "DAYS OFF",
+        "DAY(S) OFF",
+        "day(s) off",
+        "DROP SHIFT",
+        "CALL OUT",
+        "OPEN",
+        "open",
+        "OPEN (Unfilled)",
+        "OFF",
+        "off",
+        "CALLED OUT",
+        "called out",
+        "CALLED OUT (Excused)",
+        "UNASSIGNED",
+        "unassigned",
+        "UNFILLED",
+        "unfilled",
+        "GROUNDED",
+        "grounded",
+        "UNAVAILABLE",
+        "unavailable",
+        "★ OPEN SHIFT",
+        "★ open shift",
+        "★ OPEN SEAT",
+        "★ open seat",
+        "scheduler:OPEN SHIFTS",
+        "scheduler:TIME OFF (PTO)",
+        "scheduler:UNFILLED",
+        "scheduler:DAY(S) OFF",
+        "scheduler:",
+        "scheduler:   ",
+        "archived:",
+        "archived:   ",
+        "",
+        "   ",
+        None,
+    ):
+        assert is_non_human_driver_identifier(sentinel) is True, (
+            f"Expected sentinel {sentinel!r} to be filtered"
+        )
+
+    for human in (
+        "Openshaw",
+        "openshaw",
+        "Openshaw, Alice",
+        "Openheimer",
+        "Sam Openheimer",
+        "Opal Open",
+        "Offutt",
+        "Pat Off",
+        "Tim Offerman",
+        "Elena Gomez",
+        "Marcus Vance",
+        "archived:42",
+        "scheduler:openshaw",
+        "scheduler:elena gomez",
+        "Day Lewis",
+        "Ptolemy Grant",
+        "Callum Out",
+    ):
+        assert is_non_human_driver_identifier(human) is False, (
+            f"Human identifier {human!r} must not be treated as a non-human sentinel"
+        )
+
+    _engine, factory = seeded_print_db
+    async with factory() as db:
+        db.add_all(
+            [
+                SwapRequest(
+                    id="sw-sentinel-days-paren",
+                    submittedAt="2026-12-09",
+                    weekOf="2026-12-09",
+                    driver1="Alex",
+                    driver2="DAY(S) OFF",
+                    driver1DayIdx=1,
+                    driver1Shift="Morning",
+                    openShiftRequestMode="swap",
+                    status="Pending",
+                ),
+                SwapRequest(
+                    id="sw-sentinel-unfilled",
+                    submittedAt="2026-12-09",
+                    weekOf="2026-12-09",
+                    driver1="Alex",
+                    driver2="UNFILLED",
+                    driver1DayIdx=2,
+                    driver1Shift="Morning",
+                    openShiftRequestMode="swap",
+                    status="Pending",
+                ),
+                SwapRequest(
+                    id="sw-human-openshaw",
+                    submittedAt="2026-11-20",
+                    weekOf="2026-11-20",
+                    driver1="Alex",
+                    driver2="Openshaw",
+                    driver1DayIdx=1,
+                    driver1Shift="Morning",
+                    openShiftRequestMode="swap",
+                    status="Approved",
+                ),
+                AssignmentRecordORM(
+                    day_idx=8,
+                    week_num=2,
+                    day_label="Thu 12/17",
+                    calendar_date="2026-12-17",
+                    vehicle="102",
+                    shift="Morning",
+                    driver=_format_called_out_cell("Openheimer"),
+                ),
+            ]
+        )
+        await db.commit()
+
+    await create_coaching_record(
+        driver_identity=_ALEX,
+        coaching_date=date(2026, 12, 26),
+        agreed_objectives="Report unfilled route handoffs and day(s) off early.",
+        manager_notes="CANARY_MGR_NOTE_SAFE",
+        auth_context=_MGR,
+        session_factory=factory,
+    )
+    await create_coaching_record(
+        driver_identity=_ALEX,
+        coaching_date=date(2026, 12, 27),
+        agreed_objectives="Coordinate afternoon relief with Openshaw.",
+        manager_notes="CANARY_MGR_NOTE_OPENSHAW",
+        auth_context=_MGR,
+        session_factory=factory,
+    )
+    await create_coaching_record(
+        driver_identity=_ALEX,
+        coaching_date=date(2026, 12, 28),
+        agreed_objectives="Review dispatch notes with Openheimer.",
+        manager_notes="CANARY_MGR_NOTE_OPENHEIMER",
+        auth_context=_MGR,
+        session_factory=factory,
+    )
+
+    doc = await export_employee_print_document(
+        "scheduler:alex",
+        window=_WINDOW,
+        as_of_date=_AS_OF,
+        auth_context=_MGR,
+        session_factory=factory,
+    )
+    html_text = doc.html_bytes.decode("utf-8")
+    obj_by_date = {
+        o.coaching_date: o.agreed_objectives for o in doc.dto.agreed_objectives
+    }
+    assert (
+        obj_by_date[date(2026, 12, 26)]
+        == "Report unfilled route handoffs and day(s) off early."
+    )
+    assert obj_by_date[date(2026, 12, 27)] == REDACTED_OTHER_EMPLOYEE_TEXT
+    assert obj_by_date[date(2026, 12, 28)] == REDACTED_OTHER_EMPLOYEE_TEXT
+    assert "openshaw" not in html_text.lower()
+    assert "openheimer" not in html_text.lower()

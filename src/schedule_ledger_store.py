@@ -22,6 +22,7 @@ from datetime import date, datetime, timedelta
 from typing import Any, Literal
 
 from sqlalchemy import select
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import noload, selectinload
@@ -59,6 +60,9 @@ EVENT_INVALID_CALLOUT_DATE: str = "invalid_callout_date"
 EVENT_INVALID_META_JSON_PAYLOAD: str = "invalid_meta_json_payload"
 EVENT_INVALID_TARDINESS_DATE: str = "invalid_tardiness_date"
 EVENT_INVALID_WEEK_START: str = "invalid_week_start"
+
+ALL_HISTORY_START_DATE: date = date.min
+ALL_HISTORY_END_DATE: date = date.max
 
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_.:=\[\]#-]{1,64}$")
 
@@ -101,6 +105,8 @@ class ResolvedAttendanceEvent:
     actual_arrival_utc: datetime | None = None
     minutes_late: int | None = None
     notes: str | None = None
+    created_at_utc: datetime | None = None
+    updated_at_utc: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -523,6 +529,24 @@ async def load_schedule_slots_in_session(
     )
 
 
+async def load_all_schedule_slots_in_session(
+    session: AsyncSession,
+    *,
+    auth_context: AuthContext | None,
+) -> ScheduleSlotsSnapshot:
+    """Loads canonical schedule slots across all 5 DB sources for unbounded `"All History"` reads.
+
+    Enforces `require_explicit_manager(auth_context)` before any SQL query via
+    `load_schedule_slots_in_session` and never commits or rolls back `session`.
+    """
+    return await load_schedule_slots_in_session(
+        session,
+        start_date=ALL_HISTORY_START_DATE,
+        end_date=ALL_HISTORY_END_DATE,
+        auth_context=auth_context,
+    )
+
+
 async def load_schedule_and_attendance_in_session(
     session: AsyncSession,
     *,
@@ -608,6 +632,7 @@ async def load_schedule_and_attendance_in_session(
         slot_key = (cal_dt.isoformat(), norm_drv.lower(), base_shift)
         # Vacated shifts remain attributed to the called-out driver in scheduled_slots.
         scheduled_slots[slot_key] = norm_drv
+        co_created_utc = coerce_db_utc_datetime(co.created_at)
         callout_events_by_slot[slot_key] = ResolvedAttendanceEvent(
             event_kind="callout",
             driver_name=norm_drv,
@@ -627,6 +652,8 @@ async def load_schedule_and_attendance_in_session(
                 int(co.notice_minutes) if co.notice_minutes is not None else None
             ),
             notes=co.notes or None,
+            created_at_utc=co_created_utc,
+            updated_at_utc=co_created_utc,
         )
 
     # 3. Authoritative DB tardiness ledger (oldest -> newest so latest (created_at, id) wins).
@@ -664,6 +691,7 @@ async def load_schedule_and_attendance_in_session(
         base_shift = normalize_raw_shift(td.shift)
         slot_key = (cal_dt.isoformat(), norm_drv.lower(), base_shift)
         scheduled_slots.setdefault(slot_key, norm_drv)
+        td_created_utc = coerce_db_utc_datetime(td.created_at)
         tardiness_events_by_slot[slot_key] = ResolvedAttendanceEvent(
             event_kind="tardiness",
             driver_name=norm_drv,
@@ -683,6 +711,8 @@ async def load_schedule_and_attendance_in_session(
                 int(td.minutes_late) if td.minutes_late is not None else None
             ),
             notes=td.notes or None,
+            created_at_utc=td_created_utc,
+            updated_at_utc=td_created_utc,
         )
 
     return ScheduleAttendanceLedgerSnapshot(
@@ -715,20 +745,22 @@ async def acquire_d008_system_lock(session: AsyncSession) -> None:
 
     bind = session.get_bind()
     dialect_name = getattr(getattr(bind, "dialect", None), "name", "")
-    seed_row = SystemConstraintParamsORM(id=1)
-    try:
-        if dialect_name == "sqlite":
-            # Avoid SAVEPOINT before DML on aiosqlite so the outer transaction
-            # never commits prematurely before downstream writes.
-            session.add(seed_row)
-            await session.flush()
-        else:
+    if dialect_name == "sqlite":
+        # Use INSERT OR IGNORE on SQLite to avoid both SAVEPOINT-before-DML on
+        # aiosqlite and IntegrityError poisoning the active SessionTransaction.
+        await session.execute(
+            sqlite_insert(SystemConstraintParamsORM)
+            .values(id=1)
+            .on_conflict_do_nothing(index_elements=["id"])
+        )
+    else:
+        seed_row = SystemConstraintParamsORM(id=1)
+        try:
             async with session.begin_nested():
                 session.add(seed_row)
                 await session.flush()
-    except IntegrityError:
-        if dialect_name == "sqlite" and seed_row in session:
-            session.expunge(seed_row)
+        except IntegrityError:
+            pass
 
     await session.execute(
         select(SystemConstraintParamsORM.id)
@@ -738,6 +770,8 @@ async def acquire_d008_system_lock(session: AsyncSession) -> None:
 
 
 __all__ = [
+    "ALL_HISTORY_END_DATE",
+    "ALL_HISTORY_START_DATE",
     "EVENT_INVALID_ASSIGNMENT_DATE",
     "EVENT_INVALID_CALLOUT_DATE",
     "EVENT_INVALID_META_JSON_PAYLOAD",
@@ -752,6 +786,7 @@ __all__ = [
     "decode_meta_json_payload",
     "ingest_serialized_block_dict",
     "ingest_serialized_grid_slots",
+    "load_all_schedule_slots_in_session",
     "load_schedule_and_attendance_in_session",
     "load_schedule_slots_in_session",
     "parse_iso_ledger_date",

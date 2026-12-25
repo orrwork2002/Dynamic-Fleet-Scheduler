@@ -2528,3 +2528,202 @@ async def test_rem01_d008_lock_seeds_system_constraint_row_on_empty_and_reset_db
         assert "_acquire_d008_system_lock" not in local_defs, (
             f"Duplicate _acquire_d008_system_lock must be removed from {rel_path}"
         )
+
+
+@pytest.mark.asyncio
+async def test_rem01_sqlite_d008_lock_conflict_keeps_session_healthy(
+    async_db_engine: AsyncEngine,
+) -> None:
+    """Medium #1 (REM-01): SQLite concurrent id=1 race must not poison session with PendingRollbackError."""
+    from sqlalchemy import select
+
+    from src.database import SystemConstraintParamsORM
+    from src.schedule_ledger_store import acquire_d008_system_lock
+
+    factory = async_sessionmaker(
+        bind=async_db_engine, class_=AsyncSession, expire_on_commit=False
+    )
+
+    # Confirm id=1 is absent initially.
+    async with factory() as check_db:
+        assert (
+            await check_db.execute(
+                select(SystemConstraintParamsORM).where(
+                    SystemConstraintParamsORM.id == 1
+                )
+            )
+        ).scalar_one_or_none() is None
+
+    # Simulate a concurrent SQLite writer committing id=1 right after session A's
+    # initial SELECT finds no row, immediately before session A attempts to materialize id=1.
+    async with factory() as sess_a:
+        orig_execute = sess_a.execute
+        raced = False
+
+        async def _racing_execute(statement: Any, *args: Any, **kwargs: Any) -> Any:
+            nonlocal raced
+            res = await orig_execute(statement, *args, **kwargs)
+            if not raced:
+                raced = True
+                async with factory() as sess_b:
+                    sess_b.add(SystemConstraintParamsORM(id=1))
+                    await sess_b.commit()
+            return res
+
+        sess_a.execute = _racing_execute  # type: ignore[method-assign]
+        try:
+            await acquire_d008_system_lock(sess_a)
+        finally:
+            sess_a.execute = orig_execute  # type: ignore[method-assign]
+
+        assert raced is True
+
+        # Session A must remain completely healthy: subsequent SELECT and writes succeed
+        # without raising PendingRollbackError.
+        locked_row = (
+            await sess_a.execute(
+                select(SystemConstraintParamsORM).where(
+                    SystemConstraintParamsORM.id == 1
+                )
+            )
+        ).scalar_one()
+        assert int(locked_row.id) == 1
+
+        sess_a.add(
+            DriverProfileORM(
+                name="PostConflictDriver",
+                shift_type="Morning",
+                min_wkly=3,
+                max_wkly=5,
+                hard_min_wkly=2,
+            )
+        )
+        await sess_a.flush()
+        await sess_a.commit()
+
+    async with factory() as verify_db:
+        saved_driver = (
+            await verify_db.execute(
+                select(DriverProfileORM).where(
+                    DriverProfileORM.name == "PostConflictDriver"
+                )
+            )
+        ).scalar_one_or_none()
+        assert saved_driver is not None
+
+
+@pytest.mark.asyncio
+async def test_load_all_schedule_slots_in_session_unbounded_grid_callouts_and_rbac(
+    async_db_engine: AsyncEngine,
+) -> None:
+    """Medium #4 helper: `load_all_schedule_slots_in_session` loads unbounded grid call-outs and fails closed."""
+    from src.schedule_ledger_store import load_all_schedule_slots_in_session
+
+    factory = async_sessionmaker(
+        bind=async_db_engine, class_=AsyncSession, expire_on_commit=False
+    )
+
+    async with factory() as seed_db:
+        seed_db.add_all(
+            [
+                DriverProfileORM(
+                    name="Alex",
+                    shift_type="Morning",
+                    min_wkly=3,
+                    max_wkly=5,
+                    hard_min_wkly=2,
+                ),
+                CycleDateConfigORM(
+                    id=1, week1_start=date(2026, 12, 1), cycle_length_days=14
+                ),
+                ActiveScheduleMetadataORM(
+                    id=PRIMARY_ACTIVE_META_ID,
+                    status="OPTIMAL",
+                    grid_lookup_serialized={
+                        "2|V1|Morning": _format_called_out_cell("Alex"),  # 2026-12-03
+                    },
+                    driver_lookup_serialized={},
+                ),
+                ActiveScheduleMetadataORM(
+                    id=STACKED_BLOCKS_META_ID,
+                    status="STACKED_BLOCKS (1)",
+                    grid_lookup_serialized={
+                        PAYLOAD_JSON_KEY: json.dumps(
+                            {
+                                "blocks": [
+                                    {
+                                        "block_id": "2026-06-01",
+                                        "cycle_dates": {
+                                            "week1_start": "2026-06-01",
+                                            "cycle_length_days": 14,
+                                        },
+                                        "grid_lookup_serialized": {
+                                            "4|V2|Afternoon": _format_called_out_cell(
+                                                "Alex"
+                                            ),  # 2026-06-05
+                                        },
+                                    }
+                                ]
+                            }
+                        )
+                    },
+                    driver_lookup_serialized={},
+                ),
+                HistoricalCycleRecordORM(
+                    record_id="hist-old-2025",
+                    cycle_label="2025-02-01 to 2025-02-14",
+                    saved_at="2025-02-15 10:00:00",
+                    driver_shift_counts={},
+                    driver_targets={},
+                    grid_lookup_serialized={
+                        "1|V3|Morning": _format_called_out_cell("Alex"),  # 2025-02-02
+                    },
+                    grid_cell_rows=[],
+                ),
+            ]
+        )
+        await seed_db.commit()
+
+    # Fail-closed RBAC before any SQL
+    executed_sql: list[str] = []
+
+    def _track_sql(
+        _conn: Any,
+        _cursor: Any,
+        statement: str,
+        _params: Any,
+        _context: Any,
+        _executemany: Any,
+    ) -> None:
+        executed_sql.append(statement)
+
+    event.listen(async_db_engine.sync_engine, "before_cursor_execute", _track_sql)
+    try:
+        async with factory() as denied_db:
+            for denied_ctx in (None, _UNAUTH, _DRV_NO_PIN, _DRV_PIN):
+                with pytest.raises(AuthorizationError):
+                    await load_all_schedule_slots_in_session(
+                        denied_db, auth_context=denied_ctx
+                    )
+    finally:
+        event.remove(async_db_engine.sync_engine, "before_cursor_execute", _track_sql)
+    assert executed_sql == []
+
+    # Manager gets all 3 grid-only call-outs across 2025..2026 while windowed helper remains bounded.
+    async with factory() as read_db:
+        all_snap = await load_all_schedule_slots_in_session(read_db, auth_context=_MGR)
+        win_snap = await load_schedule_slots_in_session(
+            read_db,
+            start_date=date(2026, 12, 1),
+            end_date=date(2026, 12, 14),
+            auth_context=_MGR,
+        )
+
+    assert set(all_snap.grid_callout_slots.keys()) == {
+        ("2026-12-03", "alex", "Morning"),
+        ("2026-06-05", "alex", "Afternoon"),
+        ("2025-02-02", "alex", "Morning"),
+    }
+    assert set(win_snap.grid_callout_slots.keys()) == {
+        ("2026-12-03", "alex", "Morning"),
+    }

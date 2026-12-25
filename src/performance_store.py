@@ -12,6 +12,7 @@ Strict layer contract (`docs/ROADMAP.md` §"Module contracts"):
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
@@ -47,7 +48,12 @@ from src.database import (
 )
 from src.models import (
     DRIVER_NAME_ALIASES,
+    GIVE_SHIFT_PARTNER_KEY,
+    OPEN_SHIFTS_KEY,
+    TIME_OFF_PARTNER_KEY,
     DriverProfile,
+    _extract_called_out_driver,
+    _is_called_out_cell,
     get_hub_today,
     normalize_driver_name,
     normalize_raw_shift,
@@ -85,6 +91,7 @@ from src.schedule_ledger_store import (
     EVENT_INVALID_CALLOUT_DATE,
     EVENT_INVALID_TARDINESS_DATE,
     SlotKey,
+    load_all_schedule_slots_in_session,
     load_schedule_and_attendance_in_session,
     load_schedule_slots_in_session,
     parse_iso_ledger_date,
@@ -113,6 +120,64 @@ _NON_HUMAN_GIVEAWAY_PARTNERS: tuple[str, ...] = (
     "CALL OUT",
     *_LEGACY_TIME_OFF_DRIVER2_LABELS,
 )
+_NON_HUMAN_DRIVER_SENTINELS: frozenset[str] = frozenset(
+    {
+        OPEN_SHIFTS_KEY.upper(),
+        TIME_OFF_PARTNER_KEY.upper(),
+        GIVE_SHIFT_PARTNER_KEY.upper(),
+        "CALL OUT",
+        "CALLED OUT",
+        "🚨 CALLED OUT",
+        "DAY(S) OFF",
+        "GROUNDED",
+        "OFF",
+        "OPEN",
+        "UNASSIGNED",
+        "UNFILLED",
+        "—",
+        "★ OPEN SHIFT",
+        "★ OPEN SEAT",
+        *_LEGACY_TIME_OFF_DRIVER2_LABELS,
+    }
+)
+# Require end-of-string or a non-alphanumeric delimiter after prefix sentinels so real
+# human surnames like "Openshaw" or "Openheimer" are never misclassified as sentinels.
+_NON_HUMAN_PREFIX_SENTINEL_RE: re.Pattern[str] = re.compile(
+    r"^(?:OPEN|UNASSIGNED|UNFILLED|PTO|TIME\s+OFF)(?:$|[^A-Z0-9])"
+)
+_NON_HUMAN_TIME_OFF_RE: re.Pattern[str] = re.compile(
+    r"(?<![A-Z0-9])TIME\s+OFF(?![A-Z0-9])"
+)
+
+
+def is_non_human_driver_identifier(raw_value: str | None) -> bool:
+    """Returns True if `raw_value` is a non-human swap sentinel or synthetic slot status.
+
+    Preserves real human driver names (including surnames starting with 'Open'/'Off',
+    departed, archived, and alias names) and non-empty `archived:<id>` keys.
+    """
+    if not isinstance(raw_value, str):
+        return True
+    cleaned = raw_value.strip()
+    if not cleaned:
+        return True
+    low = cleaned.lower()
+    if low.startswith("archived:"):
+        return not cleaned[len("archived:") :].strip()
+    candidate = (
+        cleaned[len("scheduler:") :].strip()
+        if low.startswith("scheduler:")
+        else cleaned
+    )
+    if not candidate:
+        return True
+    up = candidate.upper()
+    return (
+        up in _NON_HUMAN_DRIVER_SENTINELS
+        or _NON_HUMAN_PREFIX_SENTINEL_RE.match(up) is not None
+        or _NON_HUMAN_TIME_OFF_RE.search(up) is not None
+        or _is_called_out_cell(candidate)
+    )
 
 
 # ==============================================================================
@@ -2351,6 +2416,8 @@ async def list_unified_incidents_in_session(
                         scheduled_vehicle_id=ev.scheduled_vehicle_id,
                         scheduled_shift_key=ev.scheduled_shift_key,
                         notice_minutes=ev.notice_minutes,
+                        created_at_utc=ev.created_at_utc,
+                        updated_at_utc=ev.updated_at_utc,
                     )
                 )
             for ev in ledger.tardiness_events_by_slot.values():
@@ -2371,6 +2438,8 @@ async def list_unified_incidents_in_session(
                         scheduled_vehicle_id=ev.scheduled_vehicle_id,
                         scheduled_shift_key=ev.scheduled_shift_key,
                         minutes_late=ev.minutes_late,
+                        created_at_utc=ev.created_at_utc,
+                        updated_at_utc=ev.updated_at_utc,
                     )
                 )
         else:
@@ -2385,29 +2454,34 @@ async def list_unified_incidents_in_session(
                     end_date=window.end_date,
                     auth_context=ctx,
                 )
-                for slot_key, co_slot in slots_snapshot.grid_callout_slots.items():
-                    cal_iso, _drv_lower, _base_shift = slot_key
-                    display_name = scheduler_display_names.get(
-                        co_slot.driver_name.lower(), co_slot.driver_name
-                    )
-                    ident = CanonicalDriverIdentity.for_scheduler(display_name)
-                    if (
-                        clean_driver_key is not None
-                        and ident.canonical_key != clean_driver_key
-                    ):
-                        continue
-                    co_by_slot[slot_key] = UnifiedIncidentRecordDTO(
-                        source_kind="callout",
-                        record_id=None,
-                        driver_identity=ident,
-                        shift_date=date.fromisoformat(cal_iso),
-                        category="unexcused_callout",
-                        is_excused=False,
-                        is_active=True,
-                        notes="",
-                        scheduled_vehicle_id=co_slot.vehicle_id or None,
-                        scheduled_shift_key=co_slot.raw_shift or None,
-                    )
+            else:
+                slots_snapshot = await load_all_schedule_slots_in_session(
+                    session,
+                    auth_context=ctx,
+                )
+            for slot_key, co_slot in slots_snapshot.grid_callout_slots.items():
+                cal_iso, _drv_lower, _base_shift = slot_key
+                display_name = scheduler_display_names.get(
+                    co_slot.driver_name.lower(), co_slot.driver_name
+                )
+                ident = CanonicalDriverIdentity.for_scheduler(display_name)
+                if (
+                    clean_driver_key is not None
+                    and ident.canonical_key != clean_driver_key
+                ):
+                    continue
+                co_by_slot[slot_key] = UnifiedIncidentRecordDTO(
+                    source_kind="callout",
+                    record_id=None,
+                    driver_identity=ident,
+                    shift_date=date.fromisoformat(cal_iso),
+                    category="unexcused_callout",
+                    is_excused=False,
+                    is_active=True,
+                    notes="",
+                    scheduled_vehicle_id=co_slot.vehicle_id or None,
+                    scheduled_shift_key=co_slot.raw_shift or None,
+                )
 
             co_stmt = select(CallOutRecordORM).order_by(
                 CallOutRecordORM.created_at.asc(),
@@ -3059,8 +3133,15 @@ async def load_all_historical_driver_identifiers_in_session(
         for val in vals:
             if isinstance(val, str):
                 cleaned = val.strip()
-                if cleaned:
-                    identifiers.add(cleaned)
+                if not cleaned:
+                    continue
+                if _is_called_out_cell(cleaned):
+                    cleaned = _extract_called_out_driver(cleaned).strip()
+                    if not cleaned:
+                        continue
+                if is_non_human_driver_identifier(cleaned):
+                    continue
+                identifiers.add(cleaned)
 
     return tuple(sorted(identifiers))
 
@@ -3087,6 +3168,7 @@ __all__ = [
     "get_performance_exception_in_session",
     "get_performance_policy_in_session",
     "get_review_snapshot_in_session",
+    "is_non_human_driver_identifier",
     "list_coaching_records_in_session",
     "list_exception_audit_logs_in_session",
     "list_import_batches_in_session",
