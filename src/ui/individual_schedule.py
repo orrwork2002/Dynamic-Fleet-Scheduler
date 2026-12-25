@@ -2,9 +2,9 @@ from __future__ import annotations
 
 import html
 import logging
-from collections.abc import Sequence
+from collections.abc import MutableMapping, Sequence
 from datetime import date
-from typing import Any
+from typing import Any, cast
 
 import pandas as pd
 import streamlit as st
@@ -43,11 +43,17 @@ from src.models import (
     is_worked_driver_lookup_entry,
     normalize_driver_name,
 )
+from src.performance_models import CanonicalDriverIdentity
 from src.serialization import (
     _build_archived_driver_profile,
     _collect_grid_driver_shift_votes,
 )
 from src.swap_routes import CallOutRecordResponse, _execute_list_call_out_records
+from src.ui.performance_tab import (
+    PERFORMANCE_TAB_LABEL,
+    SUBVIEW_DRIVER_SCORECARDS,
+    request_performance_navigation,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -100,6 +106,60 @@ def _can_view_driver_private_details(
     canonical_target = normalize_driver_name(str(driver_name or "")).strip().lower()
     canonical_caller = normalize_driver_name(str(ctx.driver_name)).strip().lower()
     return bool(canonical_target) and canonical_target == canonical_caller
+
+
+def _resolve_scorecard_driver_key(driver_name: str) -> str | None:
+    """Resolves a scheduler driver name into its canonical performance scorecard key."""
+    normalized = normalize_driver_name(str(driver_name or "")).strip()
+    if not normalized:
+        return None
+    try:
+        return CanonicalDriverIdentity.for_scheduler(normalized).canonical_key
+    except (TypeError, ValueError):
+        return None
+
+
+def _render_manager_scorecard_shortcut(
+    driver_name: str,
+    *,
+    key_prefix: str,
+    auth_context: AuthContext | None = None,
+    db_degraded: bool = False,
+) -> None:
+    """Renders a Manager-only shortcut to open the selected driver's Performance Scorecard."""
+    ctx = auth_context if auth_context is not None else get_current_auth_context()
+    if not ctx.is_manager:
+        return
+
+    canonical_key = _resolve_scorecard_driver_key(driver_name)
+    if st.button(
+        f"📈 Open {driver_name}'s Performance Scorecard",
+        key=f"perf_indiv_open_scorecard_{key_prefix}",
+        disabled=db_degraded,
+    ):
+        if canonical_key is None:
+            st.info("Unable to open a performance scorecard for this driver selection.")
+            return
+        try:
+            request_performance_navigation(
+                cast(MutableMapping[str, Any], st.session_state),
+                subview=SUBVIEW_DRIVER_SCORECARDS,
+                driver_key=canonical_key,
+                source="Individual Schedule",
+                auth_context=ctx,
+            )
+        except AuthorizationError:
+            st.error(
+                "Dispatch Manager authorization is required to view Performance & Rankings."
+            )
+            return
+        except ValueError:
+            st.info("Unable to open a performance scorecard for this driver selection.")
+            return
+        st.success(
+            f"Performance Scorecard queued for **{driver_name}** — open the "
+            f"**{PERFORMANCE_TAB_LABEL}** tab (Tab 9) to view it."
+        )
 
 
 def _has_eligible_open_pickup_slot(
@@ -800,6 +860,14 @@ def _render_individual_driver_schedule_view(
     is_fill_in_prof = _is_driver_fill_in(prof, result=result)
     can_view_private = _can_view_driver_private_details(driver_name, auth_ctx)
     db_degraded = bool(st.session_state.get("db_read_error", False))
+
+    if auth_ctx.is_manager and driver_name:
+        _render_manager_scorecard_shortcut(
+            driver_name,
+            key_prefix=key_prefix,
+            auth_context=auth_ctx,
+            db_degraded=db_degraded,
+        )
 
     if not can_view_private:
         _render_driver_pin_gate(

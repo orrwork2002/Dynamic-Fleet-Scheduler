@@ -100,6 +100,23 @@ def _validate_optional_text(
     return True, cleaned
 
 
+def _validate_optional_driver_key(value: Any) -> tuple[bool, str | None]:
+    ok, cleaned = _validate_optional_text(value, max_len=_MAX_DRIVER_KEY_LEN)
+    if not ok or cleaned is None:
+        return ok, cleaned
+    if cleaned.startswith("scheduler:"):
+        suffix = cleaned[len("scheduler:") :]
+        return (True, cleaned) if suffix and suffix == suffix.strip() else (False, None)
+    if cleaned.startswith("archived:"):
+        suffix = cleaned[len("archived:") :]
+        return (
+            (True, cleaned)
+            if suffix.isascii() and suffix.isdigit() and int(suffix) >= 1
+            else (False, None)
+        )
+    return False, None
+
+
 def _validate_optional_window(
     start_raw: Any,
     end_raw: Any,
@@ -141,9 +158,7 @@ def request_performance_navigation(
     if window is not None and not isinstance(window, DateWindow):
         raise TypeError("window must be a DateWindow or None.")
 
-    driver_ok, clean_driver_key = _validate_optional_text(
-        driver_key, max_len=_MAX_DRIVER_KEY_LEN
-    )
+    driver_ok, clean_driver_key = _validate_optional_driver_key(driver_key)
     if not driver_ok:
         raise ValueError("Invalid driver_key for performance navigation.")
 
@@ -191,8 +206,8 @@ def consume_pending_performance_navigation(
         session_state[PERF_NAV_NOTICE_KEY] = _INVALID_NAV_NOTICE
         return None
 
-    driver_ok, clean_driver_key = _validate_optional_text(
-        raw_target.get("driver_key"), max_len=_MAX_DRIVER_KEY_LEN
+    driver_ok, clean_driver_key = _validate_optional_driver_key(
+        raw_target.get("driver_key")
     )
     source_ok, clean_source = _validate_optional_text(
         raw_target.get("source"), max_len=_MAX_SOURCE_LEN
@@ -296,15 +311,22 @@ def render_performance_tab(
                 overview_result is not None
                 and overview_result.selected_driver_key is not None
             ):
-                request_performance_navigation(
-                    state,
-                    subview=SUBVIEW_DRIVER_SCORECARDS,
-                    driver_key=overview_result.selected_driver_key,
-                    window=overview_result.window,
-                    source=SUBVIEW_HUB_OVERVIEW,
-                    auth_context=ctx,
-                )
-                st.rerun()
+                try:
+                    request_performance_navigation(
+                        state,
+                        subview=SUBVIEW_DRIVER_SCORECARDS,
+                        driver_key=overview_result.selected_driver_key,
+                        window=overview_result.window,
+                        source=SUBVIEW_HUB_OVERVIEW,
+                        auth_context=ctx,
+                    )
+                except ValueError:
+                    logger.warning(
+                        "Ignored invalid driver_key returned from Hub Overview selection."
+                    )
+                    st.info(_INVALID_NAV_NOTICE)
+                else:
+                    st.rerun()
             child_result = overview_result
         elif active_subview == SUBVIEW_DRIVER_SCORECARDS:
             target_driver_key = (
@@ -327,6 +349,16 @@ def render_performance_tab(
                 as_of_date=as_of_date,
                 async_runner=async_runner,
             )
+            if (
+                target_driver_key is not None
+                and child_result is not None
+                and child_result.view_model.total_shifts == 0
+                and not child_result.projection.is_active_roster
+            ):
+                st.info(
+                    "No active roster profile or performance shifts were found for "
+                    "the requested driver in this reporting window."
+                )
         elif active_subview == SUBVIEW_PERFORMANCE_EXCEPTIONS:
             child_result = render_performance_exceptions_view(
                 auth_context=ctx,
