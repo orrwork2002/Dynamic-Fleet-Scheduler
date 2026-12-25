@@ -416,10 +416,26 @@ async def test_remove_driver_preserves_current_stacked_historic_and_revokes_pin(
                 base_sys_params=fake_session_state.system_params,
                 base_config=fake_session_state.config,
             )
-            assert any(d.name == target_driver for d in reconstructed_seed.driver_profiles)
-            assert sum(
-                1 for occ in reconstructed_seed.grid_lookup.values() if occ == target_driver
-            ) == seed_rec.driver_shift_counts[target_driver]
+            seed_target_prof = next(
+                (
+                    d
+                    for d in reconstructed_seed.driver_profiles
+                    if d.name == target_driver
+                ),
+                None,
+            )
+            assert seed_target_prof is not None
+            assert (
+                seed_target_prof.previous_cycle_shifts
+                == seed_rec.driver_shift_counts[target_driver]
+            )
+            assert seed_target_prof.target_2wk == seed_rec.driver_targets[target_driver]
+            assert (
+                reconstructed_seed.status
+                == "ARCHIVED — Summary Only (No Grid Snapshot)"
+            )
+            assert reconstructed_seed.assignments == []
+            assert reconstructed_seed.grid_lookup == {}
 
             # 7. Archiving the current schedule AFTER removing driver still records their stats
             post_remove_archive = run_async(

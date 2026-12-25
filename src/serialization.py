@@ -6,11 +6,7 @@ from copy import deepcopy
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
-from src.default_data import (
-    build_control_panel_baseline_result,
-    get_default_drivers,
-    get_default_fleet,
-)
+from src.default_data import get_default_drivers
 from src.models import (
     OPEN_SHIFT_LABEL,
     SEAT_1_SUFFIX,
@@ -558,6 +554,89 @@ def _rebuild_assignments_and_lookups_from_grid(
     return assignments, clean_grid, driver_lookup
 
 
+def _vehicle_id_sort_key(vehicle_id: str) -> tuple[int, int, str]:
+    """Deterministic sort key: numeric vehicle IDs ascending, then lexicographic."""
+    stripped = vehicle_id.strip()
+    if stripped.isdigit():
+        return (0, int(stripped), stripped)
+    return (1, 0, stripped)
+
+
+def _infer_vehicle_spec_from_grid(
+    vehicle_id: str,
+    parsed_grid: dict[tuple[int, str, str], str],
+    *,
+    two_crew_vids: set[str],
+    base_vehicle: VehicleSpec | None = None,
+) -> VehicleSpec:
+    """
+    Infers a `VehicleSpec` for a vehicle observed in `parsed_grid` without inventing
+    mid-cycle `grounded_from_day_idx` cutoffs.
+
+    - If every observed cell for `vehicle_id` is `"GROUNDED"` (or blank/dash),
+      returns `status="Grounded"`, `grounded_from_day_idx=None`.
+    - Otherwise returns `status="Active"`, `grounded_from_day_idx=None` so per-day
+      `"GROUNDED"` cells are preserved by `_rebuild_assignments_and_lookups_from_grid`
+      without clobbering other days.
+    """
+    has_non_grounded = any(
+        str(val or "").strip().upper() not in ("GROUNDED", "—", "")
+        for (_day_idx, v_id, _s_key), val in parsed_grid.items()
+        if v_id == vehicle_id
+    )
+    shifts_per_day = base_vehicle.shifts_per_day if base_vehicle is not None else 2
+    crew_size = 2 if vehicle_id in two_crew_vids else 1
+    return VehicleSpec(
+        vehicle_id=vehicle_id,
+        status="Active" if has_non_grounded else "Grounded",
+        shifts_per_day=shifts_per_day,
+        grounded_from_day_idx=None,
+        crew_size=crew_size,
+    )
+
+
+def _infer_fleet_from_grid(
+    parsed_grid: dict[tuple[int, str, str], str],
+    *,
+    two_crew_vids: set[str],
+    reference_fleet: list[VehicleSpec] | None = None,
+) -> list[VehicleSpec]:
+    """
+    Builds a fleet strictly from the distinct vehicle IDs observed in `parsed_grid`.
+    Preserves `reference_fleet` ordering for vehicles present in `parsed_grid`, followed
+    by any grid-only vehicles in deterministic ID order. Never injects unrelated vehicles
+    from `reference_fleet` that do not appear in `parsed_grid`.
+    """
+    observed_vids = {
+        str(v_id).strip()
+        for (_day_idx, v_id, _s_key) in parsed_grid
+        if str(v_id).strip()
+    }
+    if not observed_vids:
+        return []
+
+    ref_by_id: dict[str, VehicleSpec] = {
+        v.vehicle_id: v for v in (reference_fleet or [])
+    }
+    ordered_vids: list[str] = []
+    seen: set[str] = set()
+    for v in reference_fleet or []:
+        if v.vehicle_id in observed_vids and v.vehicle_id not in seen:
+            ordered_vids.append(v.vehicle_id)
+            seen.add(v.vehicle_id)
+    ordered_vids.extend(sorted(observed_vids - seen, key=_vehicle_id_sort_key))
+
+    return [
+        _infer_vehicle_spec_from_grid(
+            vid,
+            parsed_grid,
+            two_crew_vids=two_crew_vids,
+            base_vehicle=ref_by_id.get(vid),
+        )
+        for vid in ordered_vids
+    ]
+
+
 def _deserialize_schedule_result(
     data: dict[str, Any],
     fallback_fleet: list[VehicleSpec] | None = None,
@@ -655,6 +734,36 @@ def _deserialize_schedule_result(
         ),
     )
 
+    raw_grid_ser = data.get("grid_lookup_serialized") or {}
+    parsed_grid: dict[tuple[int, str, str], str] = {}
+    inferred_two_crew_vids: set[str] = set()
+    if isinstance(raw_grid_ser, dict):
+        for k_str, val in raw_grid_ser.items():
+            parts = str(k_str).split("|")
+            if len(parts) == 3 and parts[0].strip().lstrip("-").isdigit():
+                vid_clean = parts[1].strip()
+                if not vid_clean:
+                    continue
+                parsed_grid[(int(parts[0]), vid_clean, parts[2])] = str(val)
+                if parts[2].endswith(SEAT_2_SUFFIX):
+                    inferred_two_crew_vids.add(vid_clean)
+
+    raw_drv_lookup_ser = data.get("driver_lookup_serialized")
+    parsed_existing_driver_lookup: dict[tuple[str, int], tuple[str, str]] = {}
+    if isinstance(raw_drv_lookup_ser, dict):
+        for k_str, val in raw_drv_lookup_ser.items():
+            parts = str(k_str).split("|")
+            if (
+                len(parts) == 2
+                and parts[1].strip().lstrip("-").isdigit()
+                and isinstance(val, (list, tuple))
+                and len(val) >= 2
+            ):
+                parsed_existing_driver_lookup[(parts[0], int(parts[1]))] = (
+                    str(val[0]),
+                    str(val[1]),
+                )
+
     fleet_raw = data.get("fleet")
     if fleet_raw:
         fleet = [
@@ -670,9 +779,35 @@ def _deserialize_schedule_result(
                 crew_size=_normalize_crew_size(v.get("crew_size", 1)),
             )
             for v in fleet_raw
+            if isinstance(v, dict) and v.get("vehicle_id") is not None
         ]
+        existing_vids = {v.vehicle_id for v in fleet}
+        extra_grid_vids = sorted(
+            {
+                str(v_id).strip()
+                for (_d_i, v_id, _s_k) in parsed_grid
+                if str(v_id).strip() and str(v_id).strip() not in existing_vids
+            },
+            key=_vehicle_id_sort_key,
+        )
+        ref_by_id = {v.vehicle_id: v for v in (fallback_fleet or [])}
+        for extra_vid in extra_grid_vids:
+            fleet.append(
+                _infer_vehicle_spec_from_grid(
+                    extra_vid,
+                    parsed_grid,
+                    two_crew_vids=inferred_two_crew_vids,
+                    base_vehicle=ref_by_id.get(extra_vid),
+                )
+            )
+    elif parsed_grid:
+        fleet = _infer_fleet_from_grid(
+            parsed_grid,
+            two_crew_vids=inferred_two_crew_vids,
+            reference_fleet=fallback_fleet,
+        )
     else:
-        fleet = deepcopy(fallback_fleet) if fallback_fleet else get_default_fleet()
+        fleet = deepcopy(fallback_fleet) if fallback_fleet is not None else []
 
     drv_raw = data.get("driver_profiles")
     if drv_raw:
@@ -711,37 +846,42 @@ def _deserialize_schedule_result(
                 ),
             )
             for d in drv_raw
+            if isinstance(d, dict) and d.get("name") is not None
         ]
     else:
-        drivers = (
-            deepcopy(fallback_drivers) if fallback_drivers else get_default_drivers()
-        )
+        observed_driver_lowers: set[str] = set()
+        if parsed_grid:
+            observed_driver_lowers.update(
+                name.lower() for name in _collect_grid_driver_shift_votes(parsed_grid)
+            )
+        for raw_drv, _day_i in parsed_existing_driver_lookup:
+            norm_d = normalize_driver_name(raw_drv)
+            if norm_d and not is_synthetic_slot_status(norm_d):
+                observed_driver_lowers.add(norm_d.lower())
 
-    raw_grid_ser = data.get("grid_lookup_serialized") or {}
-    parsed_grid: dict[tuple[int, str, str], str] = {}
-    inferred_two_crew_vids: set[str] = set()
-    for k_str, val in raw_grid_ser.items():
-        parts = str(k_str).split("|")
-        if len(parts) == 3 and parts[0].strip().lstrip("-").isdigit():
-            parsed_grid[(int(parts[0]), parts[1], parts[2])] = str(val)
-            if parts[2].endswith(SEAT_2_SUFFIX):
-                inferred_two_crew_vids.add(parts[1])
-
-    raw_drv_lookup_ser = data.get("driver_lookup_serialized")
-    parsed_existing_driver_lookup: dict[tuple[str, int], tuple[str, str]] = {}
-    if isinstance(raw_drv_lookup_ser, dict):
-        for k_str, val in raw_drv_lookup_ser.items():
-            parts = str(k_str).split("|")
-            if (
-                len(parts) == 2
-                and parts[1].strip().lstrip("-").isdigit()
-                and isinstance(val, (list, tuple))
-                and len(val) >= 2
-            ):
-                parsed_existing_driver_lookup[(parts[0], int(parts[1]))] = (
-                    str(val[0]),
-                    str(val[1]),
-                )
+        if observed_driver_lowers:
+            drivers = [
+                deepcopy(d)
+                for d in (fallback_drivers or [])
+                if d.name.strip().lower() in observed_driver_lowers
+                or normalize_driver_name(d.name).lower() in observed_driver_lowers
+            ]
+            drivers = _ensure_schedule_driver_profiles(drivers, parsed_grid)
+            if parsed_existing_driver_lookup:
+                existing_low = {d.name.strip().lower() for d in drivers}
+                lookup_only_counts = {
+                    normalize_driver_name(raw_drv): 0
+                    for (raw_drv, _d_i) in parsed_existing_driver_lookup
+                    if normalize_driver_name(raw_drv)
+                    and not is_synthetic_slot_status(normalize_driver_name(raw_drv))
+                    and normalize_driver_name(raw_drv).lower() not in existing_low
+                }
+                if lookup_only_counts:
+                    drivers = _ensure_schedule_driver_profiles(
+                        drivers, {}, driver_shift_counts=lookup_only_counts
+                    )
+        else:
+            drivers = deepcopy(fallback_drivers) if fallback_drivers is not None else []
 
     raw_crew_map = data.get("vehicle_crew_sizes")
     crew_map_data: dict[str, Any] = (
@@ -985,16 +1125,20 @@ def _reconstruct_schedule_from_history_record(
         )
         drivers_cloned.append(d_copy)
 
+    parsed_grid: dict[tuple[int, str, str], str] = {}
+    hist_two_crew_vids: set[str] = set()
     if rec.grid_lookup_serialized:
-        parsed_grid: dict[tuple[int, str, str], str] = {}
-        hist_two_crew_vids: set[str] = set()
         for k_str, val in rec.grid_lookup_serialized.items():
             parts = str(k_str).split("|")
             if len(parts) == 3 and parts[0].strip().lstrip("-").isdigit():
-                parsed_grid[(int(parts[0]), parts[1], parts[2])] = str(val)
+                vid_clean = parts[1].strip()
+                if not vid_clean:
+                    continue
+                parsed_grid[(int(parts[0]), vid_clean, parts[2])] = str(val)
                 if parts[2].endswith(SEAT_2_SUFFIX):
-                    hist_two_crew_vids.add(parts[1])
+                    hist_two_crew_vids.add(vid_clean)
 
+    if parsed_grid:
         drivers_cloned = _ensure_schedule_driver_profiles(
             drivers_cloned,
             parsed_grid,
@@ -1002,50 +1146,11 @@ def _reconstruct_schedule_from_history_record(
             driver_targets=targets_map,
         )
 
-        inferred_fleet: list[VehicleSpec] = []
-        for v_base in base_fleet:
-            vid = v_base.vehicle_id
-            hist_c_size = (
-                2 if vid in hist_two_crew_vids else _get_vehicle_crew_size(v_base)
-            )
-            active_days = [
-                t
-                for t in range(cd.cycle_length_days)
-                for s in ("Morning", "Afternoon")
-                if parsed_grid.get((t, vid, s), "GROUNDED") not in ("GROUNDED", "—", "")
-            ]
-            if not active_days:
-                inferred_fleet.append(
-                    VehicleSpec(
-                        vehicle_id=vid,
-                        status="Grounded",
-                        shifts_per_day=v_base.shifts_per_day,
-                        grounded_from_day_idx=None,
-                        crew_size=hist_c_size,
-                    )
-                )
-            else:
-                max_act_day = max(active_days)
-                if max_act_day < cd.cycle_length_days - 1:
-                    inferred_fleet.append(
-                        VehicleSpec(
-                            vehicle_id=vid,
-                            status="Grounded",
-                            shifts_per_day=v_base.shifts_per_day,
-                            grounded_from_day_idx=max_act_day + 1,
-                            crew_size=hist_c_size,
-                        )
-                    )
-                else:
-                    inferred_fleet.append(
-                        VehicleSpec(
-                            vehicle_id=vid,
-                            status="Active",
-                            shifts_per_day=v_base.shifts_per_day,
-                            grounded_from_day_idx=None,
-                            crew_size=hist_c_size,
-                        )
-                    )
+        inferred_fleet = _infer_fleet_from_grid(
+            parsed_grid,
+            two_crew_vids=hist_two_crew_vids,
+            reference_fleet=base_fleet,
+        )
 
         assignments, clean_grid, driver_lookup = (
             _rebuild_assignments_and_lookups_from_grid(
@@ -1072,38 +1177,16 @@ def _reconstruct_schedule_from_history_record(
         driver_shift_counts=counts_map,
         driver_targets=targets_map,
     )
-    baseline_res = build_control_panel_baseline_result(
-        deepcopy(base_fleet),
-        drivers_cloned,
-        deepcopy(base_sys_params),
-        cd,
-        deepcopy(base_config),
-    )
-    grid_mut = dict(baseline_res.grid_lookup)
-    for drv_name, target_worked in counts_map.items():
-        norm_name_low = normalize_driver_name(drv_name).lower()
-        worked_slots = [
-            slot
-            for slot, occ in sorted(grid_mut.items())
-            if occ.strip().lower() == norm_name_low
-        ]
-        while len(worked_slots) > int(target_worked) and worked_slots:
-            slot_to_open = worked_slots.pop()
-            grid_mut[slot_to_open] = OPEN_SHIFT_LABEL
-
-    assignments, clean_grid, driver_lookup = _rebuild_assignments_and_lookups_from_grid(
-        grid_mut, baseline_res.fleet, drivers_cloned, cd
-    )
     return ScheduleResult(
-        status=f"ARCHIVED ({rec.cycle_label})",
+        status="ARCHIVED — Summary Only (No Grid Snapshot)",
         objective_value=0.0,
         solve_time_seconds=0.0,
-        fleet=baseline_res.fleet,
-        system_params=baseline_res.system_params,
+        fleet=[],
+        system_params=deepcopy(base_sys_params),
         cycle_dates=cd,
         driver_profiles=drivers_cloned,
-        assignments=assignments,
-        grid_lookup=clean_grid,
-        driver_lookup=driver_lookup,
-        config=baseline_res.config,
+        assignments=[],
+        grid_lookup={},
+        driver_lookup={},
+        config=deepcopy(base_config),
     )
