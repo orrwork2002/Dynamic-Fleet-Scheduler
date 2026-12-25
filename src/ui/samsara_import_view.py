@@ -80,6 +80,10 @@ from src.samsara_preview import (
     build_samsara_import_preview,
     resolve_import_proposal,
 )
+from src.ui.samsara_import_history import (
+    SamsaraImportHistoryResult,
+    render_samsara_import_history,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -361,6 +365,7 @@ class SamsaraUploadViewResult:
     commit_error: str | None = None
     stale_preview_detected: bool = False
     fresh_preview_after_stale: ImportPreviewResult | None = None
+    history_result: SamsaraImportHistoryResult | None = None
 
 
 def identity_widget_key_token(source_identity_key: str) -> str:
@@ -1936,6 +1941,13 @@ def render_samsara_import_view(
             "Drop 1 to N Samsara CSV files above to detect file types and begin "
             "read-only validation."
         )
+        effective_runner = async_runner if async_runner is not None else run_async
+        history_res = render_samsara_import_history(
+            auth_context=ctx,
+            session_factory=session_factory,
+            as_of_date=ref_today,
+            async_runner=effective_runner,
+        )
         return SamsaraUploadViewResult(
             upload_signature=signature,
             stale_state_cleared=stale_cleared,
@@ -1945,6 +1957,7 @@ def render_samsara_import_view(
             detected_files=(),
             file_kinds_present=(),
             proposal=None,
+            history_result=history_res,
         )
 
     session_map = cast(MutableMapping[str, Any], st.session_state)
@@ -2263,6 +2276,14 @@ def render_samsara_import_view(
                 f"{prior_receipt.get('updated_shift_count', 0)} updated)."
             )
 
+    effective_runner = async_runner if async_runner is not None else run_async
+    history_res = render_samsara_import_history(
+        auth_context=ctx,
+        session_factory=session_factory,
+        as_of_date=ref_today,
+        async_runner=effective_runner,
+    )
+
     unresolved_identity_count = sum(
         1
         for cand in proposal.identity_classification.candidates
@@ -2296,6 +2317,7 @@ def render_samsara_import_view(
         commit_error=commit_error,
         stale_preview_detected=stale_preview_detected,
         fresh_preview_after_stale=fresh_preview_after_stale,
+        history_result=history_res,
     )
 
 

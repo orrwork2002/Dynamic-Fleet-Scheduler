@@ -1,8 +1,9 @@
-"""Tests for Manager-only Samsara CSV import view (`src/ui/samsara_import_view.py`, Rows 32a–33b).
+"""Tests for Manager-only Samsara CSV import & history view (`src/ui/samsara_import_view.py`, `src/ui/samsara_import_history.py`, Rows 32a–33c).
 
 Executes against real async SQLite, real `tests/fixtures/scorecards/` CSVs, and real
-`src/samsara_preview.py` / `src/samsara_import_service.py` / `src/samsara_csv.py`
-(zero mocked local `src/` services), mocking only the Streamlit widget boundary.
+`src/samsara_preview.py` / `src/samsara_import_service.py` / `src/samsara_reversal.py`
+/ `src/performance_service.py` / `src/samsara_csv.py` (zero mocked local `src/`
+services), mocking only the Streamlit widget boundary (plus real `AppTest` runs).
 """
 
 from __future__ import annotations
@@ -38,8 +39,10 @@ from src.auth import (
 )
 from src.database import (
     Base,
+    DriverCoachingRecordORM,
     DriverProfileORM,
     PerformanceArchivedDriverORM,
+    PerformanceExceptionORM,
     RankingSnapshotORM,
     SamsaraDriverMappingORM,
     SamsaraImportBatchORM,
@@ -47,12 +50,19 @@ from src.database import (
 )
 from src.performance_models import (
     CanonicalDriverIdentity,
+    CoachingStatus,
     CsvFileKind,
     DateWindow,
     DriverIdentityKind,
+    ExceptionExclusionFlags,
     IdentityResolutionAction,
+    PerformanceExceptionCategory,
     PreviewSeverity,
     SummaryValidationResult,
+)
+from src.performance_service import (
+    create_coaching_record,
+    create_performance_exception,
 )
 from src.samsara_csv import (
     RawCsvUpload,
@@ -61,9 +71,12 @@ from src.samsara_csv import (
     compute_natural_shift_key,
 )
 from src.samsara_import_service import (
+    SamsaraImportAcknowledgement,
     SamsaraImportBlockedError,
     SamsaraImportStalePreviewError,
+    commit_samsara_import,
 )
+from src.samsara_reversal import BatchReversalConflictError
 from src.ui import samsara_import_view as imp_mod
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -3294,3 +3307,625 @@ def test_33b_real_streamlit_apptest_yellow_ack_commit_and_error_reset(
     at.run()
     assert not at.exception
     assert asyncio.run(_count_final()) == (1, 1)
+
+
+# ---------------------------------------------------------------------------
+# 12. Row 33c — Durable Import Batch History & Safe Batch Reversal / Undo
+# ---------------------------------------------------------------------------
+
+
+def test_samsara_import_history_has_no_raw_sqlalchemy_or_store_imports() -> None:
+    history_path = REPO_ROOT / "src" / "ui" / "samsara_import_history.py"
+    assert history_path.exists(), "src/ui/samsara_import_history.py must exist"
+    for target_path in (
+        REPO_ROOT / "src" / "ui" / "samsara_import_view.py",
+        history_path,
+    ):
+        tree = ast.parse(target_path.read_text(encoding="utf-8"))
+        imported_modules: list[str] = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                imported_modules.extend(alias.name for alias in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                imported_modules.append(node.module)
+        assert not any(
+            mod == "sqlalchemy" or mod.startswith("sqlalchemy.")
+            for mod in imported_modules
+        )
+        assert "src.database" not in imported_modules
+        assert "src.samsara_import_store" not in imported_modules
+        assert "src.performance_store" not in imported_modules
+
+
+@pytest.mark.parametrize(
+    ("label", "auth_ctx"),
+    [
+        ("none_with_ambient_mgr", None),
+        ("unauthenticated", _UNAUTH),
+        ("driver_no_pin", _DRV_NO_PIN),
+        ("driver_with_pin", _DRV_PIN),
+    ],
+)
+def test_33c_history_and_reversal_fail_closed_before_any_sql_for_non_managers(
+    monkeypatch: pytest.MonkeyPatch,
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+    label: str,
+    auth_ctx: AuthContext | None,
+) -> None:
+    from src.ui import samsara_import_history as hist_mod
+
+    engine, sf = sqlite_env
+    st.session_state[SESSION_MANAGER_EMAIL_KEY] = "fleet.manager@example.com"
+    monkeypatch.setattr(hist_mod, "run_async", lambda coro: asyncio.run(coro))
+
+    sql_count = 0
+
+    @event.listens_for(engine.sync_engine, "before_cursor_execute")
+    def _count_sql(*_args: Any) -> None:
+        nonlocal sql_count
+        sql_count += 1
+
+    with pytest.raises(AuthorizationError):
+        hist_mod.load_import_batch_history(auth_context=auth_ctx, session_factory=sf)
+    with pytest.raises(AuthorizationError):
+        hist_mod.submit_batch_reversal(1, auth_context=auth_ctx, session_factory=sf)
+
+    recorded = _install_fake_widgets(monkeypatch)
+    res = hist_mod.render_samsara_import_history(
+        auth_context=auth_ctx, session_factory=sf, as_of_date=_TODAY
+    )
+    assert res is None
+    assert sql_count == 0, f"Unexpected SQL executed for {label}"
+    assert len(recorded["errors"]) == 1
+    assert "Manager authorization" in recorded["errors"][0]
+
+
+def test_33c_degraded_db_refuses_history_and_undo_and_sanitizes_dsn_errors(
+    monkeypatch: pytest.MonkeyPatch,
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    from src.ui import samsara_import_history as hist_mod
+
+    engine, sf = sqlite_env
+    monkeypatch.setattr(hist_mod, "run_async", lambda coro: asyncio.run(coro))
+    st.session_state["db_read_error"] = True
+
+    sql_count = 0
+
+    @event.listens_for(engine.sync_engine, "before_cursor_execute")
+    def _count_sql(*_args: Any) -> None:
+        nonlocal sql_count
+        sql_count += 1
+
+    rec_deg = _install_fake_widgets(monkeypatch)
+    res_deg = hist_mod.render_samsara_import_history(
+        auth_context=_MGR, session_factory=sf, as_of_date=_TODAY
+    )
+    assert res_deg is None
+    assert sql_count == 0
+    assert any("degraded" in w.lower() for w in rec_deg["warnings"])
+
+    with pytest.raises(RuntimeError, match="degraded"):
+        hist_mod.submit_batch_reversal(
+            1, auth_context=_MGR, session_factory=sf, db_degraded=True
+        )
+    assert sql_count == 0
+
+    # Real DB error containing DSN secret is sanitized in UI & session_state
+    st.session_state["db_read_error"] = False
+    secret_dsn = "postgresql+asyncpg://admin:HIST_SECRET_33C@ep-neon.example.com/prod"
+
+    @asynccontextmanager
+    async def _broken_factory() -> AsyncGenerator[AsyncSession, None]:
+        raise RuntimeError(f"History DB error for {secret_dsn}")
+        yield  # pragma: no cover
+
+    rec_err = _install_fake_widgets(monkeypatch)
+    res_err = hist_mod.render_samsara_import_history(
+        auth_context=_MGR, session_factory=_broken_factory, as_of_date=_TODAY
+    )
+    assert res_err is None
+    all_output = _collect_all_rendered_text(rec_err)
+    assert "HIST_SECRET_33C" not in all_output
+    assert "postgresql+asyncpg://" not in all_output
+    assert "HIST_SECRET_33C" not in repr(dict(st.session_state))
+
+
+def test_33c_durable_reload_conflicting_undo_blocked_and_safe_reversal_b_then_a_retains_manual_data(
+    monkeypatch: pytest.MonkeyPatch,
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    from src.ui import samsara_import_history as hist_mod
+
+    _, sf = sqlite_env
+    asyncio.run(_seed_roster(sf))
+    monkeypatch.setattr(hist_mod, "run_async", lambda coro: asyncio.run(coro))
+
+    csv2_headers = [
+        "Driver name",
+        "Shift date (PT, date shift began)",
+        "On-duty start time",
+        "Garage departure time (first drive segment start)",
+        "Garage return time (last drive segment end)",
+        "Off-duty time",
+        "Total driving duration (HH:MM)",
+        "Total on-duty duration (HH:MM)",
+        "Total break duration (HH:MM)",
+        "Total speeding duration (HH:MM)",
+        "Speeding percentage",
+        "6h30m driving target achieved",
+        "Data notes",
+        "Samsara driver ID",
+        "Shift ID",
+        "Speed-tracked driving duration (HH:MM)",
+    ]
+
+    batch_a_upload = RawCsvUpload(
+        filename="batch_a.csv",
+        content=_make_csv_bytes(
+            csv2_headers,
+            [
+                [
+                    "Fixture Driver 01",
+                    "2026-12-15",
+                    "06:00",
+                    "06:05",
+                    "12:35",
+                    "12:45",
+                    "06:00",
+                    "06:45",
+                    "00:45",
+                    "00:01",
+                    "0.28%",
+                    "No",
+                    "",
+                    "D01",
+                    "SH-33C-1",
+                    "06:00",
+                ]
+            ],
+        ),
+    )
+    batch_b_upload = RawCsvUpload(
+        filename="batch_b.csv",
+        content=_make_csv_bytes(
+            csv2_headers,
+            [
+                [
+                    "Fixture Driver 01",
+                    "2026-12-15",
+                    "06:00",
+                    "06:05",
+                    "13:05",
+                    "13:15",
+                    "06:30",
+                    "07:15",
+                    "00:45",
+                    "00:01",
+                    "0.26%",
+                    "Yes",
+                    "",
+                    "D01",
+                    "SH-33C-1",
+                    "06:30",
+                ]
+            ],
+        ),
+    )
+
+    # Commit Batch A (GREEN_BLUE insert) & Batch B (YELLOW historical edit of same shift!)
+    prev_a = imp_mod.load_samsara_import_preview(
+        [batch_a_upload], auth_context=_MGR, as_of_date=_TODAY, session_factory=sf
+    )
+    commit_a = asyncio.run(
+        commit_samsara_import(
+            [batch_a_upload],
+            acknowledgement=SamsaraImportAcknowledgement(
+                reviewed_preview_fingerprint=prev_a.preview.preview_fingerprint,
+                explicitly_acknowledged=False,
+                acknowledged_yellow_issue_ids=(),
+            ),
+            auth_context=_MGR,
+            as_of_date=_TODAY,
+            session_factory=sf,
+        )
+    )
+    assert commit_a.committed is True and commit_a.batch_id is not None
+    batch_a_id = commit_a.batch_id
+
+    prev_b = imp_mod.load_samsara_import_preview(
+        [batch_b_upload], auth_context=_MGR, as_of_date=_TODAY, session_factory=sf
+    )
+    assert prev_b.preview.yellow_count >= 1
+    commit_b = asyncio.run(
+        commit_samsara_import(
+            [batch_b_upload],
+            acknowledgement=SamsaraImportAcknowledgement(
+                reviewed_preview_fingerprint=prev_b.preview.preview_fingerprint,
+                explicitly_acknowledged=True,
+                acknowledged_yellow_issue_ids=prev_b.preview.yellow_issue_ids,
+            ),
+            auth_context=_MGR,
+            as_of_date=_TODAY,
+            session_factory=sf,
+        )
+    )
+    assert commit_b.committed is True and commit_b.batch_id is not None
+    batch_b_id = commit_b.batch_id
+
+    # Attach manual exception + coaching record + saved mapping after commits
+    async def _seed_manual_data() -> tuple[int, str, int]:
+        async with sf() as db:
+            shift_row = (
+                (await db.execute(select(SamsaraShiftRecordORM))).scalars().one()
+            )
+            shift_id = int(shift_row.id)
+            logical_key = str(shift_row.natural_shift_key)
+            db.add(
+                SamsaraDriverMappingORM(
+                    source_key="id:D01",
+                    source_label="Fixture Driver 01",
+                    samsara_driver_id="D01",
+                    scheduler_driver_name="Fixture Driver 01",
+                    actor="fleet.manager@example.com",
+                )
+            )
+            await db.commit()
+
+        d01_ident = CanonicalDriverIdentity.for_scheduler("Fixture Driver 01")
+        exc_dto = await create_performance_exception(
+            driver_identity=d01_ident,
+            shift_date=date(2026, 12, 15),
+            category=PerformanceExceptionCategory.VEHICLE_FAILURE,
+            auth_context=_MGR,
+            is_excused=True,
+            exclusion_flags=ExceptionExclusionFlags(
+                exclude_from_drive_time=True,
+                exclude_from_target_rate=True,
+            ),
+            linked_shift_record_id=shift_id,
+            linked_logical_shift_key=logical_key,
+            notes="Tire blowout retained across undo",
+            session_factory=sf,
+        )
+        coaching_dto, _ = await create_coaching_record(
+            driver_identity=d01_ident,
+            coaching_date=date(2026, 12, 18),
+            agreed_objectives="Maintain pre-trip inspection checklist",
+            manager_notes="Retained manager coaching note",
+            status=CoachingStatus.IN_PROGRESS,
+            auth_context=_MGR,
+            session_factory=sf,
+        )
+        assert exc_dto.exception_id is not None
+        assert coaching_dto.coaching_id is not None
+        return exc_dto.exception_id, logical_key, coaching_dto.coaching_id
+
+    exc_id, shift_logical_key, coaching_id = asyncio.run(_seed_manual_data())
+
+    # 1. Durable reload after wiping session_state completely
+    st.session_state.clear()
+    st.session_state["db_read_error"] = False
+    rec_1 = _install_fake_widgets(monkeypatch)
+    hist_1 = hist_mod.render_samsara_import_history(
+        auth_context=_MGR, session_factory=sf, as_of_date=_TODAY
+    )
+    assert hist_1 is not None
+    by_id_1 = {r.batch_id: r for r in hist_1.rows}
+    assert set(by_id_1.keys()) == {batch_a_id, batch_b_id}
+    assert by_id_1[batch_a_id].status == "committed"
+    assert by_id_1[batch_a_id].status_label == "Committed"
+    assert by_id_1[batch_b_id].status == "committed"
+
+    # 2. Conflicting undo of Batch A is blocked with recommended safe order (B before A)
+    assert by_id_1[batch_a_id].can_reverse is False
+    assert by_id_1[batch_a_id].reversal_plan is not None
+    assert by_id_1[batch_a_id].reversal_plan.recommended_safe_order == (
+        batch_b_id,
+        batch_a_id,
+    )
+    assert f"Batch #{batch_b_id}" in by_id_1[batch_a_id].recommended_safe_order_label
+    assert f"Batch #{batch_a_id}" in by_id_1[batch_a_id].recommended_safe_order_label
+    assert rec_1["buttons_by_key"][f"samsara_undo_btn_{batch_a_id}"]["disabled"] is True
+    assert by_id_1[batch_b_id].can_reverse is True
+    # Batch B undo button disabled until confirmation checkbox is checked
+    assert rec_1["buttons_by_key"][f"samsara_undo_btn_{batch_b_id}"]["disabled"] is True
+
+    # Direct submit_batch_reversal(A) fails with BatchReversalConflictError and 0 DB writes!
+    with pytest.raises(BatchReversalConflictError) as conflict_exc:
+        hist_mod.submit_batch_reversal(
+            batch_a_id, auth_context=_MGR, as_of_date=_TODAY, session_factory=sf
+        )
+    assert conflict_exc.value.plan.recommended_safe_order == (batch_b_id, batch_a_id)
+    assert asyncio.run(_db_import_counts(sf))["snapshots"] == 2
+
+    # 3. Deliberately Undo Batch B -> B becomes Rolled Back, shift restored to 06:00, A becomes safe!
+    rec_undo_b = _install_fake_widgets(
+        monkeypatch,
+        inputs={
+            f"samsara_undo_confirm_{batch_b_id}": True,
+            f"samsara_undo_btn_{batch_b_id}": True,
+        },
+    )
+    hist_undo_b = hist_mod.render_samsara_import_history(
+        auth_context=_MGR, session_factory=sf, as_of_date=_TODAY
+    )
+    assert hist_undo_b is not None
+    assert hist_undo_b.reversal_result is not None
+    assert hist_undo_b.reversal_result.reversed is True
+    assert hist_undo_b.reversal_result.batch_id == batch_b_id
+    assert any(f"Batch #{batch_b_id}" in s for s in rec_undo_b["successes"])
+
+    # Durable reload after clearing session_state shows B Rolled Back & A Safe to Undo!
+    st.session_state.clear()
+    st.session_state["db_read_error"] = False
+    _install_fake_widgets(monkeypatch)
+    hist_after_b = hist_mod.render_samsara_import_history(
+        auth_context=_MGR, session_factory=sf, as_of_date=_TODAY
+    )
+    assert hist_after_b is not None
+    by_id_after_b = {r.batch_id: r for r in hist_after_b.rows}
+    assert by_id_after_b[batch_b_id].status == "rolled_back"
+    assert by_id_after_b[batch_b_id].status_label == "Rolled Back"
+    assert by_id_after_b[batch_b_id].rolled_back_by == "fleet.manager@example.com"
+    assert by_id_after_b[batch_a_id].status == "committed"
+    assert by_id_after_b[batch_a_id].can_reverse is True
+
+    async def _check_shift_after_b() -> int:
+        async with sf() as db:
+            sh = (await db.execute(select(SamsaraShiftRecordORM))).scalars().one()
+            return int(sh.driving_seconds)
+
+    assert asyncio.run(_check_shift_after_b()) == 21600  # Restored to 06:00!
+
+    # 4. Deliberately Undo Batch A -> both Rolled Back, shift removed, manual data 100% retained!
+    _install_fake_widgets(
+        monkeypatch,
+        inputs={
+            f"samsara_undo_confirm_{batch_a_id}": True,
+            f"samsara_undo_btn_{batch_a_id}": True,
+        },
+    )
+    hist_undo_a = hist_mod.render_samsara_import_history(
+        auth_context=_MGR, session_factory=sf, as_of_date=_TODAY
+    )
+    assert hist_undo_a is not None
+    assert hist_undo_a.reversal_result is not None
+    assert hist_undo_a.reversal_result.reversed is True
+    assert hist_undo_a.reversal_result.batch_id == batch_a_id
+
+    # Verify all session keys written use strictly samsara_* and purge cleanly on logout
+    non_infra = [k for k in st.session_state if k != "db_read_error"]
+    assert all(str(k).startswith("samsara_") for k in non_infra)
+    if isinstance(st.session_state, _AttrDict):
+        st.session_state.clear_locked_widget_keys()
+    st.session_state[SESSION_MANAGER_EMAIL_KEY] = "fleet.manager@example.com"
+    logout_manager(session_state=st.session_state)
+    assert not any(str(k).startswith("samsara_") for k in st.session_state)
+
+    # Verify durable SQLite state: 0 shifts, manual exception + coaching + mapping + 4 snapshots retained!
+    async def _verify_manual_data_retained() -> None:
+        async with sf() as db:
+            shifts = (await db.execute(select(SamsaraShiftRecordORM))).scalars().all()
+            assert shifts == []
+
+            exc = (
+                await db.execute(
+                    select(PerformanceExceptionORM).where(
+                        PerformanceExceptionORM.id == exc_id
+                    )
+                )
+            ).scalar_one()
+            assert exc.logical_shift_key == shift_logical_key
+            assert exc.samsara_shift_record_id is None
+            assert exc.notes == "Tire blowout retained across undo"
+            assert exc.exclude_from_drive_time is True
+            assert exc.exclude_from_target_rate is True
+
+            coach = (
+                await db.execute(
+                    select(DriverCoachingRecordORM).where(
+                        DriverCoachingRecordORM.id == coaching_id
+                    )
+                )
+            ).scalar_one()
+            assert coach.agreed_objectives == "Maintain pre-trip inspection checklist"
+            assert coach.manager_notes == "Retained manager coaching note"
+
+            mappings = (
+                (await db.execute(select(SamsaraDriverMappingORM))).scalars().all()
+            )
+            assert len(mappings) == 1
+            assert mappings[0].source_key == "id:D01"
+
+            snapshots = (await db.execute(select(RankingSnapshotORM))).scalars().all()
+            assert len(snapshots) == 4  # 2 commits + 2 reversals
+
+    asyncio.run(_verify_manual_data_retained())
+
+
+def test_33c_real_streamlit_apptest_undo_confirmation_and_post_undo_rerun(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Runs integrated `render_samsara_import_view` + `render_samsara_import_history`
+    inside real `streamlit.testing.v1.AppTest` (Streamlit 1.68.0) verifying zero
+    widget crashes across confirm checkbox -> click Undo -> post-undo rerun!
+    """
+    from streamlit.testing.v1 import AppTest
+
+    db_file = tmp_path / "apptest_33c.db"
+    db_url = f"sqlite+aiosqlite:///{db_file.as_posix()}"
+
+    csv2_bytes = _make_csv_bytes(
+        [
+            "Driver name",
+            "Shift date (PT, date shift began)",
+            "On-duty start time",
+            "Garage departure time (first drive segment start)",
+            "Garage return time (last drive segment end)",
+            "Off-duty time",
+            "Total driving duration (HH:MM)",
+            "Total on-duty duration (HH:MM)",
+            "Total break duration (HH:MM)",
+            "Total speeding duration (HH:MM)",
+            "Speeding percentage",
+            "6h30m driving target achieved",
+            "Data notes",
+            "Speed-tracked driving duration (HH:MM)",
+        ],
+        [
+            [
+                "Fixture Driver 01",
+                "2026-12-18",
+                "06:00",
+                "06:05",
+                "13:05",
+                "13:10",
+                "06:30",
+                "07:10",
+                "00:40",
+                "00:01",
+                "0.25%",
+                "Yes",
+                "",
+                "06:30",
+            ]
+        ],
+    )
+
+    async def _seed_one_committed_batch() -> int:
+        eng = create_async_engine(db_url)
+        _enable_sqlite_fks(eng)
+        async with eng.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        sf = async_sessionmaker(
+            bind=eng, class_=AsyncSession, expire_on_commit=False, autoflush=False
+        )
+        await _seed_roster(sf)
+        upload = RawCsvUpload(filename="undo_app.csv", content=csv2_bytes)
+        prev = await imp_mod.build_samsara_import_preview(
+            [upload], auth_context=_MGR, as_of_date=_TODAY, session_factory=sf
+        )
+        committed = await commit_samsara_import(
+            [upload],
+            acknowledgement=SamsaraImportAcknowledgement(
+                reviewed_preview_fingerprint=prev.preview.preview_fingerprint,
+                explicitly_acknowledged=False,
+                acknowledged_yellow_issue_ids=(),
+            ),
+            auth_context=_MGR,
+            as_of_date=_TODAY,
+            session_factory=sf,
+        )
+        await eng.dispose()
+        assert committed.batch_id is not None
+        return committed.batch_id
+
+    async def _final_counts() -> tuple[int, int, str]:
+        eng = create_async_engine(db_url)
+        sf = async_sessionmaker(
+            bind=eng, class_=AsyncSession, expire_on_commit=False, autoflush=False
+        )
+        async with sf() as db:
+            shifts = int(
+                (
+                    await db.scalar(
+                        select(func.count()).select_from(SamsaraShiftRecordORM)
+                    )
+                )
+                or 0
+            )
+            snaps = int(
+                (await db.scalar(select(func.count()).select_from(RankingSnapshotORM)))
+                or 0
+            )
+            batch = (await db.execute(select(SamsaraImportBatchORM))).scalar_one()
+            status = str(batch.status)
+        await eng.dispose()
+        return shifts, snaps, status
+
+    batch_id = asyncio.run(_seed_one_committed_batch())
+
+    monkeypatch.undo()
+    monkeypatch.setenv("DESIGNATED_MANAGER_EMAILS", "fleet.manager@example.com")
+    monkeypatch.setenv("MANAGER_PIN", "987654")
+    monkeypatch.setenv("DEV_DEMO_AUTH", "false")
+
+    def _app_script(db_url_arg: str) -> None:
+        import asyncio as _asyncio
+        from contextlib import asynccontextmanager as _acm
+        from datetime import date as _date
+        from typing import Any as _Any
+
+        import streamlit as _st
+        from sqlalchemy.ext.asyncio import (
+            AsyncSession as _AsyncSession,
+        )
+        from sqlalchemy.ext.asyncio import (
+            async_sessionmaker as _async_sessionmaker,
+        )
+        from sqlalchemy.ext.asyncio import (
+            create_async_engine as _create_async_engine,
+        )
+
+        from src.auth import AuthContext as _AuthContext
+        from src.ui import samsara_import_view as _view
+
+        _st.file_uploader = lambda *_a, **_kw: []
+
+        def _run_coro(coro: _Any) -> _Any:
+            return _asyncio.run(coro)
+
+        @_acm
+        async def _sf() -> _Any:
+            eng = _create_async_engine(db_url_arg)
+            maker = _async_sessionmaker(
+                bind=eng,
+                class_=_AsyncSession,
+                expire_on_commit=False,
+                autoflush=False,
+            )
+            try:
+                async with maker() as db:
+                    yield db
+            finally:
+                await eng.dispose()
+
+        _view.render_samsara_import_view(
+            auth_context=_AuthContext.manager(
+                "fleet.manager@example.com", passcode_version=1
+            ),
+            session_factory=_sf,
+            as_of_date=_date(2026, 12, 22),
+            async_runner=_run_coro,
+        )
+
+    at = AppTest.from_function(_app_script, args=(db_url,), default_timeout=30)
+
+    # Run 1: History renders durable Committed batch; confirm checkbox False, Undo disabled
+    at.run()
+    assert not at.exception
+    confirm_cb = next(
+        c for c in at.checkbox if c.key == f"samsara_undo_confirm_{batch_id}"
+    )
+    assert confirm_cb.value is False
+    undo_btn = next(b for b in at.button if b.key == f"samsara_undo_btn_{batch_id}")
+    assert undo_btn.disabled is True
+
+    # Run 2: Check confirmation -> Undo button enables
+    confirm_cb.check().run()
+    assert not at.exception
+    undo_btn = next(b for b in at.button if b.key == f"samsara_undo_btn_{batch_id}")
+    assert undo_btn.disabled is False
+
+    # Run 3: Click Undo -> reverses cleanly with ZERO Streamlit widget crash!
+    undo_btn.click().run()
+    assert not at.exception
+    assert any(f"batch #{batch_id}" in str(s.value).lower() for s in at.success)
+
+    # Run 4: Post-undo rerun completes cleanly with ZERO crash and Rolled Back status!
+    at.run()
+    assert not at.exception
+    assert not any(b.key == f"samsara_undo_btn_{batch_id}" for b in at.button)
+    assert asyncio.run(_final_counts()) == (0, 2, "rolled_back")
