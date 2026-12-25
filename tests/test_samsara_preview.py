@@ -3317,3 +3317,219 @@ async def test_preview_fingerprint_invalidates_on_every_d014h_input_change(
         await session.commit()
     fp_after_exc_soft_delete = await _fp()
     assert fp_after_exc_soft_delete != fp_after_exc_edit
+
+
+@pytest.mark.asyncio
+async def test_rem04_duplicate_csv1_and_csv3_keys_block_conflict_and_deduplicate_exact(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """REM-04 (44.2-H1): Conflicting CSV 1/3 duplicate keys emit RED; exact duplicates deduplicate cleanly."""
+    from src.samsara_import_service import (
+        SamsaraImportAcknowledgement,
+        commit_samsara_import,
+    )
+
+    async with session_factory() as session:
+        await _seed_fixture_roster(session)
+        await session.commit()
+    csv1_headers = [
+        "Driver name",
+        "Driver status",
+        "Total shifts worked",
+        "Total drive time (HH:MM)",
+        "Avg drive time per shift (HH:MM)",
+        "Avg on-duty time per shift (HH:MM)",
+        "Avg garage departure time",
+        "Avg garage return time",
+        "Avg total break time per shift (HH:MM)",
+        "Avg speeding percentage (pooled)",
+        "Total speeding duration (HH:MM)",
+        "Shifts with >=6:00 driving",
+        "% shifts meeting 6:30 target",
+        "Shifts with <6:00 driving",
+        "Shifts with <4:00 driving",
+        "Data notes",
+        "Samsara driver ID",
+    ]
+    csv3_headers = ["Metric", "Value", "Unit", "Basis / note"]
+
+    c1_row_a = [
+        "Fixture Driver 01",
+        "Active",
+        "1",
+        "06:30",
+        "06:30",
+        "07:34",
+        "06:10",
+        "12:40",
+        "01:04",
+        "0.51%",
+        "00:02",
+        "1",
+        "100.0%",
+        "0",
+        "0",
+        "",
+        "D01",
+    ]
+    c1_row_conflict = list(c1_row_a)
+    c1_row_conflict[3] = "07:00"  # conflicting Total drive time for same id:D01
+
+    c3_row_a = ["Total Shifts", "1", "count", "1 shift"]
+    c3_row_conflict = ["Total Shifts", "9", "count", "conflicting count"]
+
+    # 1. Single-file conflicting CSV 1 -> RED
+    async with session_factory() as session:
+        prev_c1_single = await build_samsara_import_preview_in_session(
+            session,
+            [
+                RawCsvUpload(
+                    "drv.csv", _make_csv_bytes(csv1_headers, [c1_row_a, c1_row_conflict])
+                )
+            ],
+            selected_window=FIXTURE_WINDOW,
+            as_of_date=date(2026, 12, 22),
+            auth_context=_MGR,
+        )
+    assert prev_c1_single.preview.red_count > 0
+    assert any(
+        i.code == "DUPLICATE_DRIVER_SUMMARY_IN_BATCH"
+        and i.severity is PreviewSeverity.RED
+        for i in prev_c1_single.preview.issues
+    )
+
+    # 2. Two-file conflicting CSV 1 -> RED
+    async with session_factory() as session:
+        prev_c1_two = await build_samsara_import_preview_in_session(
+            session,
+            [
+                RawCsvUpload("drv_1.csv", _make_csv_bytes(csv1_headers, [c1_row_a])),
+                RawCsvUpload(
+                    "drv_2.csv", _make_csv_bytes(csv1_headers, [c1_row_conflict])
+                ),
+            ],
+            selected_window=FIXTURE_WINDOW,
+            as_of_date=date(2026, 12, 22),
+            auth_context=_MGR,
+        )
+    assert prev_c1_two.preview.red_count > 0
+    assert any(
+        i.code == "DUPLICATE_DRIVER_SUMMARY_IN_BATCH"
+        and i.severity is PreviewSeverity.RED
+        for i in prev_c1_two.preview.issues
+    )
+
+    # 3. Single-file & two-file conflicting CSV 3 -> RED
+    for hub_uploads in (
+        [
+            RawCsvUpload(
+                "hub.csv", _make_csv_bytes(csv3_headers, [c3_row_a, c3_row_conflict])
+            )
+        ],
+        [
+            RawCsvUpload("hub_1.csv", _make_csv_bytes(csv3_headers, [c3_row_a])),
+            RawCsvUpload("hub_2.csv", _make_csv_bytes(csv3_headers, [c3_row_conflict])),
+        ],
+    ):
+        async with session_factory() as session:
+            prev_c3 = await build_samsara_import_preview_in_session(
+                session,
+                hub_uploads,
+                selected_window=FIXTURE_WINDOW,
+                as_of_date=date(2026, 12, 22),
+                auth_context=_MGR,
+            )
+        assert prev_c3.preview.red_count > 0
+        assert any(
+            i.code == "DUPLICATE_HUB_METRIC_IN_BATCH"
+            and i.severity is PreviewSeverity.RED
+            for i in prev_c3.preview.issues
+        )
+
+    # 4. Exact duplicate CSV 1 & CSV 3 rows deduplicate cleanly as GREEN_BLUE and commit without IntegrityError
+    def _make_shift_upload(shift_date: str, shift_id: str) -> RawCsvUpload:
+        return RawCsvUpload(
+            f"shifts_{shift_id}.csv",
+            _make_csv_bytes(
+                _CSV2_HEADERS,
+                [
+                    [
+                        "Fixture Driver 01",
+                        shift_date,
+                        f"{shift_date}T06:00:00-08:00",
+                        f"{shift_date}T06:10:00-08:00",
+                        f"{shift_date}T12:40:00-08:00",
+                        f"{shift_date}T13:34:00-08:00",
+                        "06:30",
+                        "07:34",
+                        "01:04",
+                        "00:02",
+                        "0.51%",
+                        "Yes",
+                        "123 DROP_ORIGIN_CANARY Way",
+                        "456 DROP_DESTINATION_CANARY Ave",
+                        "",
+                        "D01",
+                        shift_id,
+                        "06:30",
+                    ]
+                ],
+            ),
+        )
+
+    for label, exact_uploads, expected_code in (
+        (
+            "csv1",
+            [
+                _make_shift_upload("2026-12-10", "SH-D01-EXACT-1"),
+                RawCsvUpload(
+                    "drv_1.csv", _make_csv_bytes(csv1_headers, [c1_row_a, c1_row_a])
+                ),
+                RawCsvUpload("drv_2.csv", _make_csv_bytes(csv1_headers, [c1_row_a])),
+            ],
+            "DUPLICATE_DRIVER_SUMMARY_DEDUPLICATED",
+        ),
+        (
+            "csv3",
+            [
+                _make_shift_upload("2026-12-11", "SH-D01-EXACT-2"),
+                RawCsvUpload(
+                    "hub_1.csv", _make_csv_bytes(csv3_headers, [c3_row_a, c3_row_a])
+                ),
+                RawCsvUpload("hub_2.csv", _make_csv_bytes(csv3_headers, [c3_row_a])),
+            ],
+            "DUPLICATE_HUB_METRIC_DEDUPLICATED",
+        ),
+    ):
+        async with session_factory() as session:
+            prev_ok = await build_samsara_import_preview_in_session(
+                session,
+                exact_uploads,
+                selected_window=FIXTURE_WINDOW,
+                as_of_date=date(2026, 12, 22),
+                auth_context=_MGR,
+            )
+        assert prev_ok.preview.red_count == 0, f"{label}: {prev_ok.preview.issues}"
+        assert any(
+            i.severity is PreviewSeverity.GREEN_BLUE and i.code == expected_code
+            for i in prev_ok.preview.issues
+        )
+
+        ack = SamsaraImportAcknowledgement(
+            reviewed_preview_fingerprint=prev_ok.preview.preview_fingerprint,
+            explicitly_acknowledged=prev_ok.preview.yellow_count > 0,
+            acknowledged_yellow_issue_ids=(
+                prev_ok.preview.yellow_issue_ids
+                if prev_ok.preview.yellow_count > 0
+                else ()
+            ),
+        )
+        commit_res = await commit_samsara_import(
+            exact_uploads,
+            acknowledgement=ack,
+            selected_window=FIXTURE_WINDOW,
+            as_of_date=date(2026, 12, 22),
+            auth_context=_MGR,
+            session_factory=session_factory,
+        )
+        assert commit_res.committed is True

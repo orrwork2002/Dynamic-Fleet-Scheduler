@@ -17,7 +17,7 @@ import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time, timedelta
-from decimal import Decimal, InvalidOperation
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from pathlib import PurePosixPath, PureWindowsPath
 from zoneinfo import ZoneInfo
 
@@ -546,6 +546,44 @@ def parse_duration_to_seconds(raw_value: str) -> int:
     if minutes >= 60 or seconds >= 60:
         raise ValueError(f"Duration minutes/seconds must be < 60: {raw_value!r}")
     return hours * 3600 + minutes * 60 + seconds
+
+
+_CSV1_POOLED_PCT_QUANT: Decimal = Decimal("0.0001")
+_CSV1_TARGET_PCT_QUANT: Decimal = Decimal("0.001")
+_CSV2_DISPLAYED_PCT_QUANT: Decimal = Decimal("0.001")
+
+
+def _driver_summary_value_signature(row: ParsedDriverSummaryRow) -> tuple[object, ...]:
+    """Canonical field signature (excluding filename/row) for CSV 1 duplicate detection."""
+    return (
+        row.source_driver_name,
+        row.driver_status,
+        row.total_shifts_worked,
+        row.total_drive_seconds,
+        row.avg_drive_seconds,
+        row.avg_on_duty_seconds,
+        row.avg_break_seconds,
+        row.total_speeding_seconds,
+        row.pooled_speeding_pct,
+        row.pooled_speeding_precision,
+        row.shifts_gte_6h,
+        row.pct_meeting_6h30_target,
+        row.shifts_lt_6h,
+        row.shifts_lt_4h,
+        row.external_samsara_id,
+        row.data_notes_sanitized,
+    )
+
+
+def _hub_summary_value_signature(row: SamsaraHubSummaryDTO) -> tuple[object, ...]:
+    """Canonical field signature for CSV 3 duplicate metric detection."""
+    return (
+        row.value_text,
+        row.unit,
+        row.basis_note,
+        row.numeric_value,
+        row.duration_seconds,
+    )
 
 
 def parse_percentage_decimal(raw_value: str) -> tuple[Decimal, int]:
@@ -1136,9 +1174,13 @@ def _parse_csv1_rows(
         pooled_prec = 2
         if _cell("avg_speeding_pct_pooled"):
             try:
-                pooled_pct, pooled_prec = parse_percentage_decimal(
+                raw_pooled_pct, raw_pooled_prec = parse_percentage_decimal(
                     _cell("avg_speeding_pct_pooled")
                 )
+                pooled_pct = raw_pooled_pct.quantize(
+                    _CSV1_POOLED_PCT_QUANT, rounding=ROUND_HALF_UP
+                )
+                pooled_prec = min(raw_pooled_prec, 4)
             except ValueError as exc:
                 _fail("Avg speeding percentage (pooled)", str(exc))
 
@@ -1152,7 +1194,12 @@ def _parse_csv1_rows(
         pct_630: Decimal | None = None
         if _cell("pct_meeting_6h30_target"):
             try:
-                pct_630, _ = parse_percentage_decimal(_cell("pct_meeting_6h30_target"))
+                raw_pct_630, _ = parse_percentage_decimal(
+                    _cell("pct_meeting_6h30_target")
+                )
+                pct_630 = raw_pct_630.quantize(
+                    _CSV1_TARGET_PCT_QUANT, rounding=ROUND_HALF_UP
+                )
             except ValueError as exc:
                 _fail("% shifts meeting 6:30 target", str(exc))
 
@@ -1197,7 +1244,69 @@ def _parse_csv1_rows(
         if reporting_window is not None:
             dtos.append(parsed.to_dto(reporting_window))
 
-    return tuple(parsed_rows), tuple(dtos), issues
+    # Enforce per-file uniqueness on CSV 1 `source_identity_key`.
+    seen_c1: dict[str, ParsedDriverSummaryRow] = {}
+    deduped_parsed: list[ParsedDriverSummaryRow] = []
+    deduped_dtos: list[SamsaraDriverSummaryDTO] = []
+    for idx, row_obj in enumerate(parsed_rows):
+        src_key = row_obj.source_identity_key
+        prior = seen_c1.get(src_key)
+        if prior is None:
+            seen_c1[src_key] = row_obj
+            deduped_parsed.append(row_obj)
+            if reporting_window is not None:
+                deduped_dtos.append(dtos[idx])
+            continue
+        if _driver_summary_value_signature(prior) == _driver_summary_value_signature(
+            row_obj
+        ):
+            issues.append(
+                PreviewIssue(
+                    issue_id=_make_issue_id(
+                        PreviewSeverity.GREEN_BLUE,
+                        "DUPLICATE_DRIVER_SUMMARY_DEDUPLICATED",
+                        row_obj.source_filename,
+                        row_obj.physical_row,
+                        src_key,
+                    ),
+                    severity=PreviewSeverity.GREEN_BLUE,
+                    code="DUPLICATE_DRIVER_SUMMARY_DEDUPLICATED",
+                    filename=row_obj.source_filename,
+                    physical_row=row_obj.physical_row,
+                    driver_or_shift_alias=row_obj.source_driver_name,
+                    reason=(
+                        f"Identical duplicate driver summary row for '{src_key}' "
+                        f"deduplicated automatically (matches row {prior.physical_row})."
+                    ),
+                    source=CsvFileKind.DRIVER_SUMMARY,
+                )
+            )
+        else:
+            issues.append(
+                PreviewIssue(
+                    issue_id=_make_issue_id(
+                        PreviewSeverity.RED,
+                        "DUPLICATE_DRIVER_SUMMARY_IN_BATCH",
+                        row_obj.source_filename,
+                        row_obj.physical_row,
+                        src_key,
+                    ),
+                    severity=PreviewSeverity.RED,
+                    code="DUPLICATE_DRIVER_SUMMARY_IN_BATCH",
+                    filename=row_obj.source_filename,
+                    physical_row=row_obj.physical_row,
+                    field_name="Driver name / Samsara driver ID",
+                    driver_or_shift_alias=row_obj.source_driver_name,
+                    reason=(
+                        f"Conflicting duplicate driver summary for '{src_key}' "
+                        f"(conflicts with {prior.source_filename} row {prior.physical_row})."
+                    ),
+                    remedy="Keep only one authoritative CSV 1 summary row per driver identity and re-upload.",
+                    source=CsvFileKind.DRIVER_SUMMARY,
+                )
+            )
+
+    return tuple(deduped_parsed), tuple(deduped_dtos), issues
 
 
 def _parse_csv3_rows(
@@ -1407,19 +1516,84 @@ def _parse_csv3_rows(
                 )
                 continue
 
-        summaries.append(
-            SamsaraHubSummaryDTO(
-                metric_name=metric_name,
-                value_text=value_text,
-                unit=unit,
-                basis_note=basis_note,
-                numeric_value=numeric_value,
-                duration_seconds=duration_seconds,
-                validation_result=SummaryValidationResult.UNVALIDATED,
-            )
+        hub_dto = SamsaraHubSummaryDTO(
+            metric_name=metric_name,
+            value_text=value_text,
+            unit=unit,
+            basis_note=basis_note,
+            numeric_value=numeric_value,
+            duration_seconds=duration_seconds,
+            validation_result=SummaryValidationResult.UNVALIDATED,
         )
+        summaries.append(hub_dto)
 
-    return tuple(summaries), issues
+    # Enforce per-file uniqueness on CSV 3 `metric_name` with exact physical rows.
+    seen_hub: dict[str, tuple[SamsaraHubSummaryDTO, int]] = {}
+    deduped_hubs: list[SamsaraHubSummaryDTO] = []
+    # Map each parsed summary back to its physical row in the file.
+    hub_phys_rows = [
+        phys_row
+        for phys_row, row in records
+        if any(cell.strip() for cell in row) and len(row) == expected_col_count
+    ]
+    for idx, hub_dto in enumerate(summaries):
+        row_num = hub_phys_rows[idx] if idx < len(hub_phys_rows) else idx + 2
+        prior_entry = seen_hub.get(hub_dto.metric_name)
+        if prior_entry is None:
+            seen_hub[hub_dto.metric_name] = (hub_dto, row_num)
+            deduped_hubs.append(hub_dto)
+            continue
+        prior_hub, prior_row_num = prior_entry
+        if _hub_summary_value_signature(prior_hub) == _hub_summary_value_signature(
+            hub_dto
+        ):
+            issues.append(
+                PreviewIssue(
+                    issue_id=_make_issue_id(
+                        PreviewSeverity.GREEN_BLUE,
+                        "DUPLICATE_HUB_METRIC_DEDUPLICATED",
+                        filename,
+                        row_num,
+                        hub_dto.metric_name,
+                    ),
+                    severity=PreviewSeverity.GREEN_BLUE,
+                    code="DUPLICATE_HUB_METRIC_DEDUPLICATED",
+                    filename=filename,
+                    physical_row=row_num,
+                    driver_or_shift_alias=hub_dto.metric_name,
+                    reason=(
+                        f"Identical duplicate hub metric '{hub_dto.metric_name}' "
+                        f"deduplicated automatically (matches row {prior_row_num})."
+                    ),
+                    source=CsvFileKind.HUB_SUMMARY,
+                )
+            )
+        else:
+            issues.append(
+                PreviewIssue(
+                    issue_id=_make_issue_id(
+                        PreviewSeverity.RED,
+                        "DUPLICATE_HUB_METRIC_IN_BATCH",
+                        filename,
+                        row_num,
+                        hub_dto.metric_name,
+                    ),
+                    severity=PreviewSeverity.RED,
+                    code="DUPLICATE_HUB_METRIC_IN_BATCH",
+                    filename=filename,
+                    physical_row=row_num,
+                    field_name="Metric",
+                    driver_or_shift_alias=hub_dto.metric_name,
+                    reason=(
+                        f"Conflicting duplicate hub metric '{hub_dto.metric_name}' "
+                        f"(conflicts with {filename} row {prior_row_num})."
+                    ),
+                    remedy="Keep only one authoritative CSV 3 row per metric name and re-upload.",
+                    source=CsvFileKind.HUB_SUMMARY,
+                )
+            )
+
+    return tuple(deduped_hubs), issues
 
 
 def _parse_csv2_rows(
@@ -1609,9 +1783,13 @@ def _parse_csv2_rows(
         disp_prec: int | None = None
         if _cell("speeding_percentage"):
             try:
-                disp_pct, disp_prec = parse_percentage_decimal(
+                raw_disp_pct, raw_disp_prec = parse_percentage_decimal(
                     _cell("speeding_percentage")
                 )
+                disp_pct = raw_disp_pct.quantize(
+                    _CSV2_DISPLAYED_PCT_QUANT, rounding=ROUND_HALF_UP
+                )
+                disp_prec = min(raw_disp_prec, 3)
             except ValueError as exc:
                 _fail("Speeding percentage", str(exc))
 
@@ -2413,6 +2591,8 @@ def parse_samsara_uploads(
     all_shifts: list[ParsedShiftRow] = []
     all_hub: list[SamsaraHubSummaryDTO] = []
     kinds_present: list[CsvFileKind] = []
+    seen_batch_c1: dict[str, ParsedDriverSummaryRow] = {}
+    seen_batch_hub: dict[str, tuple[SamsaraHubSummaryDTO, str]] = {}
 
     for upload in uploads:
         res = parse_samsara_csv_file(
@@ -2420,10 +2600,119 @@ def parse_samsara_uploads(
         )
         parsed_files.append(res)
         all_issues.extend(res.issues)
-        all_parsed_c1.extend(res.parsed_driver_summaries)
-        all_dtos_c1.extend(res.driver_summaries)
+        for idx, row_obj in enumerate(res.parsed_driver_summaries):
+            src_key = row_obj.source_identity_key
+            prior_c1 = seen_batch_c1.get(src_key)
+            if prior_c1 is None:
+                seen_batch_c1[src_key] = row_obj
+                all_parsed_c1.append(row_obj)
+                if idx < len(res.driver_summaries):
+                    all_dtos_c1.append(res.driver_summaries[idx])
+            elif _driver_summary_value_signature(
+                prior_c1
+            ) == _driver_summary_value_signature(row_obj):
+                all_issues.append(
+                    PreviewIssue(
+                        issue_id=_make_issue_id(
+                            PreviewSeverity.GREEN_BLUE,
+                            "DUPLICATE_DRIVER_SUMMARY_DEDUPLICATED",
+                            row_obj.source_filename,
+                            row_obj.physical_row,
+                            src_key,
+                        ),
+                        severity=PreviewSeverity.GREEN_BLUE,
+                        code="DUPLICATE_DRIVER_SUMMARY_DEDUPLICATED",
+                        filename=row_obj.source_filename,
+                        physical_row=row_obj.physical_row,
+                        driver_or_shift_alias=row_obj.source_driver_name,
+                        reason=(
+                            f"Identical duplicate driver summary for '{src_key}' across "
+                            f"uploads deduplicated automatically (matches {prior_c1.source_filename} "
+                            f"row {prior_c1.physical_row})."
+                        ),
+                        source=CsvFileKind.DRIVER_SUMMARY,
+                    )
+                )
+            else:
+                all_issues.append(
+                    PreviewIssue(
+                        issue_id=_make_issue_id(
+                            PreviewSeverity.RED,
+                            "DUPLICATE_DRIVER_SUMMARY_IN_BATCH",
+                            row_obj.source_filename,
+                            row_obj.physical_row,
+                            src_key,
+                        ),
+                        severity=PreviewSeverity.RED,
+                        code="DUPLICATE_DRIVER_SUMMARY_IN_BATCH",
+                        filename=row_obj.source_filename,
+                        physical_row=row_obj.physical_row,
+                        field_name="Driver name / Samsara driver ID",
+                        driver_or_shift_alias=row_obj.source_driver_name,
+                        reason=(
+                            f"Conflicting duplicate driver summary for '{src_key}' across "
+                            f"uploads (conflicts with {prior_c1.source_filename} row {prior_c1.physical_row})."
+                        ),
+                        remedy="Remove conflicting duplicate CSV 1 files/rows so each driver identity appears once.",
+                        source=CsvFileKind.DRIVER_SUMMARY,
+                    )
+                )
         all_shifts.extend(res.shift_rows)
-        all_hub.extend(res.hub_summaries)
+        for h_idx, hub_dto in enumerate(res.hub_summaries):
+            prior_hub_entry = seen_batch_hub.get(hub_dto.metric_name)
+            if prior_hub_entry is None:
+                seen_batch_hub[hub_dto.metric_name] = (hub_dto, res.filename)
+                all_hub.append(hub_dto)
+            else:
+                prior_hub, prior_fname = prior_hub_entry
+                if _hub_summary_value_signature(
+                    prior_hub
+                ) == _hub_summary_value_signature(hub_dto):
+                    all_issues.append(
+                        PreviewIssue(
+                            issue_id=_make_issue_id(
+                                PreviewSeverity.GREEN_BLUE,
+                                "DUPLICATE_HUB_METRIC_DEDUPLICATED",
+                                res.filename,
+                                h_idx + 2,
+                                hub_dto.metric_name,
+                            ),
+                            severity=PreviewSeverity.GREEN_BLUE,
+                            code="DUPLICATE_HUB_METRIC_DEDUPLICATED",
+                            filename=res.filename,
+                            physical_row=h_idx + 2,
+                            driver_or_shift_alias=hub_dto.metric_name,
+                            reason=(
+                                f"Identical duplicate hub metric '{hub_dto.metric_name}' across "
+                                f"uploads deduplicated automatically (matches {prior_fname})."
+                            ),
+                            source=CsvFileKind.HUB_SUMMARY,
+                        )
+                    )
+                else:
+                    all_issues.append(
+                        PreviewIssue(
+                            issue_id=_make_issue_id(
+                                PreviewSeverity.RED,
+                                "DUPLICATE_HUB_METRIC_IN_BATCH",
+                                res.filename,
+                                h_idx + 2,
+                                hub_dto.metric_name,
+                            ),
+                            severity=PreviewSeverity.RED,
+                            code="DUPLICATE_HUB_METRIC_IN_BATCH",
+                            filename=res.filename,
+                            physical_row=h_idx + 2,
+                            field_name="Metric",
+                            driver_or_shift_alias=hub_dto.metric_name,
+                            reason=(
+                                f"Conflicting duplicate hub metric '{hub_dto.metric_name}' across "
+                                f"uploads (conflicts with {prior_fname})."
+                            ),
+                            remedy="Remove conflicting duplicate CSV 3 files/rows so each metric appears once.",
+                            source=CsvFileKind.HUB_SUMMARY,
+                        )
+                    )
         if res.file_kind is not None and res.file_kind not in kinds_present:
             kinds_present.append(res.file_kind)
 

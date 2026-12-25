@@ -2470,3 +2470,70 @@ async def test_reverse_in_session_never_self_commits_and_honors_caller_rollback(
             await verify_engine.dispose()
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_rem04_displayed_speeding_pct_quantized_for_undo_and_noop_idempotency(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """REM-04 (44.2-H3): 4-decimal displayed_speeding_pct quantizes to Numeric(6, 3) for Undo & re-upload parity."""
+    await _seed_base_db(session_factory)
+    upload = RawCsvUpload(
+        "shifts_4dec.csv",
+        _make_csv_bytes(
+            _CSV2_HEADERS,
+            [
+                _make_shift_row(
+                    driver_name="Avery",
+                    shift_id="SH-4DEC-1",
+                    speed_pct="0.4032%",
+                )
+            ],
+        ),
+    )
+    commit_res = await _commit_uploads(session_factory, [upload])
+    assert commit_res.committed is True
+    assert commit_res.batch_id is not None
+
+    async with session_factory() as session:
+        shift_row = (
+            await session.execute(
+                select(SamsaraShiftRecordORM).where(
+                    SamsaraShiftRecordORM.samsara_shift_id == "SH-4DEC-1"
+                )
+            )
+        ).scalar_one()
+        rev_row = (
+            await session.execute(
+                select(SamsaraShiftRevisionORM).where(
+                    SamsaraShiftRevisionORM.batch_id == commit_res.batch_id
+                )
+            )
+        ).scalar_one()
+
+    assert shift_row.displayed_speeding_pct == Decimal("0.403")
+    assert rev_row.after_json is not None
+    assert rev_row.after_json["displayed_speeding_pct"] == "0.403"
+
+    # Simulate PostgreSQL NUMERIC(6, 3) storage exactness and verify Undo safety has 0 drift
+    plan = await evaluate_batch_reversal_safety(
+        commit_res.batch_id,
+        auth_context=_MGR_A,
+        session_factory=session_factory,
+    )
+    assert plan.can_reverse is True
+    assert plan.conflicts == ()
+
+    # Re-uploading exact same CSV 2 file produces GREEN_BLUE UNCHANGED no-op duplicate
+    async with session_factory() as session:
+        repreview = await build_samsara_import_preview_in_session(
+            session,
+            [upload],
+            selected_window=_WINDOW,
+            as_of_date=_AS_OF,
+            auth_context=_MGR_A,
+        )
+    assert repreview.preview.red_count == 0
+    assert repreview.preview.yellow_count == 0
+    assert repreview.reconciled.proposal.is_noop is True
+    assert repreview.reconciled.proposal.shift_match.unchanged_count == 1
