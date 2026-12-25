@@ -84,9 +84,13 @@ _COACHING_EDIT_KEYS: tuple[str, ...] = (
     "coaching_edit_manager_notes",
 )
 
+COACHING_PENDING_FORM_RESET_KEY: str = "coaching_pending_form_reset"
+COACHING_PENDING_EDIT_RESET_KEY: str = "coaching_pending_edit_reset"
+COACHING_FEEDBACK_SUCCESS_KEY: str = "coaching_feedback_success"
+
 _COACHING_FEEDBACK_KEYS: tuple[str, ...] = (
     "coaching_feedback_error",
-    "coaching_feedback_success",
+    COACHING_FEEDBACK_SUCCESS_KEY,
 )
 
 
@@ -637,6 +641,10 @@ def render_scorecard_coaching_section(
         st.session_state,
         driver_key=driver_key,
     )
+    if bool(st.session_state.pop(COACHING_PENDING_FORM_RESET_KEY, False)):
+        clear_coaching_form_inputs(st.session_state)
+    if bool(st.session_state.pop(COACHING_PENDING_EDIT_RESET_KEY, False)):
+        clear_coaching_edit_state(st.session_state)
     ref_today = as_of_date if as_of_date is not None else get_hub_today()
 
     st.subheader("5. Coaching Notes & Frozen Performance Reviews")
@@ -644,6 +652,9 @@ def render_scorecard_coaching_section(
         st.warning(
             "Database connection is degraded. Saving coaching notes and frozen reviews is disabled."
         )
+    flash_success = st.session_state.pop(COACHING_FEEDBACK_SUCCESS_KEY, None)
+    if isinstance(flash_success, str) and flash_success:
+        st.success(flash_success)
 
     created_coaching: DriverCoachingRecordDTO | None = None
     updated_coaching: DriverCoachingRecordDTO | None = None
@@ -771,14 +782,16 @@ def render_scorecard_coaching_section(
             )
             if attached_snap is not None:
                 saved_review_snapshot = attached_snap
-            clear_coaching_form_inputs(st.session_state)
-            if attached_snap is not None:
-                st.success(
-                    f"Saved coaching record #{created_coaching.coaching_id} with "
-                    f"attached frozen review #{attached_snap.snapshot_id}."
-                )
-            else:
-                st.success(f"Saved coaching record #{created_coaching.coaching_id}.")
+            success_msg = (
+                f"Saved coaching record #{created_coaching.coaching_id} with "
+                f"attached frozen review #{attached_snap.snapshot_id}."
+                if attached_snap is not None
+                else f"Saved coaching record #{created_coaching.coaching_id}."
+            )
+            st.session_state[COACHING_PENDING_FORM_RESET_KEY] = True
+            st.session_state[COACHING_FEEDBACK_SUCCESS_KEY] = success_msg
+            st.success(success_msg)
+            st.rerun()
         except AuthorizationError:
             error_message = (
                 "Dispatch Manager authorization is required to save coaching records."
@@ -902,7 +915,8 @@ def render_scorecard_coaching_section(
                     )
 
                 if cancel_edit:
-                    clear_coaching_edit_state(st.session_state)
+                    st.session_state[COACHING_PENDING_EDIT_RESET_KEY] = True
+                    st.rerun()
                 elif save_edit:
                     try:
                         updated_coaching = submit_update_coaching_record(
@@ -920,11 +934,14 @@ def render_scorecard_coaching_section(
                             session_factory=session_factory,
                             async_runner=async_runner,
                         )
-                        clear_coaching_edit_state(st.session_state)
-                        st.success(
+                        success_msg = (
                             f"Updated coaching record #{updated_coaching.coaching_id} "
                             f"(v{updated_coaching.version})."
                         )
+                        st.session_state[COACHING_PENDING_EDIT_RESET_KEY] = True
+                        st.session_state[COACHING_FEEDBACK_SUCCESS_KEY] = success_msg
+                        st.success(success_msg)
+                        st.rerun()
                     except PerformanceConflictError:
                         error_message = (
                             "This coaching record was updated by another session. "
@@ -1164,6 +1181,9 @@ def render_employee_print_section(
 
 
 __all__ = [
+    "COACHING_FEEDBACK_SUCCESS_KEY",
+    "COACHING_PENDING_EDIT_RESET_KEY",
+    "COACHING_PENDING_FORM_RESET_KEY",
     "FrozenReviewSummaryDTO",
     "ScorecardCoachingResult",
     "ScorecardPrintResult",

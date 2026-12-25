@@ -71,6 +71,9 @@ _PRESET_DAYS_TO_LABEL: dict[int, str] = {
     90: "Last 90 days",
 }
 
+SCORECARD_PENDING_REASON_RESET_KEY: str = "scorecard_pending_reason_reset"
+SCORECARD_FEEDBACK_SUCCESS_KEY: str = "scorecard_feedback_success"
+
 _SCORECARD_PERSISTENT_CONTROL_KEYS: frozenset[str] = frozenset(
     {
         "scorecard_driver_key",
@@ -1026,7 +1029,14 @@ def _render_shift_history_and_reason_section(
     async_runner: Callable[[Awaitable[Any]], Any] | None,
 ) -> tuple[ScorecardShiftTargetDTO | None, PerformanceExceptionDTO | None]:
     """Renders Section 4 chronological shift history and targeted Add Reason / Excuse form."""
+    if bool(st.session_state.pop(SCORECARD_PENDING_REASON_RESET_KEY, False)):
+        _clear_reason_form_state(st.session_state)
+
     st.subheader("4. Chronological Shift History & Exceptions")
+
+    flash_success = st.session_state.pop(SCORECARD_FEEDBACK_SUCCESS_KEY, None)
+    if isinstance(flash_success, str) and flash_success:
+        st.success(flash_success)
 
     if not shift_rows:
         _clear_reason_form_state(st.session_state)
@@ -1223,7 +1233,8 @@ def _render_shift_history_and_reason_section(
         cancelled = st.button("Cancel", key="scorecard_reason_cancel")
 
     if cancelled:
-        _clear_reason_form_state(st.session_state)
+        st.session_state[SCORECARD_PENDING_REASON_RESET_KEY] = True
+        st.rerun()
         return None, None
 
     if submitted:
@@ -1263,10 +1274,14 @@ def _render_shift_history_and_reason_section(
             )
             return pending_target, None
 
-        _clear_reason_form_state(st.session_state)
-        st.success(
-            f"Saved exception for shift {matched_row.shift_date_text} ({matched_row.logical_shift_key})."
+        success_msg = (
+            f"Saved exception for shift {matched_row.shift_date_text} "
+            f"({matched_row.logical_shift_key})."
         )
+        st.session_state[SCORECARD_PENDING_REASON_RESET_KEY] = True
+        st.session_state[SCORECARD_FEEDBACK_SUCCESS_KEY] = success_msg
+        st.success(success_msg)
+        st.rerun()
         return None, created
 
     return pending_target, None
@@ -1319,12 +1334,13 @@ def render_driver_scorecard_view(
     st.subheader("🪪 Driver Scorecard")
     ref_today = as_of_date if as_of_date is not None else get_hub_today()
     _seed_initial_window_state(initial_window, ref_today=ref_today)
+    if "scorecard_date_preset" not in st.session_state:
+        st.session_state["scorecard_date_preset"] = DEFAULT_OVERVIEW_PRESET
 
     preset = str(
         st.selectbox(
             "Reporting Period",
             options=list(OVERVIEW_PRESET_OPTIONS),
-            index=OVERVIEW_PRESET_OPTIONS.index(DEFAULT_OVERVIEW_PRESET),
             key="scorecard_date_preset",
         )
     )
@@ -1550,6 +1566,8 @@ def render_driver_scorecard_view(
 
 
 __all__ = [
+    "SCORECARD_FEEDBACK_SUCCESS_KEY",
+    "SCORECARD_PENDING_REASON_RESET_KEY",
     "DriverScorecardViewModel",
     "DriverScorecardViewResult",
     "ScorecardAttendanceViewDTO",

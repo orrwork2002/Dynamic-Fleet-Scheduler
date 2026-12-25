@@ -2202,6 +2202,19 @@ def test_update_coaching_record_and_optimistic_version_conflict_handled_cleanly(
     assert res_upd.updated_coaching.status is CoachingStatus.COMPLETED
     assert res_upd.updated_coaching.follow_up_date == date(2027, 1, 10)
     assert rec_save["successes"]
+    assert st.session_state.get(coach_mod.COACHING_PENDING_EDIT_RESET_KEY) is True
+
+    # Simulate the post-save Streamlit rerun: pre-widget reset clears edit state & shows flash banner
+    rec_rerun = _install_fake_widgets(monkeypatch)
+    coach_mod.render_scorecard_coaching_section(
+        projection=proj_with_rec,
+        auth_context=_MGR,
+        session_factory=sf,
+        as_of_date=_TODAY,
+    )
+    assert "coaching_edit_record_id" not in st.session_state
+    assert coach_mod.COACHING_PENDING_EDIT_RESET_KEY not in st.session_state
+    assert any("Updated coaching record" in s for s in rec_rerun["successes"])
 
     # Direct stale-version update raises PerformanceConflictError
     with pytest.raises(PerformanceConflictError):
@@ -2974,3 +2987,273 @@ def test_employee_print_degraded_db_and_real_db_failure_disable_controls_with_sa
     assert "postgres://" not in combined_msgs
     assert "top_secret_dsn_pw" not in combined_msgs
     assert "db_admin" not in combined_msgs
+
+
+# ---------------------------------------------------------------------------
+# 8. Real Streamlit 1.68.0 AppTest Regressions — Pre-Widget Pending Resets
+# ---------------------------------------------------------------------------
+
+
+def _run_scorecard_apptest_script(
+    *,
+    db_url_arg: str,
+    selected_driver_key: str = "scheduler:alex",
+    initial_window_days: int | None = 14,
+) -> None:
+    """Real Streamlit 1.68.0 AppTest harness for `render_driver_scorecard_view`."""
+    import asyncio
+    from contextlib import asynccontextmanager
+    from datetime import date, timedelta
+
+    from sqlalchemy import event as sa_event
+    from sqlalchemy.ext.asyncio import (
+        AsyncSession,
+        async_sessionmaker,
+        create_async_engine,
+    )
+    from sqlalchemy.pool import NullPool
+
+    from src.auth import AuthContext
+    from src.performance_models import DateWindow
+    from src.ui.driver_scorecard_view import render_driver_scorecard_view
+
+    today = date(2026, 12, 22)
+    initial_window = (
+        DateWindow(today - timedelta(days=initial_window_days - 1), today)
+        if initial_window_days is not None
+        else None
+    )
+
+    @asynccontextmanager
+    async def _session_cm():  # type: ignore[no-untyped-def]
+        engine = create_async_engine(db_url_arg, poolclass=NullPool)
+
+        @sa_event.listens_for(engine.sync_engine, "connect")
+        def _on_connect(dbapi_connection, _conn_record):  # type: ignore[no-untyped-def]
+            cursor = dbapi_connection.cursor()
+            cursor.execute("PRAGMA foreign_keys=ON")
+            cursor.close()
+
+        factory = async_sessionmaker(
+            bind=engine,
+            class_=AsyncSession,
+            expire_on_commit=False,
+            autoflush=False,
+        )
+        try:
+            async with factory() as session:
+                yield session
+        finally:
+            await engine.dispose()
+
+    mgr = AuthContext.manager("fleet.manager@example.com", passcode_version=1)
+    render_driver_scorecard_view(
+        selected_driver_key=selected_driver_key,
+        initial_window=initial_window,
+        auth_context=mgr,
+        session_factory=_session_cm,  # type: ignore[arg-type]
+        as_of_date=today,
+        async_runner=asyncio.run,
+    )
+
+
+def _setup_apptest_sqlite_db(
+    tmp_path: Path, filename: str
+) -> tuple[str, dict[str, int]]:
+    db_file = tmp_path / filename
+    db_url = f"sqlite+aiosqlite:///{db_file.as_posix()}"
+
+    async def _init() -> dict[str, int]:
+        engine = create_async_engine(db_url)
+        _enable_sqlite_fks(engine)
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        factory = async_sessionmaker(
+            bind=engine,
+            class_=AsyncSession,
+            expire_on_commit=False,
+            autoflush=False,
+        )
+        try:
+            return await _seed_scorecard_fixture(factory)
+        finally:
+            await engine.dispose()
+
+    return db_url, asyncio.run(_init())
+
+
+def test_apptest_create_coaching_then_toggle_print_preview_no_keyerror(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Real Streamlit 1.68.0 AppTest: create coaching -> reset form -> toggle Print Preview."""
+    from streamlit.testing.v1 import AppTest
+
+    monkeypatch.undo()
+    monkeypatch.setenv("DESIGNATED_MANAGER_EMAILS", "fleet.manager@example.com")
+    monkeypatch.setenv("MANAGER_PIN", "987654")
+    monkeypatch.setenv("DEV_DEMO_AUTH", "false")
+
+    db_url, _ = _setup_apptest_sqlite_db(tmp_path, "apptest_create_coaching.db")
+    at = AppTest.from_function(
+        _run_scorecard_apptest_script,
+        kwargs={"db_url_arg": db_url},
+        default_timeout=30,
+    )
+    at.run()
+    assert at.exception == []
+
+    # Fill create coaching form and submit
+    at.text_area(key="coaching_agreed_objectives").set_value(
+        "Hit 6h30 driving target on 4 of 5 shifts"
+    )
+    at.text_area(key="coaching_manager_notes").set_value(
+        "Private follow-up note for Alex"
+    )
+    at.button(key="coaching_create_submit_btn").click().run()
+    assert at.exception == []
+
+    # Form fields must actually reset on rerun AND success notice must remain visible
+    assert at.text_area(key="coaching_agreed_objectives").value == ""
+    assert at.text_area(key="coaching_manager_notes").value == ""
+    assert any("Saved coaching record" in s.value for s in at.success)
+
+    # Next widget interaction (toggling Employee 1-on-1 Print Preview) must NOT raise KeyError!
+    at.checkbox(key="coaching_print_preview_open").set_value(True).run()
+    assert at.exception == []
+    assert at.checkbox(key="coaching_print_preview_open").value is True
+
+
+def test_apptest_edit_coaching_cancel_and_save_then_interact_no_keyerror(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Real Streamlit 1.68.0 AppTest: cancel and save coaching edit -> next widget interaction."""
+    from streamlit.testing.v1 import AppTest
+
+    monkeypatch.undo()
+    monkeypatch.setenv("DESIGNATED_MANAGER_EMAILS", "fleet.manager@example.com")
+    monkeypatch.setenv("MANAGER_PIN", "987654")
+    monkeypatch.setenv("DEV_DEMO_AUTH", "false")
+
+    db_url, _ = _setup_apptest_sqlite_db(tmp_path, "apptest_edit_coaching.db")
+
+    # Seed one coaching record in the SQLite DB so Edit button renders
+    async def _seed_coaching() -> int:
+        engine = create_async_engine(db_url)
+        _enable_sqlite_fks(engine)
+        factory = async_sessionmaker(
+            bind=engine, class_=AsyncSession, expire_on_commit=False, autoflush=False
+        )
+        try:
+            rec, _ = await create_coaching_record(
+                driver_identity="scheduler:alex",
+                coaching_date=_TODAY,
+                agreed_objectives="Initial coaching goal",
+                manager_notes="Initial private manager note",
+                status=CoachingStatus.OPEN,
+                auth_context=_MGR,
+                session_factory=factory,
+            )
+            assert rec.coaching_id is not None
+            return int(rec.coaching_id)
+        finally:
+            await engine.dispose()
+
+    coaching_id = asyncio.run(_seed_coaching())
+
+    at = AppTest.from_function(
+        _run_scorecard_apptest_script,
+        kwargs={"db_url_arg": db_url},
+        default_timeout=30,
+    )
+    at.run()
+    assert at.exception == []
+
+    # 1. Open edit -> Cancel edit -> interact with Print Preview checkbox (must NOT KeyError)
+    at.button(key=f"coaching_edit_btn_{coaching_id}").click().run()
+    assert at.exception == []
+    assert at.text_area(key="coaching_edit_agreed_objectives").value == (
+        "Initial coaching goal"
+    )
+
+    at.button(key="coaching_edit_cancel_btn").click().run()
+    assert at.exception == []
+    assert "coaching_edit_record_id" not in at.session_state
+
+    at.checkbox(key="coaching_print_preview_open").set_value(True).run()
+    assert at.exception == []
+
+    # 2. Re-open edit -> Save edit -> verify success banner & closed edit form -> interact again
+    at.button(key=f"coaching_edit_btn_{coaching_id}").click().run()
+    assert at.exception == []
+    at.text_area(key="coaching_edit_agreed_objectives").set_value(
+        "Updated coaching goal after 1-on-1"
+    )
+    at.button(key="coaching_edit_save_btn").click().run()
+    assert at.exception == []
+    assert "coaching_edit_record_id" not in at.session_state
+    assert any("Updated coaching record" in s.value for s in at.success)
+
+    # Next widget interaction must NOT raise KeyError!
+    at.checkbox(key="coaching_print_preview_open").set_value(False).run()
+    assert at.exception == []
+
+
+def test_apptest_shift_reason_cancel_and_save_then_interact_no_keyerror(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Real Streamlit 1.68.0 AppTest: cancel and save Shift Reason/Excuse -> next widget interaction."""
+    from streamlit.testing.v1 import AppTest
+
+    monkeypatch.undo()
+    monkeypatch.setenv("DESIGNATED_MANAGER_EMAILS", "fleet.manager@example.com")
+    monkeypatch.setenv("MANAGER_PIN", "987654")
+    monkeypatch.setenv("DEV_DEMO_AUTH", "false")
+
+    db_url, _ = _setup_apptest_sqlite_db(tmp_path, "apptest_shift_reason.db")
+    at = AppTest.from_function(
+        _run_scorecard_apptest_script,
+        kwargs={"db_url_arg": db_url},
+        default_timeout=30,
+    )
+    at.run()
+    assert at.exception == []
+
+    # Locate the unexplained short shift button for alex-d4
+    reason_btns = [
+        b
+        for b in at.button
+        if b.key is not None and b.key.startswith("scorecard_add_reason_")
+    ]
+    assert reason_btns, "Expected at least one shift Add Reason / Excuse button"
+    target_btn_key = reason_btns[0].key
+    assert target_btn_key is not None
+
+    # 1. Open Shift Reason form -> Cancel -> interact with Print Preview (must NOT KeyError)
+    at.button(key=target_btn_key).click().run()
+    assert at.exception == []
+    assert "scorecard_reason_target" in at.session_state
+
+    at.button(key="scorecard_reason_cancel").click().run()
+    assert at.exception == []
+    assert "scorecard_reason_target" not in at.session_state
+
+    at.checkbox(key="coaching_print_preview_open").set_value(True).run()
+    assert at.exception == []
+
+    # 2. Re-open Shift Reason form -> Save -> verify reset & success banner -> interact again
+    at.button(key=target_btn_key).click().run()
+    assert at.exception == []
+    at.text_area(key="scorecard_reason_notes").set_value(
+        "Confirmed vehicle check delay"
+    )
+    at.button(key="scorecard_reason_submit").click().run()
+    assert at.exception == []
+    assert "scorecard_reason_target" not in at.session_state
+    assert any("Saved exception for shift" in s.value for s in at.success)
+
+    # Next widget interaction must NOT raise KeyError!
+    at.checkbox(key="coaching_print_preview_open").set_value(False).run()
+    assert at.exception == []
