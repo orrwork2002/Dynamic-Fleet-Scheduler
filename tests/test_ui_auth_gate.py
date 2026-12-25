@@ -2079,3 +2079,245 @@ def test_role_demotion_scrubs_seeded_performance_uploader_download_and_navigatio
         assert key not in st.session_state, (
             f"Private performance key {key!r} leaked after manager-to-driver demotion"
         )
+
+
+# ---------------------------------------------------------------------------
+# Task 39b: Real Streamlit AppTest Retained-Session Scan After BOTH Exit Paths
+# ---------------------------------------------------------------------------
+
+
+def _run_39b_sidebar_exit_apptest_script(
+    *,
+    exit_mode: str,
+    seed_canaries: dict[str, object],
+) -> None:
+    """Runs real `render_sidebar()` inside Streamlit 1.68.0 `AppTest` for exit-path testing."""
+    import os
+    from datetime import date
+
+    import streamlit as st
+
+    import src.schedule_manager as sm_mod_local
+    from src.auth import (
+        SESSION_MANAGER_EMAIL_KEY,
+        SESSION_PASSCODE_VERIFIED_KEY,
+        SESSION_PASSCODE_VERSION_KEY,
+        get_current_auth_context,
+    )
+    from src.models import (
+        CycleDateConfig,
+        DriverProfile,
+        ScheduleResult,
+        SolverConfig,
+        SystemConstraintParams,
+        VehicleSpec,
+    )
+    from src.ui import sidebar as sidebar_mod_local
+
+    # Configure synthetic Manager env (zero real credentials)
+    os.environ["DEV_DEMO_AUTH"] = "false"
+    os.environ["MANAGER_PIN"] = "987654"
+    if exit_mode in (
+        "implicit_revoke_to_driver",
+        "implicit_revoke_to_unauth",
+    ) and st.session_state.get("_39b_seeded_once"):
+        os.environ["DESIGNATED_MANAGER_EMAILS"] = "other.manager@example.com"
+    else:
+        os.environ["DESIGNATED_MANAGER_EMAILS"] = "mgr@example.com"
+
+    if not st.session_state.get("_39b_seeded_once"):
+        cd = CycleDateConfig(week1_start=date(2026, 12, 9), cycle_length_days=14)
+        fleet = [
+            VehicleSpec(
+                vehicle_id="102", status="Active", shifts_per_day=2, crew_size=1
+            )
+        ]
+        drivers = [
+            DriverProfile(
+                name="Alice",
+                shift_type="Morning",
+                status="Active",
+                avail_days_per_wk=7,
+                min_wkly=3,
+                max_wkly=5,
+                target_2wk=8,
+                target_w1=4,
+                target_w2=4,
+            )
+        ]
+        res = ScheduleResult(
+            status="OPTIMAL",
+            objective_value=0.0,
+            solve_time_seconds=0.01,
+            assignments=[],
+            grid_lookup={(0, "102", "Morning"): "Alice"},
+            driver_lookup={("Alice", 0): ("Morning", "102")},
+            fleet=fleet,
+            driver_profiles=drivers,
+            system_params=SystemConstraintParams(),
+            cycle_dates=cd,
+            config=SolverConfig(),
+        )
+        st.session_state["cycle_dates"] = cd
+        st.session_state["schedule_result"] = res
+        st.session_state["config"] = res.config
+        st.session_state["fleet"] = fleet
+        st.session_state["drivers"] = drivers
+        st.session_state["db_read_error"] = False
+        st.session_state[SESSION_MANAGER_EMAIL_KEY] = "mgr@example.com"
+        if exit_mode != "implicit_revoke_to_unauth":
+            st.session_state[SESSION_PASSCODE_VERIFIED_KEY] = True
+            st.session_state[SESSION_PASSCODE_VERSION_KEY] = 1
+        st.session_state.update(seed_canaries)
+        st.session_state["_39b_seeded_once"] = True
+
+    ctx = get_current_auth_context()
+    # Mirrors `app.main()` implicit role-transition scrub before rendering sidebar/views
+    if not ctx.is_manager:
+        sm_mod_local._clear_manager_only_session_state()
+
+    if ctx.has_app_access:
+        sidebar_mod_local.render_sidebar(
+            cd=st.session_state["cycle_dates"],
+            published_blocks=[
+                (
+                    st.session_state["cycle_dates"].week1_start.isoformat(),
+                    "Primary",
+                    st.session_state["schedule_result"],
+                    True,
+                )
+            ],
+        )
+        st.caption(f"ACTIVE_ROLE:{ctx.role}:MGR={ctx.is_manager}:DRV={ctx.is_driver}")
+    else:
+        st.warning("ENTRY_GATE_LOCKED")
+
+
+def _scan_apptest_session_state_for_canaries(
+    session_state_proxy: Any,
+    canaries: tuple[str, ...],
+) -> list[str]:
+    """Recursively scans every key/value in an `AppTest.session_state` snapshot."""
+    raw_items: dict[str, Any] = dict(session_state_proxy._state.filtered_state)
+
+    hits: list[str] = []
+
+    def _walk(val: Any, path: str) -> None:
+        if isinstance(val, (bytes, bytearray)):
+            text = bytes(val).decode("utf-8", errors="replace")
+        elif isinstance(val, str):
+            text = val
+        elif isinstance(val, dict):
+            for k, v in val.items():
+                _walk(str(k), f"{path}.<key>")
+                _walk(v, f"{path}[{k!r}]")
+            return
+        elif isinstance(val, (list, tuple, set)):
+            for i, item in enumerate(val):
+                _walk(item, f"{path}[{i}]")
+            return
+        else:
+            text = str(val)
+        low = text.lower()
+        for canary in canaries:
+            if canary.lower() in low:
+                hits.append(f"{canary!r} at {path}")
+
+    _walk(raw_items, "$")
+    return hits
+
+
+@pytest.mark.parametrize(
+    "exit_mode",
+    [
+        "explicit_sidebar_lock",
+        "implicit_revoke_to_driver",
+        "implicit_revoke_to_unauth",
+    ],
+)
+def test_39b_apptest_real_sidebar_both_exit_paths_zero_retained_canaries(
+    exit_mode: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Task 39b: Real Streamlit 1.68.0 `AppTest` with real `render_sidebar()` proves BOTH
+    explicit Manager Lock button click AND implicit Manager -> Driver / Unauthenticated
+    reruns scrub 100% of seeded private canaries while keeping Driver Mode functional."""
+    from streamlit.testing.v1 import AppTest
+
+    canaries = (
+        "DROP_ORIGIN_CANARY_39B",
+        "DROP_DEST_CANARY_39B",
+        "COACH_PRIV_CANARY_39B",
+        "EXC_NOTE_CANARY_39B",
+        "RANK_OVR_CANARY_39B",
+        "CALLOUT_PRIV_CANARY_39B",
+        "TARDY_PRIV_CANARY_39B",
+        "SMTP_SECRET_CANARY_39B",
+        "PEER_ZELDA_CANARY_39B",
+    )
+    seed_canaries: dict[str, Any] = {
+        "performance_overview_cache": {"peer": "PEER_ZELDA_CANARY_39B"},
+        "samsara_uploaded_files": [
+            {"raw": b"DROP_ORIGIN_CANARY_39B,DROP_DEST_CANARY_39B"}
+        ],
+        "scorecard_print_html_bytes": b"<html>COACH_PRIV_CANARY_39B</html>",
+        "coaching_form_state": {"notes": "COACH_PRIV_CANARY_39B"},
+        "perf_exc_form_state": {"notes": "EXC_NOTE_CANARY_39B"},
+        "perf_pending_nav_target": {"driver_key": "scheduler:PEER_ZELDA_CANARY_39B"},
+        "ranking_snapshots": [{"override": "RANK_OVR_CANARY_39B"}],
+        "_iboard_attendance_39b_notes": "CALLOUT_PRIV_CANARY_39B",
+        "quick_log_39b_tardy": "TARDY_PRIV_CANARY_39B",
+        "persisted_smtp_config": {"password": "SMTP_SECRET_CANARY_39B"},
+        "smtp_password": "SMTP_SECRET_CANARY_39B",
+        "draft_payload": {"notes": "EXC_NOTE_CANARY_39B"},
+        "archive_snapshots_map": {"r1": {"notes": "COACH_PRIV_CANARY_39B"}},
+        "history_records": [{"notes": "RANK_OVR_CANARY_39B"}],
+        "swap_requests": [{"notes": "PEER_ZELDA_CANARY_39B"}],
+    }
+
+    # Restore real Streamlit SessionStateProxy (undoes autouse _isolated_streamlit_session patch)
+    from streamlit.runtime.state.session_state_proxy import SessionStateProxy
+
+    monkeypatch.setattr(st, "session_state", SessionStateProxy())
+
+    at = AppTest.from_function(
+        _run_39b_sidebar_exit_apptest_script,
+        kwargs={"exit_mode": exit_mode, "seed_canaries": seed_canaries},
+        default_timeout=30,
+    )
+    # Initial run: authenticated as Manager with all private canaries present
+    at.run()
+    assert not at.exception
+    assert any("ACTIVE_ROLE:manager:MGR=True" in c.value for c in at.caption)
+    assert len(
+        _scan_apptest_session_state_for_canaries(at.session_state, canaries)
+    ) >= len(canaries)
+
+    if exit_mode == "explicit_sidebar_lock":
+        lock_buttons = [
+            b for b in at.sidebar.button if "Lock Manager Mode" in str(b.label)
+        ]
+        assert len(lock_buttons) == 1
+        lock_buttons[0].click()
+        at.run()
+        assert not at.exception
+        assert any(
+            "ACTIVE_ROLE:driver:MGR=False:DRV=True" in c.value for c in at.caption
+        )
+        # Driver sidebar must render cleanly without Manager Lock or Manager Excel download
+        assert not any("Lock Manager Mode" in str(b.label) for b in at.sidebar.button)
+    elif exit_mode == "implicit_revoke_to_driver":
+        at.run()
+        assert not at.exception
+        assert any(
+            "ACTIVE_ROLE:driver:MGR=False:DRV=True" in c.value for c in at.caption
+        )
+    else:
+        at.run()
+        assert not at.exception
+        assert any("ENTRY_GATE_LOCKED" in w.value for w in at.warning)
+
+    leaked = _scan_apptest_session_state_for_canaries(at.session_state, canaries)
+    assert leaked == [], (
+        f"[{exit_mode}] Leaked canaries in AppTest session_state: {leaked}"
+    )
