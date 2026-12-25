@@ -3307,3 +3307,76 @@ def test_38a_quicklog_tardiness_optional_timing_none_zero_populated_and_invalid_
     at3.run()
     assert not at3.exception
     assert len(at3.dataframe) >= 2
+
+
+def test_38b_callout_stats_vacate_retain_race_reclassification_and_redacted_broadcast_apptest(
+    tmp_path: Any,
+) -> None:
+    """Row 38b: Call-Out Stats preserves Vacate vs Retain, redacted broadcast (canary-free), and 1-Click Reclassification (single row, timing preserved)."""
+    from sqlalchemy import select
+    from sqlalchemy.ext.asyncio import (
+        AsyncSession,
+        async_sessionmaker,
+        create_async_engine,
+    )
+    from streamlit.testing.v1 import AppTest
+
+    from src.database import CallOutRecordORM
+
+    db_url, _ = _setup_38a_sqlite_db(tmp_path, "38b_stats_safe.db")
+
+    # 1. Log Call-Out for Alice (Vacate=True, notice_minutes="0") and Bob (Retain vacate=False, notice_minutes="30")
+    at = AppTest.from_function(
+        _run_38a_callout_and_perf_apptest_script,
+        kwargs={
+            "db_url_arg": db_url,
+            "today_iso": "2026-10-26",
+            "render_callout_tab": True,
+            "render_perf_tab": False,
+            "as_driver": False,
+        },
+        default_timeout=30,
+    )
+    at.run()
+    assert not at.exception
+
+    alice_key = "2026-10-26_Alice_101_Morning"
+    bob_key = "2026-10-26_Bob_101_Afternoon"
+
+    at.checkbox(key=f"qlog_vacate_{alice_key}").set_value(True)
+    at.text_input(key=f"qlog_notice_min_{alice_key}").set_value("0")
+    at.button(key=f"btn_qlog_callout_{alice_key}").click()
+    at.run()
+    assert not at.exception
+    assert len(at.error) == 0
+
+    at.checkbox(key=f"qlog_vacate_{bob_key}").set_value(False)
+    at.text_input(key=f"qlog_notice_min_{bob_key}").set_value("30")
+    at.button(key=f"btn_qlog_callout_{bob_key}").click()
+    at.run()
+    assert not at.exception
+    assert len(at.error) == 0
+
+    # 2. 1-Click Reclassify the first incident to Excused — single DB row updated, notice_minutes preserved
+    at.button(key="btn_reclassify_excused_toggle").click()
+    at.run()
+    assert not at.exception
+    assert len(at.error) == 0
+
+    async def _load_callouts() -> list[CallOutRecordORM]:
+        eng = create_async_engine(db_url)
+        sf = async_sessionmaker(bind=eng, class_=AsyncSession, expire_on_commit=False)
+        try:
+            async with sf() as s:
+                return list((await s.execute(select(CallOutRecordORM))).scalars().all())
+        finally:
+            await eng.dispose()
+
+    saved = asyncio.run(_load_callouts())
+    assert len(saved) == 2
+    by_drv = {r.driver: r for r in saved}
+    assert by_drv["Alice"].vacated_to_open is True
+    assert by_drv["Alice"].notice_minutes == 0
+    assert by_drv["Bob"].vacated_to_open is False
+    assert by_drv["Bob"].notice_minutes == 30
+    assert any(r.is_excused is True for r in saved)

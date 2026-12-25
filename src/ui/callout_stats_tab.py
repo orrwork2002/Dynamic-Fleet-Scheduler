@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import logging
-from datetime import UTC, date, datetime, time
 from typing import Any
-from zoneinfo import ZoneInfo
 
 import pandas as pd
 import streamlit as st
@@ -42,7 +40,11 @@ from src.swap_routes import (
     _execute_mark_slot_called_out,
     _execute_update_call_out_excused,
 )
-from src.ui.board_dialogs import REDACTED_OPEN_SHIFT_BROADCAST_CONTEXT
+from src.ui.board_dialogs import (
+    REDACTED_OPEN_SHIFT_BROADCAST_CONTEXT,
+    _parse_optional_non_negative_int,
+    _parse_optional_shift_clock_time,
+)
 from src.ui.performance_tab import (
     CALLOUT_STATS_TAB_LABEL,
     render_manager_performance_exceptions_shortcut_button,
@@ -50,7 +52,6 @@ from src.ui.performance_tab import (
 )
 
 logger = logging.getLogger(__name__)
-_PACIFIC_TZ = ZoneInfo("America/Los_Angeles")
 
 _CALLOUT_CLASSIFICATION_OPTIONS: dict[str, tuple[bool, str]] = {
     "Unexcused Call-Out": (False, UNEXCUSED_CALLOUT_CATEGORY),
@@ -97,76 +98,6 @@ def _incident_restore_checkbox_key(ev: dict[str, Any]) -> str:
         f"{ev.get('vehicle', '')}_"
         f"{ev.get('shift_key', '')}"
     )
-
-
-def _parse_optional_non_negative_int(
-    raw_value: str | None,
-    *,
-    field_label: str,
-) -> tuple[int | None, str | None]:
-    """Parses an optional non-negative integer input (`''` -> `None`, `'0'` -> `0`)."""
-    if raw_value is None:
-        return None, None
-    cleaned = str(raw_value).strip()
-    if not cleaned:
-        return None, None
-    if cleaned.startswith("+"):
-        cleaned = cleaned[1:].strip()
-    if not cleaned.isascii() or not cleaned.isdigit():
-        return (
-            None,
-            f"{field_label} must be a whole number >= 0 (or leave blank if unknown).",
-        )
-    return int(cleaned), None
-
-
-def _parse_optional_shift_clock_time(
-    raw_value: str | None,
-    *,
-    calendar_date_iso: str,
-    field_label: str,
-) -> tuple[datetime | None, str | None]:
-    """Parses an optional HH:MM (Pacific) or tz-aware ISO datetime into UTC."""
-    if raw_value is None:
-        return None, None
-    cleaned = str(raw_value).strip()
-    if not cleaned:
-        return None, None
-    if "T" in cleaned or " " in cleaned:
-        iso_candidate = f"{cleaned[:-1]}+00:00" if cleaned.endswith("Z") else cleaned
-        try:
-            parsed_dt = datetime.fromisoformat(iso_candidate)
-        except ValueError:
-            return (
-                None,
-                f"{field_label} must be in HH:MM 24-hour format (e.g. 06:15) or leave blank.",
-            )
-        if parsed_dt.tzinfo is None or parsed_dt.utcoffset() is None:
-            return (
-                None,
-                f"{field_label} must include a timezone or use HH:MM 24-hour Pacific format.",
-            )
-        return parsed_dt.astimezone(UTC), None
-    if ":" not in cleaned:
-        return (
-            None,
-            f"{field_label} must be in HH:MM 24-hour format (e.g. 06:15) or leave blank.",
-        )
-    try:
-        parsed_time = time.fromisoformat(cleaned)
-        shift_date = date.fromisoformat(str(calendar_date_iso)[:10])
-    except ValueError:
-        return (
-            None,
-            f"{field_label} must be in HH:MM 24-hour format (e.g. 06:15) or leave blank.",
-        )
-    if parsed_time.tzinfo is not None:
-        return (
-            None,
-            f"{field_label} must be in HH:MM 24-hour format (e.g. 06:15) or leave blank.",
-        )
-    local_dt = datetime.combine(shift_date, parsed_time, tzinfo=_PACIFIC_TZ)
-    return local_dt.astimezone(UTC), None
 
 
 def _quick_log_row_key(row: dict[str, Any]) -> str:
