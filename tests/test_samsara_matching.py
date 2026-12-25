@@ -653,3 +653,134 @@ def test_same_sid_shift_date_change_cross_driver_decision_and_new_id_adoption() 
         i.severity is PreviewSeverity.YELLOW and i.code == "HISTORICAL_SHIFT_MODIFIED"
         for i in res_adopt.issues
     )
+
+
+def test_rem05_shift_match_decision_collisions_and_cleared_sid_reinsert_blocked() -> None:
+    """REM-05 (44.2-H2): Probes 3a, 3b, 3c, and 4a emit RED issues instead of passing preview."""
+    avery = CanonicalDriverIdentity.for_scheduler("Avery")
+    dana = CanonicalDriverIdentity.for_scheduler("Dana")
+    resolved = {"name:avery": avery, "name:dana": dana}
+
+    base_sh100 = _shift_row(physical_row=2, driver_name="Avery", shift_id="SH-100")
+    ex_sh100 = _existing_shift_from_parsed(base_sh100, avery, record_id=10)
+    base_sh200 = _shift_row(
+        physical_row=3,
+        driver_name="Avery",
+        shift_date=date(2026, 12, 11),
+        shift_id="SH-200",
+    )
+    ex_sh200 = _existing_shift_from_parsed(base_sh200, avery, record_id=11)
+
+    # Probe 3a: Two incoming rows targeting the same existing shift via match_existing -> RED
+    in_3a_1 = _shift_row(
+        physical_row=2, driver_name="Avery", shift_id="SH-100", driving_seconds=22000
+    )
+    in_3a_2 = _shift_row(
+        physical_row=3,
+        driver_name="Avery",
+        shift_date=date(2026, 12, 10),
+        shift_id=None,
+        driving_seconds=23000,
+    )
+    res_3a = match_and_diff_shifts(
+        shift_rows=[in_3a_1, in_3a_2],
+        resolved_identities=resolved,
+        existing_shifts=[ex_sh100],
+        match_decisions=[
+            ShiftMatchDecision(
+                incoming_row_key="shifts.csv:2",
+                action="match_existing",
+                target_logical_shift_key=ex_sh100.natural_shift_key,
+            ),
+            ShiftMatchDecision(
+                incoming_row_key="shifts.csv:3",
+                action="match_existing",
+                target_logical_shift_key=ex_sh100.natural_shift_key,
+            ),
+        ],
+    )
+    assert res_3a.has_red_issues
+    assert any(
+        i.code == "DUPLICATE_SHIFT_MATCH_TARGET" and i.severity is PreviewSeverity.RED
+        for i in res_3a.issues
+    )
+
+    # Probe 3b: insert_new with an existing samsara_shift_id -> RED SHIFT_ID_COLLISION
+    res_3b = match_and_diff_shifts(
+        shift_rows=[in_3a_1],
+        resolved_identities=resolved,
+        existing_shifts=[ex_sh100],
+        match_decisions=[
+            ShiftMatchDecision(
+                incoming_row_key="shifts.csv:2",
+                action="insert_new",
+            )
+        ],
+    )
+    assert res_3b.has_red_issues
+    assert any(
+        i.code in {"SHIFT_ID_COLLISION", "NATURAL_SHIFT_KEY_COLLISION"}
+        and i.severity is PreviewSeverity.RED
+        for i in res_3b.issues
+    )
+
+    # Probe 3c: match_existing on SH-200 while carrying SH-100 owned by another row -> RED
+    in_3c = _shift_row(
+        physical_row=2,
+        driver_name="Avery",
+        shift_date=date(2026, 12, 11),
+        shift_id="SH-100",
+    )
+    res_3c = match_and_diff_shifts(
+        shift_rows=[in_3c],
+        resolved_identities=resolved,
+        existing_shifts=[ex_sh100, ex_sh200],
+        match_decisions=[
+            ShiftMatchDecision(
+                incoming_row_key="shifts.csv:2",
+                action="match_existing",
+                target_logical_shift_key=ex_sh200.natural_shift_key,
+            )
+        ],
+    )
+    assert res_3c.has_red_issues
+    assert any(
+        i.code == "SHIFT_ID_COLLISION" and i.severity is PreviewSeverity.RED
+        for i in res_3c.issues
+    )
+
+    # Probe 4a: Existing shift had samsara_shift_id cleared to None while keeping
+    # natural_shift_key='scheduler:avery|sid:SH-100'; inserting a new Avery row with SH-100 -> RED
+    from dataclasses import replace
+
+    ex_cleared_sid = replace(ex_sh100, samsara_shift_id=None)
+    in_4a = _shift_row(
+        physical_row=2,
+        driver_name="Avery",
+        shift_date=date(2026, 12, 12),
+        shift_id="SH-100",
+    )
+    res_4a = match_and_diff_shifts(
+        shift_rows=[in_4a],
+        resolved_identities=resolved,
+        existing_shifts=[ex_cleared_sid],
+    )
+    assert res_4a.has_red_issues
+    assert any(
+        i.code == "NATURAL_SHIFT_KEY_COLLISION" and i.severity is PreviewSeverity.RED
+        for i in res_4a.issues
+    )
+
+    # Probe 3d: Two distinct incoming rows (Avery & Dana) sharing one samsara_shift_id -> RED
+    in_batch_dup_1 = _shift_row(physical_row=2, driver_name="Avery", shift_id="SH-SHARED")
+    in_batch_dup_2 = _shift_row(physical_row=3, driver_name="Dana", shift_id="SH-SHARED")
+    res_3d = match_and_diff_shifts(
+        shift_rows=[in_batch_dup_1, in_batch_dup_2],
+        resolved_identities=resolved,
+        existing_shifts=[],
+    )
+    assert res_3d.has_red_issues
+    assert any(
+        i.code == "SHIFT_ID_COLLISION" and i.severity is PreviewSeverity.RED
+        for i in res_3d.issues
+    )

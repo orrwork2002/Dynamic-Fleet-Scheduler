@@ -368,8 +368,10 @@ class _PendingConflictSpec:
     expected_version: int
     current_version: int | None
     current_last_updated_batch_id: int | None
-    kind: str  # "missing_row" | "malformed_after" | "invalid_before" | "version_or_batch_mismatch" | "snapshot_drift"
+    kind: str  # "missing_row" | "malformed_after" | "invalid_before" | "version_or_batch_mismatch" | "snapshot_drift" | "samsara_shift_id_collision"
     has_invalid_before_json: bool = False
+    sid_collision_batch_id: int | None = None
+    sid_collision_value: str | None = None
 
 
 async def _load_committed_revisions_for_keys(
@@ -631,6 +633,9 @@ async def evaluate_batch_reversal_safety_in_session(
     # 5. Evaluate each affected logical shift key against version, batch owner, after-image, & before-image.
     pending_conflicts: list[_PendingConflictSpec] = []
     expected_version_by_key: dict[str, int] = {}
+    restore_sid_checks: dict[
+        str, tuple[str, int, int, int, int, str]
+    ] = {}  # before_sid -> (logical_key, cur_id, cur_ver, expected_ver, cur_batch_id, operation)
 
     for logical_key, key_revs in revisions_by_key.items():
         first_rev = key_revs[0]
@@ -750,6 +755,105 @@ async def evaluate_batch_reversal_safety_in_session(
             )
             continue
 
+        if first_rev.operation == "update" and isinstance(
+            first_rev.before_json, Mapping
+        ):
+            raw_before_sid = first_rev.before_json.get("samsara_shift_id")
+            before_sid = (
+                str(raw_before_sid).strip()
+                if isinstance(raw_before_sid, str) and raw_before_sid.strip()
+                else None
+            )
+            if before_sid is not None and before_sid != current_row.samsara_shift_id:
+                restore_sid_checks[before_sid] = (
+                    logical_key,
+                    cur_id,
+                    cur_ver,
+                    expected_version,
+                    cur_batch_id,
+                    operation,
+                )
+
+    # 5b. Guard against `uq_samsara_shift_records_samsara_id` collisions when restoring
+    # a previously cleared/changed `samsara_shift_id` that another live shift now owns.
+    sid_blocking_batches: dict[int, datetime | None] = {}
+    if restore_sid_checks:
+        sid_holders: list[tuple[str, SamsaraShiftRecordORM]] = []
+        for sid_chunk in _chunked(list(restore_sid_checks.keys())):
+            holder_rows = (
+                (
+                    await session.execute(
+                        select(SamsaraShiftRecordORM).where(
+                            SamsaraShiftRecordORM.samsara_shift_id.in_(sid_chunk)
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            for h_row in holder_rows:
+                h_sid = str(h_row.samsara_shift_id or "")
+                check = restore_sid_checks.get(h_sid)
+                if check is not None and int(h_row.id) != check[1]:
+                    sid_holders.append((h_sid, h_row))
+
+        if sid_holders:
+            holder_batch_ids = sorted(
+                {int(h_row.last_updated_batch_id) for _, h_row in sid_holders}
+            )
+            holder_batches_by_id: dict[int, SamsaraImportBatchORM] = {}
+            for b_chunk in _chunked(holder_batch_ids):
+                b_rows = (
+                    (
+                        await session.execute(
+                            select(SamsaraImportBatchORM).where(
+                                SamsaraImportBatchORM.id.in_(b_chunk)
+                            )
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                for b_row in b_rows:
+                    holder_batches_by_id[int(b_row.id)] = b_row
+
+            for h_sid, h_row in sid_holders:
+                (
+                    logical_key,
+                    cur_id,
+                    cur_ver,
+                    expected_version,
+                    cur_batch_id,
+                    operation,
+                ) = restore_sid_checks[h_sid]
+                h_batch_id = int(h_row.last_updated_batch_id)
+                h_batch = holder_batches_by_id.get(h_batch_id)
+                is_committed_other = (
+                    h_batch is not None
+                    and h_batch_id != valid_batch_id
+                    and str(h_batch.status) == ImportBatchStatus.COMMITTED.value
+                )
+                if is_committed_other and h_batch is not None:
+                    sid_blocking_batches[h_batch_id] = coerce_db_utc_datetime(
+                        h_batch.committed_at
+                    )
+                    blocker_id: int | None = h_batch_id
+                else:
+                    blocker_id = None
+                pending_conflicts.append(
+                    _PendingConflictSpec(
+                        logical_shift_key=logical_key,
+                        shift_record_id=cur_id,
+                        operation=operation,
+                        expected_version=expected_version,
+                        current_version=cur_ver,
+                        current_last_updated_batch_id=cur_batch_id,
+                        kind="samsara_shift_id_collision",
+                        sid_collision_batch_id=blocker_id,
+                        sid_collision_value=h_sid,
+                    )
+                )
+
     # Happy path: zero conflicts — return immediately without dependency-graph queries.
     if not pending_conflicts:
         return BatchReversalPlan(
@@ -791,6 +895,11 @@ async def evaluate_batch_reversal_safety_in_session(
             later_committed_by_key[l_key].append((other_batch_id, other_ver))
             edges[other_batch_id].add(valid_batch_id)
             dependent_batches.add(other_batch_id)
+
+    for sid_b_id, sid_b_committed_at in sid_blocking_batches.items():
+        committed_at_by_batch[sid_b_id] = sid_b_committed_at
+        edges[sid_b_id].add(valid_batch_id)
+        dependent_batches.add(sid_b_id)
 
     # Bounded wave BFS for transitive committed batch dependencies (e.g. A->S1<-B and B->S2<-C).
     expanded_batches: set[int] = {valid_batch_id}
@@ -879,6 +988,20 @@ async def evaluate_batch_reversal_safety_in_session(
                 "Current shift record snapshot no longer matches batch after-image "
                 "(out-of-band modification detected)."
             )
+        elif spec.kind == "samsara_shift_id_collision":
+            blocking_batch_id = spec.sid_collision_batch_id
+            if blocking_batch_id is not None:
+                reason = (
+                    f"Restoring samsara_shift_id '{spec.sid_collision_value}' conflicts "
+                    f"with another live shift owned by committed import batch "
+                    f"id={blocking_batch_id}."
+                )
+            else:
+                has_unresolvable_conflict = True
+                reason = (
+                    f"Restoring samsara_shift_id '{spec.sid_collision_value}' conflicts "
+                    "with another live shift record outside a reversible committed batch."
+                )
         else:
             # spec.kind == "version_or_batch_mismatch"
             if blocking_batch_id is not None:

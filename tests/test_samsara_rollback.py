@@ -2537,3 +2537,116 @@ async def test_rem04_displayed_speeding_pct_quantized_for_undo_and_noop_idempote
     assert repreview.preview.yellow_count == 0
     assert repreview.reconciled.proposal.is_noop is True
     assert repreview.reconciled.proposal.shift_match.unchanged_count == 1
+
+
+@pytest.mark.asyncio
+async def test_rem05_reversal_guards_cleared_samsara_shift_id_reused_by_later_batch(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """REM-05 (44.2-H2 Probe 4b): Reversing a batch that cleared SH-100 is blocked when Batch C reused SH-100."""
+    from src.samsara_csv import ShiftMatchDecision
+
+    await _seed_base_db(session_factory)
+
+    # Batch A: Insert Avery with samsara_shift_id='SH-100'
+    res_a = await _commit_shifts(
+        session_factory,
+        [_make_shift_row(driver_name="Avery", shift_id="SH-100")],
+    )
+    assert res_a.committed is True and res_a.batch_id is not None
+    batch_a = res_a.batch_id
+
+    async with session_factory() as session:
+        alice_row = (
+            await session.execute(
+                select(SamsaraShiftRecordORM).where(
+                    SamsaraShiftRecordORM.samsara_shift_id == "SH-100"
+                )
+            )
+        ).scalar_one()
+        alice_lkey = str(alice_row.natural_shift_key)
+
+    # Batch B: Update Avery clearing samsara_shift_id to None via match_existing
+    upload_b = RawCsvUpload(
+        "shifts_b.csv",
+        _make_csv_bytes(
+            _CSV2_HEADERS,
+            [_make_shift_row(driver_name="Avery", shift_id="")],
+        ),
+    )
+    dec_b = (
+        ShiftMatchDecision(
+            incoming_row_key="shifts_b.csv:2",
+            action="match_existing",
+            target_logical_shift_key=alice_lkey,
+        ),
+    )
+    async with session_factory() as session:
+        prev_b = await build_samsara_import_preview_in_session(
+            session,
+            [upload_b],
+            shift_match_decisions=dec_b,
+            selected_window=_WINDOW,
+            as_of_date=_AS_OF,
+            auth_context=_MGR_A,
+        )
+    assert prev_b.preview.red_count == 0
+    ack_b = SamsaraImportAcknowledgement(
+        reviewed_preview_fingerprint=prev_b.preview.preview_fingerprint,
+        explicitly_acknowledged=prev_b.preview.yellow_count > 0,
+        acknowledged_yellow_issue_ids=(
+            prev_b.preview.yellow_issue_ids if prev_b.preview.yellow_count > 0 else ()
+        ),
+    )
+    res_b = await commit_samsara_import(
+        [upload_b],
+        acknowledgement=ack_b,
+        shift_match_decisions=dec_b,
+        selected_window=_WINDOW,
+        as_of_date=_AS_OF,
+        auth_context=_MGR_A,
+        session_factory=session_factory,
+    )
+    assert res_b.committed is True and res_b.batch_id is not None
+    batch_b = res_b.batch_id
+
+    # Batch C: Insert Jordan reusing samsara_shift_id='SH-100'
+    res_c = await _commit_shifts(
+        session_factory,
+        [_make_shift_row(driver_name="Jordan", driver_id="DRV-J1", shift_id="SH-100")],
+    )
+    assert res_c.committed is True and res_c.batch_id is not None
+    batch_c = res_c.batch_id
+
+    # Evaluating Batch B reversal must detect Batch C's reuse of SH-100 and refuse cleanly
+    plan_b = await evaluate_batch_reversal_safety(
+        batch_b,
+        auth_context=_MGR_A,
+        session_factory=session_factory,
+    )
+    assert plan_b.can_reverse is False
+    assert plan_b.blocking_batch_ids == (batch_c,)
+    assert plan_b.recommended_safe_order == (batch_c, batch_b)
+    assert len(plan_b.conflicts) == 1
+    assert plan_b.conflicts[0].blocking_batch_id == batch_c
+
+    # Reversing in recommended order (Batch C then Batch B) succeeds cleanly!
+    rev_c = await reverse_samsara_import_batch(
+        batch_c, auth_context=_MGR_A, as_of_date=_AS_OF, session_factory=session_factory
+    )
+    assert rev_c.reversed is True
+
+    rev_b = await reverse_samsara_import_batch(
+        batch_b, auth_context=_MGR_A, as_of_date=_AS_OF, session_factory=session_factory
+    )
+    assert rev_b.reversed is True
+    async with session_factory() as session:
+        restored = (
+            await session.execute(
+                select(SamsaraShiftRecordORM).where(
+                    SamsaraShiftRecordORM.natural_shift_key == alice_lkey
+                )
+            )
+        ).scalar_one()
+        assert restored.samsara_shift_id == "SH-100"
+        assert restored.last_updated_batch_id == batch_a

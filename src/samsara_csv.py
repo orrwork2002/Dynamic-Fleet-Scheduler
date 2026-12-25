@@ -3645,8 +3645,10 @@ def match_and_diff_shifts(
     unchanged_count = 0
     skipped_count = 0
 
-    # Track incoming batch keys to detect exact duplicates or conflicting duplicates within upload.
+    # Track incoming batch keys, shift IDs, and claimed update targets to prevent collisions.
     seen_incoming: dict[str, SamsaraShiftInput] = {}
+    seen_incoming_sids: dict[str, str] = {}
+    claimed_target_keys: dict[str, str] = {}
 
     for sh in shift_rows:
         skey = sh.source_identity_key
@@ -4006,8 +4008,130 @@ def match_and_diff_shifts(
                         )
                         continue
 
+        # Unconditional uniqueness checks before emitting INSERT/UPDATE/UNCHANGED:
+        # 1. Duplicate in-batch non-null `samsara_shift_id` across distinct rows.
+        if incoming.samsara_shift_id:
+            prior_sid_row = seen_incoming_sids.get(incoming.samsara_shift_id)
+            if prior_sid_row is not None:
+                issues.append(
+                    PreviewIssue(
+                        issue_id=_make_issue_id(
+                            PreviewSeverity.RED,
+                            "SHIFT_ID_COLLISION",
+                            sh.source_filename,
+                            sh.physical_row,
+                            incoming.samsara_shift_id,
+                        ),
+                        severity=PreviewSeverity.RED,
+                        code="SHIFT_ID_COLLISION",
+                        filename=sh.source_filename,
+                        physical_row=sh.physical_row,
+                        field_name="Shift ID",
+                        driver_or_shift_alias=ident.display_label,
+                        reason=(
+                            f"Shift ID '{incoming.samsara_shift_id}' appears on multiple "
+                            f"distinct rows in this upload (conflicts with {prior_sid_row})."
+                        ),
+                        remedy="Ensure each Samsara Shift ID appears at most once per upload.",
+                        source=CsvFileKind.SHIFT_RECORDS,
+                    )
+                )
+                continue
+
+            # 2. Existing live DB `samsara_shift_id` collision (applies even under
+            # explicit `insert_new` or `match_existing` targeting a different row).
+            sid_holders = existing_by_sid.get(incoming.samsara_shift_id, ())
+            conflicting_holders = [
+                ex
+                for ex in sid_holders
+                if matched_existing is None
+                or ex.natural_shift_key != matched_existing.natural_shift_key
+            ]
+            if conflicting_holders:
+                issues.append(
+                    PreviewIssue(
+                        issue_id=_make_issue_id(
+                            PreviewSeverity.RED,
+                            "SHIFT_ID_COLLISION",
+                            sh.source_filename,
+                            sh.physical_row,
+                            incoming.samsara_shift_id,
+                        ),
+                        severity=PreviewSeverity.RED,
+                        code="SHIFT_ID_COLLISION",
+                        filename=sh.source_filename,
+                        physical_row=sh.physical_row,
+                        field_name="Shift ID",
+                        driver_or_shift_alias=ident.display_label,
+                        reason=(
+                            f"Shift ID '{incoming.samsara_shift_id}' is already owned by "
+                            f"another stored shift ('{conflicting_holders[0].natural_shift_key}')."
+                        ),
+                        remedy="Select the owning existing shift or correct the duplicate Shift ID.",
+                        source=CsvFileKind.SHIFT_RECORDS,
+                    )
+                )
+                continue
+            seen_incoming_sids[incoming.samsara_shift_id] = row_key
+
+        # 3. Duplicate target existing shift claimed by multiple incoming rows.
+        if matched_existing is not None:
+            prior_target_row = claimed_target_keys.get(
+                matched_existing.natural_shift_key
+            )
+            if prior_target_row is not None:
+                issues.append(
+                    PreviewIssue(
+                        issue_id=_make_issue_id(
+                            PreviewSeverity.RED,
+                            "DUPLICATE_SHIFT_MATCH_TARGET",
+                            sh.source_filename,
+                            sh.physical_row,
+                            matched_existing.natural_shift_key,
+                        ),
+                        severity=PreviewSeverity.RED,
+                        code="DUPLICATE_SHIFT_MATCH_TARGET",
+                        filename=sh.source_filename,
+                        physical_row=sh.physical_row,
+                        driver_or_shift_alias=ident.display_label,
+                        reason=(
+                            f"Multiple incoming rows target the same existing shift "
+                            f"'{matched_existing.natural_shift_key}' (already claimed by {prior_target_row})."
+                        ),
+                        remedy="Target each existing shift at most once or choose Insert New for distinct shifts.",
+                        source=CsvFileKind.SHIFT_RECORDS,
+                    )
+                )
+                continue
+            claimed_target_keys[matched_existing.natural_shift_key] = row_key
+
         # Emit INSERT, UNCHANGED, or UPDATE (0-tolerance on historical changes!).
         if matched_existing is None:
+            # 4. Unconditional `natural_shift_key` uniqueness check on INSERT
+            # (catches `insert_new` collisions and stale `...|sid:<ID>` keys after ID clearing).
+            if nat_key in existing_by_logical_key:
+                issues.append(
+                    PreviewIssue(
+                        issue_id=_make_issue_id(
+                            PreviewSeverity.RED,
+                            "NATURAL_SHIFT_KEY_COLLISION",
+                            sh.source_filename,
+                            sh.physical_row,
+                            nat_key,
+                        ),
+                        severity=PreviewSeverity.RED,
+                        code="NATURAL_SHIFT_KEY_COLLISION",
+                        filename=sh.source_filename,
+                        physical_row=sh.physical_row,
+                        driver_or_shift_alias=ident.display_label,
+                        reason=(
+                            f"Insert key '{nat_key}' collides with an existing stored shift."
+                        ),
+                        remedy="Match the existing shift explicitly instead of inserting a duplicate key.",
+                        source=CsvFileKind.SHIFT_RECORDS,
+                    )
+                )
+                continue
             insert_count += 1
             diffs.append(
                 ShiftDiffRecord(
