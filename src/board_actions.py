@@ -216,6 +216,7 @@ def _build_seat_payload(
     crew_size: int,
     is_grounded: bool,
     is_frozen: bool,
+    is_past_date: bool = False,
     effective_mode: BoardMode,
     is_manager: bool,
     verified_driver_name: str | None,
@@ -275,6 +276,7 @@ def _build_seat_payload(
             "isTappable": bool(
                 effective_mode == "driver_pickup"
                 and not is_frozen
+                and not is_past_date
                 and not db_read_error
             ),
             "isDraggable": False,
@@ -383,6 +385,7 @@ def build_board_payload(
             continue
         is_frozen = day_idx < freeze_cutoff
         is_today = iso_date[:10] == today_iso
+        is_past_date = iso_date[:10] < today_iso
         display_week = week_num + int(week_offset)
         weekday_idx = calendar_weekday_idx(result.cycle_dates.week1_start, day_idx)
 
@@ -412,6 +415,7 @@ def build_board_payload(
                             crew_size=2,
                             is_grounded=cell_grounded,
                             is_frozen=is_frozen,
+                            is_past_date=is_past_date,
                             effective_mode=board_mode,
                             is_manager=is_manager,
                             verified_driver_name=verified_driver_name,
@@ -425,6 +429,7 @@ def build_board_payload(
                             crew_size=2,
                             is_grounded=cell_grounded,
                             is_frozen=is_frozen,
+                            is_past_date=is_past_date,
                             effective_mode=board_mode,
                             is_manager=is_manager,
                             verified_driver_name=verified_driver_name,
@@ -444,6 +449,7 @@ def build_board_payload(
                             crew_size=1,
                             is_grounded=cell_grounded,
                             is_frozen=is_frozen,
+                            is_past_date=is_past_date,
                             effective_mode=board_mode,
                             is_manager=is_manager,
                             verified_driver_name=verified_driver_name,
@@ -1409,6 +1415,7 @@ def preview_open_shift_pickup(
     driver_name: str,
     auth_context: AuthContext | None,
     all_blocks: Sequence[tuple[str, str, ScheduleResult, bool]] | None = None,
+    today: date | None = None,
     current_passcode_version: int | None = None,
     current_pin_version: int | None = None,
 ) -> OpenShiftPickupPreview:
@@ -1468,6 +1475,15 @@ def preview_open_shift_pickup(
 
     blockers: list[str] = []
     warnings: list[str] = []
+    effective_today = today if today is not None else get_hub_today()
+    today_iso = effective_today.isoformat()
+    target_iso_date = str(iso_date)[:10]
+    if target_iso_date and target_iso_date < today_iso:
+        blockers.append(
+            f"Cannot pick up past-date shift on {day_label} ({target_iso_date}); "
+            f"only today ({today_iso}) or future shifts can be claimed."
+        )
+
     two_person_qualified = (
         bool(d_prof.two_person_qualified) if d_prof is not None else False
     )
@@ -1519,6 +1535,54 @@ def preview_open_shift_pickup(
         blockers.append(
             f"{norm_driver} is already scheduled on {day_label} (Van {existing_entry[1]} {existing_entry[0]})."
         )
+
+    if all_blocks and target_iso_date:
+        for b_id, b_lbl, b_res, _b_prim in all_blocks:
+            other_block_id = (
+                str(b_id or "").strip() or b_res.cycle_dates.week1_start.isoformat()
+            )
+            if other_block_id == block_id:
+                continue
+            other_day_idx = next(
+                (
+                    d_i
+                    for d_i, _, _, other_iso in b_res.cycle_dates.day_labels
+                    if str(other_iso)[:10] == target_iso_date
+                ),
+                None,
+            )
+            if other_day_idx is None:
+                continue
+            other_entry: tuple[str, str] | None = None
+            for (raw_drv, d_i), entry in b_res.driver_lookup.items():
+                if d_i != other_day_idx:
+                    continue
+                if not is_worked_driver_lookup_entry(entry):
+                    continue
+                if normalize_driver_name(raw_drv).lower() == norm_driver.lower():
+                    other_entry = entry
+                    break
+            if other_entry is None:
+                for (g_day, g_veh, g_shf), g_val in b_res.grid_lookup.items():
+                    if g_day != other_day_idx:
+                        continue
+                    g_clean = str(g_val or "").strip()
+                    if (
+                        not g_clean
+                        or _is_open_or_unassigned_cell(g_clean)
+                        or _is_called_out_cell(g_clean)
+                        or is_synthetic_slot_status(g_clean)
+                    ):
+                        continue
+                    if normalize_driver_name(g_clean).lower() == norm_driver.lower():
+                        other_entry = (g_shf, g_veh)
+                        break
+            if other_entry is not None:
+                block_ref = str(b_lbl or "").strip() or other_block_id
+                blockers.append(
+                    f"{norm_driver} is already scheduled on {day_label} ({target_iso_date}) "
+                    f"in another published block ({block_ref}: Van {other_entry[1]} {other_entry[0]})."
+                )
 
     blocks_for_streak: list[tuple[str, str, ScheduleResult, bool]] = []
     if all_blocks:
@@ -1577,6 +1641,7 @@ async def submit_open_shift_pickup_db(
     notes: str = "",
     auth_context: AuthContext | None,
     all_blocks: Sequence[tuple[str, str, ScheduleResult, bool]] | None = None,
+    today: date | None = None,
     session: AsyncSession | None = None,
 ) -> SwapMutationResult:
     """
@@ -1585,12 +1650,15 @@ async def submit_open_shift_pickup_db(
 
     Enforces `require_driver_pin(..., allow_manager=True)` and runs fail-closed DB
     `passcode_version` + `pin_version` re-checks at the start of the DB transaction before
-    any slot or eligibility validation. Raises `SwapConflictError` if the driver already works
-    that day, has hard blockers, or already has a `Pending` pickup for the same slot.
+    acquiring canonical D-008 locks (`Meta(1) -> Meta(3)`) and freshly loading all live
+    published blocks. Raises `BoardConflictError` or `SwapConflictError` with zero DB writes
+    on missing/stale blocks, filled slots, past dates, cross-block conflicts, or duplicate
+    pending requests.
     """
     explicit_ctx = _require_explicit_auth_context(auth_context)
     ctx = require_driver_pin(driver_name, explicit_ctx, allow_manager=True)
     target_block_id = result.cycle_dates.week1_start.isoformat()
+    _ = all_blocks  # Authoritative live blocks are always loaded freshly under DB locks.
 
     async def _run_in_tx(tx_session: AsyncSession) -> SwapMutationResult:
         # 1. Fail-closed DB revocation checks BEFORE any slot or eligibility validation
@@ -1600,29 +1668,45 @@ async def submit_open_shift_pickup_db(
                 verified_ctx, session=tx_session
             )
 
-        # 2. Load authoritative live primary (id=1) or stacked (id=3) block from DB
-        primary_meta = await tx_session.get(
-            ActiveScheduleMetadataORM, PRIMARY_ACTIVE_META_ID
+        # 2. Canonical D-008 lock ordering: ActiveScheduleMetadataORM(1) -> ActiveScheduleMetadataORM(3)
+        primary_meta = (
+            (
+                await tx_session.execute(
+                    select(ActiveScheduleMetadataORM)
+                    .where(ActiveScheduleMetadataORM.id == PRIMARY_ACTIVE_META_ID)
+                    .with_for_update()
+                )
+            )
+            .scalars()
+            .first()
         )
-        cd_orm = await tx_session.get(CycleDateConfigORM, 1)
-        primary_block_id = (
-            cd_orm.to_domain().week1_start.isoformat() if cd_orm is not None else None
+        stacked_meta = (
+            (
+                await tx_session.execute(
+                    select(ActiveScheduleMetadataORM)
+                    .where(ActiveScheduleMetadataORM.id == STACKED_BLOCKS_META_ID)
+                    .with_for_update()
+                )
+            )
+            .scalars()
+            .first()
         )
 
+        # 3. Freshly load ALL live published blocks (primary + stacked) from the locked transaction
+        live_blocks: list[tuple[str, str, ScheduleResult, bool]] = []
         authoritative_res: ScheduleResult | None = None
-        if primary_meta is not None and (
-            primary_block_id is None or target_block_id == primary_block_id
-        ):
+
+        if primary_meta is not None:
             loaded_primary = await _load_primary_schedule_in_session(
                 tx_session, primary_meta
             )
-            if loaded_primary.cycle_dates.week1_start.isoformat() == target_block_id:
+            p_id = loaded_primary.cycle_dates.week1_start.isoformat()
+            p_lbl = f"Cycle: {loaded_primary.cycle_dates.window_summary}"
+            live_blocks.append((p_id, p_lbl, loaded_primary, True))
+            if p_id == target_block_id:
                 authoritative_res = loaded_primary
 
-        if authoritative_res is None:
-            stacked_meta = await tx_session.get(
-                ActiveScheduleMetadataORM, STACKED_BLOCKS_META_ID
-            )
+        if stacked_meta is not None:
             stacked_wrapper = _decode_meta_payload(stacked_meta)
             raw_blocks = (
                 list(stacked_wrapper.get("blocks", []))
@@ -1630,43 +1714,49 @@ async def submit_open_shift_pickup_db(
                 and isinstance(stacked_wrapper.get("blocks"), list)
                 else []
             )
-            matched_blk = next(
-                (
-                    blk
-                    for blk in raw_blocks
-                    if isinstance(blk, dict)
-                    and (
-                        str(blk.get("block_id") or "").strip() == target_block_id
-                        or str(
-                            (blk.get("cycle_dates") or {}).get("week1_start") or ""
-                        ).strip()
-                        == target_block_id
+            if raw_blocks:
+                roster_drivers = await _load_roster_drivers_from_db(tx_session)
+                for blk in raw_blocks:
+                    if not isinstance(blk, dict):
+                        continue
+                    blk_res = _deserialize_schedule_result(
+                        blk, include_grid_former_drivers=True
                     )
-                ),
-                None,
-            )
-            if matched_blk is None:
-                raise BoardConflictError(
-                    f"Schedule block '{target_block_id}' is no longer live; reload before picking up a shift."
-                )
-            authoritative_res = _deserialize_schedule_result(
-                matched_blk, include_grid_former_drivers=True
-            )
-            roster_drivers = await _load_roster_drivers_from_db(tx_session)
-            _merge_roster_drivers_into_result(authoritative_res, roster_drivers)
+                    _merge_roster_drivers_into_result(blk_res, roster_drivers)
+                    b_id = (
+                        str(blk.get("block_id") or "").strip()
+                        or blk_res.cycle_dates.week1_start.isoformat()
+                    )
+                    b_lbl = (
+                        str(blk.get("block_label") or "").strip()
+                        or f"Cycle: {blk_res.cycle_dates.window_summary}"
+                    )
+                    live_blocks.append((b_id, b_lbl, blk_res, False))
+                    if authoritative_res is None and (
+                        b_id == target_block_id
+                        or blk_res.cycle_dates.week1_start.isoformat()
+                        == target_block_id
+                    ):
+                        authoritative_res = blk_res
 
-        # 3. Re-run preview against authoritative live schedule state
+        if authoritative_res is None:
+            raise BoardConflictError(
+                f"Schedule block '{target_block_id}' is no longer live; reload before picking up a shift."
+            )
+
+        # 4. Re-run preview against authoritative live schedule state and ALL locked live blocks
         preview = preview_open_shift_pickup(
             authoritative_res,
             slot,
             driver_name=driver_name,
             auth_context=verified_ctx,
-            all_blocks=all_blocks,
+            all_blocks=live_blocks,
+            today=today,
         )
         if not preview.is_eligible:
             raise SwapConflictError(" ".join(preview.blockers))
 
-        # 4. Reject duplicate Pending pickup for the same (weekOf, driver1, day, vehicle, shift)
+        # 5. Reject duplicate Pending pickup for the same (weekOf, driver1, day, vehicle, shift)
         dup_stmt = (
             select(SwapRequest.id)
             .where(

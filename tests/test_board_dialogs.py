@@ -280,6 +280,7 @@ def test_pickup_dialog_prompts_driver_selector_and_pin_gate_when_unverified(
         res,
         BoardSlotRef(day_idx=1, vehicle_id="101", shift_key="Morning"),
         key_prefix="test_unverified",
+        today=date(2026, 7, 5),
     )
 
     pin_gate_mock.assert_called_once()
@@ -317,6 +318,7 @@ def test_pickup_dialog_blocks_on_rate_limit(
         res,
         BoardSlotRef(day_idx=1, vehicle_id="101", shift_key="Morning"),
         key_prefix="test_rl",
+        today=date(2026, 7, 5),
     )
 
     assert any("rate limit" in msg.lower() for msg in captured["error"])
@@ -345,6 +347,36 @@ def test_pickup_dialog_blocks_when_db_degraded(
         "read-only" in msg.lower() or "degraded" in msg.lower()
         for msg in captured["error"]
     )
+
+
+def test_pickup_dialog_rejects_past_date_before_driver_pin_gate(
+    isolated_session_state: _AttrDict,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Task 3: Past-date open shift displays past-date error immediately BEFORE Driver PIN gate."""
+    res = _make_schedule()
+    isolated_session_state[SESSION_PASSCODE_VERIFIED_KEY] = True
+    isolated_session_state[SESSION_PASSCODE_VERSION_KEY] = 1
+    isolated_session_state[PENDING_PICKUP_EVENT_KEY] = {
+        "slot": BoardSlotRef(day_idx=1, vehicle_id="101", shift_key="Morning"),
+        "awaiting_pin": True,
+    }
+
+    captured = _patch_basic_streamlit_ui(monkeypatch, selectbox_value="Alice")
+    pin_gate_mock = MagicMock()
+    monkeypatch.setattr("src.ui.board_dialogs._render_driver_pin_gate", pin_gate_mock)
+
+    # Day 1 is 2026-07-06; today=2026-07-07 makes it a past-date shift
+    _render_open_shift_pickup_body(
+        res,
+        BoardSlotRef(day_idx=1, vehicle_id="101", shift_key="Morning"),
+        key_prefix="test_past_date",
+        today=date(2026, 7, 7),
+    )
+
+    assert any("past" in msg.lower() for msg in captured["error"])
+    pin_gate_mock.assert_not_called()
+    assert PENDING_PICKUP_EVENT_KEY not in isolated_session_state
 
 
 def test_live_edit_review_denies_driver_and_unauthenticated(
@@ -509,6 +541,7 @@ def test_pickup_dialog_surfaces_conflict_and_reloads_on_second_rerun(
         res,
         slot,
         key_prefix="test_pconflict",
+        today=date(2026, 7, 5),
     )
     assert any("no longer open" in msg.lower() for msg in captured_p1["error"])
     sync_spy.assert_not_called()
@@ -523,6 +556,7 @@ def test_pickup_dialog_surfaces_conflict_and_reloads_on_second_rerun(
         res,
         slot,
         key_prefix="test_pconflict",
+        today=date(2026, 7, 5),
     )
     sync_spy.assert_called_once()
     assert PENDING_PICKUP_EVENT_KEY not in isolated_session_state
@@ -534,6 +568,7 @@ def test_pickup_dialog_surfaces_conflict_and_reloads_on_second_rerun(
         res,
         slot,
         key_prefix="test_pconflict",
+        today=date(2026, 7, 5),
     )
     assert not captured_p3["error"]
 
@@ -886,6 +921,7 @@ def test_pickup_dialog_verified_driver_submits_pending_request_and_notifies_mana
             res,
             BoardSlotRef(day_idx=1, vehicle_id="101", shift_key="Morning"),
             key_prefix="test_drv_ok",
+            today=date(2026, 7, 5),
         )
 
         assert not captured["error"]
@@ -1185,6 +1221,10 @@ def test_attendance_quick_log_callout_persists_excused_and_sends_redacted_email(
 
     # Mock only external SMTP delivery; keep real _notify_eligible_drivers_of_open_shift
     monkeypatch.setattr(email_mod, "_send_hub_email_notification", _capture_smtp)
+    monkeypatch.setattr("src.models.get_hub_today", lambda: date(2026, 7, 5))
+    monkeypatch.setattr(
+        email_mod, "get_hub_today", lambda: date(2026, 7, 5), raising=False
+    )
 
     captured_ui = _patch_basic_streamlit_ui(
         monkeypatch,
@@ -1481,6 +1521,7 @@ def _run_38b_quick_log_apptest_script(
     from src import attendance_service as att_mod
     from src import database as db_mod
     from src import email_service as em_mod
+    from src import models as models_mod
     from src import swap_routes as sr_mod
     from src.auth import (
         SESSION_MANAGER_EMAIL_KEY,
@@ -1617,6 +1658,9 @@ def _run_38b_quick_log_apptest_script(
     orig_sync = bd_mod._sync_session_schedule_from_db
     orig_send = em_mod._send_hub_email_notification
     orig_email_map = em_mod._get_driver_email_map
+    orig_models_today = models_mod.get_hub_today
+    _has_em_today = hasattr(em_mod, "get_hub_today")
+    orig_em_today = getattr(em_mod, "get_hub_today", None)
 
     db_mod.get_db_session = _local_session  # type: ignore[assignment]
     att_mod.get_db_session = _local_session  # type: ignore[assignment]
@@ -1631,6 +1675,9 @@ def _run_38b_quick_log_apptest_script(
         "Alice": "alice@example.com",
         "Bob": "bob@example.com",
     }
+    models_mod.get_hub_today = lambda: date(2026, 7, 5)  # type: ignore[assignment]
+    if _has_em_today:
+        em_mod.get_hub_today = lambda: date(2026, 7, 5)  # type: ignore[attr-defined]
 
     ev = InteractiveBoardAttendanceEvent(
         event_id=901,
@@ -1663,6 +1710,9 @@ def _run_38b_quick_log_apptest_script(
         bd_mod._sync_session_schedule_from_db = orig_sync
         em_mod._send_hub_email_notification = orig_send
         em_mod._get_driver_email_map = orig_email_map
+        models_mod.get_hub_today = orig_models_today
+        if _has_em_today:
+            em_mod.get_hub_today = orig_em_today  # type: ignore[attr-defined]
         asyncio.run(engine.dispose())
 
 
@@ -2134,3 +2184,112 @@ def test_38b_live_quicklog_second_manager_race_conflict_apptest(
             await eng.dispose()
 
     assert asyncio.run(_count_rows()) == (1, 1)
+
+
+def test_task4_quicklog_immediate_inline_timing_warnings_and_zero_db_writes_apptest(
+    tmp_path: Any,
+) -> None:
+    """Task 4 (A7): Call-Out and Tardy Quick-Log render immediate st.warning on 99:99 / -5 before submit, keep submit enabled, and write 0 DB rows on submit."""
+    import asyncio
+
+    from sqlalchemy import select
+    from streamlit.testing.v1 import AppTest
+
+    from src.database import CallOutRecordORM, TardinessRecordORM
+
+    db_url = _setup_38b_sqlite_db(tmp_path, "task4_inline_timing.db")
+
+    # 1. Call-Out Quick-Log: invalid "-5" notice and "99:99" scheduled start
+    at_co = AppTest.from_function(
+        _run_38b_quick_log_apptest_script,
+        kwargs={
+            "db_url_arg": db_url,
+            "action": "callout",
+            "driver_name": "Alice",
+            "day_idx": 0,
+            "vehicle_id": "101",
+            "shift_key": "Morning",
+            "iso_date": "2026-07-05",
+            "key_prefix": "ql_inline_co",
+        },
+        default_timeout=30,
+    )
+    at_co.run()
+    assert not at_co.exception
+    assert len(at_co.warning) == 0
+
+    at_co.text_input(key="_iboard_attendance_ql_inline_co_notice_min").set_value("-5")
+    at_co.text_input(key="_iboard_attendance_ql_inline_co_sched_start").set_value(
+        "99:99"
+    )
+    at_co.run()
+    assert not at_co.exception
+    # Immediate inline warnings BEFORE clicking submit
+    assert len(at_co.warning) >= 2
+    assert any("notice" in w.value.lower() for w in at_co.warning)
+    assert any("scheduled start" in w.value.lower() for w in at_co.warning)
+    # Submit button stays enabled
+    assert not at_co.button(key="_iboard_attendance_ql_inline_co_submit_btn").disabled
+
+    # Clicking submit still triggers save-time error gate and writes 0 DB rows
+    at_co.button(key="_iboard_attendance_ql_inline_co_submit_btn").click()
+    at_co.run()
+    assert not at_co.exception
+    assert len(at_co.error) >= 1
+
+    # 2. Tardy Quick-Log: invalid "99:99" sched start, "25:99" arrival, "-5" minutes late
+    at_td = AppTest.from_function(
+        _run_38b_quick_log_apptest_script,
+        kwargs={
+            "db_url_arg": db_url,
+            "action": "tardy",
+            "driver_name": "Bob",
+            "day_idx": 0,
+            "vehicle_id": "102",
+            "shift_key": "Afternoon",
+            "iso_date": "2026-07-05",
+            "key_prefix": "ql_inline_td",
+        },
+        default_timeout=30,
+    )
+    at_td.run()
+    assert not at_td.exception
+    assert len(at_td.warning) == 0
+
+    at_td.text_input(key="_iboard_attendance_ql_inline_td_sched_start").set_value(
+        "99:99"
+    )
+    at_td.text_input(key="_iboard_attendance_ql_inline_td_actual_arrival").set_value(
+        "25:99"
+    )
+    at_td.text_input(key="_iboard_attendance_ql_inline_td_mins_late").set_value("-5")
+    at_td.run()
+    assert not at_td.exception
+    # Immediate inline warnings BEFORE clicking submit
+    assert len(at_td.warning) >= 3
+    assert any("scheduled start" in w.value.lower() for w in at_td.warning)
+    assert any("actual arrival" in w.value.lower() for w in at_td.warning)
+    assert any("minutes late" in w.value.lower() for w in at_td.warning)
+    # Submit button stays enabled
+    assert not at_td.button(key="_iboard_attendance_ql_inline_td_submit_btn").disabled
+
+    # Clicking submit still triggers save-time error gate and writes 0 DB rows
+    at_td.button(key="_iboard_attendance_ql_inline_td_submit_btn").click()
+    at_td.run()
+    assert not at_td.exception
+    assert len(at_td.error) >= 1
+
+    async def _count_rows() -> tuple[int, int]:
+        eng = create_async_engine(db_url)
+        sf = async_sessionmaker(bind=eng, class_=AsyncSession, expire_on_commit=False)
+        try:
+            async with sf() as s:
+                cos = list((await s.execute(select(CallOutRecordORM))).scalars().all())
+                tds = list(
+                    (await s.execute(select(TardinessRecordORM))).scalars().all()
+                )
+                return len(cos), len(tds)
+        finally:
+            await eng.dispose()
+
+    assert asyncio.run(_count_rows()) == (0, 0)
