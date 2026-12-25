@@ -375,6 +375,7 @@ def _render_callout_stats_tab() -> None:
             metrics = _compute_rolling_callout_metrics(
                 window_days=int(window_days),
                 include_future_cycle_days=bool(include_future),
+                today=hub_today,
                 auth_context=auth_ctx,
             )
         except (

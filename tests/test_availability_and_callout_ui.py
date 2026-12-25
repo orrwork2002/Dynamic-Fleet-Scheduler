@@ -600,8 +600,10 @@ def test_callout_stats_manager_incident_scoped_keys_and_pacific_date(
         *,
         window_days: int = 60,
         include_future_cycle_days: bool = True,
+        today: date | None = None,
         auth_context: AuthContext | None = None,
     ) -> dict[str, Any]:
+        assert today == pacific_dt
         auth_seen.append(auth_context)
         return fake_metrics
 
@@ -1682,6 +1684,7 @@ def test_callout_stats_daily_quick_log_excused_callout_redacted_email_and_tardy(
     mgr_ctx = AuthContext.manager("fleet.manager@example.com", passcode_version=1)
     monkeypatch.setattr(stats_mod, "get_current_auth_context", lambda: mgr_ctx)
     monkeypatch.setattr(stats_mod, "get_hub_today", lambda: date(2026, 10, 29))
+    monkeypatch.setattr(att_mod, "get_hub_today", lambda: date(2026, 10, 29))
     monkeypatch.setattr(stats_mod, "run_async", lambda coro: asyncio.run(coro))
     monkeypatch.setattr(att_mod, "run_async", lambda coro: asyncio.run(coro))
     monkeypatch.setattr(stats_mod, "_refresh_session_cache_from_db", lambda **_k: None)
@@ -1935,6 +1938,7 @@ def test_callout_stats_one_click_excused_toggle_grid_only_upsert_and_tardy(
 
     monkeypatch.setattr(stats_mod, "get_current_auth_context", lambda: mgr_ctx)
     monkeypatch.setattr(stats_mod, "get_hub_today", lambda: date(2026, 10, 29))
+    monkeypatch.setattr(att_mod, "get_hub_today", lambda: date(2026, 10, 29))
     monkeypatch.setattr(stats_mod, "run_async", lambda coro: asyncio.run(coro))
     monkeypatch.setattr(att_mod, "run_async", lambda coro: asyncio.run(coro))
     monkeypatch.setattr(stats_mod, "_refresh_session_cache_from_db", lambda **_k: None)
@@ -2240,6 +2244,7 @@ def test_callout_stats_daily_quick_log_email_failure_does_not_mask_saved_callout
     monkeypatch.setattr(att_mod, "get_db_session", _fake_session)
     monkeypatch.setattr(stats_mod, "get_current_auth_context", lambda: mgr_ctx)
     monkeypatch.setattr(stats_mod, "get_hub_today", lambda: date(2026, 10, 29))
+    monkeypatch.setattr(att_mod, "get_hub_today", lambda: date(2026, 10, 29))
     monkeypatch.setattr(stats_mod, "run_async", lambda coro: asyncio.run(coro))
     monkeypatch.setattr(att_mod, "run_async", lambda coro: asyncio.run(coro))
     monkeypatch.setattr(
@@ -2329,6 +2334,7 @@ def test_daily_quick_log_independent_of_analytics_filter_and_blocks_overwrite(
     monkeypatch.setattr(att_mod, "get_db_session", _fake_session)
     monkeypatch.setattr(stats_mod, "get_current_auth_context", lambda: mgr_ctx)
     monkeypatch.setattr(stats_mod, "get_hub_today", lambda: date(2026, 10, 29))
+    monkeypatch.setattr(att_mod, "get_hub_today", lambda: date(2026, 10, 29))
     monkeypatch.setattr(stats_mod, "run_async", lambda coro: asyncio.run(coro))
     monkeypatch.setattr(att_mod, "run_async", lambda coro: asyncio.run(coro))
     monkeypatch.setattr(stats_mod, "_refresh_session_cache_from_db", lambda **_k: None)
@@ -3380,3 +3386,58 @@ def test_38b_callout_stats_vacate_retain_race_reclassification_and_redacted_broa
     assert by_drv["Bob"].vacated_to_open is False
     assert by_drv["Bob"].notice_minutes == 30
     assert any(r.is_excused is True for r in saved)
+
+
+def test_rem08_compute_rolling_callout_metrics_explicit_today_is_clock_invariant(
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """REM-08 (44.5-B1): Explicit `today` anchors rolling lookback independently of wall-clock date."""
+    from contextlib import asynccontextmanager
+
+    from src import attendance_service as att_mod
+    from src import swap_routes as swap_mod
+    from src.models import _format_called_out_cell
+
+    state, res = _build_fixture_state(week1_start=date(2026, 10, 25))
+    res.grid_lookup[(1, "101", "Morning")] = _format_called_out_cell("Alice")
+    db_file = tmp_path / "rem08_clock.db"
+    engine, maker = _seed_sqlite_schedule_db(db_file, res)
+
+    async def _noop_init() -> None:
+        return None
+
+    @asynccontextmanager
+    async def _fake_session() -> Any:
+        async with maker() as s:
+            yield s
+
+    mgr_ctx = AuthContext.manager("fleet.manager@example.com", passcode_version=1)
+    monkeypatch.setattr(swap_mod, "init_db", _noop_init)
+    monkeypatch.setattr(swap_mod, "get_db_session", _fake_session)
+    monkeypatch.setattr(att_mod, "init_db", _noop_init)
+    monkeypatch.setattr(att_mod, "get_db_session", _fake_session)
+    monkeypatch.setattr(att_mod, "run_async", lambda coro: asyncio.run(coro))
+    monkeypatch.setattr(
+        att_mod,
+        "_get_published_schedule_blocks",
+        lambda: [("2026-10-25", "Primary", res, True)],
+    )
+    monkeypatch.setattr(att_mod, "st", _FakeStreamlit(state))
+    # Simulate a wall-clock date years in the future (>60 days past 2026-10-26)
+    monkeypatch.setattr(att_mod, "_pacific_today", lambda: date(2030, 1, 1))
+
+    try:
+        metrics = att_mod._compute_rolling_callout_metrics(
+            window_days=60,
+            include_future_cycle_days=False,
+            today=date(2026, 10, 29),
+            auth_context=mgr_ctx,
+        )
+        assert any(
+            ev.get("driver") == "Alice" and ev.get("calendar_date") == "2026-10-26"
+            for ev in metrics["callout_events"]
+        )
+        assert metrics["attendance_summaries"]["Alice"].unexcused_callouts == 1
+    finally:
+        asyncio.run(engine.dispose())

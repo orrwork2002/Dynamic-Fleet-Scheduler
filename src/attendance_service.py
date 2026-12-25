@@ -1041,6 +1041,7 @@ def _compute_rolling_callout_metrics(
     window_days: int = 60,
     include_future_cycle_days: bool = False,
     *,
+    today: date | None = None,
     auth_context: AuthContext | None = None,
 ) -> dict[str, Any]:
     """
@@ -1053,7 +1054,7 @@ def _compute_rolling_callout_metrics(
     """
     ctx = require_manager(auth_context)
 
-    today_dt = _pacific_today()
+    today_dt = today if today is not None else _pacific_today()
     start_cutoff_dt = today_dt - timedelta(days=max(1, int(window_days) - 1))
 
     all_blocks = _collect_all_schedule_blocks_for_analytics(auth_context=ctx)
