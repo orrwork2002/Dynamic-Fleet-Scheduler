@@ -9,7 +9,7 @@ from typing import Any, TypeVar
 from zoneinfo import ZoneInfo
 
 import streamlit as st
-from sqlalchemy import and_, delete, func, select
+from sqlalchemy import and_, delete, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
@@ -484,26 +484,43 @@ async def _db_update_tardiness_excused(
 
     async def _run(db: AsyncSession) -> dict[str, Any]:
         async def _lock_tardy_slot_siblings(
-            cal_iso: str, drv_lower: str, base_shift: str
+            cal_iso: str,
+            drv_lower: str,
+            base_shift: str,
+            *,
+            include_id: int | None = None,
         ) -> list[TardinessRecordORM]:
+            # `include_id` folds the target row into the SAME single ascending lock even
+            # when its stored `driver` is a legacy alias / un-normalized spelling that
+            # the normalized `lower(driver)` sibling predicate would not match.
+            slot_pred = and_(
+                TardinessRecordORM.calendar_date == cal_iso,
+                func.lower(TardinessRecordORM.driver) == drv_lower,
+            )
+            where_pred = (
+                slot_pred
+                if include_id is None
+                else or_(slot_pred, TardinessRecordORM.id == int(include_id))
+            )
             sib_rows = (
                 (
                     await db.execute(
                         select(TardinessRecordORM)
-                        .where(
-                            and_(
-                                TardinessRecordORM.calendar_date == cal_iso,
-                                func.lower(TardinessRecordORM.driver) == drv_lower,
-                            )
-                        )
+                        .where(where_pred)
                         .order_by(TardinessRecordORM.id.asc())
                         .with_for_update()
+                        .execution_options(populate_existing=True)
                     )
                 )
                 .scalars()
                 .all()
             )
-            return [r for r in sib_rows if normalize_raw_shift(r.shift) == base_shift]
+            return [
+                r
+                for r in sib_rows
+                if normalize_raw_shift(r.shift) == base_shift
+                or (include_id is not None and int(r.id) == int(include_id))
+            ]
 
         def _tardy_slot_winner(
             rows: list[TardinessRecordORM],
@@ -520,19 +537,45 @@ async def _db_update_tardiness_excused(
             )
 
         if record_id is not None:
-            stmt = (
-                select(TardinessRecordORM)
-                .where(TardinessRecordORM.id == int(record_id))
-                .with_for_update()
-            )
-            tardy_orm = (await db.execute(stmt)).scalars().first()
-            if tardy_orm is None:
+            # Resolve the slot key with a plain UNLOCKED read, then acquire row locks
+            # exactly once in strictly ascending `id` order. Locking `record_id` first
+            # would invert lock order against a concurrent update of a lower-id
+            # sibling (AB-BA deadlock on PostgreSQL).
+            slot_key = (
+                await db.execute(
+                    select(
+                        TardinessRecordORM.calendar_date,
+                        TardinessRecordORM.driver,
+                        TardinessRecordORM.shift,
+                    ).where(TardinessRecordORM.id == int(record_id))
+                )
+            ).first()
+            if slot_key is None:
                 raise LookupError(f"Tardiness record id={record_id} not found.")
+            lookup_key = (
+                str(slot_key.calendar_date),
+                normalize_driver_name(slot_key.driver).strip().lower(),
+                normalize_raw_shift(slot_key.shift),
+            )
             siblings = await _lock_tardy_slot_siblings(
+                *lookup_key, include_id=int(record_id)
+            )
+            tardy_orm = next((r for r in siblings if int(r.id) == int(record_id)), None)
+            if tardy_orm is None:
+                # Deleted by a concurrent session between the unlocked lookup and the
+                # locked fetch (the `id` predicate always matches a surviving row).
+                raise LookupError(f"Tardiness record id={record_id} not found.")
+            locked_key = (
                 str(tardy_orm.calendar_date),
                 normalize_driver_name(tardy_orm.driver).strip().lower(),
                 normalize_raw_shift(tardy_orm.shift),
             )
+            if locked_key != lookup_key:
+                # Re-keyed to another slot by a concurrent session after the lookup.
+                raise AttendanceConflictError(
+                    f"Tardiness record id={record_id} was moved by another session. "
+                    "Refresh to view the current classification."
+                )
         else:
             iso_clean = str(calendar_date_iso or "").strip()[:10]
             norm_drv = normalize_driver_name(str(driver_name or "")).strip()
@@ -575,14 +618,19 @@ async def _db_update_tardiness_excused(
             or norm_arr is not None
             or norm_minutes is not None
         )
+        category_unchanged_or_omitted = (
+            not str(incident_category or "").strip()
+            or str(tardy_orm.incident_category or "") == validated_category
+        )
         superseded_metadata_only = (
             not is_winner
             and bool(tardy_orm.is_excused) == validated_excused
+            and category_unchanged_or_omitted
             and has_metadata_edit
         )
-        tardy_orm.is_excused = validated_excused
-        tardy_orm.incident_category = validated_category
         if not superseded_metadata_only:
+            tardy_orm.is_excused = validated_excused
+            tardy_orm.incident_category = validated_category
             tardy_orm.created_at = datetime.now(UTC)
             for sib in siblings:
                 if int(sib.id) != int(tardy_orm.id):

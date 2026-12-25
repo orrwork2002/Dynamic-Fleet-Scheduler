@@ -12,7 +12,7 @@ from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
-from sqlalchemy import and_, delete, func, select, update
+from sqlalchemy import and_, delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -3658,26 +3658,43 @@ async def _execute_update_call_out_excused(
         now_utc = datetime.now(UTC)
 
         async def _lock_slot_siblings(
-            cal_iso: str, drv_lower: str, base_shift: str
+            cal_iso: str,
+            drv_lower: str,
+            base_shift: str,
+            *,
+            include_id: int | None = None,
         ) -> list[CallOutRecordORM]:
+            # `include_id` folds the target row into the SAME single ascending lock even
+            # when its stored `driver` is a legacy alias / un-normalized spelling that
+            # the normalized `lower(driver)` sibling predicate would not match.
+            slot_pred = and_(
+                CallOutRecordORM.calendar_date == cal_iso,
+                func.lower(CallOutRecordORM.driver) == drv_lower,
+            )
+            where_pred = (
+                slot_pred
+                if include_id is None
+                else or_(slot_pred, CallOutRecordORM.id == int(include_id))
+            )
             sib_rows = (
                 (
                     await db.execute(
                         select(CallOutRecordORM)
-                        .where(
-                            and_(
-                                CallOutRecordORM.calendar_date == cal_iso,
-                                func.lower(CallOutRecordORM.driver) == drv_lower,
-                            )
-                        )
+                        .where(where_pred)
                         .order_by(CallOutRecordORM.id.asc())
                         .with_for_update()
+                        .execution_options(populate_existing=True)
                     )
                 )
                 .scalars()
                 .all()
             )
-            return [r for r in sib_rows if normalize_raw_shift(r.shift) == base_shift]
+            return [
+                r
+                for r in sib_rows
+                if normalize_raw_shift(r.shift) == base_shift
+                or (include_id is not None and int(r.id) == int(include_id))
+            ]
 
         def _slot_winner(rows: list[CallOutRecordORM]) -> CallOutRecordORM | None:
             if not rows:
@@ -3692,19 +3709,43 @@ async def _execute_update_call_out_excused(
             )
 
         if record_id is not None:
-            stmt = (
-                select(CallOutRecordORM)
-                .where(CallOutRecordORM.id == int(record_id))
-                .with_for_update()
-            )
-            co_orm = (await db.execute(stmt)).scalars().first()
-            if co_orm is None:
+            # Resolve the slot key with a plain UNLOCKED read, then acquire row locks
+            # exactly once in strictly ascending `id` order via `_lock_slot_siblings`.
+            # Locking `record_id` first would invert lock order against a concurrent
+            # update of a lower-id sibling (AB-BA deadlock on PostgreSQL).
+            slot_key = (
+                await db.execute(
+                    select(
+                        CallOutRecordORM.calendar_date,
+                        CallOutRecordORM.driver,
+                        CallOutRecordORM.shift,
+                    ).where(CallOutRecordORM.id == int(record_id))
+                )
+            ).first()
+            if slot_key is None:
                 raise LookupError(f"Call-out record id={record_id} not found.")
-            siblings = await _lock_slot_siblings(
+            lookup_key = (
+                str(slot_key.calendar_date),
+                normalize_driver_name(slot_key.driver).strip().lower(),
+                normalize_raw_shift(slot_key.shift),
+            )
+            siblings = await _lock_slot_siblings(*lookup_key, include_id=int(record_id))
+            co_orm = next((r for r in siblings if int(r.id) == int(record_id)), None)
+            if co_orm is None:
+                # Deleted by a concurrent session between the unlocked lookup and the
+                # locked fetch (the `id` predicate always matches a surviving row).
+                raise LookupError(f"Call-out record id={record_id} not found.")
+            locked_key = (
                 str(co_orm.calendar_date),
                 normalize_driver_name(co_orm.driver).strip().lower(),
                 normalize_raw_shift(co_orm.shift),
             )
+            if locked_key != lookup_key:
+                # Re-keyed to another slot by a concurrent session after the lookup.
+                raise AttendanceConflictError(
+                    f"Call-out record id={record_id} was moved by another session. "
+                    "Refresh to view the current classification."
+                )
             winner = _slot_winner(siblings)
             if expected_is_excused is not None and bool(co_orm.is_excused) != bool(
                 expected_is_excused
@@ -3720,16 +3761,21 @@ async def _execute_update_call_out_excused(
                 or norm_canc is not None
                 or norm_notice is not None
             )
+            category_unchanged_or_omitted = (
+                not str(incident_category or "").strip()
+                or str(co_orm.incident_category or "") == validated_category
+            )
             superseded_metadata_only = (
                 not is_winner
                 and bool(co_orm.is_excused) == validated_excused
+                and category_unchanged_or_omitted
                 and has_metadata_edit
             )
-            co_orm.is_excused = validated_excused
-            co_orm.incident_category = validated_category
             if not superseded_metadata_only:
                 # Reclassification updates the slot winner and aligns sibling rows
                 # so the slot never splits across Scorecard/Ranking readers.
+                co_orm.is_excused = validated_excused
+                co_orm.incident_category = validated_category
                 co_orm.created_at = now_utc
                 for sib in siblings:
                     if int(sib.id) != int(co_orm.id):
@@ -3737,8 +3783,9 @@ async def _execute_update_call_out_excused(
                         sib.incident_category = validated_category
                         flag_modified(sib, "created_at")
             else:
-                # Prevent SQLAlchemy's `onupdate=func.now()` from bumping a superseded
-                # row past the current slot winner on a metadata-only edit.
+                # Same (is_excused, incident_category): keep the row's classification
+                # and prevent SQLAlchemy's `onupdate=func.now()` from bumping a
+                # superseded row past the current slot winner on a metadata-only edit.
                 flag_modified(co_orm, "created_at")
             if norm_sched is not None:
                 co_orm.scheduled_start_time = norm_sched
@@ -3788,14 +3835,19 @@ async def _execute_update_call_out_excused(
                     or norm_canc is not None
                     or norm_notice is not None
                 )
+                category_unchanged_or_omitted = (
+                    not str(incident_category or "").strip()
+                    or str(co_orm.incident_category or "") == validated_category
+                )
                 superseded_metadata_only = (
                     not is_winner
                     and bool(co_orm.is_excused) == validated_excused
+                    and category_unchanged_or_omitted
                     and has_metadata_edit
                 )
-                co_orm.is_excused = validated_excused
-                co_orm.incident_category = validated_category
                 if not superseded_metadata_only:
+                    co_orm.is_excused = validated_excused
+                    co_orm.incident_category = validated_category
                     co_orm.created_at = now_utc
                     for sib in siblings:
                         if int(sib.id) != int(co_orm.id):

@@ -9,14 +9,17 @@ import threading
 from contextlib import asynccontextmanager
 from datetime import UTC, date, datetime
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
 import streamlit as st
-from sqlalchemy import event, select
+from sqlalchemy import delete, event, insert, select, update
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
+import src.attendance_service as att_mod
 import src.email_service as email_service_mod
 import src.models as models_mod
 import src.swap_routes as swap_routes_mod
@@ -39,6 +42,7 @@ from src.database import (
     DriverUnavailableDayORM,
     EmailDispatchLogORM,
     SwapRequest,
+    TardinessRecordORM,
     VehicleSpecORM,
 )
 from src.default_data import get_default_drivers
@@ -2895,3 +2899,627 @@ async def test_callout_optional_cancellation_details_validation_persistence_and_
         assert by_id[vacated_co.id].scheduledStartTime == sched_utc
         assert by_id[vacated_co.id].cancelledAt == canc_utc
         assert by_id[enriched.id].noticeMinutes == 30
+
+
+# ---------------------------------------------------------------------------
+# REM-03 High #3 (AB-BA row-lock order) + Nit #2 (category-aware superseded edits)
+# ---------------------------------------------------------------------------
+
+_SIB_DATE = "2026-10-26"
+_SIB_OLD_TS = datetime(2020, 1, 6, 10, 0, tzinfo=UTC)
+_SIB_WIN_TS = datetime(2020, 1, 6, 11, 0, tzinfo=UTC)
+
+
+def _as_utc(value: datetime | None) -> datetime | None:
+    if value is None:
+        return None
+    return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
+
+
+def _sibling_row_values(
+    *, row_id: int, vehicle: str, is_excused: bool, category: str, ts: datetime
+) -> dict[str, Any]:
+    return {
+        "id": row_id,
+        "week_of": "2026-10-25",
+        "day_idx": 1,
+        "day_label": "Mon 26th",
+        "calendar_date": _SIB_DATE,
+        "vehicle": vehicle,
+        "shift": "Morning",
+        "driver": "Alex",
+        "is_excused": is_excused,
+        "incident_category": category,
+        "notes": "",
+        "created_at": ts,
+    }
+
+
+async def _seed_slot_siblings(
+    engine: AsyncEngine,
+    table: Any,
+    *,
+    superseded: tuple[bool, str],
+    winner: tuple[bool, str],
+    bypass_check_constraints: bool = False,
+) -> None:
+    """Seeds superseded `id=1` (veh 102, older) and slot winner `id=2` (veh 103, newer)."""
+    rows = [
+        _sibling_row_values(
+            row_id=1,
+            vehicle="102",
+            is_excused=superseded[0],
+            category=superseded[1],
+            ts=_SIB_OLD_TS,
+        ),
+        _sibling_row_values(
+            row_id=2,
+            vehicle="103",
+            is_excused=winner[0],
+            category=winner[1],
+            ts=_SIB_WIN_TS,
+        ),
+    ]
+    if table is CallOutRecordORM:
+        for row in rows:
+            row["vacated_to_open"] = False
+    async with engine.begin() as conn:
+        if bypass_check_constraints:
+            # Simulates legacy rows written before the category CHECK constraint existed.
+            await conn.exec_driver_sql("PRAGMA ignore_check_constraints = ON")
+        await conn.execute(insert(table), rows)
+        if bypass_check_constraints:
+            await conn.exec_driver_sql("PRAGMA ignore_check_constraints = OFF")
+
+
+def _make_traced_db_ctx(
+    session_factory: async_sessionmaker[AsyncSession],
+    pg_trace: list[tuple[str, bool]],
+    after_execute: Any = None,
+) -> Any:
+    """Session ctx recording each ORM statement compiled for PostgreSQL (+ FOR UPDATE flag)."""
+
+    @asynccontextmanager
+    async def _ctx() -> Any:
+        async with session_factory() as sess:
+            orig_execute = sess.execute
+
+            async def _wrapped_execute(
+                statement: Any, *args: Any, **kwargs: Any
+            ) -> Any:
+                pg_sql = " ".join(
+                    str(statement.compile(dialect=postgresql.dialect())).upper().split()
+                )
+                is_for_update = getattr(statement, "_for_update_arg", None) is not None
+                pg_trace.append((pg_sql, is_for_update))
+                result = await orig_execute(statement, *args, **kwargs)
+                if after_execute is not None:
+                    await after_execute(orig_execute, pg_sql, is_for_update)
+                return result
+
+            sess.execute = _wrapped_execute  # type: ignore[method-assign]
+            yield sess
+
+    return _ctx
+
+
+def _assert_single_ascending_sibling_lock(
+    pg_trace: list[tuple[str, bool]], cursor_trace: list[str], table_name: str
+) -> None:
+    tbl = table_name.upper()
+    table_stmts = [(sql, fu) for sql, fu in pg_trace if f"FROM {tbl}" in sql]
+    locked = [sql for sql, fu in table_stmts if fu]
+    # Exactly ONE row-locking statement, and it is the ascending sibling query
+    # (slot predicate, optionally OR-ing in the target id), never a single-row lock.
+    assert len(locked) == 1, locked
+    assert f"ORDER BY {tbl}.ID ASC" in locked[0]
+    assert "FOR UPDATE" in locked[0]
+    assert f"LOWER({tbl}.DRIVER) =" in locked[0]
+    assert f"WHERE {tbl}.ID =" not in locked[0]
+    first_lock_idx = next(i for i, (_sql, fu) in enumerate(table_stmts) if fu)
+    # No single-row `WHERE id = ... FOR UPDATE` precedes the sibling lock; the only
+    # preceding statement is the plain unlocked slot-key lookup.
+    preceding = table_stmts[:first_lock_idx]
+    assert len(preceding) == 1
+    assert f"WHERE {tbl}.ID =" in preceding[0][0]
+    assert not preceding[0][1]
+    assert "FOR UPDATE" not in preceding[0][0]
+    # Cursor-level order (before_cursor_execute) matches: unlocked id lookup first,
+    # then the `ORDER BY id ASC` sibling fetch.
+    cursor_selects = [
+        s.upper()
+        for s in cursor_trace
+        if s.lstrip().upper().startswith("SELECT") and f"FROM {tbl}" in s.upper()
+    ]
+    assert len(cursor_selects) >= 2
+    assert f"WHERE {tbl}.ID =" in cursor_selects[0]
+    assert "ORDER BY" not in cursor_selects[0]
+    assert f"ORDER BY {tbl}.ID ASC" in cursor_selects[1]
+
+
+@pytest.mark.asyncio
+async def test_rem03_callout_update_by_record_id_locks_siblings_once_ascending(
+    async_db_engine: AsyncEngine,
+) -> None:
+    """High #3: `record_id=2` (higher id) direct call never locks `id=2` before `id=1`."""
+    session_factory = async_sessionmaker(
+        bind=async_db_engine, class_=AsyncSession, expire_on_commit=False
+    )
+    await _seed_slot_siblings(
+        async_db_engine,
+        CallOutRecordORM,
+        superseded=(False, "unexcused_callout"),
+        winner=(False, "unexcused_callout"),
+    )
+    pg_trace: list[tuple[str, bool]] = []
+    cursor_trace: list[str] = []
+
+    def _on_cursor(
+        _conn: Any, _cursor: Any, statement: str, *_a: Any, **_k: Any
+    ) -> None:
+        cursor_trace.append(statement)
+
+    event.listen(async_db_engine.sync_engine, "before_cursor_execute", _on_cursor)
+    try:
+        with (
+            patch.object(swap_routes_mod, "init_db", AsyncMock()),
+            patch.object(
+                swap_routes_mod,
+                "get_db_session",
+                _make_traced_db_ctx(session_factory, pg_trace),
+            ),
+        ):
+            resp = await swap_routes_mod._execute_update_call_out_excused(
+                2,
+                is_excused=True,
+                incident_category="excused_sick",
+                auth_context=_MGR_CTX,
+            )
+    finally:
+        event.remove(async_db_engine.sync_engine, "before_cursor_execute", _on_cursor)
+
+    assert resp.id == 2
+    assert resp.isExcused is True
+    assert resp.incidentCategory == "excused_sick"
+    _assert_single_ascending_sibling_lock(pg_trace, cursor_trace, "call_out_records")
+
+    async with session_factory() as verify:
+        rows = {
+            r.id: r
+            for r in (await verify.execute(select(CallOutRecordORM))).scalars().all()
+        }
+        assert rows[1].is_excused is True
+        assert rows[1].incident_category == "excused_sick"
+        assert rows[2].is_excused is True
+
+
+@pytest.mark.asyncio
+async def test_rem03_tardiness_update_by_record_id_locks_siblings_once_ascending(
+    async_db_engine: AsyncEngine,
+) -> None:
+    """High #3: tardiness `record_id=2` direct call never locks `id=2` before `id=1`."""
+    session_factory = async_sessionmaker(
+        bind=async_db_engine, class_=AsyncSession, expire_on_commit=False
+    )
+    await _seed_slot_siblings(
+        async_db_engine,
+        TardinessRecordORM,
+        superseded=(False, "unexcused_tardy"),
+        winner=(False, "unexcused_tardy"),
+    )
+    pg_trace: list[tuple[str, bool]] = []
+    cursor_trace: list[str] = []
+
+    def _on_cursor(
+        _conn: Any, _cursor: Any, statement: str, *_a: Any, **_k: Any
+    ) -> None:
+        cursor_trace.append(statement)
+
+    event.listen(async_db_engine.sync_engine, "before_cursor_execute", _on_cursor)
+    try:
+        with (
+            patch.object(att_mod, "init_db", AsyncMock()),
+            patch.object(
+                att_mod,
+                "get_db_session",
+                _make_traced_db_ctx(session_factory, pg_trace),
+            ),
+        ):
+            resp = await att_mod._db_update_tardiness_excused(
+                2,
+                is_excused=True,
+                auth_context=_MGR_CTX,
+            )
+    finally:
+        event.remove(async_db_engine.sync_engine, "before_cursor_execute", _on_cursor)
+
+    assert resp["id"] == 2
+    assert resp["isExcused"] is True
+    _assert_single_ascending_sibling_lock(pg_trace, cursor_trace, "tardiness_records")
+
+    async with session_factory() as verify:
+        rows = {
+            r.id: r
+            for r in (await verify.execute(select(TardinessRecordORM))).scalars().all()
+        }
+        assert rows[1].is_excused is True
+        assert rows[1].incident_category == "excused_tardy"
+
+
+@pytest.mark.asyncio
+async def test_rem03_update_by_missing_record_id_raises_clean_lookup_error(
+    async_db_engine: AsyncEngine,
+) -> None:
+    """High #3: missing `record_id` raises clean `LookupError` without locking anything."""
+    session_factory = async_sessionmaker(
+        bind=async_db_engine, class_=AsyncSession, expire_on_commit=False
+    )
+    pg_trace: list[tuple[str, bool]] = []
+    with (
+        patch.object(swap_routes_mod, "init_db", AsyncMock()),
+        patch.object(
+            swap_routes_mod,
+            "get_db_session",
+            _make_traced_db_ctx(session_factory, pg_trace),
+        ),
+        patch.object(att_mod, "init_db", AsyncMock()),
+        patch.object(
+            att_mod, "get_db_session", _make_traced_db_ctx(session_factory, pg_trace)
+        ),
+    ):
+        with pytest.raises(LookupError, match="id=424242 not found"):
+            await swap_routes_mod._execute_update_call_out_excused(
+                424242,
+                is_excused=True,
+                incident_category="excused_other",
+                auth_context=_MGR_CTX,
+            )
+        with pytest.raises(LookupError, match="id=424242 not found"):
+            await att_mod._db_update_tardiness_excused(
+                424242, is_excused=True, auth_context=_MGR_CTX
+            )
+    assert not any(fu for _sql, fu in pg_trace)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("race_kind", ["deleted", "slot_moved"])
+async def test_rem03_record_id_race_between_lookup_and_sibling_lock_fails_cleanly(
+    async_db_engine: AsyncEngine, race_kind: str
+) -> None:
+    """High #3: a row deleted/moved between the unlocked lookup and locked fetch fails cleanly."""
+    session_factory = async_sessionmaker(
+        bind=async_db_engine, class_=AsyncSession, expire_on_commit=False
+    )
+    await _seed_slot_siblings(
+        async_db_engine,
+        CallOutRecordORM,
+        superseded=(False, "unexcused_callout"),
+        winner=(False, "unexcused_callout"),
+    )
+    await _seed_slot_siblings(
+        async_db_engine,
+        TardinessRecordORM,
+        superseded=(False, "unexcused_tardy"),
+        winner=(False, "unexcused_tardy"),
+    )
+
+    def _racer(table: Any) -> Any:
+        fired = {"done": False}
+        tbl = str(table.__tablename__).upper()
+
+        async def _after(orig_execute: Any, pg_sql: str, is_for_update: bool) -> None:
+            if fired["done"] or is_for_update:
+                return
+            if f"FROM {tbl}" in pg_sql and f"WHERE {tbl}.ID =" in pg_sql:
+                fired["done"] = True
+                if race_kind == "deleted":
+                    await orig_execute(delete(table).where(table.id == 2))
+                else:
+                    await orig_execute(
+                        update(table)
+                        .where(table.id == 2)
+                        .values(calendar_date="2026-10-30")
+                    )
+
+        return _after
+
+    expected_exc: type[Exception] = (
+        LookupError
+        if race_kind == "deleted"
+        else swap_routes_mod.AttendanceConflictError
+    )
+    with (
+        patch.object(swap_routes_mod, "init_db", AsyncMock()),
+        patch.object(
+            swap_routes_mod,
+            "get_db_session",
+            _make_traced_db_ctx(session_factory, [], _racer(CallOutRecordORM)),
+        ),
+        patch.object(att_mod, "init_db", AsyncMock()),
+        patch.object(
+            att_mod,
+            "get_db_session",
+            _make_traced_db_ctx(session_factory, [], _racer(TardinessRecordORM)),
+        ),
+    ):
+        with pytest.raises(expected_exc, match="id=2"):
+            await swap_routes_mod._execute_update_call_out_excused(
+                2,
+                is_excused=True,
+                incident_category="excused_sick",
+                auth_context=_MGR_CTX,
+            )
+        with pytest.raises(expected_exc, match="id=2"):
+            await att_mod._db_update_tardiness_excused(
+                2, is_excused=True, auth_context=_MGR_CTX
+            )
+
+    # Failed attempts never committed: sibling id=1 keeps its original classification.
+    async with session_factory() as verify:
+        co1 = await verify.get(CallOutRecordORM, 1)
+        td1 = await verify.get(TardinessRecordORM, 1)
+        assert co1 is not None and co1.is_excused is False
+        assert td1 is not None and td1.is_excused is False
+
+
+@pytest.mark.asyncio
+async def test_rem03_nit2_callout_superseded_category_change_promotes_and_aligns(
+    async_db_engine: AsyncEngine,
+) -> None:
+    """Nit #2: `excused_sick` -> `excused_pto` (same is_excused) + notes on a superseded row
+    promotes it and aligns the slot sibling rather than being treated as metadata-only."""
+    session_factory = async_sessionmaker(
+        bind=async_db_engine, class_=AsyncSession, expire_on_commit=False
+    )
+    await _seed_slot_siblings(
+        async_db_engine,
+        CallOutRecordORM,
+        superseded=(True, "excused_sick"),
+        winner=(True, "excused_sick"),
+    )
+    with (
+        patch.object(swap_routes_mod, "init_db", AsyncMock()),
+        patch.object(
+            swap_routes_mod,
+            "get_db_session",
+            _make_traced_db_ctx(session_factory, []),
+        ),
+    ):
+        resp = await swap_routes_mod._execute_update_call_out_excused(
+            1,
+            is_excused=True,
+            incident_category="excused_pto",
+            notes="PTO approved retroactively",
+            auth_context=_MGR_CTX,
+        )
+    assert resp.incidentCategory == "excused_pto"
+    assert resp.notes == "PTO approved retroactively"
+
+    async with session_factory() as verify:
+        row1 = await verify.get(CallOutRecordORM, 1)
+        row2 = await verify.get(CallOutRecordORM, 2)
+        assert row1 is not None and row2 is not None
+        assert row1.incident_category == "excused_pto"
+        assert row2.is_excused is True
+        assert row2.incident_category == "excused_pto"
+        # Edited row is promoted to slot winner; sibling keeps its own created_at.
+        row1_ts = _as_utc(row1.created_at)
+        assert row1_ts is not None and row1_ts > _SIB_WIN_TS
+        assert _as_utc(row2.created_at) == _SIB_WIN_TS
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("category_arg", ["excused_sick", None])
+async def test_rem03_nit2_callout_superseded_notes_only_edit_stays_metadata_only(
+    async_db_engine: AsyncEngine, category_arg: str | None
+) -> None:
+    """Nit #2 negative control: same (is_excused, category) + notes on a superseded row
+    keeps `superseded_metadata_only` (no created_at bump, winner untouched)."""
+    session_factory = async_sessionmaker(
+        bind=async_db_engine, class_=AsyncSession, expire_on_commit=False
+    )
+    await _seed_slot_siblings(
+        async_db_engine,
+        CallOutRecordORM,
+        superseded=(True, "excused_sick"),
+        winner=(True, "excused_other"),
+    )
+    with (
+        patch.object(swap_routes_mod, "init_db", AsyncMock()),
+        patch.object(
+            swap_routes_mod,
+            "get_db_session",
+            _make_traced_db_ctx(session_factory, []),
+        ),
+    ):
+        resp = await swap_routes_mod._execute_update_call_out_excused(
+            1,
+            is_excused=True,
+            incident_category=category_arg,
+            notes="Doctor note attached",
+            auth_context=_MGR_CTX,
+        )
+    assert resp.notes == "Doctor note attached"
+    assert resp.incidentCategory == "excused_sick"
+
+    async with session_factory() as verify:
+        row1 = await verify.get(CallOutRecordORM, 1)
+        row2 = await verify.get(CallOutRecordORM, 2)
+        assert row1 is not None and row2 is not None
+        assert row1.incident_category == "excused_sick"
+        assert _as_utc(row1.created_at) == _SIB_OLD_TS
+        assert row2.is_excused is True
+        assert row2.incident_category == "excused_other"
+        assert _as_utc(row2.created_at) == _SIB_WIN_TS
+
+
+@pytest.mark.asyncio
+async def test_rem03_nit2_tardiness_superseded_category_change_promotes_and_aligns(
+    async_db_engine: AsyncEngine,
+) -> None:
+    """Nit #2 (tardiness): a superseded legacy-category excused row re-saved with the
+    canonical `excused_tardy` category + notes promotes and aligns its sibling."""
+    session_factory = async_sessionmaker(
+        bind=async_db_engine, class_=AsyncSession, expire_on_commit=False
+    )
+    await _seed_slot_siblings(
+        async_db_engine,
+        TardinessRecordORM,
+        superseded=(True, "excused_legacy"),
+        winner=(True, "excused_legacy"),
+        bypass_check_constraints=True,
+    )
+    with (
+        patch.object(att_mod, "init_db", AsyncMock()),
+        patch.object(
+            att_mod, "get_db_session", _make_traced_db_ctx(session_factory, [])
+        ),
+    ):
+        resp = await att_mod._db_update_tardiness_excused(
+            1,
+            is_excused=True,
+            incident_category="excused_tardy",
+            notes="Traffic incident verified",
+            auth_context=_MGR_CTX,
+        )
+    assert resp["incidentCategory"] == "excused_tardy"
+
+    async with session_factory() as verify:
+        row1 = await verify.get(TardinessRecordORM, 1)
+        row2 = await verify.get(TardinessRecordORM, 2)
+        assert row1 is not None and row2 is not None
+        assert row1.incident_category == "excused_tardy"
+        assert row2.incident_category == "excused_tardy"
+        row1_ts = _as_utc(row1.created_at)
+        assert row1_ts is not None and row1_ts > _SIB_WIN_TS
+        assert _as_utc(row2.created_at) == _SIB_WIN_TS
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("category_arg", ["excused_tardy", None])
+async def test_rem03_nit2_tardiness_superseded_notes_only_edit_stays_metadata_only(
+    async_db_engine: AsyncEngine, category_arg: str | None
+) -> None:
+    """Nit #2 negative control (tardiness): notes-only edit on a superseded row with the
+    same (is_excused, category) suppresses the created_at bump and leaves the winner intact."""
+    session_factory = async_sessionmaker(
+        bind=async_db_engine, class_=AsyncSession, expire_on_commit=False
+    )
+    await _seed_slot_siblings(
+        async_db_engine,
+        TardinessRecordORM,
+        superseded=(True, "excused_tardy"),
+        winner=(False, "unexcused_tardy"),
+    )
+    # Superseded row is excused but the newer winner is unexcused: a metadata-only
+    # edit with the same (True, excused_tardy) must NOT flip the slot winner.
+    with (
+        patch.object(att_mod, "init_db", AsyncMock()),
+        patch.object(
+            att_mod, "get_db_session", _make_traced_db_ctx(session_factory, [])
+        ),
+    ):
+        resp = await att_mod._db_update_tardiness_excused(
+            1,
+            is_excused=True,
+            incident_category=category_arg,
+            notes="Dispatcher note",
+            auth_context=_MGR_CTX,
+        )
+    assert resp["notes"] == "Dispatcher note"
+
+    async with session_factory() as verify:
+        row1 = await verify.get(TardinessRecordORM, 1)
+        row2 = await verify.get(TardinessRecordORM, 2)
+        assert row1 is not None and row2 is not None
+        assert row1.is_excused is True
+        assert row1.incident_category == "excused_tardy"
+        assert _as_utc(row1.created_at) == _SIB_OLD_TS
+        assert row2.is_excused is False
+        assert row2.incident_category == "unexcused_tardy"
+        assert _as_utc(row2.created_at) == _SIB_WIN_TS
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stored_driver", ["Avry", " Alex "])
+async def test_rem03_record_id_update_with_unnormalized_stored_driver_succeeds(
+    async_db_engine: AsyncEngine, stored_driver: str
+) -> None:
+    """High #3 follow-up: a target row whose stored `driver` is a legacy alias or carries
+    stray whitespace is still locked (via the OR-ed `id` predicate in the single ascending
+    lock) and updated by `record_id`, and its normalized-name sibling is aligned."""
+    session_factory = async_sessionmaker(
+        bind=async_db_engine, class_=AsyncSession, expire_on_commit=False
+    )
+    canonical = models_mod.normalize_driver_name(stored_driver).strip()
+    assert canonical != stored_driver
+    for table, unexcused_cat in (
+        (CallOutRecordORM, "unexcused_callout"),
+        (TardinessRecordORM, "unexcused_tardy"),
+    ):
+        rows = [
+            _sibling_row_values(
+                row_id=1,
+                vehicle="102",
+                is_excused=False,
+                category=unexcused_cat,
+                ts=_SIB_OLD_TS,
+            )
+            | {"driver": canonical},
+            _sibling_row_values(
+                row_id=2,
+                vehicle="103",
+                is_excused=False,
+                category=unexcused_cat,
+                ts=_SIB_WIN_TS,
+            )
+            | {"driver": stored_driver},
+        ]
+        if table is CallOutRecordORM:
+            for row in rows:
+                row["vacated_to_open"] = False
+        async with async_db_engine.begin() as conn:
+            await conn.execute(insert(table), rows)
+
+    pg_trace: list[tuple[str, bool]] = []
+    with (
+        patch.object(swap_routes_mod, "init_db", AsyncMock()),
+        patch.object(
+            swap_routes_mod,
+            "get_db_session",
+            _make_traced_db_ctx(session_factory, pg_trace),
+        ),
+        patch.object(att_mod, "init_db", AsyncMock()),
+        patch.object(
+            att_mod, "get_db_session", _make_traced_db_ctx(session_factory, pg_trace)
+        ),
+    ):
+        co_resp = await swap_routes_mod._execute_update_call_out_excused(
+            2,
+            is_excused=True,
+            incident_category="excused_sick",
+            auth_context=_MGR_CTX,
+        )
+        td_resp = await att_mod._db_update_tardiness_excused(
+            2, is_excused=True, auth_context=_MGR_CTX
+        )
+    assert co_resp.id == 2 and co_resp.isExcused is True
+    assert co_resp.incidentCategory == "excused_sick"
+    assert td_resp["id"] == 2 and td_resp["isExcused"] is True
+    # Still exactly one ascending lock per table.
+    for tbl in ("CALL_OUT_RECORDS", "TARDINESS_RECORDS"):
+        locked = [sql for sql, fu in pg_trace if fu and f"FROM {tbl}" in sql]
+        assert len(locked) == 1
+        assert f"ORDER BY {tbl}.ID ASC FOR UPDATE" in locked[0]
+
+    async with session_factory() as verify:
+        co1 = await verify.get(CallOutRecordORM, 1)
+        co2 = await verify.get(CallOutRecordORM, 2)
+        td1 = await verify.get(TardinessRecordORM, 1)
+        td2 = await verify.get(TardinessRecordORM, 2)
+        assert co1 is not None and co2 is not None
+        assert td1 is not None and td2 is not None
+        assert co2.is_excused is True and co2.driver == stored_driver
+        assert co1.is_excused is True and co1.incident_category == "excused_sick"
+        assert td2.is_excused is True and td2.driver == stored_driver
+        assert td1.is_excused is True and td1.incident_category == "excused_tardy"
