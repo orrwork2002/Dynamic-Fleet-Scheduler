@@ -2314,7 +2314,7 @@ def test_daily_quick_log_independent_of_analytics_filter_and_blocks_overwrite(
     state, res = _build_fixture_state(week1_start=date(2026, 10, 25))
     res.grid_lookup[(5, "101", "Morning")] = "Alice"  # retained future call-out
     res.grid_lookup[(5, "101", "Afternoon")] = "Bob"  # vacated future call-out
-    res.grid_lookup[(6, "101", "Morning")] = "Alice"  # future tardy (2026-10-31)
+    res.grid_lookup[(3, "101", "Morning")] = "Alice"  # non-future tardy (2026-10-28)
 
     db_file = tmp_path / "qlog_guard.db"
     engine, maker = _seed_sqlite_schedule_db(db_file, res)
@@ -2354,7 +2354,7 @@ def test_daily_quick_log_independent_of_analytics_filter_and_blocks_overwrite(
 
     alice_future_key = "2026-10-30_Alice_101_Morning"
     bob_future_key = "2026-10-30_Bob_101_Afternoon"
-    alice_tardy_key = "2026-10-31_Alice_101_Morning"
+    alice_tardy_key = "2026-10-28_Alice_101_Morning"
 
     try:
         # 1. Log future retained excused call-out (Alice), future vacated excused call-out (Bob),
@@ -2401,7 +2401,7 @@ def test_daily_quick_log_independent_of_analytics_filter_and_blocks_overwrite(
 
         st_td = _FakeStreamlit(
             state,
-            date_input_values={"stats_daily_quick_log_date": date(2026, 10, 31)},
+            date_input_values={"stats_daily_quick_log_date": date(2026, 10, 28)},
             checkbox_values={"callout_stats_include_future": True},
             selectbox_values={
                 f"qlog_class_{alice_tardy_key}": "Excused — Other Approved",
@@ -2480,10 +2480,10 @@ def test_daily_quick_log_independent_of_analytics_filter_and_blocks_overwrite(
         assert alice_btn["disabled"] is True
         assert bob_btn["disabled"] is True
 
-        # 3. Future tardy with `include_future=False` still shows *Excused Tardy* and disables Tardy button
+        # 3. Logged tardy with `include_future=False` still shows *Excused Tardy* and disables Tardy button
         st_tardy_off = _FakeStreamlit(
             _FakeSessionState(dict(state)),
-            date_input_values={"stats_daily_quick_log_date": date(2026, 10, 31)},
+            date_input_values={"stats_daily_quick_log_date": date(2026, 10, 28)},
             checkbox_values={"callout_stats_include_future": False},
         )
         monkeypatch.setattr(stats_mod, "st", st_tardy_off)
@@ -2943,8 +2943,9 @@ def test_38a_reciprocal_navigation_callout_stats_and_performance_tab_apptest(
     at.run()
     assert not at.exception
 
-    at.selectbox(key="callout_stats_scorecard_driver_select").select("Bob")
-    at.button(key="callout_stats_open_scorecard_btn").click()
+    at.selectbox(key="callout_stats_scorecard_driver_select").select("Bob").run()
+    assert not at.exception
+    at.button(key="callout_stats_open_scorecard_btn_scheduler:bob").click()
     at.run()
     assert not at.exception
     assert (
@@ -3441,3 +3442,469 @@ def test_rem08_compute_rolling_callout_metrics_explicit_today_is_clock_invariant
         assert metrics["attendance_summaries"]["Alice"].unexcused_callouts == 1
     finally:
         asyncio.run(engine.dispose())
+
+
+# ==============================================================================
+# TASK 2 — DYNAMIC WINDOW INTRO, SCOPED KEY, INLINE TIMING & FUTURE TARDY GUARD
+# ==============================================================================
+
+
+def test_callout_stats_dynamic_rolling_window_intro_caption_apptest(
+    tmp_path: Any,
+) -> None:
+    """Issue 4 / A5: Intro caption updates dynamically across 30/60/90-day lookback selections."""
+    from streamlit.testing.v1 import AppTest
+
+    db_url, _ = _setup_38a_sqlite_db(tmp_path, "task2_window_intro.db")
+    at = AppTest.from_function(
+        _run_38a_callout_and_perf_apptest_script,
+        kwargs={
+            "db_url_arg": db_url,
+            "today_iso": "2026-10-26",
+            "render_callout_tab": True,
+            "render_perf_tab": False,
+            "as_driver": False,
+        },
+        default_timeout=30,
+    )
+    at.run()
+    assert not at.exception
+    assert any("rolling **60-day window**" in c.value for c in at.caption)
+
+    at.selectbox(key="callout_stats_window_days").select(30).run()
+    assert not at.exception
+    assert any("rolling **30-day window**" in c.value for c in at.caption)
+    assert not any("rolling **60-day window**" in c.value for c in at.caption)
+
+    at.selectbox(key="callout_stats_window_days").select(90).run()
+    assert not at.exception
+    assert any("rolling **90-day window**" in c.value for c in at.caption)
+    assert not any("rolling **30-day window**" in c.value for c in at.caption)
+
+    at.selectbox(key="callout_stats_window_days").select(60).run()
+    assert not at.exception
+    assert any("rolling **60-day window**" in c.value for c in at.caption)
+
+
+def test_callout_stats_bidirectional_driver_scoped_scorecard_key_rerun_race_apptest(
+    tmp_path: Any,
+) -> None:
+    """Issue 3 / A4: Switching A -> B (and B -> A) scopes button key so stale clicks act on neither A nor B."""
+    from streamlit.testing.v1 import AppTest
+
+    from src.ui import performance_tab as perf_tab_mod
+
+    db_url, _ = _setup_38a_sqlite_db(tmp_path, "task2_scoped_key_race.db")
+    at = AppTest.from_function(
+        _run_38a_callout_and_perf_apptest_script,
+        kwargs={
+            "db_url_arg": db_url,
+            "today_iso": "2026-10-26",
+            "render_callout_tab": True,
+            "render_perf_tab": True,
+            "as_driver": False,
+        },
+        default_timeout=30,
+    )
+    at.run()
+    assert not at.exception
+    assert (
+        at.session_state[perf_tab_mod.PERF_ACTIVE_SUBVIEW_KEY]
+        == perf_tab_mod.SUBVIEW_HUB_OVERVIEW
+    )
+
+    # 1. A -> B rerun race: select Bob AND click stale Alice button in same pre-rerun batch
+    at.selectbox(key="callout_stats_scorecard_driver_select").select("Bob")
+    at.button(key="callout_stats_open_scorecard_btn_scheduler:alice").click()
+    at.run()
+    assert not at.exception
+    assert perf_tab_mod.PERF_PENDING_NAV_TARGET_KEY not in at.session_state
+    assert (
+        at.session_state[perf_tab_mod.PERF_ACTIVE_SUBVIEW_KEY]
+        == perf_tab_mod.SUBVIEW_HUB_OVERVIEW
+    )
+    assert "scorecard_driver_key" not in at.session_state
+    assert "scorecard_active_driver_key" not in at.session_state
+
+    # Fresh click on Bob's scoped button targets strictly Bob
+    at.button(key="callout_stats_open_scorecard_btn_scheduler:bob").click()
+    at.run()
+    assert not at.exception
+    assert (
+        at.session_state[perf_tab_mod.PERF_ACTIVE_SUBVIEW_KEY]
+        == perf_tab_mod.SUBVIEW_DRIVER_SCORECARDS
+    )
+    assert at.session_state["scorecard_driver_key"] == "scheduler:bob"
+    assert at.session_state["scorecard_active_driver_key"] == "scheduler:bob"
+
+    # Switch Tab 9 away from Driver Scorecards via Exceptions shortcut before reverse race
+    at.button(key="callout_stats_open_exceptions_btn").click()
+    at.run()
+    assert not at.exception
+    assert (
+        at.session_state[perf_tab_mod.PERF_ACTIVE_SUBVIEW_KEY]
+        == perf_tab_mod.SUBVIEW_PERFORMANCE_EXCEPTIONS
+    )
+
+    # 2. B -> A rerun race: select Alice AND click stale Bob button in same pre-rerun batch
+    at.selectbox(key="callout_stats_scorecard_driver_select").select("Alice")
+    at.button(key="callout_stats_open_scorecard_btn_scheduler:bob").click()
+    at.run()
+    assert not at.exception
+    assert perf_tab_mod.PERF_PENDING_NAV_TARGET_KEY not in at.session_state
+    assert (
+        at.session_state[perf_tab_mod.PERF_ACTIVE_SUBVIEW_KEY]
+        == perf_tab_mod.SUBVIEW_PERFORMANCE_EXCEPTIONS
+    )
+    assert at.session_state.get("scorecard_active_driver_key") != "scheduler:alice"
+
+    # Fresh click on Alice's scoped button targets strictly Alice
+    at.button(key="callout_stats_open_scorecard_btn_scheduler:alice").click()
+    at.run()
+    assert not at.exception
+    assert (
+        at.session_state[perf_tab_mod.PERF_ACTIVE_SUBVIEW_KEY]
+        == perf_tab_mod.SUBVIEW_DRIVER_SCORECARDS
+    )
+    assert at.session_state["scorecard_driver_key"] == "scheduler:alice"
+    assert at.session_state["scorecard_active_driver_key"] == "scheduler:alice"
+
+
+def test_callout_stats_immediate_inline_timing_validation_quicklog_and_adhoc_apptest(
+    tmp_path: Any,
+) -> None:
+    """Issue 6a / A7: Invalid 99:99 and -5 show immediate inline st.warning while keeping buttons enabled and blocking DB writes on submit."""
+    from sqlalchemy import select
+    from sqlalchemy.ext.asyncio import (
+        AsyncSession,
+        async_sessionmaker,
+        create_async_engine,
+    )
+    from streamlit.testing.v1 import AppTest
+
+    from src.database import CallOutRecordORM, TardinessRecordORM
+
+    db_url, _ = _setup_38a_sqlite_db(tmp_path, "task2_inline_timing.db")
+    at = AppTest.from_function(
+        _run_38a_callout_and_perf_apptest_script,
+        kwargs={
+            "db_url_arg": db_url,
+            "today_iso": "2026-10-26",
+            "render_callout_tab": True,
+            "render_perf_tab": False,
+            "as_driver": False,
+        },
+        default_timeout=30,
+    )
+    at.run()
+    assert not at.exception
+
+    alice_d1_key = "2026-10-26_Alice_101_Morning"
+
+    # 1. Daily Quick-Log immediate inline warnings for 99:99 and -5 without clicking submit
+    at.text_input(key=f"qlog_sched_start_{alice_d1_key}").set_value("99:99")
+    at.text_input(key=f"qlog_notice_min_{alice_d1_key}").set_value("-5")
+    at.run()
+    assert not at.exception
+    assert any("Scheduled Start" in w.value and "HH:MM" in w.value for w in at.warning)
+    assert any("Call-Out Notice" in w.value and ">= 0" in w.value for w in at.warning)
+    assert at.button(key=f"btn_qlog_callout_{alice_d1_key}").disabled is False
+    assert at.button(key=f"btn_qlog_tardy_{alice_d1_key}").disabled is False
+
+    # Submitting Quick-Log Call-Out blocks DB write with st.error
+    at.button(key=f"btn_qlog_callout_{alice_d1_key}").click()
+    at.run()
+    assert not at.exception
+    assert len(at.error) >= 1
+
+    # Clear Call-Out notice, set Minutes Late = -5 alongside 99:99 -> immediate warning + Tardy submit blocked
+    at.text_input(key=f"qlog_notice_min_{alice_d1_key}").set_value("")
+    at.text_input(key=f"qlog_minutes_late_{alice_d1_key}").set_value("-5")
+    at.run()
+    assert not at.exception
+    assert any("Minutes Late" in w.value and ">= 0" in w.value for w in at.warning)
+    assert any("Scheduled Start" in w.value and "HH:MM" in w.value for w in at.warning)
+    at.button(key=f"btn_qlog_tardy_{alice_d1_key}").click()
+    at.run()
+    assert not at.exception
+    assert len(at.error) >= 1
+
+    # Reset Quick-Log inputs so Ad-Hoc section is isolated
+    at.text_input(key=f"qlog_sched_start_{alice_d1_key}").set_value("")
+    at.text_input(key=f"qlog_minutes_late_{alice_d1_key}").set_value("")
+    at.run()
+
+    # 2. Ad-Hoc Optional Timing (Tardy mode): 99:99 and -5 show immediate inline st.warning
+    at.radio(key="stats_log_incident_mode").set_value("tardy").run()
+    at.text_input(key="stats_log_sched_start_input").set_value("99:99")
+    at.text_input(key="stats_log_minutes_late_input").set_value("-5")
+    at.run()
+    assert not at.exception
+    assert any("Scheduled Start" in w.value and "HH:MM" in w.value for w in at.warning)
+    assert any("Minutes Late" in w.value and ">= 0" in w.value for w in at.warning)
+    assert at.button(key="btn_stats_submit_incident").disabled is False
+
+    at.button(key="btn_stats_submit_incident").click()
+    at.run()
+    assert not at.exception
+    assert len(at.error) >= 1
+
+    # 3. Ad-Hoc Optional Timing (Call-Out mode): -5 notice and 99:99 start show immediate inline warning
+    at.text_input(key="stats_log_minutes_late_input").set_value("")
+    at.radio(key="stats_log_incident_mode").set_value("callout_keep").run()
+    at.text_input(key="stats_log_notice_minutes_input").set_value("-5")
+    at.text_input(key="stats_log_sched_start_input").set_value("99:99")
+    at.run()
+    assert not at.exception
+    assert any("Notice Given" in w.value and ">= 0" in w.value for w in at.warning)
+    assert any("Scheduled Start" in w.value and "HH:MM" in w.value for w in at.warning)
+    assert at.button(key="btn_stats_submit_incident").disabled is False
+
+    at.button(key="btn_stats_submit_incident").click()
+    at.run()
+    assert not at.exception
+    assert len(at.error) >= 1
+
+    async def _count_rows() -> tuple[int, int]:
+        eng = create_async_engine(db_url)
+        sf = async_sessionmaker(bind=eng, class_=AsyncSession, expire_on_commit=False)
+        try:
+            async with sf() as s:
+                cos = (await s.execute(select(CallOutRecordORM))).scalars().all()
+                tds = (await s.execute(select(TardinessRecordORM))).scalars().all()
+                return (len(cos), len(tds))
+        finally:
+            await eng.dispose()
+
+    co_cnt, td_cnt = asyncio.run(_count_rows())
+    assert co_cnt == 0
+    assert td_cnt == 0
+
+
+def test_future_date_tardiness_rejected_server_side_and_ui_while_future_callout_allowed(
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A7: Server-side `_db_record_tardiness` rejects future dates (`ValueError`, 0 DB writes), UI disables future tardy with warning, and future call-outs succeed."""
+    from contextlib import asynccontextmanager
+
+    from sqlalchemy import select
+    from sqlalchemy.ext.asyncio import (
+        AsyncSession,
+        async_sessionmaker,
+        create_async_engine,
+    )
+    from streamlit.testing.v1 import AppTest
+
+    from src import attendance_service as att_mod
+    from src.database import CallOutRecordORM, TardinessRecordORM
+
+    # 1. Server-side async DB guard (explicit `today` and default `today=None` via `get_hub_today`)
+    _, res = _build_fixture_state(week1_start=date(2026, 10, 25))
+    db_file = tmp_path / "task2_future_server.db"
+    engine, maker = _seed_sqlite_schedule_db(db_file, res)
+    mgr_ctx = AuthContext.manager("fleet.manager@example.com", passcode_version=1)
+
+    async def _noop_init() -> None:
+        return None
+
+    @asynccontextmanager
+    async def _fake_session() -> Any:
+        async with maker() as s:
+            yield s
+
+    monkeypatch.setattr(att_mod, "init_db", _noop_init)
+    monkeypatch.setattr(att_mod, "get_db_session", _fake_session)
+    monkeypatch.setattr(att_mod, "get_hub_today", lambda: date(2026, 10, 26))
+
+    async def _verify_server_guard() -> None:
+        with pytest.raises(ValueError, match="future"):
+            await att_mod._db_record_tardiness(
+                calendar_date_iso="2026-10-27",
+                driver_name="Alice",
+                vehicle_id="101",
+                shift_key="Morning",
+                day_idx=2,
+                today=date(2026, 10, 26),
+                auth_context=mgr_ctx,
+            )
+        with pytest.raises(ValueError, match="future"):
+            await att_mod._db_record_tardiness(
+                calendar_date_iso="2026-10-28",
+                driver_name="Alice",
+                vehicle_id="101",
+                shift_key="Morning",
+                day_idx=3,
+                auth_context=mgr_ctx,
+            )
+        # Same-day tardy succeeds
+        saved_today = await att_mod._db_record_tardiness(
+            calendar_date_iso="2026-10-26",
+            driver_name="Alice",
+            vehicle_id="101",
+            shift_key="Morning",
+            day_idx=1,
+            auth_context=mgr_ctx,
+        )
+        assert saved_today["calendarDate"] == "2026-10-26"
+
+        async with maker() as s:
+            rows = (await s.execute(select(TardinessRecordORM))).scalars().all()
+            assert len(rows) == 1
+            assert rows[0].calendar_date == "2026-10-26"
+
+    try:
+        asyncio.run(_verify_server_guard())
+    finally:
+        asyncio.run(engine.dispose())
+
+    # 2. UI AppTest: Quick-Log and Ad-Hoc warn + disable Tardy on future date while Call-Out succeeds
+    db_url, _ = _setup_38a_sqlite_db(tmp_path, "task2_future_ui.db")
+    at = AppTest.from_function(
+        _run_38a_callout_and_perf_apptest_script,
+        kwargs={
+            "db_url_arg": db_url,
+            "today_iso": "2026-10-26",
+            "render_callout_tab": True,
+            "render_perf_tab": False,
+            "as_driver": False,
+        },
+        default_timeout=30,
+    )
+    at.run()
+    assert not at.exception
+
+    # Daily Quick-Log future date 2026-10-28 (> 2026-10-26)
+    at.date_input(key="stats_daily_quick_log_date").set_value(date(2026, 10, 28)).run()
+    assert not at.exception
+    assert any(
+        "future" in w.value.lower() and "tardi" in w.value.lower() for w in at.warning
+    )
+    assert at.button(key="btn_qlog_tardy_2026-10-28_Alice_101_Morning").disabled is True
+    assert (
+        at.button(key="btn_qlog_callout_2026-10-28_Alice_101_Morning").disabled is False
+    )
+
+    # Future Call-Out in Daily Quick-Log still succeeds
+    at.button(key="btn_qlog_callout_2026-10-28_Alice_101_Morning").click()
+    at.run()
+    assert not at.exception
+    assert len(at.error) == 0
+
+    # Ad-Hoc future date 2026-10-28 in Tardy mode -> warning + disabled submit
+    at.selectbox(key="stats_log_driver_select").select("Bob").run()
+    at.radio(key="stats_log_date_mode").set_value("calendar_picker").run()
+    at.date_input(key="stats_cal_date_picker_Bob").set_value(date(2026, 10, 28)).run()
+    at.radio(key="stats_log_incident_mode").set_value("tardy").run()
+    assert not at.exception
+    assert any(
+        "future" in w.value.lower() and "tardi" in w.value.lower() for w in at.warning
+    )
+    assert at.button(key="btn_stats_submit_incident").disabled is True
+
+    # Switching Ad-Hoc to Call-Out mode on future date 2026-10-28 enables submit and succeeds
+    at.radio(key="stats_log_incident_mode").set_value("callout_keep").run()
+    assert at.button(key="btn_stats_submit_incident").disabled is False
+    at.button(key="btn_stats_submit_incident").click()
+    at.run()
+    assert not at.exception
+    assert len(at.error) == 0
+
+    async def _load_counts() -> tuple[list[CallOutRecordORM], list[TardinessRecordORM]]:
+        eng = create_async_engine(db_url)
+        sf = async_sessionmaker(bind=eng, class_=AsyncSession, expire_on_commit=False)
+        try:
+            async with sf() as s:
+                cos = list((await s.execute(select(CallOutRecordORM))).scalars().all())
+                tds = list(
+                    (await s.execute(select(TardinessRecordORM))).scalars().all()
+                )
+                return (cos, tds)
+        finally:
+            await eng.dispose()
+
+    saved_cos, saved_tds = asyncio.run(_load_counts())
+    assert len(saved_tds) == 0
+    assert {(c.calendar_date, c.driver) for c in saved_cos} == {
+        ("2026-10-28", "Alice"),
+        ("2026-10-28", "Bob"),
+    }
+
+
+def test_daily_quick_log_overlapping_blocks_displays_source_block_label(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Overlapping published blocks on the same date surface subtle `row['source_label']` tags on Daily Quick-Log rows."""
+    state1, res1 = _build_fixture_state(week1_start=date(2026, 10, 25))
+    res1.grid_lookup[(1, "101", "Morning")] = "Alice"  # 2026-10-26
+
+    _, res2 = _build_fixture_state(week1_start=date(2026, 10, 26))
+    res2.grid_lookup[(0, "102", "Afternoon")] = "Bob"  # 2026-10-26
+
+    mgr_ctx = AuthContext.manager("fleet.manager@example.com", passcode_version=1)
+    empty_metrics = {
+        "window_days": 60,
+        "start_cutoff": "2026-09-01",
+        "end_cutoff": "2026-10-29",
+        "fleet_co_pct": 0.0,
+        "fleet_callouts": 0,
+        "fleet_scheduled": 2,
+        "fleet_td_pct": 0.0,
+        "fleet_tardies": 0,
+        "fleet_worked": 2,
+        "fleet_ontime_pct": 100.0,
+        "fleet_rel_pct": 100.0,
+        "morning_callouts": 0,
+        "morning_tardies": 0,
+        "afternoon_callouts": 0,
+        "afternoon_tardies": 0,
+        "driver_rows": [],
+        "combined_events": [],
+    }
+
+    monkeypatch.setattr(stats_mod, "get_current_auth_context", lambda: mgr_ctx)
+    monkeypatch.setattr(stats_mod, "get_hub_today", lambda: date(2026, 10, 26))
+    monkeypatch.setattr(
+        stats_mod, "_compute_rolling_callout_metrics", lambda **_k: empty_metrics
+    )
+    monkeypatch.setattr(
+        stats_mod,
+        "_db_list_incidents_for_date",
+        lambda *_a, **_k: ([], []),
+    )
+    monkeypatch.setattr(stats_mod, "run_async", lambda val: val)
+    monkeypatch.setattr(
+        stats_mod, "_get_driver_scheduled_dates_list", lambda *_a, **_k: []
+    )
+    monkeypatch.setattr(stats_mod, "_find_driver_shift_on_date", lambda *_a, **_k: None)
+
+    # 1. Single published block on 2026-10-26 -> no source_label clutter
+    monkeypatch.setattr(
+        stats_mod,
+        "_collect_all_schedule_blocks_for_analytics",
+        lambda **_k: [("Block Alpha", res1, True)],
+    )
+    st_single = _FakeStreamlit(
+        state1,
+        date_input_values={"stats_daily_quick_log_date": date(2026, 10, 26)},
+    )
+    monkeypatch.setattr(stats_mod, "st", st_single)
+    stats_mod._render_callout_stats_tab()
+    assert not any("Block Alpha" in m for m in st_single.markdown_calls)
+
+    # 2. Two overlapping published blocks on 2026-10-26 -> both source_label tags surfaced
+    monkeypatch.setattr(
+        stats_mod,
+        "_collect_all_schedule_blocks_for_analytics",
+        lambda **_k: [("Block Alpha", res1, True), ("Block Beta", res2, True)],
+    )
+    st_overlap = _FakeStreamlit(
+        state1,
+        date_input_values={"stats_daily_quick_log_date": date(2026, 10, 26)},
+    )
+    monkeypatch.setattr(stats_mod, "st", st_overlap)
+    stats_mod._render_callout_stats_tab()
+    alice_md = next(m for m in st_overlap.markdown_calls if m.startswith("**Alice**"))
+    bob_md = next(m for m in st_overlap.markdown_calls if m.startswith("**Bob**"))
+    assert "Block Alpha" in alice_md
+    assert "Block Beta" in bob_md

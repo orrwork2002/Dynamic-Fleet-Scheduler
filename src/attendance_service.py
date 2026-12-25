@@ -178,12 +178,14 @@ async def _db_record_tardiness(
     actual_arrival_time: datetime | None = None,
     minutes_late: int | None = None,
     allow_overwrite_existing: bool = False,
+    today: date | None = None,
     session: AsyncSession | None = None,
     auth_context: AuthContext | None = None,
 ) -> dict[str, Any]:
     """
     Inserts or updates an internal tardiness record in `tardiness_records`.
     Requires explicit Dispatch Manager authorization and uses UTC `TIMESTAMPTZ` timestamps.
+    Rejects future calendar dates (`calendar_date > effective_today`) with `ValueError`.
     """
     _require_explicit_manager_attendance(auth_context)
     validated_excused, validated_category = _validate_tardy_excused_category(
@@ -194,18 +196,32 @@ async def _db_record_tardiness(
         actual_arrival_time=actual_arrival_time,
         minutes_late=minutes_late,
     )
+
+    iso_clean = str(calendar_date_iso or "").strip()[:10]
+    try:
+        calendar_date = date.fromisoformat(iso_clean)
+    except ValueError as exc:
+        raise ValueError(
+            f"Invalid calendar_date_iso for tardiness record: {calendar_date_iso!r}."
+        ) from exc
+    effective_today = (
+        today.date()
+        if isinstance(today, datetime)
+        else (today if today is not None else get_hub_today())
+    )
+    if calendar_date > effective_today:
+        raise ValueError(
+            f"Cannot record tardiness for future date {iso_clean} "
+            f"(hub today is {effective_today.isoformat()})."
+        )
+
     if session is None:
         await init_db()
 
     norm_drv = normalize_driver_name(driver_name)
-    iso_clean = calendar_date_iso[:10]
 
     if not day_label:
-        try:
-            dt_obj = date.fromisoformat(iso_clean)
-            day_label = f"{dt_obj.strftime('%a')} {_ordinal(dt_obj.day)}"
-        except ValueError:
-            day_label = iso_clean
+        day_label = f"{calendar_date.strftime('%a')} {_ordinal(calendar_date.day)}"
 
     async def _run(db: AsyncSession) -> dict[str, Any]:
         resolved_week_of = week_of
@@ -756,9 +772,11 @@ def list_scheduled_shifts_for_date(
 
     rows_by_slot: dict[tuple[str, str, str, str], dict[str, Any]] = {}
     seen_driver_shift: set[tuple[str, str]] = set()
+    block_label_by_week: dict[str, str] = {}
 
     for source_lbl, b_res, is_live in all_blocks:
         wk_of = b_res.cycle_dates.week1_start.isoformat()
+        block_label_by_week.setdefault(wk_of, source_lbl)
         for day_idx, _wk_num, day_label, iso_date in b_res.cycle_dates.day_labels:
             if iso_date[:10] != iso_clean:
                 continue
@@ -874,7 +892,10 @@ def list_scheduled_shifts_for_date(
             "vehicle": veh_str,
             "shift_key": shf_key,
             "base_shift": base_shf,
-            "source_label": f"Cycle {co_ev.get('week_of', '')}".strip(),
+            "source_label": block_label_by_week.get(
+                str(co_ev.get("week_of") or ""),
+                f"Cycle {co_ev.get('week_of', '')}".strip(),
+            ),
             "is_live": True,
             "status": "Excused Absence" if co_excused else "Called Out",
             "has_callout": True,
