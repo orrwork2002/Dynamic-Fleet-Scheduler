@@ -11,20 +11,21 @@ from __future__ import annotations
 import ast
 import asyncio
 from collections.abc import Generator
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Self
 
 import pandas as pd
 import pytest
 import streamlit as st
-from sqlalchemy import event
+from sqlalchemy import event, func, select
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
     async_sessionmaker,
     create_async_engine,
 )
+from streamlit.testing.v1 import AppTest
 
 from src.auth import (
     SESSION_MANAGER_EMAIL_KEY,
@@ -37,6 +38,9 @@ from src.database import (
     CallOutRecordORM,
     DriverProfileORM,
     PerformanceArchivedDriverORM,
+    PerformanceExceptionORM,
+    SamsaraImportBatchORM,
+    SamsaraShiftRecordORM,
     TardinessRecordORM,
 )
 from src.performance_models import (
@@ -46,7 +50,10 @@ from src.performance_models import (
     PerformanceExceptionCategory,
 )
 from src.performance_service import (
+    PerformanceConflictError,
     create_performance_exception,
+    get_performance_exception,
+    get_performance_exception_audit_logs,
     soft_delete_performance_exception,
     update_performance_exception,
 )
@@ -125,13 +132,16 @@ def sqlite_env(
 
 
 @pytest.fixture(autouse=True)
-def _isolated_session(monkeypatch: pytest.MonkeyPatch) -> _AttrDict:
+def _isolated_session(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> _AttrDict:
     state = _AttrDict(db_read_error=False)
-    monkeypatch.setattr(st, "session_state", state)
     monkeypatch.setenv("DESIGNATED_MANAGER_EMAILS", "fleet.manager@example.com")
     monkeypatch.setenv("MANAGER_PIN", "987654")
     monkeypatch.setenv("DEV_DEMO_AUTH", "false")
-    monkeypatch.setattr(exc_mod, "run_async", lambda coro: asyncio.run(coro))
+    if "apptest" not in request.node.name:
+        monkeypatch.setattr(st, "session_state", state)
+        monkeypatch.setattr(exc_mod, "run_async", lambda coro: asyncio.run(coro))
     return state
 
 
@@ -282,9 +292,63 @@ def _install_fake_widgets(
             st.session_state[key] = val
         return val
 
+    def _text_input(
+        label: str,
+        value: str = "",
+        key: str | None = None,
+        **_kw: Any,
+    ) -> str:
+        del label
+        if key:
+            recorded["widget_keys"].append(key)
+        val = str(
+            values[key]
+            if key and key in values
+            else st.session_state.get(key, value)
+            if key
+            else value
+        )
+        if key:
+            st.session_state[key] = val
+        return val
+
+    def _number_input(
+        label: str,
+        value: int = 0,
+        key: str | None = None,
+        **_kw: Any,
+    ) -> int:
+        del label
+        if key:
+            recorded["widget_keys"].append(key)
+        val = int(
+            values[key]
+            if key and key in values
+            else st.session_state.get(key, value)
+            if key
+            else value
+        )
+        if key:
+            st.session_state[key] = val
+        return val
+
+    def _button(
+        label: str,
+        key: str | None = None,
+        **_kw: Any,
+    ) -> bool:
+        del label
+        if key:
+            recorded["widget_keys"].append(key)
+        return bool(values.get(key, False)) if key else False
+
     monkeypatch.setattr(st, "selectbox", _selectbox)
     monkeypatch.setattr(st, "checkbox", _checkbox)
     monkeypatch.setattr(st, "date_input", _date_input)
+    monkeypatch.setattr(st, "text_input", _text_input)
+    monkeypatch.setattr(st, "number_input", _number_input)
+    monkeypatch.setattr(st, "button", _button)
+    monkeypatch.setattr(st, "success", lambda *_a, **_kw: None)
     return recorded
 
 
@@ -357,6 +421,10 @@ async def _seed_incidents_fixture(
             notes="Bridge closure caused 12m delay",
         )
         session.add_all([recent_callout, old_callout, recent_tardy])
+        await session.flush()
+        recent_callout_id = int(recent_callout.id)
+        old_callout_id = int(old_callout.id)
+        recent_tardy_id = int(recent_tardy.id)
         await session.commit()
 
     # Operational exception (active) -> created then updated for multi-entry audit trail
@@ -446,6 +514,9 @@ async def _seed_incidents_fixture(
         "archived_exc_id": int(archived_exc.exception_id or 0),
         "old_exc_id": int(old_exc.exception_id or 0),
         "soft_deleted_exc_id": int(soft_deleted_exc.exception_id or 0),
+        "recent_callout_id": recent_callout_id,
+        "old_callout_id": old_callout_id,
+        "recent_tardy_id": recent_tardy_id,
         "old_date": _TODAY - timedelta(days=95),
     }
 
@@ -896,3 +967,699 @@ def test_34a_session_keys_namespace_logout_purge_and_ast_boundary(
             assert not node.module.startswith(forbidden_prefixes), (
                 f"Forbidden from-import in UI view: {node.module}"
             )
+
+
+# ==============================================================================
+# ROW 34b TESTS — CREATE, EDIT, SOFT DELETE, RECLASSIFY, RACES & REAL APPTEST
+# ==============================================================================
+
+
+async def _seed_two_same_day_shifts(
+    factory: async_sessionmaker[AsyncSession],
+    *,
+    shift_date: date,
+) -> dict[str, Any]:
+    """Seeds two distinct same-day SamsaraShiftRecordORM rows (S1 AM, S2 PM) for Alex."""
+    async with factory() as session:
+        batch = SamsaraImportBatchORM(
+            status="committed",
+            window_start_date=shift_date,
+            window_end_date=shift_date,
+            source_basenames_json=["shifts.csv"],
+            file_sha256_hashes_json={"shifts.csv": "sha-34b"},
+            content_set_digest="digest_34b_same_day",
+            preview_digest="preview_34b_same_day",
+            inserted_shift_count=2,
+            actor="fleet.manager@example.com",
+            committed_at=datetime(2026, 12, 21, 18, 0, tzinfo=UTC),
+        )
+        session.add(batch)
+        await session.flush()
+
+        s1 = SamsaraShiftRecordORM(
+            canonical_driver_key="scheduler:alex",
+            shift_date=shift_date,
+            natural_shift_key=f"{shift_date.isoformat()}|scheduler:alex|s1-am",
+            driving_seconds=18_000,
+            break_seconds=1_800,
+            on_duty_seconds=21_600,
+            speeding_seconds=0,
+            speed_tracked_seconds=18_000,
+            on_duty_start_at=datetime(2026, 12, 20, 14, 0, tzinfo=UTC),
+            first_drive_departure_at=datetime(2026, 12, 20, 14, 15, tzinfo=UTC),
+            duty_record_incomplete=False,
+            source_import_batch_id=batch.id,
+            last_updated_batch_id=batch.id,
+        )
+        s2 = SamsaraShiftRecordORM(
+            canonical_driver_key="scheduler:alex",
+            shift_date=shift_date,
+            natural_shift_key=f"{shift_date.isoformat()}|scheduler:alex|s2-pm",
+            driving_seconds=19_800,
+            break_seconds=1_800,
+            on_duty_seconds=23_400,
+            speeding_seconds=0,
+            speed_tracked_seconds=19_800,
+            on_duty_start_at=datetime(2026, 12, 20, 22, 30, tzinfo=UTC),
+            first_drive_departure_at=datetime(2026, 12, 20, 22, 45, tzinfo=UTC),
+            duty_record_incomplete=False,
+            source_import_batch_id=batch.id,
+            last_updated_batch_id=batch.id,
+        )
+        session.add_all([s1, s2])
+        await session.flush()
+        s1_id, s2_id = int(s1.id), int(s2.id)
+        await session.commit()
+    return {
+        "s1_id": s1_id,
+        "s1_key": f"{shift_date.isoformat()}|scheduler:alex|s1-am",
+        "s2_id": s2_id,
+        "s2_key": f"{shift_date.isoformat()}|scheduler:alex|s2-pm",
+    }
+
+
+async def _table_counts(factory: async_sessionmaker[AsyncSession]) -> dict[str, int]:
+    async with factory() as session:
+        co_n = int(
+            (
+                await session.execute(
+                    select(func.count()).select_from(CallOutRecordORM)
+                )
+            ).scalar_one()
+        )
+        td_n = int(
+            (
+                await session.execute(
+                    select(func.count()).select_from(TardinessRecordORM)
+                )
+            ).scalar_one()
+        )
+        ex_n = int(
+            (
+                await session.execute(
+                    select(func.count()).select_from(PerformanceExceptionORM)
+                )
+            ).scalar_one()
+        )
+    return {"callout": co_n, "tardiness": td_n, "exception": ex_n}
+
+
+@pytest.mark.parametrize(
+    "bad_ctx,ambient_mgr",
+    [
+        (None, True),
+        (_UNAUTH, False),
+        (_DRV_NO_PIN, False),
+        (_DRV_PIN, False),
+    ],
+)
+def test_34b_mutation_rbac_fail_closed_before_any_sql(
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+    bad_ctx: AuthContext | None,
+    ambient_mgr: bool,
+) -> None:
+    """Every 34b mutation helper and shift loader rejects unauthorized callers with 0 SQL."""
+    engine, factory = sqlite_env
+    if ambient_mgr:
+        st.session_state[SESSION_MANAGER_EMAIL_KEY] = "fleet.manager@example.com"
+
+    executed, listener = _track_sql(engine)
+    try:
+        with pytest.raises(AuthorizationError):
+            exc_mod.load_driver_shifts_for_date(
+                "scheduler:alex",
+                _TODAY,
+                auth_context=bad_ctx,
+                session_factory=factory,
+            )
+        with pytest.raises(AuthorizationError):
+            exc_mod.submit_create_performance_exception(
+                driver_identity="scheduler:alex",
+                shift_date=_TODAY,
+                category=PerformanceExceptionCategory.VEHICLE_FAILURE,
+                is_excused=True,
+                exclusion_flags=ExceptionExclusionFlags(),
+                auth_context=bad_ctx,
+                session_factory=factory,
+            )
+        with pytest.raises(AuthorizationError):
+            exc_mod.submit_update_performance_exception(
+                1,
+                expected_version=1,
+                notes="nope",
+                auth_context=bad_ctx,
+                session_factory=factory,
+            )
+        with pytest.raises(AuthorizationError):
+            exc_mod.submit_soft_delete_performance_exception(
+                1,
+                expected_version=1,
+                notes="nope",
+                auth_context=bad_ctx,
+                session_factory=factory,
+            )
+        with pytest.raises(AuthorizationError):
+            exc_mod.submit_reclassify_attendance_incident(
+                incident_kind="callout",
+                record_id=1,
+                is_excused=True,
+                expected_is_excused=False,
+                auth_context=bad_ctx,
+                session_factory=factory,
+            )
+        assert executed == [], (
+            f"Expected 0 SQL for unauthorized 34b calls, got {executed}"
+        )
+    finally:
+        _untrack_sql(engine, listener)
+
+
+def test_34b_degraded_db_refuses_all_writes_before_sql(
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    """When db_degraded=True (or db_read_error=True), all 4 mutation helpers refuse writes with 0 SQL."""
+    engine, factory = sqlite_env
+    st.session_state["db_read_error"] = True
+    executed, listener = _track_sql(engine)
+    try:
+        with pytest.raises(RuntimeError):
+            exc_mod.submit_create_performance_exception(
+                driver_identity="scheduler:alex",
+                shift_date=_TODAY,
+                category=PerformanceExceptionCategory.VEHICLE_FAILURE,
+                is_excused=True,
+                exclusion_flags=ExceptionExclusionFlags(),
+                auth_context=_MGR,
+                db_degraded=True,
+                session_factory=factory,
+            )
+        with pytest.raises(RuntimeError):
+            exc_mod.submit_update_performance_exception(
+                1,
+                expected_version=1,
+                notes="blocked",
+                auth_context=_MGR,
+                db_degraded=True,
+                session_factory=factory,
+            )
+        with pytest.raises(RuntimeError):
+            exc_mod.submit_soft_delete_performance_exception(
+                1,
+                expected_version=1,
+                auth_context=_MGR,
+                db_degraded=True,
+                session_factory=factory,
+            )
+        with pytest.raises(RuntimeError):
+            exc_mod.submit_reclassify_attendance_incident(
+                incident_kind="callout",
+                record_id=1,
+                is_excused=True,
+                expected_is_excused=False,
+                auth_context=_MGR,
+                db_degraded=True,
+                session_factory=factory,
+            )
+        assert executed == [], f"Expected 0 SQL when db_degraded=True, got {executed}"
+    finally:
+        _untrack_sql(engine, listener)
+
+
+def test_34b_category_defaults_other_custom_reason_and_five_independent_flags(
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    """Category defaults match D-014g, OTHER requires custom_reason, and all 5 flags persist independently."""
+    engine, factory = sqlite_env
+    asyncio.run(_seed_incidents_fixture(factory))
+
+    # Vehicle failure defaults: excused=True + 4 operational exclusions (punctuality=False)
+    vf_flags = ExceptionExclusionFlags.default_for_category(
+        PerformanceExceptionCategory.VEHICLE_FAILURE
+    )
+    assert (
+        ExceptionExclusionFlags.default_is_excused(
+            PerformanceExceptionCategory.VEHICLE_FAILURE
+        )
+        is True
+    )
+    assert vf_flags == ExceptionExclusionFlags(
+        exclude_from_attendance=True,
+        exclude_from_punctuality=False,
+        exclude_from_drive_time=True,
+        exclude_from_target_rate=True,
+        exclude_from_incomplete_rate=True,
+    )
+
+    # OTHER without custom_reason rejected BEFORE SQL
+    executed, listener = _track_sql(engine)
+    try:
+        with pytest.raises(ValueError, match="custom_reason"):
+            exc_mod.submit_create_performance_exception(
+                driver_identity="scheduler:alex",
+                shift_date=date(2026, 12, 21),
+                category=PerformanceExceptionCategory.OTHER,
+                is_excused=True,
+                exclusion_flags=ExceptionExclusionFlags(),
+                custom_reason="   ",
+                auth_context=_MGR,
+                session_factory=factory,
+            )
+        assert executed == [], "Blank custom_reason for OTHER must fail before SQL"
+    finally:
+        _untrack_sql(engine, listener)
+
+    # Persist all 5 independent exclusion flags individually (non-default combo)
+    custom_flags = ExceptionExclusionFlags(
+        exclude_from_attendance=False,
+        exclude_from_punctuality=True,
+        exclude_from_drive_time=False,
+        exclude_from_target_rate=True,
+        exclude_from_incomplete_rate=False,
+    )
+    created = exc_mod.submit_create_performance_exception(
+        driver_identity="scheduler:alex",
+        shift_date=date(2026, 12, 21),
+        category=PerformanceExceptionCategory.OTHER,
+        is_excused=True,
+        exclusion_flags=custom_flags,
+        custom_reason="Custom yard dispatch hold",
+        duration_minutes=40,
+        notes="Independent 5-flag verification",
+        auth_context=_MGR,
+        session_factory=factory,
+    )
+    assert created is not None
+    assert created.exception_id is not None
+    reloaded = asyncio.run(
+        get_performance_exception(
+            created.exception_id, auth_context=_MGR, session_factory=factory
+        )
+    )
+    assert reloaded.exclusion_flags == custom_flags
+    assert reloaded.custom_reason == "Custom yard dispatch hold"
+    assert reloaded.duration_minutes == 40
+
+
+def test_34b_exact_shift_targeting_same_day_two_shifts(
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    """When a driver has 2 same-day shifts (S1, S2), linking to S2 binds strictly to S2.id + S2.natural_shift_key."""
+    _engine, factory = sqlite_env
+    asyncio.run(_seed_incidents_fixture(factory))
+    target_date = date(2026, 12, 20)
+    shifts_seeded = asyncio.run(
+        _seed_two_same_day_shifts(factory, shift_date=target_date)
+    )
+
+    day_shifts = exc_mod.load_driver_shifts_for_date(
+        "scheduler:alex",
+        target_date,
+        auth_context=_MGR,
+        session_factory=factory,
+    )
+    assert len(day_shifts) == 2
+    by_key = {s.natural_shift_key: s for s in day_shifts}
+    s2 = by_key[shifts_seeded["s2_key"]]
+    assert s2.shift_record_id == shifts_seeded["s2_id"]
+
+    created = exc_mod.submit_create_performance_exception(
+        driver_identity="scheduler:alex",
+        shift_date=target_date,
+        category=PerformanceExceptionCategory.VEHICLE_FAILURE,
+        is_excused=True,
+        exclusion_flags=ExceptionExclusionFlags.default_for_category(
+            PerformanceExceptionCategory.VEHICLE_FAILURE
+        ),
+        linked_shift_record_id=s2.shift_record_id,
+        linked_logical_shift_key=s2.natural_shift_key,
+        notes="Linked strictly to S2 PM shift",
+        auth_context=_MGR,
+        session_factory=factory,
+    )
+    assert created is not None
+    assert created.exception_id is not None
+    assert created.linked_shift_record_id == shifts_seeded["s2_id"]
+    assert created.linked_logical_shift_key == shifts_seeded["s2_key"]
+    assert created.linked_shift_record_id != shifts_seeded["s1_id"]
+
+
+def test_34b_two_session_stale_manager_race_update_soft_delete_and_reclassify(
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    """Stale manager update, soft-delete, and attendance reclassification raise PerformanceConflictError preserving Manager B's state."""
+    _engine, factory = sqlite_env
+    seeded = asyncio.run(_seed_incidents_fixture(factory))
+    mgr_b = AuthContext.manager("manager.b@example.com", passcode_version=1)
+
+    # Create fresh v1 exception seen by both Manager A and Manager B
+    v1 = exc_mod.submit_create_performance_exception(
+        driver_identity="scheduler:alex",
+        shift_date=date(2026, 12, 20),
+        category=PerformanceExceptionCategory.MANAGEMENT_DIRECTED,
+        is_excused=True,
+        exclusion_flags=ExceptionExclusionFlags.default_for_category(
+            PerformanceExceptionCategory.MANAGEMENT_DIRECTED
+        ),
+        notes="Initial v1 note",
+        auth_context=_MGR,
+        session_factory=factory,
+    )
+    assert v1 is not None and v1.exception_id is not None
+    assert v1.version == 1
+
+    # Manager B updates v1 -> v2
+    v2 = exc_mod.submit_update_performance_exception(
+        v1.exception_id,
+        expected_version=1,
+        notes="Manager B authoritative v2 note",
+        auth_context=mgr_b,
+        session_factory=factory,
+    )
+    assert v2 is not None and v2.version == 2
+
+    # Manager A tries stale update with expected_version=1 -> conflict!
+    with pytest.raises(PerformanceConflictError):
+        exc_mod.submit_update_performance_exception(
+            v1.exception_id,
+            expected_version=1,
+            notes="Manager A stale overwrite attempt",
+            auth_context=_MGR,
+            session_factory=factory,
+        )
+
+    # Manager A tries stale soft-delete with expected_version=1 -> conflict!
+    with pytest.raises(PerformanceConflictError):
+        exc_mod.submit_soft_delete_performance_exception(
+            v1.exception_id,
+            expected_version=1,
+            notes="Manager A stale delete attempt",
+            auth_context=_MGR,
+            session_factory=factory,
+        )
+
+    # Confirm Manager B's v2 state is preserved intact
+    current = asyncio.run(
+        get_performance_exception(
+            v1.exception_id, auth_context=_MGR, session_factory=factory
+        )
+    )
+    assert current.version == 2
+    assert current.is_active is True
+    assert current.notes == "Manager B authoritative v2 note"
+
+    # Attendance stale race: Manager B flips recent_callout False -> True
+    co_id = seeded["recent_callout_id"]
+    reclass_b = exc_mod.submit_reclassify_attendance_incident(
+        incident_kind="callout",
+        record_id=co_id,
+        is_excused=True,
+        expected_is_excused=False,
+        incident_category="excused_sick",
+        notes="Manager B excused",
+        auth_context=mgr_b,
+        session_factory=factory,
+    )
+    assert reclass_b is not None and reclass_b.is_excused is True
+
+    # Manager A submits stale expected_is_excused=False -> PerformanceConflictError
+    with pytest.raises(PerformanceConflictError):
+        exc_mod.submit_reclassify_attendance_incident(
+            incident_kind="callout",
+            record_id=co_id,
+            is_excused=True,
+            expected_is_excused=False,
+            incident_category="excused_other",
+            notes="Manager A stale reclass",
+            auth_context=_MGR,
+            session_factory=factory,
+        )
+
+
+def test_34b_in_place_reclassification_outside_rolling_window_zero_duplicates(
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    """Reclassifying 95-day-old callout and recent tardiness updates in place with ZERO duplicate ledger/exception rows."""
+    _engine, factory = sqlite_env
+    seeded = asyncio.run(_seed_incidents_fixture(factory))
+    counts_before = asyncio.run(_table_counts(factory))
+
+    # Reclassify 95-day-old call-out (outside default 60-day rolling filter): True -> False
+    updated_co = exc_mod.submit_reclassify_attendance_incident(
+        incident_kind="callout",
+        record_id=seeded["old_callout_id"],
+        is_excused=False,
+        expected_is_excused=True,
+        notes="Audit review reclassified historic call-out",
+        auth_context=_MGR,
+        session_factory=factory,
+    )
+    assert updated_co is not None
+    assert updated_co.is_excused is False
+    assert updated_co.incident_category == "unexcused_callout"
+
+    # Reclassify recent tardiness: True -> False
+    updated_td = exc_mod.submit_reclassify_attendance_incident(
+        incident_kind="tardiness",
+        record_id=seeded["recent_tardy_id"],
+        is_excused=False,
+        expected_is_excused=True,
+        notes="Reclassified tardiness in place",
+        auth_context=_MGR,
+        session_factory=factory,
+    )
+    assert updated_td is not None
+    assert updated_td.is_excused is False
+    assert updated_td.incident_category == "unexcused_tardy"
+
+    # Assert 100% unchanged row counts across ALL 3 tables (zero duplicates!)
+    counts_after = asyncio.run(_table_counts(factory))
+    assert counts_after == counts_before
+
+
+def test_34b_soft_delete_and_audit_trail_visibility(
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    """Soft delete marks is_active=False, appends soft_delete audit log, and toggles visibility cleanly."""
+    _engine, factory = sqlite_env
+    seeded = asyncio.run(_seed_incidents_fixture(factory))
+    target_id = seeded["archived_exc_id"]
+
+    deleted = exc_mod.submit_soft_delete_performance_exception(
+        target_id,
+        expected_version=1,
+        notes="Soft deleted during review",
+        auth_context=_MGR,
+        session_factory=factory,
+    )
+    assert deleted is not None
+    assert deleted.is_active is False
+    assert deleted.version == 2
+
+    audits = asyncio.run(
+        get_performance_exception_audit_logs(
+            target_id, auth_context=_MGR, session_factory=factory
+        )
+    )
+    assert [a.action for a in audits] == ["create", "soft_delete"]
+
+    active_list = exc_mod.load_unified_incidents(
+        window=None, include_inactive=False, auth_context=_MGR, session_factory=factory
+    )
+    assert all(
+        not (i.source_kind == "performance_exception" and i.record_id == target_id)
+        for i in active_list
+    )
+
+    all_list = exc_mod.load_unified_incidents(
+        window=None, include_inactive=True, auth_context=_MGR, session_factory=factory
+    )
+    matched = [
+        i
+        for i in all_list
+        if i.source_kind == "performance_exception" and i.record_id == target_id
+    ]
+    assert len(matched) == 1
+    assert matched[0].is_active is False
+
+
+def test_34b_real_streamlit_apptest_end_to_end_flows(
+    tmp_path: Path,
+) -> None:
+    """Real Streamlit 1.68.0 AppTest exercises create/category-defaults/edit/soft-delete/reclassify with zero exceptions."""
+    db_file = tmp_path / "perf_exc_34b_apptest.db"
+    db_url = f"sqlite+aiosqlite:///{db_file.as_posix()}"
+
+    async def _prepare() -> dict[str, Any]:
+        eng = create_async_engine(db_url)
+        _enable_sqlite_fks(eng)
+        async with eng.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        fac = async_sessionmaker(
+            bind=eng, class_=AsyncSession, expire_on_commit=False, autoflush=False
+        )
+        seeded = await _seed_incidents_fixture(fac)
+        await eng.dispose()
+        return seeded
+
+    seeded = asyncio.run(_prepare())
+
+    def _app_script(db_url_arg: str, today_iso: str) -> None:
+        import asyncio as _asyncio
+        from datetime import date as _date
+        from typing import Any as _Any
+
+        from sqlalchemy import event as _event
+        from sqlalchemy.ext.asyncio import (
+            AsyncSession as _AsyncSession,
+        )
+        from sqlalchemy.ext.asyncio import (
+            async_sessionmaker as _async_sessionmaker,
+        )
+        from sqlalchemy.ext.asyncio import (
+            create_async_engine as _create_async_engine,
+        )
+
+        from src.auth import AuthContext as _AuthContext
+        from src.ui import performance_exceptions_view as _view
+
+        _eng = _create_async_engine(db_url_arg)
+
+        @_event.listens_for(_eng.sync_engine, "connect")
+        def _on_conn(dbapi_conn: _Any, _rec: _Any) -> None:
+            cur = dbapi_conn.cursor()
+            cur.execute("PRAGMA foreign_keys=ON")
+            cur.close()
+
+        _fac = _async_sessionmaker(
+            bind=_eng, class_=_AsyncSession, expire_on_commit=False, autoflush=False
+        )
+        _ctx = _AuthContext.manager("fleet.manager@example.com", passcode_version=1)
+        try:
+            _view.render_performance_exceptions_view(
+                auth_context=_ctx,
+                session_factory=_fac,
+                as_of_date=_date.fromisoformat(today_iso),
+                async_runner=_asyncio.run,
+            )
+        finally:
+            _asyncio.run(_eng.dispose())
+
+    at = AppTest.from_function(
+        _app_script,
+        kwargs={"db_url_arg": db_url, "today_iso": _TODAY.isoformat()},
+    )
+    at.run(timeout=15)
+    assert list(at.exception) == []
+
+    # 1. Change create category to vehicle_failure -> verify auto-defaults populate without post-widget mutation error
+    vf_idx = list(PerformanceExceptionCategory).index(
+        PerformanceExceptionCategory.VEHICLE_FAILURE
+    )
+    at.selectbox(key="perf_exc_create_category").select_index(vf_idx).run(timeout=15)
+    assert list(at.exception) == []
+    assert at.checkbox(key="perf_exc_create_is_excused").value is True
+    assert at.checkbox(key="perf_exc_create_excl_attendance").value is True
+    assert at.checkbox(key="perf_exc_create_excl_punctuality").value is False
+    assert at.checkbox(key="perf_exc_create_excl_drive_time").value is True
+
+    # Toggle punctuality flag independently & create exception
+    at.checkbox(key="perf_exc_create_excl_punctuality").check().run(timeout=15)
+    at.text_input(key="perf_exc_create_notes").input("Created via AppTest 34b").run(
+        timeout=15
+    )
+    at.button(key="perf_exc_btn_create_submit").click().run(timeout=15)
+    assert list(at.exception) == []
+
+    # 2. Edit an existing exception & save changes
+    at.text_input(key="perf_exc_edit_notes").input("Edited via AppTest 34b").run(
+        timeout=15
+    )
+    at.button(key="perf_exc_btn_edit_save").click().run(timeout=15)
+    assert list(at.exception) == []
+
+    # 3. Soft delete selected exception
+    at.button(key="perf_exc_btn_soft_delete").click().run(timeout=15)
+    assert list(at.exception) == []
+
+    # 4. Switch to All History (Outside Rolling) and reclassify the 95-day-old call-out
+    at.selectbox(key="perf_exc_date_mode").select("All History (Outside Rolling)").run(
+        timeout=15
+    )
+    assert list(at.exception) == []
+    reclass_sb = at.selectbox(key="perf_exc_reclass_target_key")
+    old_co_idx = next(
+        idx
+        for idx, opt in enumerate(reclass_sb.options)
+        if f"Call-Out Ledger #{seeded['old_callout_id']}" in str(opt)
+    )
+    reclass_sb.select_index(old_co_idx).run(timeout=15)
+    assert list(at.exception) == []
+    at.checkbox(key="perf_exc_reclass_is_excused").uncheck().run(timeout=15)
+    at.button(key="perf_exc_btn_reclass_save").click().run(timeout=15)
+    assert list(at.exception) == []
+
+    # Verify all session keys owned by view are strictly perf_exc_*
+    non_exc_keys = [
+        k
+        for k in at.session_state._state.filtered_state
+        if not str(k).startswith("perf_exc_")
+    ]
+    assert non_exc_keys == [], (
+        f"Unexpected non-perf_exc_ keys in AppTest: {non_exc_keys}"
+    )
+
+
+def test_34b_edit_clear_duration_and_partial_update_preserve_fields(
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    """Explicit duration_minutes=None clears DB value; omitted duration/custom_reason preserves existing values."""
+    _engine, factory = sqlite_env
+    seeded = asyncio.run(_seed_incidents_fixture(factory))
+
+    # (a) Seeded updated_exc_id has duration_minutes=105, version=2 -> explicit None clears it to None
+    before = asyncio.run(
+        get_performance_exception(
+            seeded["updated_exc_id"], auth_context=_MGR, session_factory=factory
+        )
+    )
+    assert before.duration_minutes == 105
+    cleared = exc_mod.submit_update_performance_exception(
+        seeded["updated_exc_id"],
+        expected_version=before.version,
+        duration_minutes=None,
+        auth_context=_MGR,
+        session_factory=factory,
+    )
+    assert cleared.duration_minutes is None
+    reloaded_cleared = asyncio.run(
+        get_performance_exception(
+            seeded["updated_exc_id"], auth_context=_MGR, session_factory=factory
+        )
+    )
+    assert reloaded_cleared.duration_minutes is None
+
+    # (b) Partial update on OTHER exception omitting custom_reason & duration_minutes preserves both
+    other_created = exc_mod.submit_create_performance_exception(
+        driver_identity="scheduler:alex",
+        shift_date=date(2026, 12, 21),
+        category=PerformanceExceptionCategory.OTHER,
+        is_excused=True,
+        exclusion_flags=ExceptionExclusionFlags(),
+        custom_reason="Yard gate outage",
+        duration_minutes=55,
+        notes="Initial other note",
+        auth_context=_MGR,
+        session_factory=factory,
+    )
+    assert other_created.exception_id is not None
+    partial_updated = exc_mod.submit_update_performance_exception(
+        other_created.exception_id,
+        expected_version=other_created.version,
+        category=PerformanceExceptionCategory.OTHER,
+        notes="Updated note only",
+        auth_context=_MGR,
+        session_factory=factory,
+    )
+    assert partial_updated.custom_reason == "Yard gate outage"
+    assert partial_updated.duration_minutes == 55
+    assert partial_updated.notes == "Updated note only"
