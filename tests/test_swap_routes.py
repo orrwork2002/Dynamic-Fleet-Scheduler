@@ -4700,3 +4700,105 @@ async def test_approval_revalidation_past_dates_cross_block_archived_decline_and
         assert swp113 is not None and swp113.status == "Declined"
         swp116 = await verify_sess.get(SwapRequest, "SWP-116")
         assert swp116 is not None and swp116.status == "Declined"
+
+
+@pytest.mark.asyncio
+async def test_submit_time_off_persists_validated_pto_day_indices_bounds(
+    async_db_session: AsyncSession,
+) -> None:
+    """
+    Regression test (Medium #2):
+    When submitting a `time_off` request with valid `ptoDayIndices`, `submit_swap_request_db`
+    must persist `validated.d1_day_idx` / `validated.d2_day_idx` (the canonical sorted bounds
+    of `ptoDayIndices`) instead of raw conflicting or out-of-range `driver1DayIdx` / `driver2DayIdx`.
+    """
+    await _seed_primary_and_stacked_blocks(
+        async_db_session,
+        primary_start=date(2026, 12, 9),
+        primary_assignments=[
+            (2, "102", "Morning", "Alex"),
+            (3, "102", "Morning", "Alex"),
+        ],
+    )
+    pinned_today = date(2026, 12, 11)  # Day 2 = Dec 11
+
+    # Case 1: Out-of-range driver1DayIdx (-1) and driver2DayIdx (99) with valid unsorted ptoDayIndices
+    res_oob = await submit_swap_request_db(
+        SwapRequestCreatePayload(
+            weekOf="2026-12-09",
+            driver1="Alex",
+            driver2=TIME_OFF_PARTNER_KEY,
+            requestKind="time_off",
+            driver1DayIdx=-1,
+            driver2DayIdx=99,
+            ptoDayIndices=[4, 2, 3],
+            vacatedSlots=[{"day_idx": 2, "shift": "Morning", "vehicle": "102"}],
+            notes="Family event",
+        ),
+        async_db_session,
+        auth_context=_MGR_CTX,
+        today=pinned_today,
+    )
+    assert res_oob.success is True
+    assert res_oob.request.driver1DayIdx == 2
+    assert res_oob.request.driver2DayIdx == 4
+    assert res_oob.request.ptoDayIndices == [2, 3, 4]
+    assert "Day -1" not in (res_oob.request.driver1Day or "")
+
+    orm_oob = await async_db_session.get(SwapRequest, res_oob.id)
+    assert orm_oob is not None
+    assert orm_oob.driver1DayIdx == 2
+    assert orm_oob.driver2DayIdx == 4
+    assert orm_oob.pto_day_indices == [2, 3, 4]
+    assert orm_oob.vacated_slots == [
+        {"day_idx": 2, "shift": "Morning", "vehicle": "102"}
+    ]
+
+    # Case 2: Conflicting past/in-range driver1DayIdx (0) and driver2DayIdx (13) with valid ptoDayIndices [5, 6]
+    res_conflict = await submit_swap_request_db(
+        SwapRequestCreatePayload(
+            weekOf="2026-12-09",
+            driver1="Alex",
+            driver2=TIME_OFF_PARTNER_KEY,
+            requestKind="time_off",
+            driver1DayIdx=0,
+            driver2DayIdx=13,
+            ptoDayIndices=[5, 6],
+            vacatedSlots=[],
+            notes="Personal days",
+        ),
+        async_db_session,
+        auth_context=_MGR_CTX,
+        today=pinned_today,
+    )
+    assert res_conflict.request.driver1DayIdx == 5
+    assert res_conflict.request.driver2DayIdx == 6
+    assert res_conflict.request.ptoDayIndices == [5, 6]
+
+    orm_conflict = await async_db_session.get(SwapRequest, res_conflict.id)
+    assert orm_conflict is not None
+    assert orm_conflict.driver1DayIdx == 5
+    assert orm_conflict.driver2DayIdx == 6
+    assert orm_conflict.pto_day_indices == [5, 6]
+
+    # Approve Case 1 and verify schedule vacation & unavailable_days reflect only [2, 3, 4]
+    approved = await update_swap_status_db(
+        res_oob.id,
+        SwapStatusUpdatePayload(status="Approved"),
+        async_db_session,
+        auth_context=_MGR_CTX,
+        today=pinned_today,
+    )
+    assert approved.status == "Approved"
+    assert approved.scheduleUpdated is True
+
+    meta1 = await async_db_session.get(ActiveScheduleMetadataORM, 1)
+    assert meta1 is not None
+    assert meta1.grid_lookup_serialized.get("2|102|Morning") == OPEN_SHIFT_LABEL
+
+    alex_orm = await async_db_session.get(DriverProfileORM, "Alex")
+    assert alex_orm is not None
+    unavail = set(alex_orm.to_domain().unavailable_days)
+    assert {2, 3, 4}.issubset(unavail)
+    assert -1 not in unavail
+    assert 99 not in unavail
