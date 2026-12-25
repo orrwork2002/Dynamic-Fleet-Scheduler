@@ -3228,7 +3228,8 @@ def test_33b_real_streamlit_apptest_yellow_ack_commit_and_error_reset(
             def getvalue(self) -> bytes:
                 return self._data
 
-        _st.file_uploader = lambda *_a, **_kw: [
+        _orig_file_uploader = _st.file_uploader
+        _st.file_uploader = lambda *_a, **_kw: [  # type: ignore[assignment]
             _Upload("yellow_app.csv", csv_bytes_arg)
         ]
 
@@ -3250,15 +3251,19 @@ def test_33b_real_streamlit_apptest_yellow_ack_commit_and_error_reset(
             finally:
                 await eng.dispose()
 
-        _view.render_samsara_import_view(
-            auth_context=_AuthContext.manager(
-                "fleet.manager@example.com", passcode_version=1
-            ),
-            session_factory=_sf,
-            as_of_date=_date(2026, 12, 22),
-            async_runner=_run_coro,
-        )
+        try:
+            _view.render_samsara_import_view(
+                auth_context=_AuthContext.manager(
+                    "fleet.manager@example.com", passcode_version=1
+                ),
+                session_factory=_sf,
+                as_of_date=_date(2026, 12, 22),
+                async_runner=_run_coro,
+            )
+        finally:
+            _st.file_uploader = _orig_file_uploader
 
+    orig_file_uploader = st.file_uploader
     at = AppTest.from_function(
         _app_script, args=(db_url, yellow_csv_bytes), default_timeout=30
     )
@@ -3307,6 +3312,7 @@ def test_33b_real_streamlit_apptest_yellow_ack_commit_and_error_reset(
     at.run()
     assert not at.exception
     assert asyncio.run(_count_final()) == (1, 1)
+    assert st.file_uploader is orig_file_uploader
 
 
 # ---------------------------------------------------------------------------
@@ -3872,7 +3878,8 @@ def test_33c_real_streamlit_apptest_undo_confirmation_and_post_undo_rerun(
         from src.auth import AuthContext as _AuthContext
         from src.ui import samsara_import_view as _view
 
-        _st.file_uploader = lambda *_a, **_kw: []
+        _orig_file_uploader = _st.file_uploader
+        _st.file_uploader = lambda *_a, **_kw: []  # type: ignore[assignment]
 
         def _run_coro(coro: _Any) -> _Any:
             return _asyncio.run(coro)
@@ -3892,15 +3899,19 @@ def test_33c_real_streamlit_apptest_undo_confirmation_and_post_undo_rerun(
             finally:
                 await eng.dispose()
 
-        _view.render_samsara_import_view(
-            auth_context=_AuthContext.manager(
-                "fleet.manager@example.com", passcode_version=1
-            ),
-            session_factory=_sf,
-            as_of_date=_date(2026, 12, 22),
-            async_runner=_run_coro,
-        )
+        try:
+            _view.render_samsara_import_view(
+                auth_context=_AuthContext.manager(
+                    "fleet.manager@example.com", passcode_version=1
+                ),
+                session_factory=_sf,
+                as_of_date=_date(2026, 12, 22),
+                async_runner=_run_coro,
+            )
+        finally:
+            _st.file_uploader = _orig_file_uploader
 
+    orig_file_uploader = st.file_uploader
     at = AppTest.from_function(_app_script, args=(db_url,), default_timeout=30)
 
     # Run 1: History renders durable Committed batch; confirm checkbox False, Undo disabled
@@ -3929,3 +3940,4 @@ def test_33c_real_streamlit_apptest_undo_confirmation_and_post_undo_rerun(
     assert not at.exception
     assert not any(b.key == f"samsara_undo_btn_{batch_id}" for b in at.button)
     assert asyncio.run(_final_counts()) == (0, 2, "rolled_back")
+    assert st.file_uploader is orig_file_uploader
