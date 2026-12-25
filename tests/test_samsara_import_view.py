@@ -1,8 +1,8 @@
-"""Tests for Manager-only Samsara CSV import view (`src/ui/samsara_import_view.py`, Rows 32a–33a).
+"""Tests for Manager-only Samsara CSV import view (`src/ui/samsara_import_view.py`, Rows 32a–33b).
 
 Executes against real async SQLite, real `tests/fixtures/scorecards/` CSVs, and real
-`src/samsara_preview.py` / `src/samsara_csv.py` (zero mocked local `src/` services),
-mocking only the Streamlit widget boundary.
+`src/samsara_preview.py` / `src/samsara_import_service.py` / `src/samsara_csv.py`
+(zero mocked local `src/` services), mocking only the Streamlit widget boundary.
 """
 
 from __future__ import annotations
@@ -12,7 +12,7 @@ import asyncio
 import csv
 import hashlib
 import io
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Awaitable
 from contextlib import asynccontextmanager
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -22,7 +22,7 @@ import pandas as pd
 import pytest
 import pytest_asyncio
 import streamlit as st
-from sqlalchemy import event, select
+from sqlalchemy import event, func, select, text
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -40,6 +40,7 @@ from src.database import (
     Base,
     DriverProfileORM,
     PerformanceArchivedDriverORM,
+    RankingSnapshotORM,
     SamsaraDriverMappingORM,
     SamsaraImportBatchORM,
     SamsaraShiftRecordORM,
@@ -58,6 +59,10 @@ from src.samsara_csv import (
     compute_batch_source_digest,
     compute_file_sha256,
     compute_natural_shift_key,
+)
+from src.samsara_import_service import (
+    SamsaraImportBlockedError,
+    SamsaraImportStalePreviewError,
 )
 from src.ui import samsara_import_view as imp_mod
 
@@ -88,6 +93,42 @@ _WRITE_SQL_PREFIXES = (
 
 
 class _AttrDict(dict[str, Any]):
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        object.__setattr__(self, "_locked_widget_keys", set())
+
+    def lock_widget_key(self, key: str) -> None:
+        locked: set[str] = object.__getattribute__(self, "_locked_widget_keys")
+        locked.add(key)
+
+    def clear_locked_widget_keys(self) -> None:
+        locked: set[str] = object.__getattribute__(self, "_locked_widget_keys")
+        locked.clear()
+
+    def __setitem__(self, key: str, value: Any) -> None:
+        locked: set[str] = object.__getattribute__(self, "_locked_widget_keys")
+        if key in locked:
+            raise RuntimeError(
+                f"StreamlitWidgetAlreadyInstantiatedError: cannot mutate widget key {key!r} after instantiation"
+            )
+        super().__setitem__(key, value)
+
+    def __delitem__(self, key: str) -> None:
+        locked: set[str] = object.__getattribute__(self, "_locked_widget_keys")
+        if key in locked:
+            raise RuntimeError(
+                f"StreamlitWidgetAlreadyInstantiatedError: cannot delete widget key {key!r} after instantiation"
+            )
+        super().__delitem__(key)
+
+    def pop(self, key: str, *args: Any) -> Any:
+        locked: set[str] = object.__getattribute__(self, "_locked_widget_keys")
+        if key in locked:
+            raise RuntimeError(
+                f"StreamlitWidgetAlreadyInstantiatedError: cannot pop widget key {key!r} after instantiation"
+            )
+        return super().pop(key, *args)
+
     def __getattr__(self, key: str) -> Any:
         try:
             return self[key]
@@ -187,6 +228,8 @@ def _install_fake_widgets(
     uploaded_files: list[_FakeUploadedFile] | None = None,
     inputs: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    if isinstance(st.session_state, _AttrDict):
+        st.session_state.clear_locked_widget_keys()
     values = inputs or {}
     recorded: dict[str, Any] = {
         "errors": [],
@@ -204,6 +247,7 @@ def _install_fake_widgets(
         "selectboxes": {},
         "text_inputs": {},
         "buttons": [],
+        "buttons_by_key": {},
         "checkboxes": {},
         "session_keys_written": [],
     }
@@ -255,14 +299,6 @@ def _install_fake_widgets(
     )
     monkeypatch.setattr(
         st,
-        "button",
-        lambda label, **kw: (
-            recorded["buttons"].append({"label": str(label), "key": kw.get("key")})
-            or False
-        ),
-    )
-    monkeypatch.setattr(
-        st,
         "code",
         lambda body, language=None, **_kw: recorded["codes"].append(
             {"body": str(body), "language": language}
@@ -272,16 +308,45 @@ def _install_fake_widgets(
         st, "dataframe", lambda df, **_kw: recorded["dataframes"].append(df.copy())
     )
 
-    def _record_key(key: str | None, val: Any) -> None:
+    def _record_key(key: str | None, val: Any, *, lock: bool = False) -> None:
         if key:
             st.session_state[key] = val
             recorded["session_keys_written"].append(key)
+            if lock and isinstance(st.session_state, _AttrDict):
+                st.session_state.lock_widget_key(key)
+
+    def _fake_button(label: str, **kw: Any) -> bool:
+        key = kw.get("key")
+        disabled = bool(kw.get("disabled", False))
+        clicked = False if disabled else bool(values.get(str(key or label), False))
+        entry = {
+            "label": str(label),
+            "key": key,
+            "disabled": disabled,
+            "clicked": clicked,
+        }
+        recorded["buttons"].append(entry)
+        if key:
+            recorded["buttons_by_key"][str(key)] = entry
+            recorded["session_keys_written"].append(str(key))
+        return clicked
+
+    monkeypatch.setattr(st, "button", _fake_button)
 
     def _fake_checkbox(label: str, value: bool = False, **kw: Any) -> bool:
         key = str(kw.get("key") or label)
-        res = bool(values[key]) if key in values else bool(value)
-        recorded["checkboxes"][key] = {"label": str(label), "value": res}
-        _record_key(kw.get("key"), res)
+        disabled = bool(kw.get("disabled", False))
+        res = (
+            bool(value)
+            if disabled
+            else (bool(values[key]) if key in values else bool(value))
+        )
+        recorded["checkboxes"][key] = {
+            "label": str(label),
+            "value": res,
+            "disabled": disabled,
+        }
+        _record_key(kw.get("key"), res, lock=True)
         return res
 
     def _fake_date_input(label: str, value: date | None = None, **kw: Any) -> date:
@@ -432,6 +497,8 @@ def test_samsara_session_keys_use_only_samsara_prefix_and_purge_on_logout(
     assert all(str(k).startswith("samsara_") for k in non_infra_keys)
 
     # Logout must scrub EVERY samsara_* key
+    if isinstance(st.session_state, _AttrDict):
+        st.session_state.clear_locked_widget_keys()
     st.session_state[SESSION_MANAGER_EMAIL_KEY] = "fleet.manager@example.com"
     logout_manager(session_state=st.session_state)
     assert not any(str(k).startswith("samsara_") for k in st.session_state)
@@ -1196,6 +1263,8 @@ def test_ambiguous_driver_reassignment_map_a_to_map_b_to_skip_clears_consent(
     assert "Jordan Inactive" not in target_options
 
     # Seed stale consent keys before switching to Driver B
+    if isinstance(st.session_state, _AttrDict):
+        st.session_state.clear_locked_widget_keys()
     st.session_state["samsara_yellow_ack"] = True
     st.session_state["samsara_preview_fingerprint"] = "fp-before-switch"
 
@@ -1216,7 +1285,7 @@ def test_ambiguous_driver_reassignment_map_a_to_map_b_to_skip_clears_consent(
     assert res_c is not None
     assert res_c.proposal is not None
     assert res_c.consent_state_cleared is True
-    assert "samsara_yellow_ack" not in st.session_state
+    assert not st.session_state.get("samsara_yellow_ack", False)
     assert "samsara_preview_fingerprint" not in st.session_state
     assert (
         res_c.identity_decisions["id:AMBIG-1"].target_scheduler_driver_name
@@ -1228,6 +1297,8 @@ def test_ambiguous_driver_reassignment_map_a_to_map_b_to_skip_clears_consent(
     )
 
     # Seed stale consent keys again before switching to Skip
+    if isinstance(st.session_state, _AttrDict):
+        st.session_state.clear_locked_widget_keys()
     st.session_state["samsara_yellow_ack"] = True
     st.session_state["samsara_preview_fingerprint"] = "fp-before-skip"
 
@@ -1582,9 +1653,11 @@ def test_mixed_red_yellow_green_blue_preview_renders_all_three_tiers_and_zero_wr
     assert disp.highest_severity is PreviewSeverity.RED
     assert disp.is_blocked is True
 
-    # Read-only 33a: zero Commit buttons and zero consent acknowledgement checkboxes
-    assert recorded["buttons"] == []
+    # RED blocks commit: Commit button disabled and no yellow consent checkbox rendered
     assert "samsara_yellow_ack" not in recorded["checkboxes"]
+    assert res.commit_enabled is False
+    commit_btn = recorded["buttons_by_key"].get("samsara_commit_btn")
+    assert commit_btn is not None and commit_btn["disabled"] is True
 
     all_output = _collect_all_rendered_text(recorded)
 
@@ -2001,11 +2074,13 @@ def test_shift_match_decision_controls_resolve_changed_anchor_and_clear_consent(
     assert len(res_2.preview_display.shift_before_after_rows) >= 1
     assert res_2.preview_display.preview_fingerprint != fp_1
     assert res_2.consent_state_cleared is True
-    assert "samsara_yellow_ack" not in st.session_state
+    assert not st.session_state.get("samsara_yellow_ack", False)
     assert row_key in res_2.shift_match_decisions
     assert res_2.shift_match_decisions[row_key].action == "match_existing"
 
     # Step 3: Manager switches to "insert_new" -> resolves cleanly (no RED/YELLOW), clears consent
+    if isinstance(st.session_state, _AttrDict):
+        st.session_state.clear_locked_widget_keys()
     st.session_state["samsara_yellow_ack"] = True
     st.session_state["samsara_preview_fingerprint"] = (
         res_2.preview_display.preview_fingerprint
@@ -2259,3 +2334,963 @@ def test_out_of_band_db_change_updates_preview_fingerprint_and_clears_stale_cons
         st.session_state[imp_mod.SAMSARA_LAST_PREVIEW_FINGERPRINT_KEY]
         == r2.preview_display.preview_fingerprint
     )
+
+
+# ---------------------------------------------------------------------------
+# 11. Row 33b — Explicit Consent, Deliberate Commit, Stale & Failure Handling
+# ---------------------------------------------------------------------------
+
+
+async def _db_import_counts(
+    sf: async_sessionmaker[AsyncSession],
+) -> dict[str, int]:
+    async with sf() as db:
+        return {
+            "batches": int(
+                (
+                    await db.scalar(
+                        select(func.count()).select_from(SamsaraImportBatchORM)
+                    )
+                )
+                or 0
+            ),
+            "shifts": int(
+                (
+                    await db.scalar(
+                        select(func.count()).select_from(SamsaraShiftRecordORM)
+                    )
+                )
+                or 0
+            ),
+            "archived": int(
+                (
+                    await db.scalar(
+                        select(func.count()).select_from(PerformanceArchivedDriverORM)
+                    )
+                )
+                or 0
+            ),
+            "mappings": int(
+                (
+                    await db.scalar(
+                        select(func.count()).select_from(SamsaraDriverMappingORM)
+                    )
+                )
+                or 0
+            ),
+            "snapshots": int(
+                (await db.scalar(select(func.count()).select_from(RankingSnapshotORM)))
+                or 0
+            ),
+            "active_drivers": int(
+                (
+                    await db.scalar(
+                        select(func.count())
+                        .select_from(DriverProfileORM)
+                        .where(DriverProfileORM.status == "Active")
+                    )
+                )
+                or 0
+            ),
+        }
+
+
+@pytest.mark.parametrize(
+    ("label", "auth_ctx"),
+    [
+        ("none_with_ambient_mgr", None),
+        ("unauthenticated", _UNAUTH),
+        ("driver_no_pin", _DRV_NO_PIN),
+        ("driver_with_pin", _DRV_PIN),
+    ],
+)
+def test_submit_samsara_import_fails_closed_before_any_sql_for_non_managers(
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+    label: str,
+    auth_ctx: AuthContext | None,
+) -> None:
+    engine, sf = sqlite_env
+    asyncio.run(_seed_roster(sf))
+    uploads = [
+        RawCsvUpload(
+            filename="shifts.csv",
+            content=(FIXTURE_DIR / "shifts.csv").read_bytes(),
+        )
+    ]
+    preview_bundle = imp_mod.load_samsara_import_preview(
+        uploads, auth_context=_MGR, as_of_date=_TODAY, session_factory=sf
+    )
+
+    st.session_state[SESSION_MANAGER_EMAIL_KEY] = "fleet.manager@example.com"
+    sql_count = 0
+
+    @event.listens_for(engine.sync_engine, "before_cursor_execute")
+    def _count_sql(*_args: Any) -> None:
+        nonlocal sql_count
+        sql_count += 1
+
+    with pytest.raises(AuthorizationError):
+        imp_mod.submit_samsara_import(
+            uploads,
+            preview_result=preview_bundle.preview,
+            explicitly_acknowledged=False,
+            auth_context=auth_ctx,
+            as_of_date=_TODAY,
+            session_factory=sf,
+        )
+    assert sql_count == 0, f"Unexpected SQL in submit_samsara_import for {label}"
+
+    # Degraded DB also refuses submission with 0 SQL
+    with pytest.raises(RuntimeError, match="degraded"):
+        imp_mod.submit_samsara_import(
+            uploads,
+            preview_result=preview_bundle.preview,
+            explicitly_acknowledged=False,
+            auth_context=_MGR,
+            as_of_date=_TODAY,
+            session_factory=sf,
+            db_degraded=True,
+        )
+    assert sql_count == 0
+
+
+def test_33b_full_transition_red_archive_yellow_stale_refresh_and_commit_once(
+    monkeypatch: pytest.MonkeyPatch,
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    _, sf = sqlite_env
+    asyncio.run(_seed_roster(sf))
+
+    # Mutate drivers.csv so D02 has a material CSV 1 Yellow mismatch (+15 min),
+    # while D18 starts unresolved RED.
+    def _mutate_d02(headers: list[str], body: list[list[str]]) -> None:
+        name_idx = headers.index("Driver name")
+        tot_idx = headers.index("Total drive time (HH:MM)")
+        for row in body:
+            if row[name_idx] == "Fixture Driver 02":
+                hh, mm = (int(x) for x in row[tot_idx].split(":"))
+                total_m = hh * 60 + mm + 15
+                row[tot_idx] = f"{total_m // 60:02d}:{total_m % 60:02d}"
+                break
+
+    mutated_drivers = _rewrite_csv_rows(
+        (FIXTURE_DIR / "drivers.csv").read_bytes(), _mutate_d02
+    )
+    uploads_ui = [
+        _FakeUploadedFile("hub.csv", (FIXTURE_DIR / "hub.csv").read_bytes()),
+        _FakeUploadedFile("drivers.csv", mutated_drivers),
+        _FakeUploadedFile("shifts.csv", (FIXTURE_DIR / "shifts.csv").read_bytes()),
+    ]
+    raw_uploads = imp_mod.extract_raw_csv_uploads(uploads_ui)
+    window_inputs: dict[str, Any] = {
+        "samsara_use_explicit_window": True,
+        "samsara_window_start": date(2026, 12, 9),
+        "samsara_window_end": date(2026, 12, 22),
+    }
+
+    # Step 1: RED (D18 unresolved) -> Commit disabled, no yellow checkbox, forged direct submit rejected
+    rec_red = _install_fake_widgets(
+        monkeypatch,
+        uploaded_files=uploads_ui,
+        inputs={**window_inputs, "samsara_commit_btn": True},
+    )
+    res_red = imp_mod.render_samsara_import_view(
+        auth_context=_MGR,
+        session_factory=sf,
+        as_of_date=_TODAY,
+    )
+    assert res_red is not None and res_red.preview_result is not None
+    assert res_red.preview_result.highest_severity is PreviewSeverity.RED
+    assert res_red.commit_enabled is False
+    assert res_red.commit_result is None
+    assert rec_red["buttons_by_key"]["samsara_commit_btn"]["disabled"] is True
+    assert "samsara_yellow_ack" not in rec_red["checkboxes"]
+
+    # Forged direct submit on RED preview is rejected server-side with 0 writes
+    with pytest.raises(SamsaraImportBlockedError):
+        imp_mod.submit_samsara_import(
+            raw_uploads,
+            preview_result=res_red.preview_result,
+            explicitly_acknowledged=True,
+            acknowledged_yellow_issue_ids=res_red.preview_result.yellow_issue_ids,
+            auth_context=_MGR,
+            selected_window=DateWindow(date(2026, 12, 9), date(2026, 12, 22)),
+            as_of_date=_TODAY,
+            session_factory=sf,
+        )
+    assert asyncio.run(_db_import_counts(sf)) == {
+        "batches": 0,
+        "shifts": 0,
+        "archived": 0,
+        "mappings": 0,
+        "snapshots": 0,
+        "active_drivers": 17,
+    }
+
+    # Step 2: Resolve D18 -> Archived -> transitions to YELLOW; checkbox starts False & Commit disabled
+    d18_token = imp_mod.identity_widget_key_token("id:D18")
+    archive_inputs: dict[str, Any] = {
+        **window_inputs,
+        f"samsara_identity_action_{d18_token}": IdentityResolutionAction.ARCHIVE.value,
+        f"samsara_identity_archive_target_{d18_token}": None,
+        f"samsara_identity_archive_label_{d18_token}": "Fixture Driver 18",
+    }
+    rec_yel = _install_fake_widgets(
+        monkeypatch, uploaded_files=uploads_ui, inputs=dict(archive_inputs)
+    )
+    res_yel = imp_mod.render_samsara_import_view(
+        auth_context=_MGR,
+        session_factory=sf,
+        as_of_date=_TODAY,
+    )
+    assert res_yel is not None and res_yel.preview_result is not None
+    assert res_yel.preview_result.highest_severity is PreviewSeverity.YELLOW
+    assert rec_yel["checkboxes"]["samsara_yellow_ack"]["value"] is False
+    assert res_yel.yellow_acknowledged is False
+    assert res_yel.commit_enabled is False
+    assert rec_yel["buttons_by_key"]["samsara_commit_btn"]["disabled"] is True
+    fp_yel_1 = res_yel.preview_result.preview_fingerprint
+
+    # Step 3: Deliberate submission check — checking consent WITHOUT clicking Commit writes 0 rows!
+    rec_chk = _install_fake_widgets(
+        monkeypatch,
+        uploaded_files=uploads_ui,
+        inputs={**archive_inputs, "samsara_yellow_ack": True},
+    )
+    res_chk = imp_mod.render_samsara_import_view(
+        auth_context=_MGR,
+        session_factory=sf,
+        as_of_date=_TODAY,
+    )
+    assert res_chk is not None and res_chk.preview_result is not None
+    assert res_chk.yellow_acknowledged is True
+    assert res_chk.commit_enabled is True
+    assert rec_chk["buttons_by_key"]["samsara_commit_btn"]["disabled"] is False
+    assert res_chk.commit_result is None
+    assert asyncio.run(_db_import_counts(sf))["batches"] == 0
+    assert asyncio.run(_db_import_counts(sf))["snapshots"] == 0
+
+    # Step 4: Out-of-band DB change invalidates fp_yel_1!
+    async def _add_oob_driver() -> None:
+        async with sf() as db:
+            db.add(
+                DriverProfileORM(
+                    name="Concurrent Manager Driver",
+                    status="Active",
+                    shift_type="Morning",
+                    roster_order=77,
+                    avail_days_per_wk=5,
+                    min_wkly=3,
+                    max_wkly=5,
+                    target_2wk=8,
+                    target_w1=4,
+                    target_w2=4,
+                    hard_min_wkly=2,
+                )
+            )
+            await db.commit()
+
+    asyncio.run(_add_oob_driver())
+
+    # Direct server-side stale confirmation against fp_yel_1 raises SamsaraImportStalePreviewError (0 writes)
+    with pytest.raises(SamsaraImportStalePreviewError) as stale_exc:
+        imp_mod.submit_samsara_import(
+            raw_uploads,
+            preview_result=res_chk.preview_result,
+            explicitly_acknowledged=True,
+            acknowledged_yellow_issue_ids=res_chk.preview_result.yellow_issue_ids,
+            auth_context=_MGR,
+            selected_window=DateWindow(date(2026, 12, 9), date(2026, 12, 22)),
+            identity_decisions=tuple(res_chk.identity_decisions.values()),
+            as_of_date=_TODAY,
+            session_factory=sf,
+        )
+    assert stale_exc.value.fresh_preview.preview_fingerprint != fp_yel_1
+    assert asyncio.run(_db_import_counts(sf))["batches"] == 0
+
+    # UI rerun with stale consent + Commit click rejects stale confirmation, resets consent, surfaces fresh preview
+    rec_stale = _install_fake_widgets(
+        monkeypatch,
+        uploaded_files=uploads_ui,
+        inputs={
+            **archive_inputs,
+            "samsara_yellow_ack": True,
+            "samsara_commit_btn": True,
+        },
+    )
+    res_stale = imp_mod.render_samsara_import_view(
+        auth_context=_MGR,
+        session_factory=sf,
+        as_of_date=_TODAY,
+    )
+    assert res_stale is not None and res_stale.preview_result is not None
+    fp_yel_2 = res_stale.preview_result.preview_fingerprint
+    assert fp_yel_2 != fp_yel_1
+    assert res_stale.stale_preview_detected is True
+    assert res_stale.commit_result is None
+    assert res_stale.yellow_acknowledged is False
+    assert st.session_state[imp_mod.SAMSARA_PENDING_ACK_RESET_KEY] is True
+    assert any(
+        "changed" in w.lower() or "stale" in w.lower() for w in rec_stale["warnings"]
+    )
+    assert asyncio.run(_db_import_counts(sf))["batches"] == 0
+    assert asyncio.run(_db_import_counts(sf))["snapshots"] == 0
+
+    # Fresh rerun without re-checking proves checkbox renders unchecked (False) pre-widget!
+    rec_fresh_unchecked = _install_fake_widgets(
+        monkeypatch, uploaded_files=uploads_ui, inputs=dict(archive_inputs)
+    )
+    res_fresh_unchecked = imp_mod.render_samsara_import_view(
+        auth_context=_MGR,
+        session_factory=sf,
+        as_of_date=_TODAY,
+    )
+    assert res_fresh_unchecked is not None
+    assert rec_fresh_unchecked["checkboxes"]["samsara_yellow_ack"]["value"] is False
+    assert st.session_state["samsara_yellow_ack"] is False
+    assert res_fresh_unchecked.commit_enabled is False
+
+    # Step 5: Re-check consent on fresh fp_yel_2 + deliberate Commit click -> succeeds ONCE!
+    rec_ok = _install_fake_widgets(
+        monkeypatch,
+        uploaded_files=uploads_ui,
+        inputs={
+            **archive_inputs,
+            "samsara_yellow_ack": True,
+            "samsara_commit_btn": True,
+        },
+    )
+    res_ok = imp_mod.render_samsara_import_view(
+        auth_context=_MGR,
+        session_factory=sf,
+        as_of_date=_TODAY,
+    )
+    assert res_ok is not None and res_ok.commit_result is not None
+    assert res_ok.commit_result.committed is True
+    assert res_ok.commit_result.batch_id is not None
+    assert res_ok.commit_result.ranking_snapshot is not None
+    assert res_ok.commit_result.inserted_shift_count == 104
+    assert res_ok.yellow_acknowledged is False
+    assert st.session_state[imp_mod.SAMSARA_PENDING_ACK_RESET_KEY] is True
+    receipt = st.session_state[imp_mod.SAMSARA_LAST_COMMIT_SUMMARY_KEY]
+    assert receipt["batch_id"] == res_ok.commit_result.batch_id
+    assert receipt["inserted_shift_count"] == 104
+    assert "DROP_ORIGIN_CANARY" not in repr(receipt)
+    assert "DROP_DESTINATION_CANARY" not in repr(receipt)
+    assert any(
+        f"Batch #{res_ok.commit_result.batch_id}" in s for s in rec_ok["successes"]
+    )
+
+    counts = asyncio.run(_db_import_counts(sf))
+    assert counts["batches"] == 1
+    assert counts["shifts"] == 104
+    assert counts["archived"] == 1
+    assert counts["snapshots"] == 1
+    assert counts["active_drivers"] == 18  # 17 seeded + 1 OOB; D18 never promoted!
+
+
+def test_33b_green_only_commit_succeeds_without_yellow_checkbox(
+    monkeypatch: pytest.MonkeyPatch,
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    _, sf = sqlite_env
+    asyncio.run(_seed_roster(sf))
+    kit = _load_fixture_kit_shuffled()
+    d18_token = imp_mod.identity_widget_key_token("id:D18")
+    inputs: dict[str, Any] = {
+        "samsara_use_explicit_window": True,
+        "samsara_window_start": date(2026, 12, 9),
+        "samsara_window_end": date(2026, 12, 22),
+        f"samsara_identity_action_{d18_token}": IdentityResolutionAction.ARCHIVE.value,
+        f"samsara_identity_archive_target_{d18_token}": None,
+        f"samsara_identity_archive_label_{d18_token}": "Fixture Driver 18",
+        "samsara_commit_btn": True,
+    }
+
+    # First render resolves D18 -> GREEN_BLUE (review before clicking Commit)
+    rec_1 = _install_fake_widgets(
+        monkeypatch,
+        uploaded_files=kit,
+        inputs={k: v for k, v in inputs.items() if k != "samsara_commit_btn"},
+    )
+    res_1 = imp_mod.render_samsara_import_view(
+        auth_context=_MGR,
+        session_factory=sf,
+        as_of_date=_TODAY,
+    )
+    assert res_1 is not None and res_1.preview_result is not None
+    assert res_1.preview_result.highest_severity is PreviewSeverity.GREEN_BLUE
+    assert res_1.preview_result.yellow_count == 0
+    assert "samsara_yellow_ack" not in rec_1["checkboxes"]
+    assert res_1.commit_enabled is True
+    assert res_1.commit_result is None
+
+    # Deliberate Commit click WITHOUT yellow checkbox -> succeeds cleanly!
+    rec_2 = _install_fake_widgets(monkeypatch, uploaded_files=kit, inputs=inputs)
+    res_2 = imp_mod.render_samsara_import_view(
+        auth_context=_MGR,
+        session_factory=sf,
+        as_of_date=_TODAY,
+    )
+    assert res_2 is not None and res_2.commit_result is not None
+    assert res_2.commit_result.committed is True
+    assert res_2.commit_result.yellow_acknowledgement_record is None
+    assert "samsara_yellow_ack" not in rec_2["checkboxes"]
+    counts = asyncio.run(_db_import_counts(sf))
+    assert counts["batches"] == 1
+    assert counts["shifts"] == 104
+    assert counts["snapshots"] == 1
+
+
+def test_33b_double_click_and_repeat_submit_produce_exactly_one_batch_and_snapshot(
+    monkeypatch: pytest.MonkeyPatch,
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    _, sf = sqlite_env
+    asyncio.run(_seed_roster(sf))
+    kit = _load_fixture_kit_shuffled()
+    d18_token = imp_mod.identity_widget_key_token("id:D18")
+    base_inputs: dict[str, Any] = {
+        "samsara_use_explicit_window": True,
+        "samsara_window_start": date(2026, 12, 9),
+        "samsara_window_end": date(2026, 12, 22),
+        f"samsara_identity_action_{d18_token}": IdentityResolutionAction.ARCHIVE.value,
+        f"samsara_identity_archive_target_{d18_token}": None,
+        f"samsara_identity_archive_label_{d18_token}": "Fixture Driver 18",
+    }
+
+    # Establish GREEN_BLUE preview
+    _install_fake_widgets(monkeypatch, uploaded_files=kit, inputs=base_inputs)
+    r_prev = imp_mod.render_samsara_import_view(
+        auth_context=_MGR,
+        session_factory=sf,
+        as_of_date=_TODAY,
+    )
+    assert r_prev is not None and r_prev.preview_result is not None
+
+    # Click #1 -> commits Batch #1 + Snapshot #1
+    _install_fake_widgets(
+        monkeypatch,
+        uploaded_files=kit,
+        inputs={**base_inputs, "samsara_commit_btn": True},
+    )
+    r_click1 = imp_mod.render_samsara_import_view(
+        auth_context=_MGR,
+        session_factory=sf,
+        as_of_date=_TODAY,
+    )
+    assert r_click1 is not None and r_click1.commit_result is not None
+    assert r_click1.commit_result.committed is True
+
+    # Click #2 (double-click / immediate repeat submit) -> NO second batch or snapshot!
+    rec_click2 = _install_fake_widgets(
+        monkeypatch,
+        uploaded_files=kit,
+        inputs={**base_inputs, "samsara_commit_btn": True},
+    )
+    r_click2 = imp_mod.render_samsara_import_view(
+        auth_context=_MGR,
+        session_factory=sf,
+        as_of_date=_TODAY,
+    )
+    assert r_click2 is not None and r_click2.preview_result is not None
+    assert r_click2.commit_result is None or r_click2.commit_result.committed is False
+    assert rec_click2["buttons_by_key"]["samsara_commit_btn"]["disabled"] is True
+
+    # Direct repeat submit on post-commit preview returns is_noop_duplicate=True (0 new writes!)
+    raw_uploads = imp_mod.extract_raw_csv_uploads(kit)
+    dup_res = imp_mod.submit_samsara_import(
+        raw_uploads,
+        preview_result=r_click2.preview_result,
+        explicitly_acknowledged=False,
+        auth_context=_MGR,
+        selected_window=DateWindow(date(2026, 12, 9), date(2026, 12, 22)),
+        identity_decisions=tuple(r_click2.identity_decisions.values()),
+        as_of_date=_TODAY,
+        session_factory=sf,
+    )
+    assert dup_res.committed is False
+    assert dup_res.is_noop_duplicate is True
+    assert dup_res.ranking_snapshot is None
+
+    counts = asyncio.run(_db_import_counts(sf))
+    assert counts["batches"] == 1
+    assert counts["shifts"] == 104
+    assert counts["snapshots"] == 1
+
+
+def test_33b_snapshot_write_failure_rolls_back_resets_consent_and_allows_clean_retry(
+    monkeypatch: pytest.MonkeyPatch,
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    engine, sf = sqlite_env
+    asyncio.run(_seed_roster(sf))
+
+    # Create a real SQLite trigger that aborts ranking_snapshots insert with a secret DSN in message
+    async def _install_abort_trigger() -> None:
+        async with engine.begin() as conn:
+            await conn.execute(
+                text(
+                    "CREATE TRIGGER trg_abort_ranking_snapshot_33b "
+                    "BEFORE INSERT ON ranking_snapshots "
+                    "BEGIN "
+                    "SELECT RAISE(ABORT, "
+                    "'snapshot failure postgresql+asyncpg://admin:SNAP_SECRET_33B@neon.example.com/prod'"
+                    "); "
+                    "END;"
+                )
+            )
+
+    async def _drop_abort_trigger() -> None:
+        async with engine.begin() as conn:
+            await conn.execute(text("DROP TRIGGER trg_abort_ranking_snapshot_33b"))
+
+    asyncio.run(_install_abort_trigger())
+
+    # Yellow upload (missing speed-tracked column on a single valid shift)
+    csv2_headers = [
+        "Driver name",
+        "Shift date (PT, date shift began)",
+        "On-duty start time",
+        "Garage departure time (first drive segment start)",
+        "Garage return time (last drive segment end)",
+        "Off-duty time",
+        "Total driving duration (HH:MM)",
+        "Total on-duty duration (HH:MM)",
+        "Total break duration (HH:MM)",
+        "Total speeding duration (HH:MM)",
+        "Speeding percentage",
+        "6h30m driving target achieved",
+        "Data notes",
+    ]
+    yellow_upload = _FakeUploadedFile(
+        "yellow_snap_fail.csv",
+        _make_csv_bytes(
+            csv2_headers,
+            [
+                [
+                    "Fixture Driver 01",
+                    "2026-12-15",
+                    "06:00",
+                    "06:05",
+                    "13:05",
+                    "13:10",
+                    "06:30",
+                    "07:10",
+                    "00:40",
+                    "00:01",
+                    "0.25%",
+                    "Yes",
+                    "",
+                ]
+            ],
+        ),
+    )
+
+    # Preview pass
+    _install_fake_widgets(monkeypatch, uploaded_files=[yellow_upload])
+    r_prev = imp_mod.render_samsara_import_view(
+        auth_context=_MGR,
+        session_factory=sf,
+        as_of_date=_TODAY,
+    )
+    assert r_prev is not None and r_prev.preview_result is not None
+    assert r_prev.preview_result.highest_severity is PreviewSeverity.YELLOW
+
+    # Submit pass -> trigger aborts ranking_snapshots insert!
+    rec_fail = _install_fake_widgets(
+        monkeypatch,
+        uploaded_files=[yellow_upload],
+        inputs={"samsara_yellow_ack": True, "samsara_commit_btn": True},
+    )
+    r_fail = imp_mod.render_samsara_import_view(
+        auth_context=_MGR,
+        session_factory=sf,
+        as_of_date=_TODAY,
+    )
+    assert r_fail is not None
+    assert r_fail.commit_result is None
+    assert r_fail.commit_error is not None
+    assert r_fail.yellow_acknowledged is False
+    assert st.session_state[imp_mod.SAMSARA_PENDING_ACK_RESET_KEY] is True
+
+    # Next rerun without re-checking resets checkbox to False cleanly pre-widget
+    rec_after_fail = _install_fake_widgets(monkeypatch, uploaded_files=[yellow_upload])
+    r_after_fail = imp_mod.render_samsara_import_view(
+        auth_context=_MGR,
+        session_factory=sf,
+        as_of_date=_TODAY,
+    )
+    assert r_after_fail is not None
+    assert rec_after_fail["checkboxes"]["samsara_yellow_ack"]["value"] is False
+    assert st.session_state["samsara_yellow_ack"] is False
+    assert r_after_fail.commit_enabled is False
+
+    # Sanitized error: ZERO DSN/secret leakage in UI or session_state
+    all_output = _collect_all_rendered_text(rec_fail)
+    assert "SNAP_SECRET_33B" not in all_output
+    assert "postgresql+asyncpg://" not in all_output
+    assert "SNAP_SECRET_33B" not in repr(dict(st.session_state))
+    assert any(
+        "no changes were saved" in e.lower() or "unable to commit" in e.lower()
+        for e in rec_fail["errors"]
+    )
+
+    # Fresh DB check proves complete atomic rollback (0 batches, 0 shifts, 0 snapshots!)
+    counts_after_fail = asyncio.run(_db_import_counts(sf))
+    assert counts_after_fail["batches"] == 0
+    assert counts_after_fail["shifts"] == 0
+    assert counts_after_fail["snapshots"] == 0
+
+    # Drop trigger -> retry commits cleanly!
+    asyncio.run(_drop_abort_trigger())
+    _install_fake_widgets(
+        monkeypatch,
+        uploaded_files=[yellow_upload],
+        inputs={"samsara_yellow_ack": True, "samsara_commit_btn": True},
+    )
+    r_retry = imp_mod.render_samsara_import_view(
+        auth_context=_MGR,
+        session_factory=sf,
+        as_of_date=_TODAY,
+    )
+    assert r_retry is not None and r_retry.commit_result is not None
+    assert r_retry.commit_result.committed is True
+    assert r_retry.commit_error is None
+    counts_after_retry = asyncio.run(_db_import_counts(sf))
+    assert counts_after_retry["batches"] == 1
+    assert counts_after_retry["shifts"] == 1
+    assert counts_after_retry["snapshots"] == 1
+
+
+def test_33b_mid_submit_stale_preview_race_resets_consent_and_surfaces_fresh_preview(
+    monkeypatch: pytest.MonkeyPatch,
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    _, sf = sqlite_env
+    asyncio.run(_seed_roster(sf))
+
+    csv2_headers = [
+        "Driver name",
+        "Shift date (PT, date shift began)",
+        "On-duty start time",
+        "Garage departure time (first drive segment start)",
+        "Garage return time (last drive segment end)",
+        "Off-duty time",
+        "Total driving duration (HH:MM)",
+        "Total on-duty duration (HH:MM)",
+        "Total break duration (HH:MM)",
+        "Total speeding duration (HH:MM)",
+        "Speeding percentage",
+        "6h30m driving target achieved",
+        "Data notes",
+    ]
+    yellow_upload = _FakeUploadedFile(
+        "mid_race.csv",
+        _make_csv_bytes(
+            csv2_headers,
+            [
+                [
+                    "Fixture Driver 01",
+                    "2026-12-16",
+                    "06:00",
+                    "06:05",
+                    "13:05",
+                    "13:10",
+                    "06:30",
+                    "07:10",
+                    "00:40",
+                    "00:01",
+                    "0.25%",
+                    "Yes",
+                    "",
+                ]
+            ],
+        ),
+    )
+
+    # First render establishes preview fp1
+    _install_fake_widgets(monkeypatch, uploaded_files=[yellow_upload])
+    r1 = imp_mod.render_samsara_import_view(
+        auth_context=_MGR,
+        session_factory=sf,
+        as_of_date=_TODAY,
+    )
+    assert r1 is not None and r1.preview_result is not None
+    fp1 = r1.preview_result.preview_fingerprint
+
+    # Second render: manager clicks Commit with ack=True; inject a REAL DB roster insert
+    # RIGHT AFTER preview loads and BEFORE commit_samsara_import executes!
+    call_idx = 0
+
+    def _race_runner(coro: Awaitable[Any]) -> Any:
+        nonlocal call_idx
+        call_idx += 1
+        if call_idx == 2:
+            # 2nd async call is commit_samsara_import — mutate DB right before it runs!
+            async def _mutate_then_commit() -> Any:
+                async with sf() as db:
+                    db.add(
+                        DriverProfileORM(
+                            name="Mid Submit Race Driver",
+                            status="Active",
+                            shift_type="Afternoon",
+                            roster_order=88,
+                            avail_days_per_wk=5,
+                            min_wkly=3,
+                            max_wkly=5,
+                            target_2wk=8,
+                            target_w1=4,
+                            target_w2=4,
+                            hard_min_wkly=2,
+                        )
+                    )
+                    await db.commit()
+                return await coro
+
+            return asyncio.run(_mutate_then_commit())
+        return asyncio.run(coro)
+
+    rec_race = _install_fake_widgets(
+        monkeypatch,
+        uploaded_files=[yellow_upload],
+        inputs={"samsara_yellow_ack": True, "samsara_commit_btn": True},
+    )
+    r_race = imp_mod.render_samsara_import_view(
+        auth_context=_MGR,
+        session_factory=sf,
+        as_of_date=_TODAY,
+        async_runner=_race_runner,
+    )
+    assert r_race is not None
+    assert r_race.commit_result is None
+    assert r_race.stale_preview_detected is True
+    assert r_race.fresh_preview_after_stale is not None
+    assert r_race.fresh_preview_after_stale.preview_fingerprint != fp1
+    assert r_race.yellow_acknowledged is False
+    assert st.session_state[imp_mod.SAMSARA_PENDING_ACK_RESET_KEY] is True
+    assert (
+        st.session_state[imp_mod.SAMSARA_LAST_PREVIEW_FINGERPRINT_KEY]
+        == r_race.fresh_preview_after_stale.preview_fingerprint
+    )
+    assert any(
+        "stale" in w.lower() or "changed" in w.lower() for w in rec_race["warnings"]
+    )
+    assert asyncio.run(_db_import_counts(sf))["batches"] == 0
+    assert asyncio.run(_db_import_counts(sf))["snapshots"] == 0
+
+    # Next rerun resets checkbox cleanly pre-widget with zero crash
+    rec_after_race = _install_fake_widgets(monkeypatch, uploaded_files=[yellow_upload])
+    r_after_race = imp_mod.render_samsara_import_view(
+        auth_context=_MGR,
+        session_factory=sf,
+        as_of_date=_TODAY,
+    )
+    assert r_after_race is not None
+    assert rec_after_race["checkboxes"]["samsara_yellow_ack"]["value"] is False
+    assert st.session_state["samsara_yellow_ack"] is False
+
+
+def test_33b_real_streamlit_apptest_yellow_ack_commit_and_error_reset(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Runs `render_samsara_import_view` inside real `streamlit.testing.v1.AppTest`
+    to prove zero `StreamlitWidgetAlreadyInstantiatedError` or `KeyError` across
+    Yellow checkbox -> Commit failure -> rerun reset -> Yellow checkbox -> Commit success!
+    """
+    from streamlit.testing.v1 import AppTest
+
+    db_file = tmp_path / "apptest_33b.db"
+    db_url = f"sqlite+aiosqlite:///{db_file.as_posix()}"
+
+    async def _setup_db() -> None:
+        eng = create_async_engine(db_url)
+        _enable_sqlite_fks(eng)
+        async with eng.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+            await conn.execute(
+                text(
+                    "CREATE TRIGGER trg_abort_snap_apptest "
+                    "BEFORE INSERT ON ranking_snapshots "
+                    "BEGIN "
+                    "SELECT RAISE(ABORT, 'apptest snapshot abort'); "
+                    "END;"
+                )
+            )
+        sf = async_sessionmaker(
+            bind=eng, class_=AsyncSession, expire_on_commit=False, autoflush=False
+        )
+        await _seed_roster(sf)
+        await eng.dispose()
+
+    async def _drop_trigger_and_count() -> tuple[int, int]:
+        eng = create_async_engine(db_url)
+        async with eng.begin() as conn:
+            await conn.execute(text("DROP TRIGGER IF EXISTS trg_abort_snap_apptest"))
+        sf = async_sessionmaker(
+            bind=eng, class_=AsyncSession, expire_on_commit=False, autoflush=False
+        )
+        counts = await _db_import_counts(sf)
+        await eng.dispose()
+        return counts["batches"], counts["snapshots"]
+
+    async def _count_final() -> tuple[int, int]:
+        eng = create_async_engine(db_url)
+        sf = async_sessionmaker(
+            bind=eng, class_=AsyncSession, expire_on_commit=False, autoflush=False
+        )
+        counts = await _db_import_counts(sf)
+        await eng.dispose()
+        return counts["batches"], counts["snapshots"]
+
+    asyncio.run(_setup_db())
+
+    yellow_csv_bytes = _make_csv_bytes(
+        [
+            "Driver name",
+            "Shift date (PT, date shift began)",
+            "On-duty start time",
+            "Garage departure time (first drive segment start)",
+            "Garage return time (last drive segment end)",
+            "Off-duty time",
+            "Total driving duration (HH:MM)",
+            "Total on-duty duration (HH:MM)",
+            "Total break duration (HH:MM)",
+            "Total speeding duration (HH:MM)",
+            "Speeding percentage",
+            "6h30m driving target achieved",
+            "Data notes",
+        ],
+        [
+            [
+                "Fixture Driver 01",
+                "2026-12-17",
+                "06:00",
+                "06:05",
+                "13:05",
+                "13:10",
+                "06:30",
+                "07:10",
+                "00:40",
+                "00:01",
+                "0.25%",
+                "Yes",
+                "",
+            ]
+        ],
+    )
+
+    # Restore real st.session_state for AppTest execution (autouse fixture patched it)
+    monkeypatch.undo()
+    monkeypatch.setenv("DESIGNATED_MANAGER_EMAILS", "fleet.manager@example.com")
+    monkeypatch.setenv("MANAGER_PIN", "987654")
+    monkeypatch.setenv("DEV_DEMO_AUTH", "false")
+
+    def _app_script(db_url_arg: str, csv_bytes_arg: bytes) -> None:
+        import asyncio as _asyncio
+        from contextlib import asynccontextmanager as _acm
+        from datetime import date as _date
+        from typing import Any as _Any
+
+        import streamlit as _st
+        from sqlalchemy.ext.asyncio import (
+            AsyncSession as _AsyncSession,
+        )
+        from sqlalchemy.ext.asyncio import (
+            async_sessionmaker as _async_sessionmaker,
+        )
+        from sqlalchemy.ext.asyncio import (
+            create_async_engine as _create_async_engine,
+        )
+
+        from src.auth import AuthContext as _AuthContext
+        from src.ui import samsara_import_view as _view
+
+        class _Upload:
+            def __init__(self, name: str, data: bytes) -> None:
+                self.name = name
+                self._data = data
+
+            def getvalue(self) -> bytes:
+                return self._data
+
+        _st.file_uploader = lambda *_a, **_kw: [
+            _Upload("yellow_app.csv", csv_bytes_arg)
+        ]
+
+        def _run_coro(coro: _Any) -> _Any:
+            return _asyncio.run(coro)
+
+        @_acm
+        async def _sf() -> _Any:
+            eng = _create_async_engine(db_url_arg)
+            maker = _async_sessionmaker(
+                bind=eng,
+                class_=_AsyncSession,
+                expire_on_commit=False,
+                autoflush=False,
+            )
+            try:
+                async with maker() as db:
+                    yield db
+            finally:
+                await eng.dispose()
+
+        _view.render_samsara_import_view(
+            auth_context=_AuthContext.manager(
+                "fleet.manager@example.com", passcode_version=1
+            ),
+            session_factory=_sf,
+            as_of_date=_date(2026, 12, 22),
+            async_runner=_run_coro,
+        )
+
+    at = AppTest.from_function(
+        _app_script, args=(db_url, yellow_csv_bytes), default_timeout=30
+    )
+
+    # Run 1: Yellow preview renders unchecked checkbox & disabled Commit button
+    at.run()
+    assert not at.exception
+    ack_cb = next(c for c in at.checkbox if c.key == "samsara_yellow_ack")
+    assert ack_cb.value is False
+    commit_btn = next(b for b in at.button if b.key == "samsara_commit_btn")
+    assert commit_btn.disabled is True
+
+    # Run 2: Check yellow ack -> Commit enables (0 writes yet)
+    ack_cb.check().run()
+    assert not at.exception
+    commit_btn = next(b for b in at.button if b.key == "samsara_commit_btn")
+    assert commit_btn.disabled is False
+
+    # Run 3: Click Commit while trigger aborts ranking_snapshots -> ZERO Streamlit crash!
+    commit_btn.click().run()
+    assert not at.exception
+    assert any("unable to commit" in str(e.value).lower() for e in at.error)
+
+    # Run 4: Next rerun resets checkbox to False cleanly with ZERO KeyError / widget crash!
+    batches_fail, snaps_fail = asyncio.run(_drop_trigger_and_count())
+    assert (batches_fail, snaps_fail) == (0, 0)
+    at.run()
+    assert not at.exception
+    ack_cb = next(c for c in at.checkbox if c.key == "samsara_yellow_ack")
+    assert ack_cb.value is False
+    commit_btn = next(b for b in at.button if b.key == "samsara_commit_btn")
+    assert commit_btn.disabled is True
+
+    # Run 5: Re-check yellow ack & click Commit -> commits cleanly with ZERO widget crash!
+    ack_cb.check().run()
+    assert not at.exception
+    commit_btn = next(b for b in at.button if b.key == "samsara_commit_btn")
+    assert commit_btn.disabled is False
+    commit_btn.click().run()
+    assert not at.exception
+    assert any(
+        "committed samsara import batch #1" in str(s.value).lower() for s in at.success
+    )
+
+    # Run 6: Post-commit rerun completes cleanly with ZERO crash and 1 batch / 1 snapshot!
+    at.run()
+    assert not at.exception
+    assert asyncio.run(_count_final()) == (1, 1)

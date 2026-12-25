@@ -1,4 +1,4 @@
-"""Manager-only Samsara CSV upload, identity resolution & three-tier preview view (`src/ui/samsara_import_view.py`, Rows 32a–33a).
+"""Manager-only Samsara CSV upload, identity resolution, preview & guarded commit view (`src/ui/samsara_import_view.py`, Rows 32a–33b).
 
 Enforces fail-closed server-side `require_explicit_manager(auth_context)` before
 any DB query or UI render, loads the copyable export prompt verbatim from
@@ -7,13 +7,14 @@ via a single dropzone, routes strictly by headers via `src/samsara_preview.py`,
 provides explicit `Map to Active Driver`, `Archived`, and `Skip` identity
 resolution controls keyed by stable `source_identity_key`, exposes interactive
 `ShiftMatchDecision` controls when ambiguous/anchor-changed shift matches occur,
-renders the full read-only Three-Tier Preview Contract (Red / Yellow / Green-Blue
-status, categorized issues with expected/computed/delta/unit/source/remedy,
-Before -> After shift diffs, driver validation & speed coverage summary, hub
-reconciliation summary, and legacy vs scorecard ranking impact), clears all stale
-derived `samsara_*` session state whenever uploads or the reporting window change,
-clears stale consent state whenever decisions or the server preview fingerprint
-change, and never persists raw uploaded CSV bytes or executes DB writes.
+renders the full Three-Tier Preview Contract (Red / Yellow / Green-Blue status,
+categorized issues with expected/computed/delta/unit/source/remedy, Before ->
+After shift diffs, driver validation & speed coverage summary, hub reconciliation
+summary, and legacy vs scorecard ranking impact), enforces explicit Yellow
+acknowledgement with automatic consent reset on every preview change, commits
+deliberately and atomically through `src/samsara_import_service.py` (never
+auto-submitting), handles stale previews, duplicate submits, and snapshot write
+failures cleanly, and never persists raw uploaded CSV bytes.
 
 Owns `samsara_*` widget/session keys exclusively. Zero `sqlalchemy`,
 `src.database`, `src.samsara_import_store`, or `src.performance_store` imports.
@@ -65,6 +66,14 @@ from src.samsara_csv import (
     compute_file_sha256,
     sanitize_upload_filename,
 )
+from src.samsara_import_service import (
+    SamsaraImportAcknowledgement,
+    SamsaraImportAcknowledgementRequiredError,
+    SamsaraImportBlockedError,
+    SamsaraImportCommitResult,
+    SamsaraImportStalePreviewError,
+    commit_samsara_import,
+)
 from src.samsara_preview import (
     ImportProposal,
     SamsaraImportPreviewBundle,
@@ -85,9 +94,16 @@ SAMSARA_SHIFT_DECISIONS_KEY: str = "samsara_shift_decisions"
 SAMSARA_SHIFT_DECISIONS_DIGEST_KEY: str = "samsara_shift_decisions_digest"
 SAMSARA_LAST_PREVIEW_FINGERPRINT_KEY: str = "samsara_last_preview_fingerprint"
 SAMSARA_LAST_PREVIEW_META_KEY: str = "samsara_last_preview_meta"
+SAMSARA_YELLOW_ACK_KEY: str = "samsara_yellow_ack"
+SAMSARA_ACK_FINGERPRINT_KEY: str = "samsara_ack_fingerprint"
+SAMSARA_PENDING_ACK_RESET_KEY: str = "samsara_pending_ack_reset"
+SAMSARA_COMMIT_BUTTON_KEY: str = "samsara_commit_btn"
+SAMSARA_COMMITTED_FINGERPRINT_KEY: str = "samsara_committed_fingerprint"
+SAMSARA_LAST_COMMIT_SUMMARY_KEY: str = "samsara_last_commit_summary"
 
 SAMSARA_CONSENT_STATE_KEYS: tuple[str, ...] = (
-    "samsara_yellow_ack",
+    SAMSARA_YELLOW_ACK_KEY,
+    SAMSARA_ACK_FINGERPRINT_KEY,
     "samsara_preview_fingerprint",
     "samsara_preview_result",
 )
@@ -99,6 +115,9 @@ SAMSARA_DERIVED_STATE_KEYS: tuple[str, ...] = (
     SAMSARA_SHIFT_DECISIONS_DIGEST_KEY,
     SAMSARA_LAST_PREVIEW_FINGERPRINT_KEY,
     SAMSARA_LAST_PREVIEW_META_KEY,
+    SAMSARA_PENDING_ACK_RESET_KEY,
+    SAMSARA_COMMITTED_FINGERPRINT_KEY,
+    SAMSARA_LAST_COMMIT_SUMMARY_KEY,
     *SAMSARA_CONSENT_STATE_KEYS,
     "samsara_commit_status",
     "samsara_commit_error",
@@ -312,7 +331,7 @@ class SamsaraPreviewDisplayModel:
 
 @dataclass(frozen=True)
 class SamsaraUploadViewResult:
-    """Read-only result returned by `render_samsara_import_view` (Rows 32a–33a)."""
+    """Result returned by `render_samsara_import_view` (Rows 32a–33b)."""
 
     upload_signature: str
     stale_state_cleared: bool
@@ -336,6 +355,12 @@ class SamsaraUploadViewResult:
     preview_bundle: SamsaraImportPreviewBundle | None = None
     preview_result: ImportPreviewResult | None = None
     preview_display: SamsaraPreviewDisplayModel | None = None
+    yellow_acknowledged: bool = False
+    commit_enabled: bool = False
+    commit_result: SamsaraImportCommitResult | None = None
+    commit_error: str | None = None
+    stale_preview_detected: bool = False
+    fresh_preview_after_stale: ImportPreviewResult | None = None
 
 
 def identity_widget_key_token(source_identity_key: str) -> str:
@@ -350,13 +375,26 @@ def shift_match_widget_key_token(incoming_row_key: str) -> str:
 
 def clear_stale_samsara_consent_state(
     session_state: MutableMapping[str, Any],
+    *,
+    include_widget_key: bool = True,
 ) -> bool:
-    """Purges stale consent & preview-binding keys when decisions or preview change."""
+    """Purges stale consent & preview-binding keys when decisions or preview change.
+
+    Pass `include_widget_key=False` when clearing consent AFTER the
+    `samsara_yellow_ack` checkbox widget has already been instantiated in the
+    current Streamlit script run so we never mutate/delete an active widget key
+    (schedules `samsara_pending_ack_reset=True` for pre-widget reset on rerun).
+    """
     removed_any = False
     for key in SAMSARA_CONSENT_STATE_KEYS:
+        if not include_widget_key and key == SAMSARA_YELLOW_ACK_KEY:
+            continue
         if key in session_state:
             del session_state[key]
             removed_any = True
+    if not include_widget_key:
+        session_state[SAMSARA_PENDING_ACK_RESET_KEY] = True
+        removed_any = True
     return removed_any
 
 
@@ -572,6 +610,54 @@ def load_samsara_import_preview(
         )
     )
     return bundle
+
+
+def submit_samsara_import(
+    uploads: Sequence[RawCsvUpload],
+    *,
+    preview_result: ImportPreviewResult,
+    explicitly_acknowledged: bool,
+    acknowledged_yellow_issue_ids: Sequence[str] = (),
+    auth_context: AuthContext | None,
+    selected_window: DateWindow | None = None,
+    identity_decisions: Sequence[IdentityDecision] = (),
+    shift_match_decisions: Sequence[ShiftMatchDecision] = (),
+    as_of_date: date | None = None,
+    session_factory: SessionFactory | None = None,
+    async_runner: Callable[[Awaitable[Any]], Any] | None = None,
+    on_commit_success: Callable[[SamsaraImportCommitResult], None] | None = None,
+    db_degraded: bool = False,
+) -> SamsaraImportCommitResult:
+    """Submits a reviewed Samsara CSV import through `src.samsara_import_service.commit_samsara_import`.
+
+    Enforces `require_explicit_manager(auth_context)` and degraded-DB refusal BEFORE ANY SQL.
+    All RED-blocking, YELLOW-consent, and stale-preview rules are enforced server-side.
+    """
+    ctx = require_explicit_manager(auth_context)
+    if db_degraded:
+        raise RuntimeError(
+            "Database connection is currently degraded; Samsara import commit is disabled."
+        )
+    acknowledgement = SamsaraImportAcknowledgement(
+        reviewed_preview_fingerprint=preview_result.preview_fingerprint,
+        explicitly_acknowledged=bool(explicitly_acknowledged),
+        acknowledged_yellow_issue_ids=tuple(acknowledged_yellow_issue_ids),
+    )
+    runner = async_runner if async_runner is not None else run_async
+    result: SamsaraImportCommitResult = runner(
+        commit_samsara_import(
+            uploads,
+            acknowledgement=acknowledgement,
+            auth_context=ctx,
+            selected_window=selected_window,
+            identity_decisions=tuple(identity_decisions),
+            shift_match_decisions=tuple(shift_match_decisions),
+            as_of_date=as_of_date,
+            session_factory=session_factory,
+            on_commit_success=on_commit_success,
+        )
+    )
+    return result
 
 
 def build_detected_upload_summaries(
@@ -1601,15 +1687,136 @@ def _render_three_tier_preview_section(
         )
 
 
+def _build_sanitized_commit_summary(
+    result: SamsaraImportCommitResult,
+) -> dict[str, Any]:
+    """Builds a sanitized, JSON-safe commit receipt (zero raw CSV bytes or addresses)."""
+    return {
+        "committed": result.committed,
+        "is_noop_duplicate": result.is_noop_duplicate,
+        "batch_id": result.batch_id,
+        "existing_committed_batch_id": result.existing_committed_batch_id,
+        "batch_status": result.batch_status,
+        "actor": result.actor,
+        "source_digest": result.source_digest,
+        "preview_fingerprint": result.preview_fingerprint,
+        "window_start": result.effective_window.start_date.isoformat(),
+        "window_end": result.effective_window.end_date.isoformat(),
+        "inserted_shift_count": result.inserted_shift_count,
+        "updated_shift_count": result.updated_shift_count,
+        "unchanged_shift_count": result.unchanged_shift_count,
+        "skipped_shift_count": result.skipped_shift_count,
+        "ranking_snapshot_id": (
+            result.ranking_snapshot.snapshot_id
+            if result.ranking_snapshot is not None
+            else None
+        ),
+        "cache_epoch": result.cache_epoch,
+    }
+
+
+def _render_consent_and_commit_section(
+    display: SamsaraPreviewDisplayModel,
+    *,
+    session_map: MutableMapping[str, Any],
+    db_degraded: bool,
+    consent_reset_this_run: bool,
+    preview_changed_oob: bool,
+) -> tuple[bool, bool, bool, bool]:
+    """Renders explicit consent checkbox (Yellow only) and deliberate Commit button (Row 33b).
+
+    Returns `(yellow_acknowledged, commit_enabled, commit_clicked, stale_from_widget)`.
+    """
+    st.divider()
+    st.subheader("🚀 Confirm & Commit Import")
+
+    stale_from_widget = False
+    yellow_ack = False
+    pending_ack_reset = bool(session_map.pop(SAMSARA_PENDING_ACK_RESET_KEY, False))
+
+    if display.requires_yellow_ack and not display.is_noop:
+        # Reset strictly BEFORE instantiating the widget key (legal in real Streamlit).
+        if consent_reset_this_run or pending_ack_reset:
+            session_map[SAMSARA_YELLOW_ACK_KEY] = False
+        raw_ack = bool(
+            st.checkbox(
+                f"I have reviewed all {display.yellow_count} Yellow warning(s) above "
+                "and explicitly acknowledge committing this import (CSV 2 takes precedence).",
+                value=False,
+                key=SAMSARA_YELLOW_ACK_KEY,
+                disabled=db_degraded,
+            )
+        )
+        # NEVER mutate or delete `session_map[SAMSARA_YELLOW_ACK_KEY]` after instantiation!
+        if consent_reset_this_run:
+            if preview_changed_oob and raw_ack:
+                stale_from_widget = True
+            yellow_ack = False
+            if raw_ack:
+                session_map[SAMSARA_PENDING_ACK_RESET_KEY] = True
+        else:
+            yellow_ack = raw_ack
+
+    already_committed = (
+        session_map.get(SAMSARA_COMMITTED_FINGERPRINT_KEY)
+        == display.preview_fingerprint
+    )
+    commit_enabled = (
+        not db_degraded
+        and not display.is_blocked
+        and not display.is_noop
+        and not already_committed
+        and not preview_changed_oob
+        and (not display.requires_yellow_ack or yellow_ack)
+    )
+
+    if db_degraded:
+        st.caption("Commit is disabled while the database connection is degraded.")
+    elif display.is_blocked:
+        st.caption("Commit is disabled until all Red issues above are resolved.")
+    elif display.is_noop or already_committed:
+        st.caption(
+            "No new or modified shifts to commit (already imported or unchanged)."
+        )
+    elif preview_changed_oob:
+        st.caption(
+            "Preview changed due to updated database state. Review the refreshed "
+            "preview above before committing."
+        )
+    elif display.requires_yellow_ack and not yellow_ack:
+        st.caption(
+            "Check the explicit acknowledgement box above to enable Commit Import."
+        )
+    else:
+        st.caption(
+            "No automatic submit occurs — click Commit Import when ready to save "
+            "this batch atomically."
+        )
+
+    commit_clicked = bool(
+        st.button(
+            "✅ Commit Import",
+            key=SAMSARA_COMMIT_BUTTON_KEY,
+            disabled=not commit_enabled,
+            type="primary",
+        )
+    )
+    return yellow_ack, commit_enabled, commit_clicked, stale_from_widget
+
+
 def _store_sanitized_preview_metadata(
     session_map: MutableMapping[str, Any],
     preview: ImportPreviewResult,
+    *,
+    include_widget_key: bool = True,
 ) -> bool:
     """Stores sanitized preview metadata under `samsara_*` keys; clears consent if changed."""
     prev_fp = session_map.get(SAMSARA_LAST_PREVIEW_FINGERPRINT_KEY)
     consent_cleared = False
     if prev_fp is not None and prev_fp != preview.preview_fingerprint:
-        consent_cleared = clear_stale_samsara_consent_state(session_map)
+        consent_cleared = clear_stale_samsara_consent_state(
+            session_map, include_widget_key=include_widget_key
+        )
 
     session_map[SAMSARA_LAST_PREVIEW_FINGERPRINT_KEY] = preview.preview_fingerprint
     session_map[SAMSARA_LAST_PREVIEW_META_KEY] = {
@@ -1879,11 +2086,182 @@ def render_samsara_import_view(
         clear_stale_samsara_consent_state(session_map)
         consent_state_cleared = True
 
+    prev_last_fp = session_map.get(SAMSARA_LAST_PREVIEW_FINGERPRINT_KEY)
+    prev_ack_fp = session_map.get(SAMSARA_ACK_FINGERPRINT_KEY)
+    had_prior_ack = bool(session_map.get(SAMSARA_YELLOW_ACK_KEY, False))
+
     if _store_sanitized_preview_metadata(session_map, preview_bundle.preview):
         consent_state_cleared = True
 
+    current_fp = preview_bundle.preview.preview_fingerprint
+    fp_changed_from_prior = prev_last_fp is not None and prev_last_fp != current_fp
+    ack_fp_mismatched = prev_ack_fp is not None and prev_ack_fp != current_fp
+    preview_changed_oob = (
+        fp_changed_from_prior and not decisions_changed and not stale_cleared
+    )
+    consent_reset_this_run = (
+        decisions_changed or fp_changed_from_prior or ack_fp_mismatched or stale_cleared
+    )
+    session_map[SAMSARA_ACK_FINGERPRINT_KEY] = current_fp
+
+    stale_preview_detected = False
+    if preview_changed_oob and (had_prior_ack or ack_fp_mismatched):
+        stale_preview_detected = True
+        st.warning(
+            "Preview changed since your last review because database state was "
+            "updated. Prior acknowledgement was cleared — review the refreshed "
+            "preview before committing."
+        )
+
     preview_display = build_samsara_preview_display_model(preview_bundle)
     _render_three_tier_preview_section(preview_display)
+
+    (
+        yellow_acknowledged,
+        commit_enabled,
+        commit_clicked,
+        stale_from_widget,
+    ) = _render_consent_and_commit_section(
+        preview_display,
+        session_map=session_map,
+        db_degraded=db_degraded,
+        consent_reset_this_run=consent_reset_this_run,
+        preview_changed_oob=preview_changed_oob,
+    )
+    if stale_from_widget and not stale_preview_detected:
+        stale_preview_detected = True
+        st.warning(
+            "Preview changed since your last review. Prior acknowledgement was "
+            "cleared — review the refreshed preview and re-confirm before committing."
+        )
+
+    commit_result: SamsaraImportCommitResult | None = None
+    commit_error: str | None = None
+    fresh_preview_after_stale: ImportPreviewResult | None = None
+    effective_preview_result: ImportPreviewResult = preview_bundle.preview
+
+    if commit_clicked and commit_enabled:
+        try:
+            commit_result = submit_samsara_import(
+                uploads,
+                preview_result=preview_bundle.preview,
+                explicitly_acknowledged=(
+                    yellow_acknowledged
+                    if preview_display.requires_yellow_ack
+                    else False
+                ),
+                acknowledged_yellow_issue_ids=(
+                    preview_bundle.preview.yellow_issue_ids
+                    if preview_display.requires_yellow_ack
+                    else ()
+                ),
+                auth_context=ctx,
+                selected_window=selected_window,
+                identity_decisions=tuple(new_decisions.values()),
+                shift_match_decisions=tuple(new_shift_decisions.values()),
+                as_of_date=ref_today,
+                session_factory=session_factory,
+                async_runner=async_runner,
+                db_degraded=db_degraded,
+            )
+        except AuthorizationError:
+            clear_stale_samsara_consent_state(session_map, include_widget_key=False)
+            st.error(
+                "Dispatch Manager authorization is required to commit Samsara CSV imports."
+            )
+            return None
+        except SamsaraImportStalePreviewError as stale_err:
+            _store_sanitized_preview_metadata(
+                session_map, stale_err.fresh_preview, include_widget_key=False
+            )
+            clear_stale_samsara_consent_state(session_map, include_widget_key=False)
+            session_map[SAMSARA_ACK_FINGERPRINT_KEY] = (
+                stale_err.fresh_preview.preview_fingerprint
+            )
+            stale_preview_detected = True
+            fresh_preview_after_stale = stale_err.fresh_preview
+            effective_preview_result = stale_err.fresh_preview
+            yellow_acknowledged = False
+            consent_state_cleared = True
+            st.warning(
+                "Import preview became stale due to a concurrent update. Prior "
+                "acknowledgement was cleared — review the refreshed preview "
+                f"({format_preview_severity(stale_err.fresh_preview.highest_severity)}, "
+                f"fingerprint `{stale_err.fresh_preview.preview_fingerprint[:16]}…`) "
+                "before committing."
+            )
+        except SamsaraImportBlockedError:
+            clear_stale_samsara_consent_state(session_map, include_widget_key=False)
+            yellow_acknowledged = False
+            commit_error = "Import is blocked by Red issues. Resolve all Red errors before committing."
+            session_map["samsara_commit_error"] = commit_error
+            st.error(commit_error)
+        except SamsaraImportAcknowledgementRequiredError:
+            clear_stale_samsara_consent_state(session_map, include_widget_key=False)
+            yellow_acknowledged = False
+            commit_error = (
+                "Explicit acknowledgement of every current Yellow warning is required "
+                "before committing."
+            )
+            session_map["samsara_commit_error"] = commit_error
+            st.warning(commit_error)
+        except Exception:
+            logger.exception("Failed to commit Samsara CSV import.")
+            clear_stale_samsara_consent_state(session_map, include_widget_key=False)
+            yellow_acknowledged = False
+            commit_error = (
+                "Unable to commit Samsara CSV import right now. No changes were "
+                "saved; please review and retry once connectivity is healthy."
+            )
+            session_map["samsara_commit_error"] = commit_error
+            st.error(commit_error)
+        else:
+            if commit_result.committed:
+                session_map[SAMSARA_COMMITTED_FINGERPRINT_KEY] = current_fp
+                session_map[SAMSARA_LAST_COMMIT_SUMMARY_KEY] = (
+                    _build_sanitized_commit_summary(commit_result)
+                )
+                session_map.pop("samsara_commit_error", None)
+                clear_stale_samsara_consent_state(session_map, include_widget_key=False)
+                yellow_acknowledged = False
+                snap_text = (
+                    f" · Ranking Snapshot #{commit_result.ranking_snapshot.snapshot_id}"
+                    if commit_result.ranking_snapshot is not None
+                    and commit_result.ranking_snapshot.snapshot_id is not None
+                    else ""
+                )
+                st.success(
+                    f"Committed Samsara Import Batch #{commit_result.batch_id} "
+                    f"({commit_result.inserted_shift_count} inserted, "
+                    f"{commit_result.updated_shift_count} updated, "
+                    f"{commit_result.unchanged_shift_count} unchanged, "
+                    f"{commit_result.skipped_shift_count} skipped{snap_text})."
+                )
+            elif commit_result.is_noop_duplicate:
+                session_map[SAMSARA_COMMITTED_FINGERPRINT_KEY] = current_fp
+                clear_stale_samsara_consent_state(session_map, include_widget_key=False)
+                yellow_acknowledged = False
+                existing_txt = (
+                    f" (already committed as Batch #{commit_result.existing_committed_batch_id})"
+                    if commit_result.existing_committed_batch_id is not None
+                    else ""
+                )
+                st.info(
+                    f"No new shifts to import{existing_txt}; no new batch or ranking "
+                    "snapshot was written."
+                )
+    else:
+        prior_receipt = session_map.get(SAMSARA_LAST_COMMIT_SUMMARY_KEY)
+        if (
+            isinstance(prior_receipt, Mapping)
+            and prior_receipt.get("committed") is True
+            and prior_receipt.get("batch_id") is not None
+        ):
+            st.info(
+                f"Last committed batch for this upload: Batch #{prior_receipt['batch_id']} "
+                f"({prior_receipt.get('inserted_shift_count', 0)} inserted, "
+                f"{prior_receipt.get('updated_shift_count', 0)} updated)."
+            )
 
     unresolved_identity_count = sum(
         1
@@ -1910,8 +2288,14 @@ def render_samsara_import_view(
         consent_state_cleared=consent_state_cleared,
         shift_match_decisions=MappingProxyType(dict(new_shift_decisions)),
         preview_bundle=preview_bundle,
-        preview_result=preview_bundle.preview,
+        preview_result=effective_preview_result,
         preview_display=preview_display,
+        yellow_acknowledged=yellow_acknowledged,
+        commit_enabled=commit_enabled,
+        commit_result=commit_result,
+        commit_error=commit_error,
+        stale_preview_detected=stale_preview_detected,
+        fresh_preview_after_stale=fresh_preview_after_stale,
     )
 
 
@@ -1920,17 +2304,23 @@ __all__ = [
     "IDENTITY_ACTION_LABELS",
     "IDENTITY_ACTION_OPTIONS",
     "PREVIEW_SEVERITY_LABELS",
+    "SAMSARA_ACK_FINGERPRINT_KEY",
+    "SAMSARA_COMMITTED_FINGERPRINT_KEY",
+    "SAMSARA_COMMIT_BUTTON_KEY",
     "SAMSARA_CONSENT_STATE_KEYS",
     "SAMSARA_DERIVED_STATE_KEYS",
     "SAMSARA_DERIVED_STATE_PREFIXES",
     "SAMSARA_EXPORT_PROMPT_PATH",
     "SAMSARA_IDENTITY_DECISIONS_DIGEST_KEY",
     "SAMSARA_IDENTITY_DECISIONS_KEY",
+    "SAMSARA_LAST_COMMIT_SUMMARY_KEY",
     "SAMSARA_LAST_PREVIEW_FINGERPRINT_KEY",
     "SAMSARA_LAST_PREVIEW_META_KEY",
+    "SAMSARA_PENDING_ACK_RESET_KEY",
     "SAMSARA_SHIFT_DECISIONS_DIGEST_KEY",
     "SAMSARA_SHIFT_DECISIONS_KEY",
     "SAMSARA_UPLOAD_SIGNATURE_KEY",
+    "SAMSARA_YELLOW_ACK_KEY",
     "SHIFT_MATCH_ACTION_LABELS",
     "SHIFT_MATCH_ACTION_OPTIONS",
     "SHIFT_MATCH_ISSUE_CODES",
@@ -1969,5 +2359,6 @@ __all__ = [
     "render_samsara_import_view",
     "run_async",
     "shift_match_widget_key_token",
+    "submit_samsara_import",
     "sync_upload_signature_and_clear_stale_state",
 ]
