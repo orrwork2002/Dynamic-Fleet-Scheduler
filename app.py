@@ -37,7 +37,7 @@ from src.ui.draft_sandbox_tab import _render_draft_sandbox_tab
 from src.ui.individual_schedule import _render_individual_driver_schedule_view
 from src.ui.master_board import _render_master_schedule_section
 from src.ui.past_schedules_tab import _render_past_schedules_tab
-from src.ui.rankings_tab import _render_rankings_tab
+from src.ui.performance_tab import PERFORMANCE_TAB_LABEL, render_performance_tab
 from src.ui.sidebar import render_sidebar
 from src.ui.styles import _inject_custom_ui_styles, _render_top_hub_banner
 from src.ui.swap_portal_tab import _render_shift_swap_portal_tab
@@ -258,7 +258,7 @@ def main() -> None:
             tab_history,
             tab_swaps,
             tab_stats,
-            tab_rankings,
+            tab_performance,
         ) = st.tabs(
             [
                 "🎛️ Interactive Control Panel",
@@ -269,7 +269,7 @@ def main() -> None:
                 "🗂️ Past Schedules & Priority Boosts",
                 "🔄 Shift Swap & Time-Off Portal",
                 "📊 Call-Out & Reliability Stats",
-                "🏆 Driver Rankings & Priority",
+                PERFORMANCE_TAB_LABEL,
             ]
         )
 
@@ -300,8 +300,11 @@ def main() -> None:
                 _render_shift_swap_portal_tab(is_manager=True)
             with tab_stats:
                 _render_callout_stats_tab()
-            with tab_rankings:
-                _render_rankings_tab()
+            with tab_performance:
+                render_performance_tab(
+                    auth_context=get_current_auth_context(),
+                    db_degraded=bool(st.session_state.get("db_read_error", False)),
+                )
         finally:
             st.session_state.pop("_ranking_rerun_memo", None)
 

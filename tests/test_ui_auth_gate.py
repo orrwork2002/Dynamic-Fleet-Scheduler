@@ -448,7 +448,7 @@ def test_manager_renders_manager_tabs_and_surfaces_db_read_error_banner(
     monkeypatch.setattr(app_module, "_render_past_schedules_tab", past_mock)
     monkeypatch.setattr(app_module, "_render_shift_swap_portal_tab", swap_mock)
     monkeypatch.setattr(app_module, "_render_callout_stats_tab", MagicMock())
-    monkeypatch.setattr(app_module, "_render_rankings_tab", rankings_mock)
+    monkeypatch.setattr(app_module, "render_performance_tab", rankings_mock)
 
     app_module.main()
 
@@ -463,7 +463,7 @@ def test_manager_renders_manager_tabs_and_surfaces_db_read_error_banner(
 def test_rankings_tab_never_renders_for_drivers_or_unauthenticated(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """`🏆 Driver Rankings & Priority` must never appear for Drivers or Unauthenticated callers."""
+    """`📈 Performance & Rankings` must never appear for Drivers or Unauthenticated callers."""
     # Unauthenticated
     _install_fake_streamlit_widgets(monkeypatch)
     seen_tab_labels: list[list[str]] = []
@@ -476,7 +476,7 @@ def test_rankings_tab_never_renders_for_drivers_or_unauthenticated(
     )
     rankings_mock = MagicMock()
     monkeypatch.setattr(
-        app_module, "_render_rankings_tab", rankings_mock, raising=False
+        app_module, "render_performance_tab", rankings_mock, raising=False
     )
     app_module.main()
     assert seen_tab_labels == []
@@ -520,6 +520,7 @@ def test_rankings_tab_never_renders_for_drivers_or_unauthenticated(
     app_module.main()
     assert len(seen_tab_labels) == 1
     assert not any("Rankings" in lbl for lbl in seen_tab_labels[0])
+    assert not any("Performance" in lbl for lbl in seen_tab_labels[0])
     rankings_mock.assert_not_called()
 
 
