@@ -1651,11 +1651,19 @@ def reduce_attendance(
     unexcused_callout_events = [
         ev for ev in filtered_events if ev.event_kind == "callout" and not ev.is_excused
     ]
+    excused_tardy_events = [
+        ev for ev in filtered_events if ev.event_kind == "tardiness" and ev.is_excused
+    ]
     unexcused_tardy_events = [
         ev
         for ev in filtered_events
         if ev.event_kind == "tardiness" and not ev.is_excused
     ]
+    callout_slot_keys: set[tuple[date, str | None, str | None]] = {
+        (ev.shift_date, ev.scheduled_vehicle_id, ev.scheduled_shift_key)
+        for ev in filtered_events
+        if ev.event_kind == "callout"
+    }
 
     for ev in filtered_events:
         if ev.event_kind == "callout":
@@ -1673,10 +1681,13 @@ def reduce_attendance(
                 total_minutes_late += ev.minutes_late
 
     # Operational attendance/punctuality exclusions from active PerformanceExceptionDTOs (`D-014g`).
+    # Track attendance-excluded tardies and punctuality-excluded tardies independently so
+    # `exclude_from_attendance` and `exclude_from_punctuality` remain strictly orthogonal.
     attendance_excluded_keys: set[tuple[date, str | None, str | None]] = set()
     punctuality_excluded_keys: set[tuple[date, str | None, str | None]] = set()
     excluded_unexcused_callout_indices: set[int] = set()
-    excluded_tardy_indices: set[int] = set()
+    excluded_tardy_indices_for_attendance: set[int] = set()
+    excluded_tardy_indices_for_punctuality: set[int] = set()
     applied_reasons: list[str] = []
     seen_reason_keys: set[tuple[int | None, str]] = set()
 
@@ -1686,20 +1697,15 @@ def reduce_attendance(
         *,
         allow_date_only: bool,
     ) -> bool:
+        if exc.scheduled_vehicle_id is None and exc.scheduled_shift_key is None:
+            return allow_date_only and ev.shift_date == exc.shift_date
         ev_key = (ev.shift_date, ev.scheduled_vehicle_id, ev.scheduled_shift_key)
         exc_key_local = (
             exc.shift_date,
             exc.scheduled_vehicle_id,
             exc.scheduled_shift_key,
         )
-        if ev_key == exc_key_local:
-            return True
-        return (
-            allow_date_only
-            and exc.scheduled_vehicle_id is None
-            and exc.scheduled_shift_key is None
-            and ev.shift_date == exc.shift_date
-        )
+        return ev_key == exc_key_local
 
     for exc in exceptions:
         if not exc.is_active:
@@ -1728,30 +1734,69 @@ def reduce_attendance(
         ]
         matched_any_co = matched_excused_co or bool(matched_unexcused_co_idxs)
 
+        matched_excused_tardy_for_att = any(
+            _matches_event(exc, ev, allow_date_only=not is_worked_shift_link)
+            for ev in excused_tardy_events
+        )
+        matched_unexcused_tardy_idxs_for_att = [
+            t_idx
+            for t_idx, ev in enumerate(unexcused_tardy_events)
+            if _matches_event(exc, ev, allow_date_only=not is_worked_shift_link)
+        ]
+        matched_any_tardy_for_att = matched_excused_tardy_for_att or bool(
+            matched_unexcused_tardy_idxs_for_att
+        )
+        matched_unexcused_tardy_idxs_for_punc = [
+            t_idx
+            for t_idx, ev in enumerate(unexcused_tardy_events)
+            if _matches_event(exc, ev, allow_date_only=True)
+        ]
+
         affects = (
             exc.exclusion_flags.exclude_from_attendance
             or exc.exclusion_flags.exclude_from_punctuality
         )
         if exc.exclusion_flags.exclude_from_attendance:
-            if matched_excused_co:
+            if matched_unexcused_co_idxs:
+                excluded_unexcused_callout_indices.update(matched_unexcused_co_idxs)
+            elif matched_excused_co:
                 # Already excused in the call-out ledger; never double-subtract.
                 pass
-            elif matched_unexcused_co_idxs:
-                excluded_unexcused_callout_indices.update(matched_unexcused_co_idxs)
-            elif has_explicit_slot and not is_worked_shift_link:
+
+            if matched_unexcused_tardy_idxs_for_att:
+                # Excuse matching unexcused tardy from attendance reliability penalty
+                # without shrinking effective_scheduled (worked/tardy slot, not an absence).
+                excluded_tardy_indices_for_attendance.update(
+                    matched_unexcused_tardy_idxs_for_att
+                )
+
+            if (
+                not matched_any_co
+                and not matched_any_tardy_for_att
+                and has_explicit_slot
+                and not is_worked_shift_link
+            ):
                 # Only explicit unworked scheduled slot exclusions reduce effective_scheduled.
                 attendance_excluded_keys.add(exc_key)
 
-        if exc.exclusion_flags.exclude_from_punctuality and not matched_any_co:
-            # Evaluate tardy numerator exclusion independently of attendance_excluded_keys
-            # so combined attendance+punctuality exclusions still excuse the matched tardy.
-            matched_tardy = False
-            for t_idx, t_ev in enumerate(unexcused_tardy_events):
-                if _matches_event(exc, t_ev, allow_date_only=True):
-                    excluded_tardy_indices.add(t_idx)
-                    matched_tardy = True
-            if exc_key not in attendance_excluded_keys and (
-                matched_tardy or has_explicit_slot
+        if exc.exclusion_flags.exclude_from_punctuality:
+            # Evaluate tardy exclusions independently of call-outs on other shifts so a
+            # same-day cross-shift call-out never suppresses date-only punctuality matching.
+            for t_idx in matched_unexcused_tardy_idxs_for_punc:
+                t_ev = unexcused_tardy_events[t_idx]
+                t_key = (
+                    t_ev.shift_date,
+                    t_ev.scheduled_vehicle_id,
+                    t_ev.scheduled_shift_key,
+                )
+                excluded_tardy_indices_for_punctuality.add(t_idx)
+                if t_key not in callout_slot_keys:
+                    punctuality_excluded_keys.add(t_key)
+
+            if (
+                not matched_unexcused_tardy_idxs_for_punc
+                and has_explicit_slot
+                and exc_key not in callout_slot_keys
             ):
                 punctuality_excluded_keys.add(exc_key)
 
@@ -1761,6 +1806,12 @@ def reduce_attendance(
             if dedup_key not in seen_reason_keys:
                 seen_reason_keys.add(dedup_key)
                 applied_reasons.append(reason_text)
+
+    # Order-independent deduplication: slots already removed from effective_scheduled
+    # (via attendance_excluded_keys or callout_slot_keys) must never be subtracted
+    # a second time from verified_worked_opportunities.
+    punctuality_excluded_keys -= attendance_excluded_keys
+    punctuality_excluded_keys -= callout_slot_keys
 
     effective_unexcused_absences = max(
         0, unexcused_absences - len(excluded_unexcused_callout_indices)
@@ -1778,8 +1829,11 @@ def reduce_attendance(
         - effective_unexcused_absences
         - len(punctuality_excluded_keys),
     )
+    effective_unexcused_tardies_for_attendance = max(
+        0, unexcused_tardies - len(excluded_tardy_indices_for_attendance)
+    )
     effective_unexcused_tardies_for_on_time = max(
-        0, unexcused_tardies - len(excluded_tardy_indices)
+        0, unexcused_tardies - len(excluded_tardy_indices_for_punctuality)
     )
 
     if verified_worked_opportunities > 0:
@@ -1796,7 +1850,7 @@ def reduce_attendance(
             1.0
             - (
                 effective_unexcused_absences
-                + tardy_weight * effective_unexcused_tardies_for_on_time
+                + tardy_weight * effective_unexcused_tardies_for_attendance
             )
             / effective_scheduled
         )
