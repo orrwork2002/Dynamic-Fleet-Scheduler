@@ -914,3 +914,494 @@ def test_36a_consume_pending_navigation_handles_window_and_ignores_malformed() -
     assert perf_tab_mod.consume_pending_performance_navigation(state) is None
     assert perf_tab_mod.PERF_PENDING_NAV_TARGET_KEY not in state
     assert state["perf_active_subview"] == perf_tab_mod.SUBVIEW_DRIVER_SCORECARDS
+
+
+# ---------------------------------------------------------------------------
+# 5. Row 36b — Role Downgrade, Stale/Tampered Links & Degraded DB Recovery
+# ---------------------------------------------------------------------------
+
+
+def test_36b_role_downgrade_purges_all_eight_prefixes_and_blocks_reauth_replay(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """
+    Manager populates all 8 private prefixes + `perf_pending_nav_target` -> downgrades to
+    Driver -> 0 retained private keys, exact 3 Driver tabs, 0 performance UI -> re-authenticates
+    as Manager -> pre-downgrade navigation target does NOT replay!
+    """
+    from src.auth import logout_manager
+
+    fake_state = _AttrDict()
+    monkeypatch.setattr(st, "session_state", fake_state)
+    monkeypatch.setenv("DESIGNATED_MANAGER_EMAILS", "fleet.manager@example.com")
+    monkeypatch.setenv("MANAGER_PIN", "987654")
+    monkeypatch.setenv("DEV_DEMO_AUTH", "false")
+
+    recorded = _install_fake_app_widgets(monkeypatch)
+    sample = _make_sample_schedule()
+
+    perf_mock = MagicMock()
+
+    async def _fake_verify_driver(*_a: Any, **_kw: Any) -> AuthContext:
+        return AuthContext.driver(passcode_version=2)
+
+    monkeypatch.setattr(
+        app_module, "verify_session_passcode_current", _fake_verify_driver
+    )
+    monkeypatch.setattr(
+        app_module,
+        "_init_session_state",
+        lambda: st.session_state.update(
+            {"schedule_result": sample, "db_read_error": False}
+        ),
+    )
+    monkeypatch.setattr(app_module, "_inject_custom_ui_styles", MagicMock())
+    monkeypatch.setattr(app_module, "_render_top_hub_banner", MagicMock())
+    monkeypatch.setattr(app_module, "render_sidebar", MagicMock())
+    monkeypatch.setattr(app_module, "_get_published_schedule_blocks", list)
+    monkeypatch.setattr(app_module, "_render_control_panel_tab", MagicMock())
+    monkeypatch.setattr(app_module, "_render_draft_sandbox_tab", MagicMock())
+    monkeypatch.setattr(app_module, "_render_master_schedule_section", MagicMock())
+    monkeypatch.setattr(
+        app_module, "_render_individual_driver_schedule_view", MagicMock()
+    )
+    monkeypatch.setattr(app_module, "_render_availability_rules_tab", MagicMock())
+    monkeypatch.setattr(app_module, "_render_past_schedules_tab", MagicMock())
+    monkeypatch.setattr(app_module, "_render_shift_swap_portal_tab", MagicMock())
+    monkeypatch.setattr(app_module, "_render_callout_stats_tab", MagicMock())
+    monkeypatch.setattr(app_module, "render_performance_tab", perf_mock)
+
+    # 1. Manager session renders 9 tabs and seeds private keys across all 8 prefixes
+    st.session_state[SESSION_MANAGER_EMAIL_KEY] = "fleet.manager@example.com"
+    st.session_state[SESSION_PASSCODE_VERIFIED_KEY] = True
+    st.session_state[SESSION_PASSCODE_VERSION_KEY] = 2
+    app_module.main()
+    assert recorded["tabs"] == [EXPECTED_MANAGER_TABS]
+    perf_mock.assert_called_once()
+
+    private_keys: dict[str, Any] = {
+        "perf_active_subview": "Driver Scorecards",
+        "_perf_router_secret": "internal-canary",
+        "perf_overview_selected_driver_key": "scheduler:blake",
+        "scorecard_driver_key": "scheduler:blake",
+        "coaching_manager_notes": "PRIVATE_COACHING_CANARY_36B",
+        "samsara_last_preview_meta": {"actor": "fleet.manager@example.com"},
+        "perf_exc_custom_reason": "Operational delay canary",
+        "ranking_policy_config": {"enabled": True},
+    }
+    st.session_state.update(private_keys)
+    perf_tab_mod.request_performance_navigation(
+        st.session_state,
+        subview=perf_tab_mod.SUBVIEW_DRIVER_SCORECARDS,
+        driver_key="scheduler:blake",
+        source="Individual Schedule",
+        auth_context=_MGR,
+    )
+    assert perf_tab_mod.PERF_PENDING_NAV_TARGET_KEY in st.session_state
+
+    # 2. Downgrade Manager -> Driver via logout_manager() + app.main()
+    logout_manager(session_state=st.session_state)
+    recorded["tabs"].clear()
+    perf_mock.reset_mock()
+    app_module.main()
+
+    assert recorded["tabs"] == [EXPECTED_DRIVER_TABS]
+    perf_mock.assert_not_called()
+    for key in [*private_keys, perf_tab_mod.PERF_PENDING_NAV_TARGET_KEY]:
+        assert key not in st.session_state, (
+            f"Retained private key after downgrade: {key}"
+        )
+
+    # 3. Also test implicit role downgrade (email cleared without logout_manager)
+    st.session_state.update(private_keys)
+    st.session_state[perf_tab_mod.PERF_PENDING_NAV_TARGET_KEY] = {
+        "subview": "Driver Scorecards",
+        "driver_key": "scheduler:blake",
+    }
+    recorded["tabs"].clear()
+    app_module.main()
+    assert recorded["tabs"] == [EXPECTED_DRIVER_TABS]
+    perf_mock.assert_not_called()
+    for key in [*private_keys, perf_tab_mod.PERF_PENDING_NAV_TARGET_KEY]:
+        assert key not in st.session_state, (
+            f"Retained private key after implicit downgrade: {key}"
+        )
+
+    # 4. Re-enter Manager Mode in real AppTest -> pre-downgrade target does NOT replay!
+    monkeypatch.undo()
+    monkeypatch.setenv("DESIGNATED_MANAGER_EMAILS", "fleet.manager@example.com")
+    monkeypatch.setenv("MANAGER_PIN", "987654")
+    monkeypatch.setenv("DEV_DEMO_AUTH", "false")
+    db_url = _setup_apptest_db(tmp_path, "apptest_36b_reauth.db")
+    at = AppTest.from_function(
+        _run_perf_tab_apptest_script,
+        kwargs={"db_url_arg": db_url, "today_iso": _TODAY.isoformat()},
+    )
+    at.run(timeout=20)
+    assert list(at.exception) == []
+    assert at.session_state["perf_active_subview"] == "Hub Overview"
+    assert "perf_pending_nav_target" not in at.session_state
+
+
+@pytest.mark.parametrize(
+    "tampered_payload",
+    [
+        "Driver Scorecards",
+        12345,
+        ["Driver Scorecards"],
+        {"subview": "Secret Admin Panel"},
+        {"subview": "Driver Scorecards", "driver_key": ["not-a-string"]},
+        {"subview": "Driver Scorecards", "driver_key": 999},
+        {"subview": "Driver Scorecards", "driver_key": "scheduler:" + ("x" * 200)},
+        {"subview": "Driver Scorecards", "driver_key": "scheduler:alex\n<script>"},
+        {
+            "subview": "Driver Scorecards",
+            "driver_key": "scheduler:blake",
+            "window_start": "2026-12-20",
+            "window_end": "2026-12-01",
+        },
+        {
+            "subview": "Driver Scorecards",
+            "driver_key": "scheduler:blake",
+            "window_start": "not-a-date",
+            "window_end": "2026-12-20",
+        },
+    ],
+)
+def test_36b_tampered_nav_target_rejected_cleanly_without_corrupting_subview(
+    tampered_payload: Any,
+) -> None:
+    """Malformed/tampered pending targets are discarded with a sanitized notice and leave active subview intact."""
+    state: dict[str, Any] = {
+        perf_tab_mod.PERF_ACTIVE_SUBVIEW_KEY: perf_tab_mod.SUBVIEW_SAMSARA_IMPORTS,
+        perf_tab_mod.PERF_PENDING_NAV_TARGET_KEY: tampered_payload,
+    }
+    consumed = perf_tab_mod.consume_pending_performance_navigation(state)
+    assert consumed is None
+    assert perf_tab_mod.PERF_PENDING_NAV_TARGET_KEY not in state
+    assert state[perf_tab_mod.PERF_ACTIVE_SUBVIEW_KEY] == (
+        perf_tab_mod.SUBVIEW_SAMSARA_IMPORTS
+    )
+    assert perf_tab_mod.PERF_NAV_NOTICE_KEY in state
+
+
+def test_36b_apptest_stale_and_tampered_links_recover_cleanly_on_rerun(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Tampered targets and stale nonexistent driver keys degrade cleanly in real Streamlit 1.68.0 AppTest."""
+    monkeypatch.setenv("DESIGNATED_MANAGER_EMAILS", "fleet.manager@example.com")
+    monkeypatch.setenv("MANAGER_PIN", "987654")
+    monkeypatch.setenv("DEV_DEMO_AUTH", "false")
+
+    db_url = _setup_apptest_db(tmp_path, "apptest_36b_stale.db")
+    at = AppTest.from_function(
+        _run_perf_tab_apptest_script,
+        kwargs={"db_url_arg": db_url, "today_iso": _TODAY.isoformat()},
+    )
+    # 1. Tampered payload (oversized driver key) -> discarded with sanitized notice, stays on Hub Overview
+    at.session_state[perf_tab_mod.PERF_ACTIVE_SUBVIEW_KEY] = "Hub Overview"
+    at.session_state[perf_tab_mod.PERF_PENDING_NAV_TARGET_KEY] = {
+        "subview": "Driver Scorecards",
+        "driver_key": "scheduler:" + ("z" * 200),
+    }
+    at.run(timeout=20)
+    assert list(at.exception) == []
+    assert at.session_state["perf_active_subview"] == "Hub Overview"
+    assert perf_tab_mod.PERF_PENDING_NAV_TARGET_KEY not in at.session_state
+    assert perf_tab_mod.PERF_NAV_NOTICE_KEY not in at.session_state
+    assert any("ignored" in i.value.lower() for i in at.info)
+
+    # 2. Stale deep link to a removed/nonexistent driver -> renders cleanly without crashing
+    at.session_state[perf_tab_mod.PERF_PENDING_NAV_TARGET_KEY] = {
+        "subview": "Driver Scorecards",
+        "driver_key": "scheduler:removed_driver_999",
+        "source": "Past Link",
+    }
+    at.run(timeout=20)
+    assert list(at.exception) == []
+    assert at.session_state["perf_active_subview"] == "Driver Scorecards"
+    assert perf_tab_mod.PERF_PENDING_NAV_TARGET_KEY not in at.session_state
+
+    # 3. Subsequent clean rerun stays healthy with zero exceptions
+    at.run(timeout=20)
+    assert list(at.exception) == []
+    assert at.session_state["perf_active_subview"] == "Driver Scorecards"
+
+
+def _run_degraded_recovery_apptest_script(
+    *,
+    db_url_arg: str,
+    today_iso: str,
+    secret_dsn: str,
+) -> None:
+    import asyncio
+    from datetime import date
+
+    import streamlit as st
+    from sqlalchemy import event
+    from sqlalchemy.ext.asyncio import (
+        AsyncSession,
+        async_sessionmaker,
+        create_async_engine,
+    )
+
+    from src.auth import SESSION_MANAGER_EMAIL_KEY, AuthContext
+    from src.ui.performance_tab import render_performance_tab
+
+    mgr = AuthContext.manager("fleet.manager@example.com", passcode_version=1)
+    st.session_state[SESSION_MANAGER_EMAIL_KEY] = "fleet.manager@example.com"
+
+    mode = str(st.session_state.get("_test_db_mode", "degraded_flag"))
+    if mode == "degraded_flag":
+        st.session_state["db_read_error"] = True
+        render_performance_tab(
+            auth_context=mgr,
+            db_degraded=True,
+            as_of_date=date.fromisoformat(today_iso),
+        )
+        return
+
+    if mode == "secret_dsn_crash":
+        st.session_state["db_read_error"] = False
+
+        def _exploding_runner(_coro: object) -> object:
+            # Close unawaited coroutine cleanly before raising DB error with secret DSN
+            if hasattr(_coro, "close"):
+                _coro.close()
+            raise RuntimeError(f"connection failed to {secret_dsn}")
+
+        render_performance_tab(
+            auth_context=mgr,
+            db_degraded=False,
+            as_of_date=date.fromisoformat(today_iso),
+            async_runner=_exploding_runner,
+        )
+        return
+
+    # Healthy recovery mode: db_read_error clears and real SQLite loads live data
+    st.session_state["db_read_error"] = False
+    eng = create_async_engine(db_url_arg)
+
+    @event.listens_for(eng.sync_engine, "connect")
+    def _on_connect(dbapi_connection: object, _conn_record: object) -> None:
+        cursor = dbapi_connection.cursor()  # type: ignore[attr-defined]
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.close()
+
+    sf = async_sessionmaker(
+        bind=eng, class_=AsyncSession, expire_on_commit=False, autoflush=False
+    )
+
+    def _run(coro: object) -> object:
+        return asyncio.run(coro)  # type: ignore[arg-type]
+
+    try:
+        render_performance_tab(
+            auth_context=mgr,
+            db_degraded=False,
+            session_factory=sf,
+            as_of_date=date.fromisoformat(today_iso),
+            async_runner=_run,
+        )
+    finally:
+        asyncio.run(eng.dispose())
+
+
+def test_36b_apptest_degraded_db_and_secret_dsn_recover_cleanly_on_healthy_retry(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Degraded DB & secret-DSN exception render sanitized banners (0 leaks) and recover cleanly on healthy rerun."""
+    monkeypatch.setenv("DESIGNATED_MANAGER_EMAILS", "fleet.manager@example.com")
+    monkeypatch.setenv("MANAGER_PIN", "987654")
+    monkeypatch.setenv("DEV_DEMO_AUTH", "false")
+
+    secret_dsn = "postgresql://admin:SuperSecretPass99@ep-cool-123.us-west-2.aws.neon.tech/neondb"
+    db_url = _setup_apptest_db(tmp_path, "apptest_36b_recovery.db")
+    at = AppTest.from_function(
+        _run_degraded_recovery_apptest_script,
+        kwargs={
+            "db_url_arg": db_url,
+            "today_iso": _TODAY.isoformat(),
+            "secret_dsn": secret_dsn,
+        },
+    )
+
+    # Phase 1: db_read_error=True -> sanitized degraded banner, zero exceptions
+    at.session_state["_test_db_mode"] = "degraded_flag"
+    at.run(timeout=20)
+    assert list(at.exception) == []
+    assert any("degraded" in w.value.lower() for w in at.warning)
+
+    # Phase 2: transient DB error carrying secret DSN -> sanitized warning, ZERO DSN/password leaks
+    at.session_state["_test_db_mode"] = "secret_dsn_crash"
+    at.run(timeout=20)
+    assert list(at.exception) == []
+    assert any(
+        "temporarily unavailable" in w.value.lower()
+        or "unable to load" in w.value.lower()
+        for w in at.warning
+    )
+    all_ui_text = "\n".join(
+        [
+            *(w.value for w in at.warning),
+            *(e.value for e in at.error),
+            *(i.value for i in at.info),
+            *(m.value for m in at.markdown),
+        ]
+    )
+    assert "SuperSecretPass99" not in all_ui_text
+    assert "postgresql://" not in all_ui_text
+    assert "neon.tech" not in all_ui_text
+
+    # Phase 3: Healthy retry -> db_read_error cleared, zero degraded warnings, real SQLite data renders
+    at.session_state["_test_db_mode"] = "healthy"
+    at.run(timeout=20)
+    assert list(at.exception) == []
+    assert at.session_state.get("db_read_error") is False
+    assert not any("degraded" in w.value.lower() for w in at.warning)
+    assert any("Hub Performance Overview" in s.value for s in at.subheader)
+    assert len(at.dataframe) >= 1
+    df_text = at.dataframe[0].value.to_string()
+    assert "Alex" in df_text
+    assert "Blake" in df_text
+
+
+def _run_driver_sidebar_purge_apptest_script() -> None:
+    from datetime import date
+
+    import streamlit as st
+
+    from src.auth import (
+        SESSION_PASSCODE_VERIFIED_KEY,
+        SESSION_PASSCODE_VERSION_KEY,
+        _is_manager_authenticated,
+        purge_manager_performance_session_keys,
+        purge_manager_ranking_session_keys,
+    )
+    from src.models import (
+        CycleDateConfig,
+        DriverProfile,
+        ScheduleResult,
+        SolverConfig,
+        SystemConstraintParams,
+        VehicleSpec,
+    )
+    from src.ui.sidebar import render_sidebar
+
+    if SESSION_PASSCODE_VERIFIED_KEY not in st.session_state:
+        st.session_state[SESSION_PASSCODE_VERIFIED_KEY] = True
+        st.session_state[SESSION_PASSCODE_VERSION_KEY] = 2
+    if "cycle_dates" not in st.session_state:
+        cd = CycleDateConfig(week1_start=date(2026, 12, 13), cycle_length_days=14)
+        fleet = [
+            VehicleSpec(
+                vehicle_id="101", status="Active", shifts_per_day=2, crew_size=1
+            )
+        ]
+        drivers = [
+            DriverProfile(
+                name="Alex",
+                shift_type="Morning",
+                status="Active",
+                avail_days_per_wk=7,
+                min_wkly=3,
+                max_wkly=5,
+                target_2wk=8,
+                target_w1=4,
+                target_w2=4,
+                available_weekdays=[0, 1, 2, 3, 4, 5, 6],
+                unavailable_days=[],
+                two_person_qualified=False,
+            )
+        ]
+        res = ScheduleResult(
+            status="OPTIMAL",
+            objective_value=1.0,
+            solve_time_seconds=0.05,
+            assignments=[],
+            grid_lookup={},
+            driver_lookup={},
+            fleet=fleet,
+            driver_profiles=drivers,
+            system_params=SystemConstraintParams(),
+            cycle_dates=cd,
+            config=SolverConfig(),
+        )
+        st.session_state["cycle_dates"] = cd
+        st.session_state["fleet"] = fleet
+        st.session_state["drivers"] = drivers
+        st.session_state["schedule_result"] = res
+        st.session_state["config"] = res.config
+        st.session_state["db_read_error"] = False
+        st.session_state["swap_requests"] = [{"id": 1, "status": "Pending"}]
+
+    render_sidebar(cd=st.session_state["cycle_dates"], published_blocks=[])
+
+    if not _is_manager_authenticated():
+        purge_manager_performance_session_keys()
+        purge_manager_ranking_session_keys()
+        if st.button("Driver Ping", key="drv_ping_btn"):
+            st.session_state["drv_ping_clicks"] = (
+                int(st.session_state.get("drv_ping_clicks", 0)) + 1
+            )
+    else:
+        st.success("Manager Mode Unlocked")
+
+
+def test_36b_apptest_driver_sidebar_purge_preserves_login_widgets_and_swap_requests(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Real Streamlit 1.68.0 AppTest regression test for #411:
+    Driver Mode with `render_sidebar()` + Driver performance/ranking purge:
+    (a) purges planted `perf_pending_nav_target` and private performance/ranking keys,
+    (b) subsequent Driver button click completes with `at.exception == []` and keeps `swap_requests`,
+    (c) submitting the sidebar Manager Login form unlocks Manager Mode with zero `KeyError`.
+    """
+    monkeypatch.setenv("DESIGNATED_MANAGER_EMAILS", "fleet.manager@example.com")
+    monkeypatch.setenv("MANAGER_PIN", "987654")
+    monkeypatch.setenv("DEV_DEMO_AUTH", "false")
+
+    at = AppTest.from_function(_run_driver_sidebar_purge_apptest_script)
+    planted = {
+        "perf_pending_nav_target": {
+            "subview": "Driver Scorecards",
+            "driver_key": "scheduler:blake",
+        },
+        "perf_active_subview": "Driver Scorecards",
+        "_perf_cache": "secret",
+        "perf_overview_search": "Blake",
+        "scorecard_driver_key": "scheduler:blake",
+        "coaching_manager_notes": "PRIVATE_COACHING_CANARY",
+        "samsara_last_preview_meta": {"actor": "fleet.manager@example.com"},
+        "perf_exc_custom_reason": "Detour",
+        "ranking_policy_config": {"enabled": True},
+    }
+    for k, v in planted.items():
+        at.session_state[k] = v
+
+    # (a) Initial Driver run purges all planted performance/ranking keys with zero exceptions
+    at.run(timeout=20)
+    assert list(at.exception) == []
+    for k in planted:
+        assert k not in at.session_state, f"Driver run retained {k}"
+    assert at.session_state["swap_requests"] == [{"id": 1, "status": "Pending"}]
+
+    # (b) Subsequent Driver button click succeeds with zero KeyError / StreamlitAPIException
+    at.button(key="drv_ping_btn").click().run(timeout=20)
+    assert list(at.exception) == []
+    assert at.session_state["drv_ping_clicks"] == 1
+    assert at.session_state["swap_requests"] == [{"id": 1, "status": "Pending"}]
+
+    # (c) Submitting the sidebar Manager Login form delivers credentials and unlocks Manager Mode
+    at.sidebar.text_input(key="mgr_login_email_input").input(
+        "fleet.manager@example.com"
+    )
+    at.sidebar.text_input(key="mgr_login_pin_input").input("987654")
+    at.sidebar.button[0].click().run(timeout=20)
+    assert list(at.exception) == []
+    assert at.session_state[SESSION_MANAGER_EMAIL_KEY] == "fleet.manager@example.com"
+    assert any("Manager Mode Unlocked" in s.value for s in at.success)

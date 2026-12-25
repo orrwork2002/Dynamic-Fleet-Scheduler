@@ -524,6 +524,86 @@ def test_rankings_tab_never_renders_for_drivers_or_unauthenticated(
     rankings_mock.assert_not_called()
 
 
+def test_36b_driver_and_unauthenticated_purge_planted_perf_nav_target_and_private_keys(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Planted `perf_pending_nav_target` and private manager keys are purged with 0 SQL for unauth and Driver."""
+    planted_private: dict[str, Any] = {
+        "perf_pending_nav_target": {
+            "subview": "Driver Scorecards",
+            "driver_key": "scheduler:blake",
+            "source": "Tampered",
+        },
+        "perf_active_subview": "Driver Scorecards",
+        "_perf_internal_cache": "secret",
+        "perf_overview_search": "Blake",
+        "scorecard_driver_key": "scheduler:blake",
+        "coaching_manager_notes": "PRIVATE_COACHING_CANARY_36B",
+        "samsara_last_preview_meta": {"actor": "mgr@example.com"},
+        "perf_exc_custom_reason": "Late return",
+        "ranking_policy_config": {"enabled": True},
+    }
+
+    # 1. Unauthenticated session with planted keys -> gate blocks & purges all private keys
+    _install_fake_streamlit_widgets(monkeypatch)
+    st.session_state.update(planted_private)
+    perf_mock = MagicMock()
+    monkeypatch.setattr(app_module, "render_performance_tab", perf_mock)
+
+    app_module.main()
+
+    perf_mock.assert_not_called()
+    for key in planted_private:
+        assert key not in st.session_state, f"Unauth leaked {key}"
+
+    # 2. Driver session (already hydrated as non-manager) with planted keys -> 3 tabs & all purged
+    _install_fake_streamlit_widgets(monkeypatch)
+    seen_tab_labels: list[list[str]] = []
+    monkeypatch.setattr(
+        st,
+        "tabs",
+        lambda labels: (
+            seen_tab_labels.append(list(labels)) or [_DummyCtx() for _ in labels]
+        ),
+    )
+    st.session_state[SESSION_PASSCODE_VERIFIED_KEY] = True
+    st.session_state[SESSION_PASSCODE_VERSION_KEY] = 2
+    st.session_state["initialized_from_disk"] = True
+    st.session_state["_hydrated_for_manager"] = False
+    st.session_state.update(planted_private)
+    sample = _make_sample_schedule()
+
+    async def _fake_verify_ok(*_a: Any, **_kw: Any) -> AuthContext:
+        return AuthContext.driver(passcode_version=2)
+
+    monkeypatch.setattr(app_module, "verify_session_passcode_current", _fake_verify_ok)
+    monkeypatch.setattr(
+        app_module,
+        "_init_session_state",
+        lambda: st.session_state.update(
+            {"schedule_result": sample, "db_read_error": False}
+        ),
+    )
+    monkeypatch.setattr(app_module, "_inject_custom_ui_styles", MagicMock())
+    monkeypatch.setattr(app_module, "_render_top_hub_banner", MagicMock())
+    monkeypatch.setattr(app_module, "render_sidebar", MagicMock())
+    monkeypatch.setattr(app_module, "_get_published_schedule_blocks", list)
+    monkeypatch.setattr(app_module, "_render_master_schedule_section", MagicMock())
+    monkeypatch.setattr(
+        app_module, "_render_individual_driver_schedule_view", MagicMock()
+    )
+    monkeypatch.setattr(app_module, "_render_shift_swap_portal_tab", MagicMock())
+    monkeypatch.setattr(app_module, "render_performance_tab", perf_mock)
+
+    app_module.main()
+
+    assert len(seen_tab_labels) == 1
+    assert len(seen_tab_labels[0]) == 3
+    perf_mock.assert_not_called()
+    for key in planted_private:
+        assert key not in st.session_state, f"Driver session leaked {key}"
+
+
 # ---------------------------------------------------------------------------
 # Sidebar Auth, Factory Reset Confirmation, Degraded Mode & Download Gate
 # ---------------------------------------------------------------------------

@@ -19,6 +19,9 @@ from src.auth import (
     authenticate_manager,
     clear_driver_pin_session,
     get_current_auth_context,
+    purge_manager_only_session_keys,
+    purge_manager_performance_session_keys,
+    purge_manager_ranking_session_keys,
     snapshot_auth_session_state,
     sync_auth_session_state,
     verify_session_driver_pin_current,
@@ -186,6 +189,7 @@ def _enforce_entry_passcode_gate() -> bool:
         finally:
             sync_auth_session_state(auth_snapshot)
 
+    purge_manager_only_session_keys()
     _render_entry_passcode_gate(notice=notice)
     return False
 
@@ -226,6 +230,8 @@ def main() -> None:
     published_blocks = _get_published_schedule_blocks()
 
     if not is_manager:
+        purge_manager_performance_session_keys()
+        purge_manager_ranking_session_keys()
         driver_tabs = st.tabs(
             [
                 "📅 Master Schedule Board",

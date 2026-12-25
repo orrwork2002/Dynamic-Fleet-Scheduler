@@ -50,6 +50,11 @@ DEFAULT_PERFORMANCE_SUBVIEW: str = SUBVIEW_HUB_OVERVIEW
 
 PERF_ACTIVE_SUBVIEW_KEY: str = "perf_active_subview"
 PERF_PENDING_NAV_TARGET_KEY: str = "perf_pending_nav_target"
+PERF_NAV_NOTICE_KEY: str = "perf_nav_notice"
+
+_MAX_DRIVER_KEY_LEN: int = 128
+_MAX_SOURCE_LEN: int = 80
+_INVALID_NAV_NOTICE: str = "Ignored an invalid or expired navigation link."
 
 _SCORECARD_WINDOW_RESET_KEYS: tuple[str, ...] = (
     "scorecard_date_preset",
@@ -78,27 +83,39 @@ class PerformanceTabResult:
     db_degraded: bool = False
 
 
-def _clean_optional_text(value: Any) -> str | None:
+def _validate_optional_text(
+    value: Any,
+    *,
+    max_len: int,
+) -> tuple[bool, str | None]:
+    if value is None:
+        return True, None
     if not isinstance(value, str):
-        return None
+        return False, None
     cleaned = value.strip()
-    return cleaned if cleaned else None
+    if not cleaned:
+        return True, None
+    if len(cleaned) > max_len or any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        return False, None
+    return True, cleaned
 
 
-def _parse_optional_window(
+def _validate_optional_window(
     start_raw: Any,
     end_raw: Any,
-) -> DateWindow | None:
+) -> tuple[bool, DateWindow | None]:
+    if start_raw is None and end_raw is None:
+        return True, None
     if not isinstance(start_raw, str) or not isinstance(end_raw, str):
-        return None
+        return False, None
     try:
         start_dt = date.fromisoformat(start_raw.strip())
         end_dt = date.fromisoformat(end_raw.strip())
         if start_dt > end_dt:
-            return None
-        return DateWindow(start_date=start_dt, end_date=end_dt)
+            return False, None
+        return True, DateWindow(start_date=start_dt, end_date=end_dt)
     except ValueError:
-        return None
+        return False, None
 
 
 def request_performance_navigation(
@@ -124,8 +141,15 @@ def request_performance_navigation(
     if window is not None and not isinstance(window, DateWindow):
         raise TypeError("window must be a DateWindow or None.")
 
-    clean_driver_key = _clean_optional_text(driver_key)
-    clean_source = _clean_optional_text(source)
+    driver_ok, clean_driver_key = _validate_optional_text(
+        driver_key, max_len=_MAX_DRIVER_KEY_LEN
+    )
+    if not driver_ok:
+        raise ValueError("Invalid driver_key for performance navigation.")
+
+    source_ok, clean_source = _validate_optional_text(source, max_len=_MAX_SOURCE_LEN)
+    if not source_ok:
+        raise ValueError("Invalid source for performance navigation.")
 
     session_state[PERF_PENDING_NAV_TARGET_KEY] = {
         "subview": clean_subview,
@@ -149,26 +173,44 @@ def consume_pending_performance_navigation(
 
     Applies the validated target sub-view to `perf_active_subview`, clears stale scorecard
     selection/window guards when targeting `Driver Scorecards`, and always pops
-    `perf_pending_nav_target` so the target is one-shot.
+    `perf_pending_nav_target` so the target is one-shot. Malformed or tampered targets are
+    safely discarded without corrupting `perf_active_subview`.
     """
     raw_target = session_state.pop(PERF_PENDING_NAV_TARGET_KEY, None)
+    if raw_target is None:
+        return None
     if not isinstance(raw_target, Mapping):
+        logger.warning("Discarded non-mapping pending performance navigation target.")
+        session_state[PERF_NAV_NOTICE_KEY] = _INVALID_NAV_NOTICE
         return None
 
     raw_subview = raw_target.get("subview")
     clean_subview = raw_subview.strip() if isinstance(raw_subview, str) else ""
     if clean_subview not in PERFORMANCE_SUBVIEWS:
         logger.warning("Discarded invalid pending performance navigation target.")
+        session_state[PERF_NAV_NOTICE_KEY] = _INVALID_NAV_NOTICE
+        return None
+
+    driver_ok, clean_driver_key = _validate_optional_text(
+        raw_target.get("driver_key"), max_len=_MAX_DRIVER_KEY_LEN
+    )
+    source_ok, clean_source = _validate_optional_text(
+        raw_target.get("source"), max_len=_MAX_SOURCE_LEN
+    )
+    window_ok, parsed_window = _validate_optional_window(
+        raw_target.get("window_start"),
+        raw_target.get("window_end"),
+    )
+    if not driver_ok or not source_ok or not window_ok:
+        logger.warning("Discarded malformed pending performance navigation fields.")
+        session_state[PERF_NAV_NOTICE_KEY] = _INVALID_NAV_NOTICE
         return None
 
     target = PerformanceNavigationTarget(
         subview=clean_subview,
-        driver_key=_clean_optional_text(raw_target.get("driver_key")),
-        window=_parse_optional_window(
-            raw_target.get("window_start"),
-            raw_target.get("window_end"),
-        ),
-        source=_clean_optional_text(raw_target.get("source")),
+        driver_key=clean_driver_key,
+        window=parsed_window,
+        source=clean_source,
     )
 
     session_state[PERF_ACTIVE_SUBVIEW_KEY] = target.subview
@@ -195,6 +237,7 @@ def render_performance_tab(
     try:
         ctx = require_explicit_manager(auth_context)
     except AuthorizationError:
+        st.session_state.pop(PERF_PENDING_NAV_TARGET_KEY, None)
         st.error(
             "Dispatch Manager authorization is required to view Performance & Rankings."
         )
@@ -219,6 +262,10 @@ def render_performance_tab(
     if consumed_target is not None and consumed_target.source:
         st.caption(f"Opened from {consumed_target.source}.")
 
+    nav_notice = state.pop(PERF_NAV_NOTICE_KEY, None)
+    if isinstance(nav_notice, str) and nav_notice:
+        st.info(nav_notice)
+
     is_db_degraded = (
         bool(st.session_state.get("db_read_error", False))
         if db_degraded is None
@@ -237,66 +284,84 @@ def render_performance_tab(
         )
 
     child_result: Any = None
-    if active_subview == SUBVIEW_HUB_OVERVIEW:
-        overview_result = render_performance_overview_view(
-            auth_context=ctx,
-            session_factory=session_factory,
-            as_of_date=as_of_date,
-            async_runner=async_runner,
-        )
-        if (
-            overview_result is not None
-            and overview_result.selected_driver_key is not None
-        ):
-            request_performance_navigation(
-                state,
-                subview=SUBVIEW_DRIVER_SCORECARDS,
-                driver_key=overview_result.selected_driver_key,
-                window=overview_result.window,
-                source=SUBVIEW_HUB_OVERVIEW,
+    try:
+        if active_subview == SUBVIEW_HUB_OVERVIEW:
+            overview_result = render_performance_overview_view(
                 auth_context=ctx,
+                session_factory=session_factory,
+                as_of_date=as_of_date,
+                async_runner=async_runner,
             )
-            st.rerun()
-        child_result = overview_result
-    elif active_subview == SUBVIEW_DRIVER_SCORECARDS:
-        target_driver_key = (
-            consumed_target.driver_key
-            if consumed_target is not None
-            and consumed_target.subview == SUBVIEW_DRIVER_SCORECARDS
-            else None
+            if (
+                overview_result is not None
+                and overview_result.selected_driver_key is not None
+            ):
+                request_performance_navigation(
+                    state,
+                    subview=SUBVIEW_DRIVER_SCORECARDS,
+                    driver_key=overview_result.selected_driver_key,
+                    window=overview_result.window,
+                    source=SUBVIEW_HUB_OVERVIEW,
+                    auth_context=ctx,
+                )
+                st.rerun()
+            child_result = overview_result
+        elif active_subview == SUBVIEW_DRIVER_SCORECARDS:
+            target_driver_key = (
+                consumed_target.driver_key
+                if consumed_target is not None
+                and consumed_target.subview == SUBVIEW_DRIVER_SCORECARDS
+                else None
+            )
+            target_window = (
+                consumed_target.window
+                if consumed_target is not None
+                and consumed_target.subview == SUBVIEW_DRIVER_SCORECARDS
+                else None
+            )
+            child_result = render_driver_scorecard_view(
+                selected_driver_key=target_driver_key,
+                initial_window=target_window,
+                auth_context=ctx,
+                session_factory=session_factory,
+                as_of_date=as_of_date,
+                async_runner=async_runner,
+            )
+        elif active_subview == SUBVIEW_PERFORMANCE_EXCEPTIONS:
+            child_result = render_performance_exceptions_view(
+                auth_context=ctx,
+                session_factory=session_factory,
+                as_of_date=as_of_date,
+                async_runner=async_runner,
+            )
+        elif active_subview == SUBVIEW_SAMSARA_IMPORTS:
+            child_result = render_samsara_import_view(
+                auth_context=ctx,
+                session_factory=session_factory,
+                as_of_date=as_of_date,
+                async_runner=async_runner,
+            )
+        elif active_subview == SUBVIEW_RANKING_CONFIG:
+            _render_rankings_tab(
+                auth_context=ctx,
+                session_factory=session_factory,
+            )
+    except AuthorizationError:
+        st.error(
+            "Dispatch Manager authorization is required to view Performance & Rankings."
         )
-        target_window = (
-            consumed_target.window
-            if consumed_target is not None
-            and consumed_target.subview == SUBVIEW_DRIVER_SCORECARDS
-            else None
+        return None
+    except Exception:
+        logger.exception("Transient error while rendering Performance & Rankings view.")
+        st.warning(
+            "Unable to load Performance & Rankings right now because the database is "
+            "temporarily unavailable. Please retry once connectivity is restored."
         )
-        child_result = render_driver_scorecard_view(
-            selected_driver_key=target_driver_key,
-            initial_window=target_window,
-            auth_context=ctx,
-            session_factory=session_factory,
-            as_of_date=as_of_date,
-            async_runner=async_runner,
-        )
-    elif active_subview == SUBVIEW_PERFORMANCE_EXCEPTIONS:
-        child_result = render_performance_exceptions_view(
-            auth_context=ctx,
-            session_factory=session_factory,
-            as_of_date=as_of_date,
-            async_runner=async_runner,
-        )
-    elif active_subview == SUBVIEW_SAMSARA_IMPORTS:
-        child_result = render_samsara_import_view(
-            auth_context=ctx,
-            session_factory=session_factory,
-            as_of_date=as_of_date,
-            async_runner=async_runner,
-        )
-    elif active_subview == SUBVIEW_RANKING_CONFIG:
-        _render_rankings_tab(
-            auth_context=ctx,
-            session_factory=session_factory,
+        return PerformanceTabResult(
+            active_subview=active_subview,
+            consumed_target=consumed_target,
+            child_result=None,
+            db_degraded=True,
         )
 
     return PerformanceTabResult(
@@ -312,6 +377,7 @@ __all__ = [
     "PERFORMANCE_SUBVIEWS",
     "PERFORMANCE_TAB_LABEL",
     "PERF_ACTIVE_SUBVIEW_KEY",
+    "PERF_NAV_NOTICE_KEY",
     "PERF_PENDING_NAV_TARGET_KEY",
     "SUBVIEW_DRIVER_SCORECARDS",
     "SUBVIEW_HUB_OVERVIEW",
