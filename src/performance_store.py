@@ -24,9 +24,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.attendance_time import coerce_db_utc_datetime, normalize_aware_utc_datetime
 from src.auth import AuthContext, format_manager_actor, require_explicit_manager
 from src.database import (
+    Base,
     CallOutRecordORM,
     DriverCoachingRecordORM,
+    DriverPinORM,
     DriverProfileORM,
+    DriverRankingValueORM,
+    DriverRankOverrideORM,
+    HistoricalDriverStatORM,
     PerformanceArchivedDriverORM,
     PerformanceExceptionAuditLogORM,
     PerformanceExceptionORM,
@@ -3012,6 +3017,53 @@ async def list_review_snapshots_in_session(
     )
 
 
+async def load_all_historical_driver_identifiers_in_session(
+    session: AsyncSession,
+    *,
+    auth_context: AuthContext | None,
+) -> tuple[str, ...]:
+    """Loads distinct historical driver names/keys across all off-window tables for print scrubbing.
+
+    Enforces `require_explicit_manager(auth_context)` BEFORE any SQL query and stays
+    strictly read-only (never commits, rolls back, or writes).
+    """
+    require_explicit_manager(auth_context)
+
+    raw_columns: list[Any] = [
+        SamsaraShiftRecordORM.canonical_driver_key,
+        SamsaraDriverSummaryORM.source_driver_name,
+        PerformanceExceptionORM.canonical_driver_key,
+        DriverCoachingRecordORM.canonical_driver_key,
+        PerformanceReviewSnapshotORM.canonical_driver_key,
+        CallOutRecordORM.driver,
+        TardinessRecordORM.driver,
+        HistoricalDriverStatORM.driver_name,
+        DriverPinORM.driver_name,
+        DriverRankingValueORM.driver_name,
+        DriverRankOverrideORM.driver_name,
+        SwapRequest.driver1,
+        SwapRequest.driver2,
+    ]
+    assignments_tbl = Base.metadata.tables.get("assignment_records")
+    if assignments_tbl is not None and "driver" in assignments_tbl.c:
+        raw_columns.append(assignments_tbl.c.driver)
+
+    identifiers: set[str] = set()
+    for col in raw_columns:
+        vals = (
+            (await session.execute(select(col).where(col.is_not(None)).distinct()))
+            .scalars()
+            .all()
+        )
+        for val in vals:
+            if isinstance(val, str):
+                cleaned = val.strip()
+                if cleaned:
+                    identifiers.add(cleaned)
+
+    return tuple(sorted(identifiers))
+
+
 __all__ = [
     "EVENT_INVALID_HUB_SUMMARY_VALIDATION",
     "EVENT_INVALID_REVIEW_SNAPSHOT_TIMESTAMP",
@@ -3040,6 +3092,7 @@ __all__ = [
     "list_performance_exceptions_in_session",
     "list_review_snapshots_in_session",
     "list_unified_incidents_in_session",
+    "load_all_historical_driver_identifiers_in_session",
     "load_performance_data_bundle_in_session",
     "load_scorecard_ranking_inputs_in_session",
     "parse_canonical_driver_identity",

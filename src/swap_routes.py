@@ -3337,6 +3337,7 @@ def _callout_orm_to_response(
         payload["scheduledStartTime"] = None
         payload["cancelledAt"] = None
         payload["noticeMinutes"] = None
+        payload["notes"] = ""
     else:
         payload["scheduledStartTime"] = coerce_db_utc_datetime(
             co_orm.scheduled_start_time

@@ -1530,6 +1530,7 @@ async def test_callout_cancellation_details_redacted_for_non_managers_and_exclud
         assert drv_pin_rows[0].scheduledStartTime is None
         assert drv_pin_rows[0].cancelledAt is None
         assert drv_pin_rows[0].noticeMinutes is None
+        assert drv_pin_rows[0].notes == ""
 
         # Driver WITHOUT PIN: zero call-out records returned
         assert (

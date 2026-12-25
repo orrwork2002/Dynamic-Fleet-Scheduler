@@ -1001,7 +1001,7 @@ async def test_swap_portal_driver_board_and_driver_ui_views_zero_canaries(
         )
         assert zelda_swap_seen.notes == ""
 
-        # 4b. Call-out list JSON: no-PIN -> []; Alice PIN -> own record with timing/excusal redacted
+        # 4b. Call-out list JSON: no-PIN -> []; Alice PIN -> own record with timing/excusal/notes redacted
         assert (
             await swap_mod._execute_list_call_out_records(auth_context=drv_no_pin) == []
         )
@@ -1015,6 +1015,12 @@ async def test_swap_portal_driver_board_and_driver_ui_views_zero_canaries(
         assert alice_callouts[0].scheduledStartTime is None
         assert alice_callouts[0].cancelledAt is None
         assert alice_callouts[0].noticeMinutes is None
+        assert alice_callouts[0].notes == ""
+        _assert_no_canaries(
+            [c.model_dump_json() for c in alice_callouts],
+            ALL_PRIVATE_CANARIES,
+            surface="callout_list_json[driver_alice_pin]",
+        )
 
     # 4c. Driver interactive board payload JSON (`board_actions.build_board_payload`)
     for label, d_ctx in (("no_pin", drv_no_pin), ("alice_pin", drv_alice_pin)):
@@ -1081,8 +1087,16 @@ async def test_swap_portal_driver_board_and_driver_ui_views_zero_canaries(
         monkeypatch.setattr(
             indiv_tab, "_render_driver_pin_gate", lambda *_a, **_kw: None
         )
+        # Feed real SQLite callout records for the active Driver context (never empty mock)
+        real_callouts_by_date = (
+            {c.calendarDate[:10]: c for c in alice_callouts}
+            if d_ctx.driver_pin_verified
+            else {}
+        )
         monkeypatch.setattr(
-            indiv_tab, "_get_driver_callouts_by_date", lambda *_a, **_kw: {}
+            indiv_tab,
+            "_get_driver_callouts_by_date",
+            lambda *_a, _map=real_callouts_by_date, **_kw: _map,
         )
 
         indiv_tab._render_individual_driver_schedule_view(

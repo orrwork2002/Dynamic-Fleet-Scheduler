@@ -631,7 +631,8 @@ async def test_build_employee_print_projection_allowlist_and_zero_canary_leaks(
     assert dto.employee_name == "Alex"
     assert dto.window == _WINDOW
 
-    # Attendance & punctuality (5 scheduled - 1 unexcused abs - 1 excused abs - 1 vehicle exc = 2 worked; 1 tardy -> 50%)
+    # Attendance & punctuality (5 scheduled - 1 unexcused abs - 1 excused abs = 3 worked;
+    # worked-shift VEHICLE_FAILURE does not shrink verified_worked_opportunities (`REM-06`); 1 tardy -> 66.67%)
     assert dto.attendance.scheduled_shifts == 5
     assert dto.attendance.unexcused_absences == 1
     assert dto.attendance.excused_absences == 1
@@ -639,7 +640,7 @@ async def test_build_employee_print_projection_allowlist_and_zero_canary_leaks(
     assert dto.attendance.excused_tardies == 0
     assert dto.attendance.total_minutes_late == 12
     assert dto.attendance.avg_minutes_late == pytest.approx(12.0)
-    assert dto.attendance.on_time_pct == pytest.approx(50.0)
+    assert dto.attendance.on_time_pct == pytest.approx(100.0 * (2.0 / 3.0))
 
     # Raw & adjusted productivity (Dec 12 short shift excluded by excused vehicle failure)
     assert dto.productivity.total_shifts == 2
@@ -1146,7 +1147,7 @@ async def test_export_employee_print_document_parity_positive_sections_and_zero_
     assert "Alex" in html_text
     assert "2026-12-09" in html_text and "2026-12-22" in html_text
     assert "Attendance &amp; Punctuality" in html_text
-    assert "50.0%" in html_text  # on-time %
+    assert "66.7%" in html_text  # on-time % (2/3 worked opportunities)
     assert "12 min" in html_text  # total / avg minutes late
     assert "Productivity" in html_text
     assert "06:00" in html_text  # raw avg driving (360m)
@@ -1276,3 +1277,111 @@ def test_render_employee_print_html_escapes_xss_redacts_urls_and_sanitizes_filen
     assert "\\" not in filename
     assert ".." not in filename
     assert re.fullmatch(r"[a-z0-9_.-]+\.html", filename) is not None
+
+
+@pytest.mark.asyncio
+async def test_rem07_print_scrubs_off_window_departed_driver_and_driver_qualified_db_url(
+    seeded_print_db: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    """REM-07 (44.4-H1 & 44.4-M1): Off-window departed driver names and +driver DB URLs are redacted."""
+    from src.database import SamsaraImportBatchORM, SamsaraShiftRecordORM
+    from src.performance_service import export_employee_print_document
+
+    _engine, factory = seeded_print_db
+
+    # 1. Direct secret scrub check for SQLAlchemy driver-qualified DB URLs (44.4-M1)
+    dsn = "postgresql+asyncpg://postgres:SuperSecret99@localhost:5432/fleet_db"
+    assert (
+        scrub_employee_free_text(f"Check {dsn} logs")
+        == REDACTED_UNSAFE_CONTENT_TEXT
+    )
+    assert (
+        scrub_employee_free_text("mysql+pymysql://root:pw@127.0.0.1:3306/app")
+        == REDACTED_UNSAFE_CONTENT_TEXT
+    )
+
+    # 2. Seed departed active driver 'Marcus Vance' strictly OUTSIDE _WINDOW (Dec 4),
+    # NOT in driver_profiles.
+    async with factory() as db:
+        old_batch = SamsaraImportBatchORM(
+            status="committed",
+            window_start_date=date(2026, 12, 1),
+            window_end_date=date(2026, 12, 7),
+            source_basenames_json=["old_shifts.csv"],
+            file_sha256_hashes_json={"old_shifts.csv": "sha-old-marcus"},
+            content_set_digest="digest-old-marcus",
+            preview_digest="preview-old-marcus",
+            inserted_shift_count=1,
+            actor="fleet.manager@example.com",
+            committed_at=datetime(2026, 12, 8, 12, 0, tzinfo=UTC),
+        )
+        db.add(old_batch)
+        await db.flush()
+        db.add(
+            SamsaraShiftRecordORM(
+                natural_shift_key="scheduler:marcus vance|2026-12-04|sid:SH-MV-1",
+                samsara_shift_id="SH-MV-1",
+                canonical_driver_key="scheduler:marcus vance",
+                shift_date=date(2026, 12, 4),
+                driving_seconds=6 * 3600,
+                on_duty_seconds=7 * 3600,
+                break_seconds=3600,
+                speeding_seconds=0,
+                speed_tracked_seconds=6 * 3600,
+                source_import_batch_id=old_batch.id,
+                last_updated_batch_id=old_batch.id,
+            )
+        )
+        await db.commit()
+
+    await create_coaching_record(
+        driver_identity=_ALEX,
+        coaching_date=date(2026, 12, 20),
+        agreed_objectives=(
+            "Match Marcus Vance (scheduler:marcus vance) pacing on morning runs."
+        ),
+        manager_notes="CANARY_MGR_NOTE_REM07",
+        auth_context=_MGR,
+        session_factory=factory,
+    )
+    await create_coaching_record(
+        driver_identity=_ALEX,
+        coaching_date=date(2026, 12, 21),
+        agreed_objectives=f"Ignore broken URL {dsn} in export.",
+        manager_notes="CANARY_MGR_NOTE_REM07_DSN",
+        auth_context=_MGR,
+        session_factory=factory,
+    )
+
+    doc = await export_employee_print_document(
+        "scheduler:alex",
+        window=_WINDOW,
+        as_of_date=_AS_OF,
+        auth_context=_MGR,
+        session_factory=factory,
+    )
+    dto_text = "\n".join(_flatten_dto_values(doc.dto)).lower()
+    html_text = doc.html_bytes.decode("utf-8").lower()
+    for text_surface in (dto_text, html_text):
+        assert "marcus" not in text_surface
+        assert "vance" not in text_surface
+        assert "supersecret99" not in text_surface
+        assert "postgresql+asyncpg" not in text_surface
+
+    # 3. Fail-closed manager RBAC on load_all_historical_driver_identifiers_in_session
+    from src.performance_store import load_all_historical_driver_identifiers_in_session
+
+    async with factory() as db:
+        for denied_ctx in (
+            None,
+            AuthContext.unauthenticated(),
+            AuthContext.driver(passcode_version=1),
+        ):
+            with pytest.raises(AuthorizationError):
+                await load_all_historical_driver_identifiers_in_session(
+                    db, auth_context=denied_ctx
+                )
+        allowed_ids = await load_all_historical_driver_identifiers_in_session(
+            db, auth_context=_MGR
+        )
+        assert "scheduler:marcus vance" in allowed_ids

@@ -67,9 +67,9 @@ _SAFE_EXCEPTION_CATEGORY_LABELS: dict[PerformanceExceptionCategory, str] = {
 _UNSAFE_SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     # Email addresses (could expose another driver's or manager's email)
     re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"),
-    # Database / service / remote / active-scheme URLs
+    # Database / service / remote / active-scheme URLs (including SQLAlchemy +driver schemes)
     re.compile(
-        r"\b(?:postgres(?:ql)?|mysql|sqlite(?:\+\w+)?|mongodb(?:\+srv)?|redis|amqp|"
+        r"\b(?:(?:postgres(?:ql)?|mysql|sqlite|mongodb|redis|amqp)(?:\+[A-Za-z0-9_+-]+)?|"
         r"https?|ftp|wss?|file)://\S*",
         re.IGNORECASE,
     ),

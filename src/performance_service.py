@@ -28,7 +28,7 @@ from src.database import (
     AsyncSessionLocal,
     init_db,
 )
-from src.models import DRIVER_NAME_ALIASES, get_hub_today
+from src.models import DRIVER_NAME_ALIASES, get_hub_today, normalize_driver_name
 from src.performance_engine import (
     DailyTrendPointDTO,
     build_driver_scorecard,
@@ -73,6 +73,7 @@ from src.performance_store import (
     list_performance_exceptions_in_session,
     list_review_snapshots_in_session,
     list_unified_incidents_in_session,
+    load_all_historical_driver_identifiers_in_session,
     load_performance_data_bundle_in_session,
     soft_delete_performance_exception_in_session,
     update_coaching_record_in_session,
@@ -1079,6 +1080,7 @@ def _collect_other_employee_identifiers(
     bundle: PerformanceDataBundle,
     *,
     selected_key: str,
+    extra_historical_identifiers: tuple[str, ...] = (),
 ) -> tuple[str, ...]:
     """Collects all known names, aliases, canonical keys, and IDs of OTHER employees."""
     tokens: set[str] = set()
@@ -1168,6 +1170,30 @@ def _collect_other_employee_identifiers(
             _add(summary.external_samsara_id)
             other_names_lower.add(summary.source_driver_name.lower())
 
+    # 4b. Off-window historical driver names/keys across all driver-bearing tables (`D-014i`).
+    for raw_ident in extra_historical_identifiers:
+        cleaned = raw_ident.strip()
+        if not cleaned:
+            continue
+        low = cleaned.lower()
+        if low.startswith(("scheduler:", "archived:")):
+            if low != selected_key:
+                _add_canonical_key(low)
+                if low.startswith("scheduler:"):
+                    suffix = low[len("scheduler:") :].strip()
+                    if suffix:
+                        other_names_lower.add(suffix)
+        else:
+            norm_name = normalize_driver_name(cleaned).strip()
+            if not norm_name:
+                continue
+            sched_key = f"scheduler:{norm_name.lower()}"
+            if sched_key != selected_key:
+                _add(cleaned)
+                _add(norm_name)
+                _add(sched_key)
+                other_names_lower.add(norm_name.lower())
+
     # 5. Known aliases for any other referenced driver (active, archived, or historical).
     for alias, canonical_name in DRIVER_NAME_ALIASES.items():
         if (
@@ -1232,8 +1258,15 @@ async def build_employee_print_projection(
             policy=bundle.policy,
             as_of_date=bundle.as_of_date,
         )
+        historical_identifiers = (
+            await load_all_historical_driver_identifiers_in_session(
+                db, auth_context=ctx
+            )
+        )
         other_identifiers = _collect_other_employee_identifiers(
-            bundle, selected_key=scorecard.driver_identity.canonical_key
+            bundle,
+            selected_key=scorecard.driver_identity.canonical_key,
+            extra_historical_identifiers=historical_identifiers,
         )
         effective_review_date = (
             review_date if review_date is not None else effective_as_of
