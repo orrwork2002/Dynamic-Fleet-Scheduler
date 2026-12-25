@@ -4606,3 +4606,251 @@ async def test_concurrent_policy_and_exception_mutations_invalidate_preview_zero
             await v_engine.dispose()
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_rem02_multi_csv1_summary_for_same_driver_matches_preview_and_commit_ranks(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """REM-02 (44.2-H4): Multiple CSV 1 rows mapped to one driver withhold bridge in both preview and commit."""
+    from src.performance_store import load_performance_data_bundle_in_session
+    from src.ranking_store import load_rankings_bundle_db
+
+    await _seed_base_db(session_factory)
+    async with session_factory() as session:
+        pol = await session.get(RankingPolicyConfigORM, 1)
+        assert pol is not None
+        pol.use_scorecard_ranking_inputs = True
+        session.add(
+            DriverProfileORM(
+                name="Blake",
+                shift_type="Morning",
+                status="Active",
+                roster_order=2,
+            )
+        )
+        await session.commit()
+
+    # Avery has 5 shifts WITHOUT Speed-tracked driving duration (so speeding can ONLY come
+    # from a validated CSV 1 bridge) and shorter drive (6:00).
+    # Blake has 5 shifts WITH Speed-tracked driving duration (2.0% speeding) and longer drive (6:30).
+    # Two CSV 1 rows (id:D-OLD mismatched + id:D-NEW validated with 0.05% speeding) both map
+    # to active Avery. Preview withholds Avery's bridge (len(s_rows) != 1), so committed
+    # RankingSnapshot and load_rankings_bundle_db must also withhold it.
+    shift_rows: list[list[str]] = []
+    for day_offset in range(5):
+        day_str = f"2026-12-{10 + day_offset:02d}"
+        shift_rows.append(
+            _make_shift_row(
+                driver_name="Avery",
+                shift_date=day_str,
+                on_duty_start=f"{day_str}T06:00:00-08:00",
+                departure=f"{day_str}T06:10:00-08:00",
+                ret=f"{day_str}T12:10:00-08:00",
+                off_duty=f"{day_str}T13:10:00-08:00",
+                drive_hm="06:00",
+                duty_hm="07:10",
+                break_hm="01:00",
+                speed_hm="00:00",
+                speed_pct="0.00%",
+                target_met="No",
+                driver_id="D-NEW",
+                shift_id=f"SH-AVERY-{day_offset}",
+                tracked_hm="",
+            )
+        )
+        shift_rows.append(
+            _make_shift_row(
+                driver_name="Blake",
+                shift_date=day_str,
+                on_duty_start=f"{day_str}T06:00:00-08:00",
+                departure=f"{day_str}T06:10:00-08:00",
+                ret=f"{day_str}T12:40:00-08:00",
+                off_duty=f"{day_str}T13:40:00-08:00",
+                drive_hm="06:30",
+                duty_hm="07:40",
+                break_hm="01:00",
+                speed_hm="00:08",
+                speed_pct="2.05%",
+                target_met="Yes",
+                driver_id="D-BLAKE",
+                shift_id=f"SH-BLAKE-{day_offset}",
+                tracked_hm="06:30",
+            )
+        )
+
+    csv1_rows = [
+        # Mismatched old Samsara profile for Avery
+        [
+            "Avery Legacy",
+            "Active",
+            "9",
+            "54:00",
+            "06:00",
+            "07:10",
+            "06:10",
+            "12:10",
+            "01:00",
+            "0.05%",
+            "00:01",
+            "9",
+            "0.0%",
+            "0",
+            "0",
+            "",
+            "D-OLD",
+        ],
+        # Validated new Samsara profile for Avery (matches the 5 shifts in CSV 2)
+        [
+            "Avery",
+            "Active",
+            "5",
+            "30:00",
+            "06:00",
+            "07:10",
+            "06:10",
+            "12:10",
+            "01:00",
+            "0.05%",
+            "00:00",
+            "5",
+            "0.0%",
+            "0",
+            "0",
+            "",
+            "D-NEW",
+        ],
+    ]
+
+    uploads = [
+        RawCsvUpload("driver_summary.csv", _make_csv_bytes(_CSV1_HEADERS, csv1_rows)),
+        RawCsvUpload("shifts.csv", _make_csv_bytes(_CSV2_HEADERS, shift_rows)),
+    ]
+    decisions = (
+        IdentityDecision(
+            source_identity_key="id:D-OLD",
+            action=IdentityResolutionAction.MAP,
+            target_scheduler_driver_name="Avery",
+        ),
+        IdentityDecision(
+            source_identity_key="id:D-NEW",
+            action=IdentityResolutionAction.MAP,
+            target_scheduler_driver_name="Avery",
+        ),
+        IdentityDecision(
+            source_identity_key="id:D-BLAKE",
+            action=IdentityResolutionAction.MAP,
+            target_scheduler_driver_name="Blake",
+        ),
+    )
+
+    async with session_factory() as session:
+        preview_bundle = await build_samsara_import_preview_in_session(
+            session,
+            uploads,
+            identity_decisions=decisions,
+            selected_window=_WINDOW,
+            as_of_date=_AS_OF,
+            auth_context=_MGR_A,
+        )
+    preview = preview_bundle.preview
+    assert preview.red_count == 0
+    assert preview_bundle.after_scorecard_snapshots
+
+    ack = SamsaraImportAcknowledgement(
+        reviewed_preview_fingerprint=preview.preview_fingerprint,
+        explicitly_acknowledged=preview.yellow_count > 0,
+        acknowledged_yellow_issue_ids=(
+            preview.yellow_issue_ids if preview.yellow_count > 0 else ()
+        ),
+    )
+    commit_res = await commit_samsara_import(
+        uploads,
+        acknowledgement=ack,
+        identity_decisions=decisions,
+        selected_window=_WINDOW,
+        as_of_date=_AS_OF,
+        auth_context=_MGR_A,
+        session_factory=session_factory,
+    )
+    assert commit_res.committed is True
+    assert commit_res.ranking_snapshot is not None
+    assert commit_res.ranking_snapshot.cause == CAUSE_SAMSARA_IMPORT
+
+    # Committed bundle must withhold Avery's multi-row CSV 1 summary identically to Preview
+    async with session_factory() as session:
+        bundle = await load_performance_data_bundle_in_session(
+            session,
+            window=_WINDOW,
+            auth_context=_MGR_A,
+            as_of_date=_AS_OF,
+            include_previous_window=False,
+            include_coaching_and_reviews=False,
+            seed_defaults=False,
+        )
+    assert "scheduler:avery" not in bundle.current_driver_summaries
+
+    preview_by_drv = {
+        s.driver_name: (s.final_shift_rank, round(s.performance_score, 4))
+        for s in preview_bundle.after_scorecard_snapshots.values()
+    }
+    snap_by_drv = {
+        e.driver_name: (
+            e.final_shift_rank,
+            round(float(e.performance_score), 4),
+        )
+        for e in commit_res.ranking_snapshot.driver_entries
+    }
+    assert snap_by_drv == preview_by_drv
+
+    from src.models import DriverProfile
+
+    active_drivers = [
+        DriverProfile(
+            name="Avery",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=5,
+            min_wkly=3,
+            max_wkly=5,
+            target_2wk=8,
+            target_w1=4,
+            target_w2=4,
+            hard_min_wkly=2,
+        ),
+        DriverProfile(
+            name="Blake",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=5,
+            min_wkly=3,
+            max_wkly=5,
+            target_2wk=8,
+            target_w1=4,
+            target_w2=4,
+            hard_min_wkly=2,
+        ),
+        DriverProfile(
+            name="Jordan",
+            shift_type="Afternoon",
+            status="Active",
+            avail_days_per_wk=5,
+            min_wkly=3,
+            max_wkly=5,
+            target_2wk=8,
+            target_w1=4,
+            target_w2=4,
+            hard_min_wkly=2,
+        ),
+    ]
+    _, _, _, _, _, live_snapshots = await load_rankings_bundle_db(
+        active_drivers,
+        auth_context=_MGR_A,
+        as_of_date=_AS_OF,
+        session_factory=session_factory,
+    )
+    live_by_drv = {
+        s.driver_name: (s.final_shift_rank, round(s.performance_score, 4))
+        for s in live_snapshots.values()
+    }
+    assert live_by_drv == preview_by_drv

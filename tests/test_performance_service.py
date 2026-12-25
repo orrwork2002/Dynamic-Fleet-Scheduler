@@ -2823,3 +2823,136 @@ async def test_r15_scorecard_fetches_only_selected_driver_reviews_and_non_detail
             event.remove(engine.sync_engine, "before_cursor_execute", listener)
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_rem02_inactive_roster_driver_excluded_from_active_keys_and_snapshots(
+    async_db_engine: AsyncEngine,
+) -> None:
+    """REM-02 (44.1-H1): Inactive DriverProfileORM rows must not enter active_keys."""
+    from src.ui.performance_overview_view import filter_and_sort_overview_rows
+
+    factory = async_sessionmaker(
+        bind=async_db_engine, class_=AsyncSession, expire_on_commit=False
+    )
+    async with factory() as db:
+        db.add_all(
+            [
+                DriverProfileORM(
+                    name="Alice_Active",
+                    shift_type="Morning",
+                    status="Active",
+                    avail_days_per_wk=5,
+                    min_wkly=3,
+                    max_wkly=5,
+                    target_2wk=8,
+                    target_w1=4,
+                    target_w2=4,
+                    hard_min_wkly=2,
+                ),
+                DriverProfileORM(
+                    name="Bob_Inactive",
+                    shift_type="Morning",
+                    status="Inactive",
+                    avail_days_per_wk=5,
+                    min_wkly=3,
+                    max_wkly=5,
+                    target_2wk=8,
+                    target_w1=4,
+                    target_w2=4,
+                    hard_min_wkly=2,
+                ),
+            ]
+        )
+        batch = SamsaraImportBatchORM(
+            status="committed",
+            source_basenames_json=["shifts.csv"],
+            file_sha256_hashes_json={"shifts.csv": "abc123"},
+            content_set_digest="digest-rem02-1",
+            preview_digest="preview-rem02-1",
+            inserted_shift_count=1,
+            window_start_date=_WINDOW.start_date,
+            window_end_date=_WINDOW.end_date,
+            actor="fleet.manager@example.com",
+            committed_at=datetime(2026, 12, 22, 18, 0, tzinfo=UTC),
+        )
+        db.add(batch)
+        await db.flush()
+        db.add_all(
+            [
+                SamsaraShiftRecordORM(
+                    natural_shift_key="scheduler:alice_active|2026-12-10|sid:SH-ALICE-1",
+                    samsara_shift_id="SH-ALICE-1",
+                    canonical_driver_key="scheduler:alice_active",
+                    shift_date=date(2026, 12, 10),
+                    on_duty_start_at=datetime(2026, 12, 10, 14, 0, tzinfo=UTC),
+                    first_drive_departure_at=datetime(2026, 12, 10, 14, 10, tzinfo=UTC),
+                    last_drive_return_at=datetime(2026, 12, 10, 20, 40, tzinfo=UTC),
+                    off_duty_at=datetime(2026, 12, 10, 21, 30, tzinfo=UTC),
+                    driving_seconds=6 * 3600 + 30 * 60,
+                    on_duty_seconds=7 * 3600 + 30 * 60,
+                    break_seconds=3600,
+                    speeding_seconds=60,
+                    speed_tracked_seconds=6 * 3600 + 30 * 60,
+                    displayed_speeding_pct=Decimal("0.256"),
+                    source_import_batch_id=batch.id,
+                    last_updated_batch_id=batch.id,
+                ),
+                SamsaraShiftRecordORM(
+                    natural_shift_key="scheduler:bob_inactive|2026-12-10|sid:SH-BOB-1",
+                    samsara_shift_id="SH-BOB-1",
+                    canonical_driver_key="scheduler:bob_inactive",
+                    shift_date=date(2026, 12, 10),
+                    on_duty_start_at=datetime(2026, 12, 10, 14, 0, tzinfo=UTC),
+                    first_drive_departure_at=datetime(2026, 12, 10, 14, 10, tzinfo=UTC),
+                    last_drive_return_at=datetime(2026, 12, 10, 20, 40, tzinfo=UTC),
+                    off_duty_at=datetime(2026, 12, 10, 21, 30, tzinfo=UTC),
+                    driving_seconds=6 * 3600 + 30 * 60,
+                    on_duty_seconds=7 * 3600 + 30 * 60,
+                    break_seconds=3600,
+                    speeding_seconds=60,
+                    speed_tracked_seconds=6 * 3600 + 30 * 60,
+                    displayed_speeding_pct=Decimal("0.256"),
+                    source_import_batch_id=batch.id,
+                    last_updated_batch_id=batch.id,
+                ),
+            ]
+        )
+        await db.commit()
+
+    overview = await load_hub_overview(
+        window=_WINDOW,
+        as_of_date=date(2026, 12, 22),
+        auth_context=_MGR,
+        session_factory=factory,
+    )
+    assert overview.total_active_drivers_with_activity == 1
+    assert overview.total_archived_drivers_with_activity == 1
+    by_key = {r.driver_identity.canonical_key: r for r in overview.rows}
+    assert by_key["scheduler:alice_active"].is_active_roster is True
+    assert by_key["scheduler:bob_inactive"].is_active_roster is False
+
+    active_only = filter_and_sort_overview_rows(
+        overview.rows, include_inactive=False
+    )
+    assert [r.driver_identity.canonical_key for r in active_only] == [
+        "scheduler:alice_active"
+    ]
+
+    bob_sc = await load_driver_scorecard(
+        "scheduler:bob_inactive",
+        window=_WINDOW,
+        as_of_date=date(2026, 12, 22),
+        auth_context=_MGR,
+        session_factory=factory,
+    )
+    assert bob_sc.is_active_roster is False
+
+    snap = await save_performance_review_snapshot(
+        "scheduler:bob_inactive",
+        window=_WINDOW,
+        as_of_date=date(2026, 12, 22),
+        auth_context=_MGR,
+        session_factory=factory,
+    )
+    assert snap.kpi_payload["is_active_roster"] is False

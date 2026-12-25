@@ -1736,19 +1736,24 @@ async def load_performance_data_bundle_in_session(
     # 2. Active roster (scalar projection avoids 3 junction selectinloads!)
     roster_rows = (
         await session.execute(
-            select(DriverProfileORM.name, DriverProfileORM.shift_type)
+            select(
+                DriverProfileORM.name,
+                DriverProfileORM.shift_type,
+                DriverProfileORM.status,
+            )
         )
     ).all()
     roster_shift_types: dict[str, str] = {}
     scheduler_display_names: dict[str, str] = {}
     active_keys: set[str] = set()
-    for r_name, r_shift in roster_rows:
+    for r_name, r_shift, r_status in roster_rows:
         clean_name = str(r_name or "").strip()
         if not clean_name:
             continue
         roster_shift_types[clean_name] = str(r_shift or "").strip()
         scheduler_display_names[clean_name.lower()] = clean_name
-        active_keys.add(f"scheduler:{clean_name.lower()}")
+        if str(r_status or "").strip().lower() == "active":
+            active_keys.add(f"scheduler:{clean_name.lower()}")
 
     # 3. Archived performance-only drivers (strictly distinct from active roster).
     archived_rows = (
@@ -1852,8 +1857,8 @@ async def load_performance_data_bundle_in_session(
         )
     )
     drv_sum_rows = (await session.execute(drv_sum_stmt)).scalars().all()
-    current_driver_summaries: dict[str, SamsaraDriverSummaryDTO] = {}
-    previous_driver_summaries: dict[str, SamsaraDriverSummaryDTO] = {}
+    grouped_current: dict[str, dict[int, list[SamsaraDriverSummaryDTO]]] = {}
+    grouped_previous: dict[str, dict[int, list[SamsaraDriverSummaryDTO]]] = {}
     for ds_row in drv_sum_rows:
         ds_dto = _driver_summary_orm_to_dto(
             ds_row,
@@ -1863,10 +1868,29 @@ async def load_performance_data_bundle_in_session(
         if ds_dto.resolved_identity is None:
             continue
         key = ds_dto.resolved_identity.canonical_key
+        batch_id = int(ds_row.batch_id)
         if ds_dto.reporting_window == window:
-            current_driver_summaries.setdefault(key, ds_dto)
+            grouped_current.setdefault(key, {}).setdefault(batch_id, []).append(ds_dto)
         elif include_previous_window and ds_dto.reporting_window == prev_window:
-            previous_driver_summaries.setdefault(key, ds_dto)
+            grouped_previous.setdefault(key, {}).setdefault(batch_id, []).append(ds_dto)
+
+    def _resolve_latest_batch_summaries(
+        grouped: Mapping[str, Mapping[int, list[SamsaraDriverSummaryDTO]]],
+    ) -> dict[str, SamsaraDriverSummaryDTO]:
+        resolved: dict[str, SamsaraDriverSummaryDTO] = {}
+        for c_key, batches_map in grouped.items():
+            # Preserve query order `(committed_at DESC, batch.id DESC)`; attach only
+            # an unambiguous single VALIDATED summary from the latest batch (D-014h).
+            latest_rows = next(iter(batches_map.values()))
+            if (
+                len(latest_rows) == 1
+                and latest_rows[0].validation_result is SummaryValidationResult.VALIDATED
+            ):
+                resolved[c_key] = latest_rows[0]
+        return resolved
+
+    current_driver_summaries = _resolve_latest_batch_summaries(grouped_current)
+    previous_driver_summaries = _resolve_latest_batch_summaries(grouped_previous)
 
     # 7. Committed CSV 3 hub summaries overlapping the window.
     hub_sum_stmt = (
