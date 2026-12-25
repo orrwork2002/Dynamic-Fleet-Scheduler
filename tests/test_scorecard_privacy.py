@@ -8,7 +8,7 @@ Seeds distinct synthetic private canaries across ALL private domains:
 - Peer/other-driver identity & comparative stats (`Zelda`, `PEER_NOTE_CANARY`)
 - Ranking scores/tiers/override reasons (`RANK_OVERRIDE_CANARY`)
 - Quick-Log private call-out/tardiness reasons & timing values (`CALLOUT_NOTE_CANARY`,
-  `TARDY_NOTE_CANARY`, `notice_minutes=47`, `minutes_late=19`)
+  `TARDY_NOTE_CANARY`, `notice_minutes=873`, `minutes_late=19`)
 - Driver profile manager `custom_notes` (`PROFILE_NOTE_CANARY`)
 - Secrets (`SMTP_SECRET_CANARY`, `GEMINI_SECRET_CANARY`, `DB_URL_SECRET_CANARY`)
 
@@ -575,7 +575,7 @@ async def _seed_privacy_sqlite_db(engine: AsyncEngine) -> _SeededPrivacyState:
             notes=CALLOUT_NOTE_CANARY,
             scheduled_start_time=datetime(2026, 12, 10, 14, 0, tzinfo=UTC),
             cancelled_at=datetime(2026, 12, 10, 13, 13, tzinfo=UTC),
-            notice_minutes=47,
+            notice_minutes=873,
             calendar_date="2026-12-10",
             driver_name="Alice",
             vehicle_id="103",
@@ -593,7 +593,7 @@ async def _seed_privacy_sqlite_db(engine: AsyncEngine) -> _SeededPrivacyState:
             notes=CALLOUT_NOTE_CANARY,
             scheduled_start_time=datetime(2026, 12, 9, 14, 0, tzinfo=UTC),
             cancelled_at=datetime(2026, 12, 9, 13, 13, tzinfo=UTC),
-            notice_minutes=47,
+            notice_minutes=873,
             calendar_date="2026-12-09",
             driver_name=PEER_DRIVER_CANARY,
             vehicle_id="102",
@@ -807,7 +807,7 @@ async def test_employee_print_preview_and_download_html_bytes_zero_canaries(
         PEER_DRIVER_CANARY,
         "excused_sick",
         "unexcused_callout",
-        "47 min",
+        "873 min",
         "Tier 1",
         "Tier 2",
         "Rank #1",
@@ -1281,7 +1281,7 @@ async def test_email_service_rendered_smtp_payloads_zero_canaries(
             "unexcused_callout",
             "notice_minutes",
             "13:13",
-            "47",
+            "873",
         )
         # Open-shift broadcast (msg[0]) emails eligible off-duty drivers (Bob, Zelda)
         # and MUST NEVER name the called-out driver (Alice) or leak any private/timing canaries.
@@ -1307,10 +1307,36 @@ async def test_email_service_rendered_smtp_payloads_zero_canaries(
                 (*base_email_forbidden, PEER_DRIVER_CANARY),
                 surface=f"smtp_alice_request_str[{idx}]",
             )
+        return_dicts_forbidden = (
+            *ALL_PRIVATE_CANARIES,
+            "excused_sick",
+            "unexcused_callout",
+            "notice_minutes",
+        )
         _assert_no_canaries(
             [open_res, new_req_res, status_res],
-            base_email_forbidden,
+            return_dicts_forbidden,
             surface="email_service_return_dicts",
+        )
+        # Verify "13:13" and "873" never leak into return dicts outside wall-clock
+        # created_at/timestamp fields (which include live HH:MM and 6-digit microseconds).
+        return_dicts_non_wall_clock = [
+            {
+                **res,
+                "log_entry": {
+                    k: v
+                    for k, v in res["log_entry"].items()
+                    if k not in ("created_at", "timestamp")
+                },
+            }
+            if isinstance(res.get("log_entry"), dict)
+            else res
+            for res in (open_res, new_req_res, status_res)
+        ]
+        _assert_no_canaries(
+            return_dicts_non_wall_clock,
+            ("13:13", "873"),
+            surface="email_service_return_dicts_non_wall_clock",
         )
 
         # 5d. SMTP authentication failure redacts SMTP_SECRET_CANARY from error output
