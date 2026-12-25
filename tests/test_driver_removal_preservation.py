@@ -139,7 +139,9 @@ async def test_remove_driver_preserves_current_stacked_historic_and_revokes_pin(
     schedules, stacked blocks, historic schedules (with & without snapshots, plus seeded),
     mid-cycle locked re-solves, archives, and Excel exports completely intact."""
     bg_engine = run_async(_create_fk_sqlite_engine())
-    bg_session_factory = async_sessionmaker(bind=bg_engine, class_=AsyncSession, expire_on_commit=False)
+    bg_session_factory = async_sessionmaker(
+        bind=bg_engine, class_=AsyncSession, expire_on_commit=False
+    )
 
     @asynccontextmanager
     async def _bg_get_db_session():
@@ -154,7 +156,9 @@ async def test_remove_driver_preserves_current_stacked_historic_and_revokes_pin(
     sys_params = SystemConstraintParams()
     cycle_dates = CycleDateConfig(week1_start=date(2026, 10, 25))
     config = SolverConfig(time_limit_seconds=5.0, num_search_workers=1)
-    sched_res = build_control_panel_baseline_result(fleet, drivers, sys_params, cycle_dates, config)
+    sched_res = build_control_panel_baseline_result(
+        fleet, drivers, sys_params, cycle_dates, config
+    )
 
     target_driver = "Alex"
     expected_cur_slots = {
@@ -164,7 +168,11 @@ async def test_remove_driver_preserves_current_stacked_historic_and_revokes_pin(
 
     stacked_cd = CycleDateConfig(week1_start=date(2026, 11, 8))
     stacked_res = build_control_panel_baseline_result(
-        deepcopy(fleet), deepcopy(drivers), deepcopy(sys_params), stacked_cd, deepcopy(config)
+        deepcopy(fleet),
+        deepcopy(drivers),
+        deepcopy(sys_params),
+        stacked_cd,
+        deepcopy(config),
     )
     expected_stacked_slots = {
         slot for slot, occ in stacked_res.grid_lookup.items() if occ == target_driver
@@ -197,7 +205,11 @@ async def test_remove_driver_preserves_current_stacked_historic_and_revokes_pin(
             )
             run_async(
                 sp_mod._save_stacked_blocks_to_db(
-                    [_serialize_schedule_result(stacked_res, block_label="Upcoming Stacked Block")],
+                    [
+                        _serialize_schedule_result(
+                            stacked_res, block_label="Upcoming Stacked Block"
+                        )
+                    ],
                     auth_context=_MGR_CTX,
                 )
             )
@@ -205,7 +217,9 @@ async def test_remove_driver_preserves_current_stacked_historic_and_revokes_pin(
             async def _register_target_pin() -> int:
                 async with _bg_get_db_session() as s:
                     await ensure_app_passcode_seeded("removal-pres-gate", session=s)
-                    rec = await set_driver_pin_if_unset(target_driver, "8472", session=s)
+                    rec = await set_driver_pin_if_unset(
+                        target_driver, "8472", session=s
+                    )
                     await s.commit()
                     assert rec.pin_version is not None
                     return int(rec.pin_version)
@@ -221,7 +235,11 @@ async def test_remove_driver_preserves_current_stacked_historic_and_revokes_pin(
             # Archive 1: WITH ext snapshot
             arch_snap_cd = CycleDateConfig(week1_start=date(2026, 9, 27))
             arch_snap_res = build_control_panel_baseline_result(
-                deepcopy(fleet), deepcopy(drivers), deepcopy(sys_params), arch_snap_cd, deepcopy(config)
+                deepcopy(fleet),
+                deepcopy(drivers),
+                deepcopy(sys_params),
+                arch_snap_cd,
+                deepcopy(config),
             )
             rec_with_snap = run_async(
                 archive_current_schedule(
@@ -244,12 +262,20 @@ async def test_remove_driver_preserves_current_stacked_historic_and_revokes_pin(
             # Archive 2: WITHOUT ext snapshot (only HistoricalCycleRecord + grid cells + call-out)
             arch_nosnap_cd = CycleDateConfig(week1_start=date(2026, 9, 13))
             arch_nosnap_res = build_control_panel_baseline_result(
-                deepcopy(fleet), deepcopy(drivers), deepcopy(sys_params), arch_nosnap_cd, deepcopy(config)
+                deepcopy(fleet),
+                deepcopy(drivers),
+                deepcopy(sys_params),
+                arch_nosnap_cd,
+                deepcopy(config),
             )
             target_first_slot = min(
-                slot for slot, occ in arch_nosnap_res.grid_lookup.items() if occ == target_driver
+                slot
+                for slot, occ in arch_nosnap_res.grid_lookup.items()
+                if occ == target_driver
             )
-            arch_nosnap_res.grid_lookup[target_first_slot] = _format_called_out_cell(target_driver)
+            arch_nosnap_res.grid_lookup[target_first_slot] = _format_called_out_cell(
+                target_driver
+            )
             rec_no_snap = run_async(
                 archive_current_schedule(
                     arch_nosnap_res,
@@ -263,7 +289,9 @@ async def test_remove_driver_preserves_current_stacked_historic_and_revokes_pin(
 
             # 2. Remove target driver from the active roster (atomic DB + Driver PIN revocation)
             preserved_cnt = run_async(
-                sp_mod._remove_driver_from_roster_db(target_driver, auth_context=_MGR_CTX)
+                sp_mod._remove_driver_from_roster_db(
+                    target_driver, auth_context=_MGR_CTX
+                )
             )
             assert preserved_cnt == len(expected_cur_slots)
 
@@ -273,7 +301,9 @@ async def test_remove_driver_preserves_current_stacked_historic_and_revokes_pin(
                 async with _bg_get_db_session() as s:
                     pin_row = await s.get(DriverPinORM, target_driver)
                     with pytest.raises(AuthorizationError, match="active roster"):
-                        await verify_session_driver_pin_current(target_driver_ctx, session=s)
+                        await verify_session_driver_pin_current(
+                            target_driver_ctx, session=s
+                        )
                     passcode_ctx = AuthContext.driver(passcode_version=1)
                     with pytest.raises(AuthorizationError, match="active roster"):
                         await set_driver_pin_if_unset(target_driver, "6174", session=s)
@@ -313,7 +343,10 @@ async def test_remove_driver_preserves_current_stacked_historic_and_revokes_pin(
             async def _check_db_rows() -> tuple[list[str], list[str]]:
                 async with _bg_get_db_session() as s:
                     db_drivers = [
-                        r.name for r in (await s.execute(select(DriverProfileORM))).scalars().all()
+                        r.name
+                        for r in (await s.execute(select(DriverProfileORM)))
+                        .scalars()
+                        .all()
                     ]
                     db_assign_target = [
                         f"{r.day_idx}|{r.vehicle}|{r.shift}"
@@ -323,7 +356,9 @@ async def test_remove_driver_preserves_current_stacked_historic_and_revokes_pin(
                                     AssignmentRecordORM.driver == target_driver
                                 )
                             )
-                        ).scalars().all()
+                        )
+                        .scalars()
+                        .all()
                     ]
                     return db_drivers, db_assign_target
 
@@ -334,15 +369,22 @@ async def test_remove_driver_preserves_current_stacked_historic_and_revokes_pin(
             # 4. Current live schedule STILL has all of target driver's shifts untouched
             cur_res = fake_session_state.schedule_result
             actual_cur_slots = {
-                slot for slot, occ in cur_res.grid_lookup.items() if occ == target_driver
+                slot
+                for slot, occ in cur_res.grid_lookup.items()
+                if occ == target_driver
             }
             assert actual_cur_slots == expected_cur_slots
-            assert not any(cur_res.grid_lookup[s] == OPEN_SHIFT_LABEL for s in expected_cur_slots)
-            assert sum(1 for a in cur_res.assignments if a.driver == target_driver) == len(expected_cur_slots)
+            assert not any(
+                cur_res.grid_lookup[s] == OPEN_SHIFT_LABEL for s in expected_cur_slots
+            )
+            assert sum(
+                1 for a in cur_res.assignments if a.driver == target_driver
+            ) == len(expected_cur_slots)
             assert sum(
                 1
                 for t in range(cur_res.cycle_dates.cycle_length_days)
-                if cur_res.driver_lookup.get((target_driver, t), ("OFF", "—"))[0] != "OFF"
+                if cur_res.driver_lookup.get((target_driver, t), ("OFF", "—"))[0]
+                != "OFF"
             ) == len(expected_cur_slots)
 
             # 5. Stacked upcoming block STILL has all shifts untouched
@@ -350,7 +392,9 @@ async def test_remove_driver_preserves_current_stacked_historic_and_revokes_pin(
             assert len(pub_blocks) == 2
             reloaded_stacked = pub_blocks[1][2]
             actual_stacked_slots = {
-                slot for slot, occ in reloaded_stacked.grid_lookup.items() if occ == target_driver
+                slot
+                for slot, occ in reloaded_stacked.grid_lookup.items()
+                if occ == target_driver
             }
             assert actual_stacked_slots == expected_stacked_slots
 
@@ -359,7 +403,9 @@ async def test_remove_driver_preserves_current_stacked_historic_and_revokes_pin(
             ext_snaps = fake_session_state.archive_snapshots_map
 
             # 6a. Historic WITH snapshot
-            h_with_snap_rec = next(r for r in history_records if r.record_id == rec_with_snap.record_id)
+            h_with_snap_rec = next(
+                r for r in history_records if r.record_id == rec_with_snap.record_id
+            )
             reconstructed_with_snap = _reconstruct_schedule_from_history_record(
                 h_with_snap_rec,
                 ext_snapshots=ext_snaps,
@@ -368,13 +414,19 @@ async def test_remove_driver_preserves_current_stacked_historic_and_revokes_pin(
                 base_sys_params=fake_session_state.system_params,
                 base_config=fake_session_state.config,
             )
-            assert any(d.name == target_driver for d in reconstructed_with_snap.driver_profiles)
+            assert any(
+                d.name == target_driver for d in reconstructed_with_snap.driver_profiles
+            )
             assert sum(
-                1 for occ in reconstructed_with_snap.grid_lookup.values() if occ == target_driver
+                1
+                for occ in reconstructed_with_snap.grid_lookup.values()
+                if occ == target_driver
             ) == len(expected_cur_slots)
 
             # 6b. Historic WITHOUT snapshot (grid-backed + CALLED OUT cell)
-            h_no_snap_rec = next(r for r in history_records if r.record_id == rec_no_snap.record_id)
+            h_no_snap_rec = next(
+                r for r in history_records if r.record_id == rec_no_snap.record_id
+            )
             assert h_no_snap_rec.record_id not in ext_snaps
             reconstructed_no_snap = _reconstruct_schedule_from_history_record(
                 h_no_snap_rec,
@@ -385,15 +437,26 @@ async def test_remove_driver_preserves_current_stacked_historic_and_revokes_pin(
                 base_config=fake_session_state.config,
             )
             target_hist_prof = next(
-                (d for d in reconstructed_no_snap.driver_profiles if d.name == target_driver),
+                (
+                    d
+                    for d in reconstructed_no_snap.driver_profiles
+                    if d.name == target_driver
+                ),
                 None,
             )
             assert target_hist_prof is not None
             assert target_hist_prof.status == "Inactive"
-            assert reconstructed_no_snap.grid_lookup[target_first_slot] == _format_called_out_cell(target_driver)
-            assert sum(
-                1 for occ in reconstructed_no_snap.grid_lookup.values() if occ == target_driver
-            ) == len(expected_cur_slots) - 1
+            assert reconstructed_no_snap.grid_lookup[
+                target_first_slot
+            ] == _format_called_out_cell(target_driver)
+            assert (
+                sum(
+                    1
+                    for occ in reconstructed_no_snap.grid_lookup.values()
+                    if occ == target_driver
+                )
+                == len(expected_cur_slots) - 1
+            )
 
             # 6c. Seeded historic record (empty grid_lookup_serialized)
             seed_rec = next(
@@ -446,7 +509,9 @@ async def test_remove_driver_preserves_current_stacked_historic_and_revokes_pin(
                     auth_context=_MGR_CTX,
                 )
             )
-            assert post_remove_archive.driver_shift_counts[target_driver] == len(expected_cur_slots)
+            assert post_remove_archive.driver_shift_counts[target_driver] == len(
+                expected_cur_slots
+            )
 
             # 8. Mid-cycle re-solve with locked days preserves Alex on locked days (0..3)
             #    and never schedules Alex on unlocked days (4..13)
@@ -472,7 +537,9 @@ async def test_remove_driver_preserves_current_stacked_historic_and_revokes_pin(
             )
 
             # 9. Excel export of current schedule includes removed driver's individual sheet
-            xlsx_bytes = _export_schedule_to_excel_crew_aware(cur_res, auth_context=_MGR_CTX)
+            xlsx_bytes = _export_schedule_to_excel_crew_aware(
+                cur_res, auth_context=_MGR_CTX
+            )
             wb = openpyxl.load_workbook(io.BytesIO(xlsx_bytes))
             assert target_driver in wb.sheetnames
     finally:
@@ -510,16 +577,23 @@ def test_reconstruct_history_recovers_custom_removed_driver_not_in_defaults() ->
         base_sys_params=SystemConstraintParams(),
         base_config=SolverConfig(),
     )
-    devon_prof = next((d for d in reconstructed.driver_profiles if d.name == custom_name), None)
+    devon_prof = next(
+        (d for d in reconstructed.driver_profiles if d.name == custom_name), None
+    )
     assert devon_prof is not None
     assert devon_prof.shift_type == "Afternoon"
     assert devon_prof.status == "Inactive"
     assert devon_prof.target_2wk == 6
     assert reconstructed.grid_lookup[(0, "102", "Afternoon")] == custom_name
     assert reconstructed.grid_lookup[(2, "102", "Afternoon")] == custom_name
-    assert reconstructed.grid_lookup[(4, "102", "Afternoon")] == _format_called_out_cell(custom_name)
+    assert reconstructed.grid_lookup[
+        (4, "102", "Afternoon")
+    ] == _format_called_out_cell(custom_name)
     assert reconstructed.driver_lookup[(custom_name, 0)] == ("Afternoon", "102")
-    assert reconstructed.driver_lookup[(custom_name, 4)] == ("CALLED OUT (Afternoon)", "102")
+    assert reconstructed.driver_lookup[(custom_name, 4)] == (
+        "CALLED OUT (Afternoon)",
+        "102",
+    )
 
 
 def test_individual_schedule_view_resolves_former_driver_profile_accurately(
@@ -548,14 +622,18 @@ def test_individual_schedule_view_resolves_former_driver_profile_accurately(
     assert len(on_shift_rows) >= 6
 
     captured_md: list[str] = []
-    monkeypatch.setattr(st, "markdown", lambda body, **_k: captured_md.append(str(body)))
+    monkeypatch.setattr(
+        st, "markdown", lambda body, **_k: captured_md.append(str(body))
+    )
     w1_cnt, w2_cnt, _ = _render_driver_calendar_weeks_html(
         res,
         "Alex",
         driver_callouts_by_date={},
         auth_context=_MGR_CTX,
     )
-    assert len(captured_md) == 2  # 2 week sections (each wrapping week header + card grid)
+    assert (
+        len(captured_md) == 2
+    )  # 2 week sections (each wrapping week header + card grid)
     assert all("cal-week-title" in s and "cal-grid-7" in s for s in captured_md)
     assert w1_cnt + w2_cnt == len(on_shift_rows)
 
@@ -573,7 +651,9 @@ async def test_adversarial_activate_promote_restore_draft_readd_and_manager_acti
     6. Re-adding the previously removed driver mid-cycle preserves their existing shifts.
     """
     bg_engine = run_async(_create_fk_sqlite_engine())
-    bg_session_factory = async_sessionmaker(bind=bg_engine, class_=AsyncSession, expire_on_commit=False)
+    bg_session_factory = async_sessionmaker(
+        bind=bg_engine, class_=AsyncSession, expire_on_commit=False
+    )
 
     @asynccontextmanager
     async def _bg_get_db_session():
@@ -588,11 +668,17 @@ async def test_adversarial_activate_promote_restore_draft_readd_and_manager_acti
     sys_params = SystemConstraintParams()
     cur_cd = CycleDateConfig(week1_start=date(2026, 10, 25))
     config = SolverConfig(time_limit_seconds=5.0, num_search_workers=1)
-    cur_res = build_control_panel_baseline_result(fleet, orig_drivers, sys_params, cur_cd, config)
+    cur_res = build_control_panel_baseline_result(
+        fleet, orig_drivers, sys_params, cur_cd, config
+    )
 
     stacked_cd = CycleDateConfig(week1_start=date(2026, 11, 8))
     stacked_res = build_control_panel_baseline_result(
-        deepcopy(fleet), deepcopy(orig_drivers), deepcopy(sys_params), stacked_cd, deepcopy(config)
+        deepcopy(fleet),
+        deepcopy(orig_drivers),
+        deepcopy(sys_params),
+        stacked_cd,
+        deepcopy(config),
     )
     alex_stacked_slots = {
         slot for slot, occ in stacked_res.grid_lookup.items() if occ == "Alex"
@@ -626,14 +712,20 @@ async def test_adversarial_activate_promote_restore_draft_readd_and_manager_acti
             )
             run_async(
                 sp_mod._save_stacked_blocks_to_db(
-                    [_serialize_schedule_result(stacked_res, block_label="Stale Stacked")],
+                    [
+                        _serialize_schedule_result(
+                            stacked_res, block_label="Stale Stacked"
+                        )
+                    ],
                     auth_context=_MGR_CTX,
                 )
             )
             sm_mod._refresh_session_cache_from_db(auth_context=_MGR_CTX)
 
             # Remove Alex and add brand-new 2-person-qualified driver "Devon K"
-            run_async(sp_mod._remove_driver_from_roster_db("Alex", auth_context=_MGR_CTX))
+            run_async(
+                sp_mod._remove_driver_from_roster_db("Alex", auth_context=_MGR_CTX)
+            )
             new_devon = _set_driver_qualified_attr(
                 DriverProfile(
                     name="Devon K",
@@ -662,7 +754,9 @@ async def test_adversarial_activate_promote_restore_draft_readd_and_manager_acti
             cloned_draft, lbl, notes = ds_mod._initialize_new_draft_result(
                 "clone_active", auth_context=_MGR_CTX
             )
-            draft_payload = _serialize_schedule_result(cloned_draft, block_label=lbl, notes=notes)
+            draft_payload = _serialize_schedule_result(
+                cloned_draft, block_label=lbl, notes=notes
+            )
             deserialized_draft = _deserialize_schedule_result(
                 draft_payload,
                 fallback_fleet=fake_session_state.fleet,
@@ -688,9 +782,13 @@ async def test_adversarial_activate_promote_restore_draft_readd_and_manager_acti
             roster_after_promote = {d.name for d in fake_session_state.drivers}
             assert "Alex" not in roster_after_promote
             assert "Devon K" in roster_after_promote
-            devon_after = next(d for d in fake_session_state.drivers if d.name == "Devon K")
+            devon_after = next(
+                d for d in fake_session_state.drivers if d.name == "Devon K"
+            )
             assert devon_after.two_person_qualified is True
-            assert fake_session_state.system_params.total_driver_headcount == len(roster_after_promote)
+            assert fake_session_state.system_params.total_driver_headcount == len(
+                roster_after_promote
+            )
 
             promoted_grid = fake_session_state.schedule_result.grid_lookup
             assert {
@@ -731,9 +829,14 @@ async def test_adversarial_activate_promote_restore_draft_readd_and_manager_acti
             roster_after_restore = {d.name for d in fake_session_state.drivers}
             assert "Alex" not in roster_after_restore
             assert "Devon K" in roster_after_restore
-            morgan_after = next(d for d in fake_session_state.drivers if d.name == "Morgan")
+            morgan_after = next(
+                d for d in fake_session_state.drivers if d.name == "Morgan"
+            )
             assert morgan_after.priority_boost is True
-            assert any(occ == "Alex" for occ in fake_session_state.schedule_result.grid_lookup.values())
+            assert any(
+                occ == "Alex"
+                for occ in fake_session_state.schedule_result.grid_lookup.values()
+            )
 
             # 4. Manager marks one of Alex's preserved shifts CALLED OUT and another OPEN
             alex_live_slots = sorted(
@@ -769,18 +872,24 @@ async def test_adversarial_activate_promote_restore_draft_readd_and_manager_acti
             sm_mod._refresh_session_cache_from_db(auth_context=_MGR_CTX)
 
             refreshed_grid = fake_session_state.schedule_result.grid_lookup
-            assert refreshed_grid[(co_day, co_veh, co_shf)] == _format_called_out_cell("Alex")
+            assert refreshed_grid[(co_day, co_veh, co_shf)] == _format_called_out_cell(
+                "Alex"
+            )
             assert refreshed_grid[(open_day, open_veh, open_shf)] == OPEN_SHIFT_LABEL
             assert refreshed_grid[alex_live_slots[2]] == "Alex"
 
             # 5. Rolling call-out metrics include removed driver Alex and their call-out
-            with patch.object(att_mod, "_pacific_today", return_value=date(2026, 11, 10)):
+            with patch.object(
+                att_mod, "_pacific_today", return_value=date(2026, 11, 10)
+            ):
                 metrics = att_mod._compute_rolling_callout_metrics(
                     window_days=60,
                     include_future_cycle_days=True,
                     auth_context=_MGR_CTX,
                 )
-            alex_row = next((r for r in metrics["driver_rows"] if r["Driver"] == "Alex"), None)
+            alex_row = next(
+                (r for r in metrics["driver_rows"] if r["Driver"] == "Alex"), None
+            )
             assert alex_row is not None
             assert alex_row["Call-Outs"] == 1
             assert alex_row["Scheduled Shifts"] >= len(alex_live_slots) - 1
@@ -796,10 +905,13 @@ async def test_adversarial_activate_promote_restore_draft_readd_and_manager_acti
             sm_mod._refresh_session_cache_from_db(auth_context=_MGR_CTX)
 
             assert any(d.name == "Alex" for d in fake_session_state.drivers)
-            assert fake_session_state.schedule_result.grid_lookup[alex_live_slots[2]] == "Alex"
-            assert fake_session_state.schedule_result.grid_lookup[(co_day, co_veh, co_shf)] == _format_called_out_cell(
-                "Alex"
+            assert (
+                fake_session_state.schedule_result.grid_lookup[alex_live_slots[2]]
+                == "Alex"
             )
+            assert fake_session_state.schedule_result.grid_lookup[
+                (co_day, co_veh, co_shf)
+            ] == _format_called_out_cell("Alex")
     finally:
         run_async(bg_engine.dispose())
 
@@ -853,9 +965,15 @@ def test_adversarial_excel_reimport_does_not_rewrite_removed_alex_a_to_alex_n() 
     typos like 'Alex X' are rejected."""
     fleet = get_default_fleet()
     base_res = build_control_panel_baseline_result(
-        fleet, get_default_drivers(), SystemConstraintParams(), CycleDateConfig(), SolverConfig()
+        fleet,
+        get_default_drivers(),
+        SystemConstraintParams(),
+        CycleDateConfig(),
+        SolverConfig(),
     )
-    res, full_drivers = _rename_drivers_in_result(base_res, {"Alex": "Alex A", "Chris": "Alex N"})
+    res, full_drivers = _rename_drivers_in_result(
+        base_res, {"Alex": "Alex A", "Chris": "Alex N"}
+    )
     alex_a_slots = {slot for slot, occ in res.grid_lookup.items() if occ == "Alex A"}
     alex_n_slots = {slot for slot, occ in res.grid_lookup.items() if occ == "Alex N"}
     assert len(alex_a_slots) >= 6
@@ -873,8 +991,12 @@ def test_adversarial_excel_reimport_does_not_rewrite_removed_alex_a_to_alex_n() 
         base_config=SolverConfig(),
     )
 
-    assert {slot for slot, occ in imported.grid_lookup.items() if occ == "Alex A"} == alex_a_slots
-    assert {slot for slot, occ in imported.grid_lookup.items() if occ == "Alex N"} == alex_n_slots
+    assert {
+        slot for slot, occ in imported.grid_lookup.items() if occ == "Alex A"
+    } == alex_a_slots
+    assert {
+        slot for slot, occ in imported.grid_lookup.items() if occ == "Alex N"
+    } == alex_n_slots
 
     # Unknown typo "Alex X" must raise ValueError instead of silently matching "Alex N"
     wb_typo = openpyxl.load_workbook(io.BytesIO(xlsx_bytes), data_only=False)
@@ -902,7 +1024,9 @@ def test_adversarial_excel_reimport_does_not_rewrite_removed_alex_a_to_alex_n() 
         )
 
 
-def test_adversarial_mid_cycle_resolve_preserves_removed_driver_on_locked_seat2_after_downgrade() -> None:
+def test_adversarial_mid_cycle_resolve_preserves_removed_driver_on_locked_seat2_after_downgrade() -> (
+    None
+):
     """Verifies a removed driver on Seat 2 of a 2-crew van on a locked day (t < freeze_cutoff)
     is preserved even if the van is downgraded from 2-crew to 1-crew for unlocked days."""
     fleet = get_default_fleet()
@@ -911,7 +1035,11 @@ def test_adversarial_mid_cycle_resolve_preserves_removed_driver_on_locked_seat2_
         _set_vehicle_crew_size_attr(v, 2 if v.vehicle_id == "102" else 1)
 
     prev_res = build_control_panel_baseline_result(
-        deepcopy(fleet), deepcopy(full_drivers), SystemConstraintParams(), CycleDateConfig(), SolverConfig()
+        deepcopy(fleet),
+        deepcopy(full_drivers),
+        SystemConstraintParams(),
+        CycleDateConfig(),
+        SolverConfig(),
     )
     for (t_k, v_k, s_k), occ in list(prev_res.grid_lookup.items()):
         if t_k == 1 and occ == "Alex":
@@ -947,7 +1075,9 @@ def test_adversarial_mid_cycle_resolve_preserves_removed_driver_on_locked_seat2_
     )
 
 
-def test_adversarial_streamlit_ui_smoke_with_removed_driver_manager_and_driver_view() -> None:
+def test_adversarial_streamlit_ui_smoke_with_removed_driver_manager_and_driver_view() -> (
+    None
+):
     """Runs real Streamlit AppTest verifying:
     1. Manager Mode renders Control Panel, Master Board, Individual Schedule, and Past Schedules
        with removed driver 'Alex' preserved and selectable in Manager dropdowns while excluded
@@ -1112,7 +1242,9 @@ with (
 """
     at_drv = AppTest.from_string(drv_smoke_script, default_timeout=20)
     at_drv.run()
-    assert not at_drv.exception, f"Driver View Streamlit smoke raised: {at_drv.exception}"
+    assert not at_drv.exception, (
+        f"Driver View Streamlit smoke raised: {at_drv.exception}"
+    )
 
     drv_hl_box = at_drv.selectbox(key="drv_master_master_hl_driver")
     assert not any("Alex" in str(opt) for opt in drv_hl_box.options)
@@ -1125,7 +1257,9 @@ with (
     assert "Morgan" in drv_indiv_box.options
 
 
-def test_excel_export_reimport_preserves_alex_a_and_alex_n_after_removal_and_scans_all_cp_rows() -> None:
+def test_excel_export_reimport_preserves_alex_a_and_alex_n_after_removal_and_scans_all_cp_rows() -> (
+    None
+):
     """Removing 'Alex A' (leaving 'Alex N' as the only active 'Alex') must NOT cause
     Excel export to strip initials into ambiguous 'Alex' cells, and round-trip re-import
     must preserve every 'Alex A' and 'Alex N' shift accurately while still scanning
@@ -1135,7 +1269,9 @@ def test_excel_export_reimport_preserves_alex_a_and_alex_n_after_removal_and_sca
     sp = SystemConstraintParams()
     cfg = SolverConfig()
 
-    raw_base = build_control_panel_baseline_result(fleet, get_default_drivers(), sp, cd, cfg)
+    raw_base = build_control_panel_baseline_result(
+        fleet, get_default_drivers(), sp, cd, cfg
+    )
     base_res, full_drivers = _rename_drivers_in_result(
         raw_base, {"Alex": "Alex A", "Chris": "Alex N"}
     )
@@ -1153,7 +1289,9 @@ def test_excel_export_reimport_preserves_alex_a_and_alex_n_after_removal_and_sca
     assert orig_alex_a_slots
     assert orig_alex_n_slots
 
-    xlsx_bytes = _export_schedule_to_excel_crew_aware(res_after_removal, auth_context=_MGR_CTX)
+    xlsx_bytes = _export_schedule_to_excel_crew_aware(
+        res_after_removal, auth_context=_MGR_CTX
+    )
 
     wb = openpyxl.load_workbook(io.BytesIO(xlsx_bytes), data_only=False)
     ws_master = wb["2-Week Master Schedule"]
@@ -1191,14 +1329,22 @@ def test_excel_export_reimport_preserves_alex_a_and_alex_n_after_removal_and_sca
         base_config=cfg,
     )
 
-    assert {slot for slot, occ in reimported.grid_lookup.items() if occ == "Alex A"} == orig_alex_a_slots
-    assert {slot for slot, occ in reimported.grid_lookup.items() if occ == "Alex N"} == orig_alex_n_slots
+    assert {
+        slot for slot, occ in reimported.grid_lookup.items() if occ == "Alex A"
+    } == orig_alex_a_slots
+    assert {
+        slot for slot, occ in reimported.grid_lookup.items() if occ == "Alex N"
+    } == orig_alex_n_slots
     assert removed_names.isdisjoint({d.name for d in reimported.driver_profiles})
-    last_prof = next(d for d in reimported.driver_profiles if d.name == last_active_name)
+    last_prof = next(
+        d for d in reimported.driver_profiles if d.name == last_active_name
+    )
     assert last_prof.target_2wk == 10
 
 
-def test_draft_roster_reconciliation_prevents_removed_driver_rescheduling_while_preserving_locked_shifts() -> None:
+def test_draft_roster_reconciliation_prevents_removed_driver_rescheduling_while_preserving_locked_shifts() -> (
+    None
+):
     """When a Draft was serialized BEFORE a driver was removed and a new driver was added,
     reconciling against the active roster drops the removed driver from `driver_profiles`,
     keeps the new hire, and preserves the removed driver's locked shifts (< freeze_cutoff)."""
@@ -1273,7 +1419,9 @@ async def test_load_persistent_app_state_restores_former_driver_called_out_and_o
     both worked shifts and a `CALLED OUT:` cell restores worked shifts, the `CALLED OUT`
     driver_lookup entry, and initialized OFF days for that former driver."""
     bg_engine = run_async(_create_fk_sqlite_engine())
-    bg_session_factory = async_sessionmaker(bind=bg_engine, class_=AsyncSession, expire_on_commit=False)
+    bg_session_factory = async_sessionmaker(
+        bind=bg_engine, class_=AsyncSession, expire_on_commit=False
+    )
 
     @asynccontextmanager
     async def _bg_get_db_session():
@@ -1291,7 +1439,11 @@ async def test_load_persistent_app_state_restores_former_driver_called_out_and_o
     baseline = build_control_panel_baseline_result(fleet, drivers, sp, cd, cfg)
 
     alex_slots = sorted(
-        [(int(a.day_idx), a.vehicle, a.shift) for a in baseline.assignments if a.driver == "Alex"]
+        [
+            (int(a.day_idx), a.vehicle, a.shift)
+            for a in baseline.assignments
+            if a.driver == "Alex"
+        ]
     )
     assert len(alex_slots) >= 2
     callout_day, callout_veh, callout_shf = alex_slots[0]
@@ -1322,7 +1474,9 @@ async def test_load_persistent_app_state_restores_former_driver_called_out_and_o
                     fleet, drivers, sp, cd, cfg, baseline, auth_context=_MGR_CTX
                 )
             )
-            run_async(sp_mod._remove_driver_from_roster_db("Alex", auth_context=_MGR_CTX))
+            run_async(
+                sp_mod._remove_driver_from_roster_db("Alex", auth_context=_MGR_CTX)
+            )
             run_async(
                 sr_mod._execute_mark_slot_called_out(
                     day_idx=callout_day,
@@ -1341,10 +1495,20 @@ async def test_load_persistent_app_state_restores_former_driver_called_out_and_o
             _, loaded_drivers, _, _, _, loaded_res = loaded
 
             assert "Alex" not in {d.name for d in loaded_drivers}
-            assert loaded_res.grid_lookup[(worked_day, worked_veh, worked_shf)] == "Alex"
-            assert loaded_res.driver_lookup[("Alex", worked_day)] == (worked_shf, worked_veh)
-            assert loaded_res.grid_lookup[(callout_day, callout_veh, callout_shf)] == "CALLED OUT: Alex"
-            assert loaded_res.driver_lookup[("Alex", callout_day)][0].startswith("CALLED OUT (")
+            assert (
+                loaded_res.grid_lookup[(worked_day, worked_veh, worked_shf)] == "Alex"
+            )
+            assert loaded_res.driver_lookup[("Alex", worked_day)] == (
+                worked_shf,
+                worked_veh,
+            )
+            assert (
+                loaded_res.grid_lookup[(callout_day, callout_veh, callout_shf)]
+                == "CALLED OUT: Alex"
+            )
+            assert loaded_res.driver_lookup[("Alex", callout_day)][0].startswith(
+                "CALLED OUT ("
+            )
             assert loaded_res.driver_lookup[("Alex", callout_day)][1] == callout_veh
             for d_i in range(cd.cycle_length_days):
                 assert ("Alex", d_i) in loaded_res.driver_lookup
@@ -1364,7 +1528,9 @@ async def test_stale_session_activation_never_resurrects_removed_driver_or_drops
     `"Alex"`'s scheduled shifts on the promoted block.
     """
     bg_engine = run_async(_create_fk_sqlite_engine())
-    bg_session_factory = async_sessionmaker(bind=bg_engine, class_=AsyncSession, expire_on_commit=False)
+    bg_session_factory = async_sessionmaker(
+        bind=bg_engine, class_=AsyncSession, expire_on_commit=False
+    )
 
     @asynccontextmanager
     async def _bg_get_db_session():
@@ -1380,9 +1546,15 @@ async def test_stale_session_activation_never_resurrects_removed_driver_or_drops
     cur_cd = CycleDateConfig(week1_start=date(2026, 10, 25))
     stacked_cd = CycleDateConfig(week1_start=date(2026, 11, 8))
     config = SolverConfig(time_limit_seconds=5.0, num_search_workers=1)
-    cur_res = build_control_panel_baseline_result(fleet, orig_drivers, sys_params, cur_cd, config)
+    cur_res = build_control_panel_baseline_result(
+        fleet, orig_drivers, sys_params, cur_cd, config
+    )
     stacked_res = build_control_panel_baseline_result(
-        deepcopy(fleet), deepcopy(orig_drivers), deepcopy(sys_params), stacked_cd, deepcopy(config)
+        deepcopy(fleet),
+        deepcopy(orig_drivers),
+        deepcopy(sys_params),
+        stacked_cd,
+        deepcopy(config),
     )
     alex_stacked_slots = {
         slot for slot, occ in stacked_res.grid_lookup.items() if occ == "Alex"
@@ -1414,7 +1586,11 @@ async def test_stale_session_activation_never_resurrects_removed_driver_or_drops
             )
             run_async(
                 sp_mod._save_stacked_blocks_to_db(
-                    [_serialize_schedule_result(stacked_res, block_label="Stale Stacked")],
+                    [
+                        _serialize_schedule_result(
+                            stacked_res, block_label="Stale Stacked"
+                        )
+                    ],
                     auth_context=_MGR_CTX,
                 )
             )
@@ -1425,7 +1601,9 @@ async def test_stale_session_activation_never_resurrects_removed_driver_or_drops
             stale_primary_snapshot = deepcopy(fake_session_state.schedule_result)
 
             # Manager A removes Alex and adds Devon K in DB
-            run_async(sp_mod._remove_driver_from_roster_db("Alex", auth_context=_MGR_CTX))
+            run_async(
+                sp_mod._remove_driver_from_roster_db("Alex", auth_context=_MGR_CTX)
+            )
             new_devon = _set_driver_qualified_attr(
                 DriverProfile(
                     name="Devon K",
@@ -1465,7 +1643,9 @@ async def test_stale_session_activation_never_resurrects_removed_driver_or_drops
             roster_names = {d.name for d in fake_session_state.drivers}
             assert "Alex" not in roster_names
             assert "Devon K" in roster_names
-            devon_after = next(d for d in fake_session_state.drivers if d.name == "Devon K")
+            devon_after = next(
+                d for d in fake_session_state.drivers if d.name == "Devon K"
+            )
             assert devon_after.two_person_qualified is True
             assert devon_after.is_fill_in is True
             assert {
