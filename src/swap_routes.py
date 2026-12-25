@@ -2858,25 +2858,22 @@ async def submit_swap_request_db(
         list(validated.pto_days) if validated.request_kind == "time_off" else None
     )
     vacated_slots: list[dict[str, Any]] | None = (
-        list(payload.vacatedSlots) if payload.vacatedSlots is not None else None
+        [
+            {"day_idx": vs_day, "shift": vs_shf, "vehicle": vs_veh}
+            for vs_day, vs_veh, vs_shf in validated.vacated_slots
+        ]
+        if validated.request_kind == "time_off" and payload.vacatedSlots is not None
+        else None
     )
 
     d1_day_idx: int | None
     d2_day_idx: int | None
     if validated.request_kind == "time_off":
         db_open_mode = "swap"
-        d1_day_idx = (
-            int(payload.driver1DayIdx)
-            if payload.driver1DayIdx is not None
-            else validated.pto_days[0]
-        )
-        d2_day_idx = (
-            int(payload.driver2DayIdx)
-            if payload.driver2DayIdx is not None
-            else validated.pto_days[-1]
-        )
+        d1_day_idx = validated.d1_day_idx
+        d2_day_idx = validated.d2_day_idx
         d1_day_str = payload.driver1Day or day_labels_map.get(
-            d1_day_idx, f"Day {d1_day_idx}"
+            int(d1_day_idx or 0), f"Day {d1_day_idx}"
         )
         d2_day_str = payload.driver2Day or "Lock Requested Day(s) Off as PTO"
         d1_shift_str = payload.driver1Shift or "Time Off"
