@@ -10,13 +10,16 @@ import asyncio
 from dataclasses import replace
 from datetime import date, time, timedelta
 from decimal import Decimal
+from pathlib import Path
 from typing import Any, Self
 
 import pandas as pd
 import pytest
 import streamlit as st
 from sqlalchemy import event, select
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from streamlit.testing.v1 import AppTest
 
 from src.auth import (
     AuthContext,
@@ -48,6 +51,7 @@ from src.ranking_engine import (
 from src.ranking_history_store import (
     CAUSE_METRIC_CHANGE,
     CAUSE_OVERRIDE_CHANGE,
+    CAUSE_POLICY_UPDATE,
     CAUSE_VALUE_CHANGE,
     list_ranking_snapshots,
 )
@@ -58,6 +62,8 @@ from src.ranking_store import (
     list_ranking_metrics,
 )
 from src.ui import rankings_tab as rt_mod
+
+_REAL_ST_SESSION_STATE: Any = st.session_state
 
 
 class _AttrDict(dict[str, Any]):
@@ -221,6 +227,10 @@ def _install_fake_widgets(
         key = str(kw.get("key") or label)
         return values.get(key, value)
 
+    def _fake_time_input(label: str, value: Any = None, **kw: Any) -> Any:
+        key = str(kw.get("key") or label)
+        return values.get(key, value)
+
     def _fake_text_input(label: str, value: str = "", **kw: Any) -> str:
         key = str(kw.get("key") or label)
         return str(values[key]) if key in values else value
@@ -254,6 +264,7 @@ def _install_fake_widgets(
     monkeypatch.setattr(st, "radio", _fake_radio)
     monkeypatch.setattr(st, "selectbox", _fake_selectbox)
     monkeypatch.setattr(st, "number_input", _fake_number_input)
+    monkeypatch.setattr(st, "time_input", _fake_time_input)
     monkeypatch.setattr(st, "text_input", _fake_text_input)
     monkeypatch.setattr(st, "button", _fake_button)
     monkeypatch.setattr(st, "download_button", _fake_download_button)
@@ -1778,3 +1789,816 @@ def test_rankings_tab_ui_actions_emit_single_snapshot_per_effective_action_and_z
         len(asyncio.run(list_ranking_snapshots(auth_context=mgr, session_factory=sf)))
         == 7
     )
+
+
+# ---------------------------------------------------------------------------
+# 6. Row 35a — Performance Scorecard Settings (11 D-014 Controls, Save & Reset)
+# ---------------------------------------------------------------------------
+
+
+def test_rankings_tab_scorecard_settings_save_persists_all_11_d014_fields_and_preserves_legacy_state(
+    monkeypatch: pytest.MonkeyPatch,
+    async_db_engine: Any,
+) -> None:
+    """Saving all 11 D-014 scorecard settings persists exact values, appends 1 snapshot (0 on no-op), clears memo, and preserves legacy data."""
+    sf = _make_session_factory(async_db_engine)
+    mgr = _mgr_ctx()
+    drivers = _make_drivers()
+    drivers[0].hard_min_wkly = 3
+    st.session_state["drivers"] = list(drivers)
+
+    async def _seed_all() -> None:
+        async with sf() as db:
+            for idx, drv in enumerate(drivers):
+                db.add(DriverProfileORM.from_domain(drv, roster_order=idx))
+            db.add(
+                RankingPolicyConfigORM(
+                    id=1,
+                    enabled=True,
+                    tier1_reliability_threshold=90.0,
+                    tier2_floor_reliability_pct=65.0,
+                    tardy_weight=0.75,
+                    lookback_days=45,
+                    min_scheduled_shifts_for_tier2=4,
+                    legacy_review_acknowledged=True,
+                    use_scorecard_ranking_inputs=True,
+                    updated_by="seed.mgr@example.com",
+                )
+            )
+            db.add(
+                RankingMetricDefinitionORM(
+                    metric_key="safety_legacy",
+                    display_name="Safety Legacy",
+                    is_builtin=False,
+                    is_active=True,
+                    weight=33.0,
+                    direction=DIRECTION_HIGHER_IS_BETTER,
+                    normalization_mode=NORM_MODE_FLEET_MINMAX,
+                    display_order=1,
+                )
+            )
+            await db.commit()
+
+    asyncio.run(_seed_all())
+    rt_mod._save_driver_matrix_action(
+        pd.DataFrame(
+            [
+                {
+                    "Driver Name": "Alice",
+                    "Shift": "Morning",
+                    "Avail Days": 5,
+                    "Min Wkly": 3,
+                    "Max Wkly": 5,
+                    "Hard Floor": 3,
+                    "safety_legacy": 88.0,
+                }
+            ]
+        ),
+        drivers,
+        [
+            RankingMetricSpec(
+                metric_key="safety_legacy",
+                display_name="Safety Legacy",
+                weight=33.0,
+                is_builtin=False,
+            )
+        ],
+        {},
+        auth_context=mgr,
+        session_factory=sf,
+        persist_drivers=False,
+    )
+    rt_mod._save_rank_override_action(
+        "Bob", 1, "Preserve manual pin", auth_context=mgr, session_factory=sf
+    )
+    snaps_before = asyncio.run(
+        list_ranking_snapshots(auth_context=mgr, session_factory=sf)
+    )
+    baseline_snap_count = len(snaps_before)
+
+    st.session_state["_ranking_rerun_memo"] = {"stale_key": "stale_val"}
+    custom_inputs: dict[str, Any] = {
+        "ranking_perf_morning_start": time(5, 30),
+        "ranking_perf_midpoint_cutoff": time(11, 45),
+        "ranking_perf_afternoon_start": time(15, 0),
+        "ranking_perf_min_shifts": 7,
+        "ranking_perf_driving_target": 420,
+        "ranking_perf_short_shift_min": 340,
+        "ranking_perf_drive_weight": 42.5,
+        "ranking_perf_on_time_weight": 27.25,
+        "ranking_perf_speed_weight": 15.125,
+        "ranking_perf_target_weight": 10.0,
+        "ranking_perf_incomplete_weight": 5.125,
+    }
+    rec = _install_fake_widgets(
+        monkeypatch,
+        button_clicks={"ranking_btn_save_perf_settings": True},
+        inputs=custom_inputs,
+    )
+    rt_mod._render_rankings_tab(auth_context=mgr, session_factory=sf)
+
+    assert rec["errors"] == []
+    assert any("scorecard settings" in s.lower() for s in rec["successes"])
+    assert rec["rerun_count"] == 1
+    assert st.session_state["_ranking_rerun_memo"] == {}
+
+    # Confirm no direct use_scorecard_ranking_inputs toggle/activation button exists
+    assert not any(
+        "use_scorecard" in str(b.get("key", "")).lower()
+        or "activate" in str(b.get("key", "")).lower()
+        for b in rec["buttons"]
+    )
+
+    # Reload from fresh DB session and verify all 11 D-014 fields + all legacy fields/data
+    reloaded = asyncio.run(
+        get_ranking_policy(auth_context=mgr, seed_if_missing=False, session_factory=sf)
+    )
+    assert reloaded.morning_shift_start_time == time(5, 30)
+    assert reloaded.shift_midpoint_cutoff_time == time(11, 45)
+    assert reloaded.afternoon_shift_start_time == time(15, 0)
+    assert reloaded.min_performance_shifts == 7
+    assert reloaded.driving_target_minutes == 420
+    assert reloaded.short_shift_display_minutes == 340
+    assert reloaded.scorecard_drive_weight == Decimal("42.5")
+    assert reloaded.scorecard_on_time_weight == Decimal("27.25")
+    assert reloaded.scorecard_speed_weight == Decimal("15.125")
+    assert reloaded.scorecard_target_weight == Decimal("10.0")
+    assert reloaded.scorecard_incomplete_weight == Decimal("5.125")
+
+    # Legacy fields & mode preserved
+    assert reloaded.enabled is True
+    assert reloaded.tier1_reliability_threshold == 90.0
+    assert reloaded.tier2_floor_reliability_pct == 65.0
+    assert reloaded.tardy_weight == 0.75
+    assert reloaded.lookback_days == 45
+    assert reloaded.min_scheduled_shifts_for_tier2 == 4
+    assert reloaded.legacy_review_acknowledged is True
+    assert reloaded.use_scorecard_ranking_inputs is True
+
+    # Legacy metrics, values, overrides, and hard floors untouched
+    metrics = asyncio.run(
+        list_ranking_metrics(auth_context=mgr, seed_defaults=False, session_factory=sf)
+    )
+    assert any(m.metric_key == "safety_legacy" and m.weight == 33.0 for m in metrics)
+    vals = asyncio.run(list_driver_ranking_values(auth_context=mgr, session_factory=sf))
+    assert vals[("Alice", "safety_legacy")] == 88.0
+    overrides = asyncio.run(
+        list_driver_rank_overrides(auth_context=mgr, session_factory=sf)
+    )
+    assert len(overrides) == 1 and overrides[0].driver_name == "Bob"
+
+    async def _alice_floor() -> int:
+        async with sf() as db:
+            row = (
+                (
+                    await db.execute(
+                        select(DriverProfileORM).where(DriverProfileORM.name == "Alice")
+                    )
+                )
+                .scalars()
+                .first()
+            )
+            assert row is not None
+            return int(row.hard_min_wkly)
+
+    assert asyncio.run(_alice_floor()) == 3
+
+    # Exactly 1 immutable snapshot appended
+    snaps_after = asyncio.run(
+        list_ranking_snapshots(auth_context=mgr, session_factory=sf)
+    )
+    assert len(snaps_after) == baseline_snap_count + 1
+    assert snaps_after[0].cause == CAUSE_POLICY_UPDATE
+
+    # No-op save appends 0 additional snapshots
+    rec_noop = _install_fake_widgets(
+        monkeypatch,
+        button_clicks={"ranking_btn_save_perf_settings": True},
+        inputs=custom_inputs,
+    )
+    rt_mod._render_rankings_tab(auth_context=mgr, session_factory=sf)
+    assert rec_noop["errors"] == []
+    snaps_noop = asyncio.run(
+        list_ranking_snapshots(auth_context=mgr, session_factory=sf)
+    )
+    assert len(snaps_noop) == baseline_snap_count + 1
+
+
+def test_rankings_tab_unrelated_legacy_saves_preserve_all_11_scorecard_settings(
+    monkeypatch: pytest.MonkeyPatch,
+    async_db_engine: Any,
+) -> None:
+    """Editing legacy policy, custom values, or overrides preserves all 11 non-default D-014 settings."""
+    sf = _make_session_factory(async_db_engine)
+    mgr = _mgr_ctx()
+    drivers = _make_drivers()
+
+    rt_mod._save_scorecard_policy_action(
+        RankingPolicyConfig(),
+        morning_shift_start_time=time(5, 15),
+        shift_midpoint_cutoff_time=time(11, 30),
+        afternoon_shift_start_time=time(15, 45),
+        min_performance_shifts=9,
+        driving_target_minutes=405,
+        short_shift_display_minutes=330,
+        scorecard_drive_weight=Decimal("44.0000"),
+        scorecard_on_time_weight=Decimal("26.0000"),
+        scorecard_speed_weight=Decimal("18.0000"),
+        scorecard_target_weight=Decimal("7.5000"),
+        scorecard_incomplete_weight=Decimal("4.5000"),
+        auth_context=mgr,
+        session_factory=sf,
+    )
+
+    # 1. Save unrelated legacy policy fields via UI
+    rec_pol = _install_fake_widgets(
+        monkeypatch,
+        button_clicks={"ranking_btn_save_policy": True},
+        inputs={
+            "ranking_policy_enabled": True,
+            "ranking_tier1_preset": "100%",
+            "ranking_tier2_floor": 75.0,
+            "ranking_min_grace_shifts": 6,
+            "ranking_tardy_weight": 0.25,
+            "ranking_lookback_days": 30,
+        },
+    )
+    rt_mod._render_rankings_tab(auth_context=mgr, session_factory=sf)
+    assert rec_pol["errors"] == []
+
+    # 2. Save custom metric + driver value + manual rank override
+    custom_spec = RankingMetricSpec(
+        metric_key="extra_kpi", display_name="Extra KPI", weight=12.0, is_builtin=False
+    )
+    rt_mod._save_ranking_metrics_action(
+        [custom_spec], auth_context=mgr, session_factory=sf
+    )
+    rt_mod._save_driver_matrix_action(
+        pd.DataFrame(
+            [
+                {
+                    "Driver Name": "Alice",
+                    "Shift": "Morning",
+                    "Avail Days": 5,
+                    "Min Wkly": 3,
+                    "Max Wkly": 5,
+                    "Hard Floor": 2,
+                    "extra_kpi": 91.0,
+                }
+            ]
+        ),
+        drivers,
+        [custom_spec],
+        {},
+        auth_context=mgr,
+        session_factory=sf,
+        persist_drivers=False,
+    )
+    rt_mod._save_rank_override_action(
+        "Alice", 1, "Unrelated override", auth_context=mgr, session_factory=sf
+    )
+
+    reloaded = asyncio.run(
+        get_ranking_policy(auth_context=mgr, seed_if_missing=False, session_factory=sf)
+    )
+    assert reloaded.tier1_reliability_threshold == 100.0
+    assert reloaded.lookback_days == 30
+    assert reloaded.morning_shift_start_time == time(5, 15)
+    assert reloaded.shift_midpoint_cutoff_time == time(11, 30)
+    assert reloaded.afternoon_shift_start_time == time(15, 45)
+    assert reloaded.min_performance_shifts == 9
+    assert reloaded.driving_target_minutes == 405
+    assert reloaded.short_shift_display_minutes == 330
+    assert reloaded.scorecard_drive_weight == Decimal("44.0000")
+    assert reloaded.scorecard_on_time_weight == Decimal("26.0000")
+    assert reloaded.scorecard_speed_weight == Decimal("18.0000")
+    assert reloaded.scorecard_target_weight == Decimal("7.5000")
+    assert reloaded.scorecard_incomplete_weight == Decimal("4.5000")
+
+
+def test_rankings_tab_reset_scorecard_defaults_resets_only_11_d014_fields_and_preserves_legacy_and_mode(
+    monkeypatch: pytest.MonkeyPatch,
+    async_db_engine: Any,
+) -> None:
+    """Resetting scorecard defaults resets ONLY the 11 D-014 fields while preserving legacy config, overrides, metrics, floors, and mode."""
+    sf = _make_session_factory(async_db_engine)
+    mgr = _mgr_ctx()
+    drivers = _make_drivers()
+    drivers[0].hard_min_wkly = 3
+    st.session_state["drivers"] = list(drivers)
+
+    async def _seed_custom_all() -> None:
+        async with sf() as db:
+            for idx, drv in enumerate(drivers):
+                db.add(DriverProfileORM.from_domain(drv, roster_order=idx))
+            db.add(
+                RankingPolicyConfigORM(
+                    id=1,
+                    enabled=False,
+                    tier1_reliability_threshold=90.0,
+                    tier2_floor_reliability_pct=55.0,
+                    tardy_weight=1.25,
+                    lookback_days=90,
+                    min_scheduled_shifts_for_tier2=8,
+                    legacy_review_acknowledged=True,
+                    use_scorecard_ranking_inputs=True,
+                    driving_target_minutes=450,
+                    min_performance_shifts=10,
+                    morning_shift_start_time=time(5, 0),
+                    afternoon_shift_start_time=time(16, 0),
+                    shift_midpoint_cutoff_time=time(11, 0),
+                    short_shift_display_minutes=300,
+                    scorecard_drive_weight=Decimal("35.0000"),
+                    scorecard_on_time_weight=Decimal("25.0000"),
+                    scorecard_speed_weight=Decimal("15.0000"),
+                    scorecard_target_weight=Decimal("15.0000"),
+                    scorecard_incomplete_weight=Decimal("10.0000"),
+                    updated_by="seed.mgr@example.com",
+                )
+            )
+            db.add(
+                RankingMetricDefinitionORM(
+                    metric_key="custom_legacy_metric",
+                    display_name="Custom Legacy Metric",
+                    is_builtin=False,
+                    is_active=True,
+                    weight=60.0,
+                    direction=DIRECTION_HIGHER_IS_BETTER,
+                    normalization_mode=NORM_MODE_FLEET_MINMAX,
+                    display_order=1,
+                )
+            )
+            await db.commit()
+
+    asyncio.run(_seed_custom_all())
+    rt_mod._save_driver_matrix_action(
+        pd.DataFrame(
+            [
+                {
+                    "Driver Name": "Alice",
+                    "Shift": "Morning",
+                    "Avail Days": 5,
+                    "Min Wkly": 3,
+                    "Max Wkly": 5,
+                    "Hard Floor": 3,
+                    "custom_legacy_metric": 99.0,
+                }
+            ]
+        ),
+        drivers,
+        [
+            RankingMetricSpec(
+                metric_key="custom_legacy_metric",
+                display_name="Custom Legacy Metric",
+                weight=60.0,
+                is_builtin=False,
+            )
+        ],
+        {},
+        auth_context=mgr,
+        session_factory=sf,
+        persist_drivers=False,
+    )
+    rt_mod._save_rank_override_action(
+        "Bob", 1, "Keep after reset", auth_context=mgr, session_factory=sf
+    )
+    baseline_snaps = len(
+        asyncio.run(list_ranking_snapshots(auth_context=mgr, session_factory=sf))
+    )
+
+    st.session_state["_ranking_rerun_memo"] = {"stale": True}
+    st.session_state["ranking_perf_driving_target"] = 450
+    st.session_state["ranking_perf_drive_weight"] = 35.0
+
+    rec_reset = _install_fake_widgets(
+        monkeypatch,
+        button_clicks={"ranking_btn_reset_perf_defaults": True},
+    )
+    rt_mod._render_rankings_tab(auth_context=mgr, session_factory=sf)
+
+    assert rec_reset["errors"] == []
+    assert any("default" in s.lower() for s in rec_reset["successes"])
+    assert rec_reset["rerun_count"] == 1
+    assert st.session_state["_ranking_rerun_memo"] == {}
+    # Pre-widget reset flag deferred widget cleanup to the next rerun (never mutating post-instantiation)
+    assert st.session_state.get("ranking_perf_reset_pending") is True
+    assert st.session_state.get("ranking_perf_driving_target") == 450
+
+    # Reload from fresh DB session -> ONLY the 11 D-014 fields reset to RankingPolicyConfig() defaults
+    reloaded = asyncio.run(
+        get_ranking_policy(auth_context=mgr, seed_if_missing=False, session_factory=sf)
+    )
+    assert reloaded.driving_target_minutes == 390
+    assert reloaded.min_performance_shifts == 5
+    assert reloaded.morning_shift_start_time == time(6, 0)
+    assert reloaded.shift_midpoint_cutoff_time == time(12, 0)
+    assert reloaded.afternoon_shift_start_time == time(14, 30)
+    assert reloaded.short_shift_display_minutes == 360
+    assert reloaded.scorecard_drive_weight == Decimal(50)
+    assert reloaded.scorecard_on_time_weight == Decimal(30)
+    assert reloaded.scorecard_speed_weight == Decimal(20)
+    assert reloaded.scorecard_target_weight == Decimal(0)
+    assert reloaded.scorecard_incomplete_weight == Decimal(0)
+
+    # All legacy policy fields & use_scorecard_ranking_inputs preserved 100%
+    assert reloaded.enabled is False
+    assert reloaded.tier1_reliability_threshold == 90.0
+    assert reloaded.tier2_floor_reliability_pct == 55.0
+    assert reloaded.tardy_weight == 1.25
+    assert reloaded.lookback_days == 90
+    assert reloaded.min_scheduled_shifts_for_tier2 == 8
+    assert reloaded.legacy_review_acknowledged is True
+    assert reloaded.use_scorecard_ranking_inputs is True
+
+    # Legacy custom metrics, values, overrides, and hard floors preserved 100%
+    metrics = asyncio.run(
+        list_ranking_metrics(auth_context=mgr, seed_defaults=False, session_factory=sf)
+    )
+    assert any(
+        m.metric_key == "custom_legacy_metric" and m.weight == 60.0 for m in metrics
+    )
+    vals = asyncio.run(list_driver_ranking_values(auth_context=mgr, session_factory=sf))
+    assert vals[("Alice", "custom_legacy_metric")] == 99.0
+    overrides = asyncio.run(
+        list_driver_rank_overrides(auth_context=mgr, session_factory=sf)
+    )
+    assert len(overrides) == 1 and overrides[0].driver_name == "Bob"
+
+    snaps_after_reset = asyncio.run(
+        list_ranking_snapshots(auth_context=mgr, session_factory=sf)
+    )
+    assert len(snaps_after_reset) == baseline_snaps + 1
+    assert snaps_after_reset[0].cause == CAUSE_POLICY_UPDATE
+
+    # Simulated rerun consumes the pre-widget flag and clears stale widget keys before instantiation
+    rec_rerun = _install_fake_widgets(monkeypatch)
+    rt_mod._render_rankings_tab(auth_context=mgr, session_factory=sf)
+    assert rec_rerun["errors"] == []
+    assert "ranking_perf_reset_pending" not in st.session_state
+    assert "ranking_perf_driving_target" not in st.session_state
+    assert "ranking_perf_drive_weight" not in st.session_state
+
+    # Second reset is a no-op -> 0 additional snapshots
+    rec_noop_reset = _install_fake_widgets(
+        monkeypatch,
+        button_clicks={"ranking_btn_reset_perf_defaults": True},
+    )
+    rt_mod._render_rankings_tab(auth_context=mgr, session_factory=sf)
+    assert rec_noop_reset["errors"] == []
+    assert (
+        len(asyncio.run(list_ranking_snapshots(auth_context=mgr, session_factory=sf)))
+        == baseline_snaps + 1
+    )
+
+
+def test_rankings_tab_scorecard_settings_invalid_inputs_degraded_and_sanitized_db_error_fail_closed(
+    monkeypatch: pytest.MonkeyPatch,
+    async_db_engine: Any,
+) -> None:
+    """Invalid inputs, degraded mode, and DB failures fail closed with 0 writes, 0 snapshots, intact memo, and no secret leaks."""
+    sf = _make_session_factory(async_db_engine)
+    mgr = _mgr_ctx()
+
+    write_statements: list[str] = []
+
+    def _record_writes(
+        _conn: Any,
+        _cursor: Any,
+        statement: str,
+        _parameters: Any,
+        _context: Any,
+        _executemany: bool,
+    ) -> None:
+        head = statement.lstrip().split(None, 1)[0].upper() if statement.strip() else ""
+        if head in {"INSERT", "UPDATE", "DELETE", "REPLACE"}:
+            write_statements.append(statement)
+
+    invalid_cases: list[dict[str, Any]] = [
+        {
+            "ranking_perf_morning_start": time(12, 0),
+            "ranking_perf_midpoint_cutoff": time(12, 0),
+            "ranking_perf_afternoon_start": time(14, 30),
+        },
+        {
+            "ranking_perf_morning_start": time(6, 0),
+            "ranking_perf_midpoint_cutoff": time(15, 0),
+            "ranking_perf_afternoon_start": time(14, 30),
+        },
+        {"ranking_perf_driving_target": 0},
+        {"ranking_perf_min_shifts": 0},
+        {"ranking_perf_short_shift_min": -5},
+        {"ranking_perf_drive_weight": -1.0},
+        {"ranking_perf_speed_weight": 1000.0},
+        {"ranking_perf_on_time_weight": 12.12345},
+        {"ranking_perf_target_weight": float("nan")},
+    ]
+
+    event.listen(async_db_engine.sync_engine, "before_cursor_execute", _record_writes)
+    try:
+        for bad_inputs in invalid_cases:
+            st.session_state["_ranking_rerun_memo"] = {"keep": "cached"}
+            rec_bad = _install_fake_widgets(
+                monkeypatch,
+                button_clicks={"ranking_btn_save_perf_settings": True},
+                inputs=bad_inputs,
+            )
+            rt_mod._render_rankings_tab(auth_context=mgr, session_factory=sf)
+            assert rec_bad["errors"], f"Expected validation error for {bad_inputs!r}"
+            assert rec_bad["rerun_count"] == 0
+            assert st.session_state["_ranking_rerun_memo"] == {"keep": "cached"}
+
+        # Degraded DB blocks both UI buttons and direct actions with 0 writes and intact memo
+        st.session_state["db_read_error"] = True
+        st.session_state["_ranking_rerun_memo"] = {"keep": "degraded"}
+        rec_deg = _install_fake_widgets(
+            monkeypatch,
+            button_clicks={
+                "ranking_btn_save_perf_settings": True,
+                "ranking_btn_reset_perf_defaults": True,
+            },
+        )
+        rt_mod._render_rankings_tab(auth_context=mgr, session_factory=sf)
+        perf_buttons = {
+            b["key"]: b["disabled"]
+            for b in rec_deg["buttons"]
+            if b["key"]
+            in ("ranking_btn_save_perf_settings", "ranking_btn_reset_perf_defaults")
+        }
+        assert perf_buttons == {
+            "ranking_btn_save_perf_settings": True,
+            "ranking_btn_reset_perf_defaults": True,
+        }
+        with pytest.raises(RuntimeError, match="degraded"):
+            rt_mod._save_scorecard_policy_action(
+                RankingPolicyConfig(),
+                morning_shift_start_time=time(5, 30),
+                shift_midpoint_cutoff_time=time(12, 0),
+                afternoon_shift_start_time=time(14, 30),
+                min_performance_shifts=5,
+                driving_target_minutes=400,
+                short_shift_display_minutes=360,
+                scorecard_drive_weight=Decimal(50),
+                scorecard_on_time_weight=Decimal(30),
+                scorecard_speed_weight=Decimal(20),
+                scorecard_target_weight=Decimal(0),
+                scorecard_incomplete_weight=Decimal(0),
+                auth_context=mgr,
+                session_factory=sf,
+            )
+        with pytest.raises(RuntimeError, match="degraded"):
+            rt_mod._reset_scorecard_policy_defaults_action(
+                RankingPolicyConfig(),
+                auth_context=mgr,
+                session_factory=sf,
+            )
+        assert st.session_state["_ranking_rerun_memo"] == {"keep": "degraded"}
+    finally:
+        event.remove(
+            async_db_engine.sync_engine, "before_cursor_execute", _record_writes
+        )
+        st.session_state["db_read_error"] = False
+
+    assert write_statements == []
+    assert (
+        asyncio.run(list_ranking_snapshots(auth_context=mgr, session_factory=sf)) == []
+    )
+
+    # DB failure at the session boundary on Save/Reset sanitizes errors (never leaks DSN) and preserves memo
+    from contextlib import asynccontextmanager
+
+    secret_dsn = "postgresql://admin:s3cr3tPass@db.internal:5432/prod"
+    session_calls = 0
+
+    @asynccontextmanager
+    async def _fail_on_write_sf() -> Any:
+        nonlocal session_calls
+        session_calls += 1
+        if session_calls % 2 == 0:
+            raise OperationalError(
+                "UPDATE ranking_policy_configs",
+                {},
+                Exception(f"connection failed to {secret_dsn}"),
+            )
+        async with sf() as real_session:
+            yield real_session
+
+    st.session_state["_ranking_rerun_memo"] = {"keep": "on_db_fail"}
+
+    rec_fail_save = _install_fake_widgets(
+        monkeypatch,
+        button_clicks={"ranking_btn_save_perf_settings": True},
+        inputs={"ranking_perf_driving_target": 405},
+    )
+    rt_mod._render_rankings_tab(auth_context=mgr, session_factory=_fail_on_write_sf)
+    assert rec_fail_save["errors"]
+    assert all(
+        "s3cr3tPass" not in e and "postgresql://" not in e
+        for e in rec_fail_save["errors"]
+    )
+    assert st.session_state["_ranking_rerun_memo"] == {"keep": "on_db_fail"}
+
+    rec_fail_reset = _install_fake_widgets(
+        monkeypatch,
+        button_clicks={"ranking_btn_reset_perf_defaults": True},
+    )
+    rt_mod._render_rankings_tab(auth_context=mgr, session_factory=_fail_on_write_sf)
+    assert rec_fail_reset["errors"]
+    assert all(
+        "s3cr3tPass" not in e and "postgresql://" not in e
+        for e in rec_fail_reset["errors"]
+    )
+    assert "ranking_perf_reset_pending" not in st.session_state
+    assert st.session_state["_ranking_rerun_memo"] == {"keep": "on_db_fail"}
+
+
+@pytest.mark.parametrize(
+    "auth_ctx",
+    [
+        None,
+        AuthContext.unauthenticated(),
+        AuthContext.driver(passcode_version=1),
+        AuthContext.driver(
+            passcode_version=1,
+            driver_name="Alice",
+            driver_pin_verified=True,
+            driver_pin_version=1,
+        ),
+    ],
+)
+def test_rankings_tab_scorecard_actions_fail_closed_rbac_and_logout_purge(
+    async_db_engine: Any,
+    auth_ctx: AuthContext | None,
+) -> None:
+    """Scorecard save/reset helpers fail closed for non-managers and logout purges all `ranking_perf_*` keys."""
+    sf = _make_session_factory(async_db_engine)
+    with pytest.raises(AuthorizationError):
+        rt_mod._save_scorecard_policy_action(
+            RankingPolicyConfig(),
+            morning_shift_start_time=time(5, 30),
+            shift_midpoint_cutoff_time=time(12, 0),
+            afternoon_shift_start_time=time(14, 30),
+            min_performance_shifts=5,
+            driving_target_minutes=400,
+            short_shift_display_minutes=360,
+            scorecard_drive_weight=Decimal(50),
+            scorecard_on_time_weight=Decimal(30),
+            scorecard_speed_weight=Decimal(20),
+            scorecard_target_weight=Decimal(0),
+            scorecard_incomplete_weight=Decimal(0),
+            auth_context=auth_ctx,
+            session_factory=sf,
+        )
+    with pytest.raises(AuthorizationError):
+        rt_mod._reset_scorecard_policy_defaults_action(
+            RankingPolicyConfig(),
+            auth_context=auth_ctx,
+            session_factory=sf,
+        )
+
+    for key in (
+        "ranking_perf_morning_start",
+        "ranking_perf_midpoint_cutoff",
+        "ranking_perf_afternoon_start",
+        "ranking_perf_min_shifts",
+        "ranking_perf_driving_target",
+        "ranking_perf_short_shift_min",
+        "ranking_perf_drive_weight",
+        "ranking_perf_on_time_weight",
+        "ranking_perf_speed_weight",
+        "ranking_perf_target_weight",
+        "ranking_perf_incomplete_weight",
+        "ranking_perf_reset_pending",
+    ):
+        st.session_state[key] = "sensitive"
+    st.session_state["authenticated_manager_email"] = "mgr@example.com"
+    logout_manager(session_state=st.session_state)
+    assert not any(str(k).startswith("ranking_perf_") for k in st.session_state)
+
+
+def test_rankings_tab_real_streamlit_apptest_pre_widget_reset_safety(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Real Streamlit AppTest verifies saving and resetting scorecard defaults clears widgets before instantiation without StreamlitWidgetAlreadyInstantiatedError."""
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    from src.database import Base
+
+    # Restore real Streamlit SessionStateProxy (undoes autouse _isolated_session patch)
+    monkeypatch.setattr(st, "session_state", _REAL_ST_SESSION_STATE)
+
+    db_file = tmp_path / "apptest_scorecard_reset.db"
+    db_url = f"sqlite+aiosqlite:///{db_file.as_posix()}"
+
+    async def _seed_sqlite() -> None:
+        engine = create_async_engine(db_url, future=True)
+        try:
+            async with engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+            sf = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+            async with sf() as db:
+                for idx, drv in enumerate(_make_drivers()):
+                    db.add(DriverProfileORM.from_domain(drv, roster_order=idx))
+                db.add(
+                    RankingPolicyConfigORM(
+                        id=1,
+                        enabled=True,
+                        tier1_reliability_threshold=90.0,
+                        tier2_floor_reliability_pct=65.0,
+                        tardy_weight=0.75,
+                        lookback_days=45,
+                        min_scheduled_shifts_for_tier2=4,
+                        legacy_review_acknowledged=True,
+                        use_scorecard_ranking_inputs=True,
+                        driving_target_minutes=430,
+                        min_performance_shifts=9,
+                        morning_shift_start_time=time(5, 15),
+                        afternoon_shift_start_time=time(15, 30),
+                        shift_midpoint_cutoff_time=time(11, 30),
+                        short_shift_display_minutes=330,
+                        scorecard_drive_weight=Decimal("40.0000"),
+                        scorecard_on_time_weight=Decimal("35.0000"),
+                        scorecard_speed_weight=Decimal("15.0000"),
+                        scorecard_target_weight=Decimal("5.0000"),
+                        scorecard_incomplete_weight=Decimal("5.0000"),
+                        updated_by="seed.mgr@example.com",
+                    )
+                )
+                await db.commit()
+        finally:
+            await engine.dispose()
+
+    asyncio.run(_seed_sqlite())
+
+    script = f"""
+import asyncio
+import streamlit as st
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from src.auth import AuthContext
+from src.models import DriverProfile
+from src.ui import rankings_tab as rt_mod
+
+engine = create_async_engine({db_url!r}, future=True)
+sf = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+rt_mod.run_async = lambda coro: asyncio.run(coro)
+
+st.session_state["db_read_error"] = False
+st.session_state["drivers"] = [
+    DriverProfile(
+        name="Alice",
+        shift_type="Morning",
+        status="Active",
+        avail_days_per_wk=5,
+        min_wkly=3,
+        max_wkly=5,
+        target_2wk=8,
+        target_w1=4,
+        target_w2=4,
+        hard_min_wkly=2,
+        available_weekdays=[1, 2, 3, 4, 5],
+    )
+]
+rt_mod._render_rankings_tab(
+    auth_context=AuthContext.manager("mgr@example.com", passcode_version=1),
+    session_factory=sf,
+)
+asyncio.run(engine.dispose())
+"""
+
+    at = AppTest.from_string(script, default_timeout=15)
+    at.run()
+    assert not at.exception
+    assert not at.error
+    assert at.time_input(key="ranking_perf_morning_start").value == time(5, 15)
+    assert at.time_input(key="ranking_perf_midpoint_cutoff").value == time(11, 30)
+    assert at.time_input(key="ranking_perf_afternoon_start").value == time(15, 30)
+    assert at.number_input(key="ranking_perf_min_shifts").value == 9
+    assert at.number_input(key="ranking_perf_driving_target").value == 430
+    assert at.number_input(key="ranking_perf_short_shift_min").value == 330
+    assert at.number_input(key="ranking_perf_drive_weight").value == 40.0
+
+    # Edit a widget in real Streamlit and click Save Scorecard Settings
+    at.number_input(key="ranking_perf_driving_target").set_value(445)
+    at.button(key="ranking_btn_save_perf_settings").click().run()
+    assert not at.exception
+    assert not at.error
+    assert at.number_input(key="ranking_perf_driving_target").value == 445
+
+    # Click Reset Scorecard Defaults in real Streamlit — must NOT hit StreamlitWidgetAlreadyInstantiatedError
+    at.button(key="ranking_btn_reset_perf_defaults").click().run()
+    assert not at.exception
+    assert not at.error
+    assert at.time_input(key="ranking_perf_morning_start").value == time(6, 0)
+    assert at.time_input(key="ranking_perf_midpoint_cutoff").value == time(12, 0)
+    assert at.time_input(key="ranking_perf_afternoon_start").value == time(14, 30)
+    assert at.number_input(key="ranking_perf_min_shifts").value == 5
+    assert at.number_input(key="ranking_perf_driving_target").value == 390
+    assert at.number_input(key="ranking_perf_short_shift_min").value == 360
+    assert at.number_input(key="ranking_perf_drive_weight").value == 50.0
+    assert at.number_input(key="ranking_perf_on_time_weight").value == 30.0
+    assert at.number_input(key="ranking_perf_speed_weight").value == 20.0
+    assert at.number_input(key="ranking_perf_target_weight").value == 0.0
+    assert at.number_input(key="ranking_perf_incomplete_weight").value == 0.0
+    # Legacy reliability controls still reflect preserved legacy policy
+    assert at.number_input(key="ranking_lookback_days").value == 45
+    assert at.radio(key="ranking_tier1_preset").value == "90%"

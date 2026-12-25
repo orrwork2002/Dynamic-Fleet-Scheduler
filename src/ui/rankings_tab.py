@@ -14,6 +14,8 @@ import re
 from collections.abc import Iterable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import replace
+from datetime import time
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 import pandas as pd
@@ -34,6 +36,7 @@ from src.ranking_engine import (
     BUILTIN_METRIC_KEYS,
     DIRECTION_HIGHER_IS_BETTER,
     DIRECTION_LOWER_IS_BETTER,
+    MAX_SCORECARD_WEIGHT,
     NORM_MODE_FLEET_MINMAX,
     NORM_MODE_PERCENT_0_100,
     TIER1_THRESHOLD_PRESETS,
@@ -73,6 +76,20 @@ _DIRECTION_OPTIONS: list[str] = [DIRECTION_HIGHER_IS_BETTER, DIRECTION_LOWER_IS_
 _NORM_MODE_OPTIONS: list[str] = [NORM_MODE_FLEET_MINMAX, NORM_MODE_PERCENT_0_100]
 _CUSTOM_METRIC_KEY_RE = re.compile(r"^[a-zA-Z0-9_]+$")
 _METRICS_FLASH_INFO_KEY: str = "ranking_metrics_flash_info"
+_SCORECARD_RESET_PENDING_KEY: str = "ranking_perf_reset_pending"
+_SCORECARD_SETTING_WIDGET_KEYS: tuple[str, ...] = (
+    "ranking_perf_morning_start",
+    "ranking_perf_midpoint_cutoff",
+    "ranking_perf_afternoon_start",
+    "ranking_perf_min_shifts",
+    "ranking_perf_driving_target",
+    "ranking_perf_short_shift_min",
+    "ranking_perf_drive_weight",
+    "ranking_perf_on_time_weight",
+    "ranking_perf_speed_weight",
+    "ranking_perf_target_weight",
+    "ranking_perf_incomplete_weight",
+)
 
 _CONTRIBUTION_STATUS_LABELS: dict[str, str] = {
     "scored": "Scored",
@@ -96,11 +113,17 @@ __all__ = [
     "_import_ranking_csv_action",
     "_load_rankings_tab_bundle",
     "_render_rankings_tab",
+    "_reset_scorecard_policy_defaults_action",
     "_save_driver_matrix_action",
     "_save_rank_override_action",
     "_save_ranking_metrics_action",
     "_save_ranking_policy_action",
+    "_save_scorecard_policy_action",
 ]
+
+
+class _DegradedDatabaseError(RuntimeError):
+    """Raised when write actions are attempted while `db_read_error` is active."""
 
 
 def _require_rankings_manager(
@@ -122,10 +145,69 @@ def _require_rankings_manager(
 
 def _ensure_not_db_degraded() -> None:
     if bool(st.session_state.get("db_read_error", False)):
-        raise RuntimeError(
+        raise _DegradedDatabaseError(
             "Database is currently in read-only degraded mode. "
             "Ranking changes are disabled until connectivity is restored."
         )
+
+
+def _apply_pending_scorecard_widget_reset() -> None:
+    """Clears scorecard widget keys before widget instantiation after a successful reset."""
+    if st.session_state.pop(_SCORECARD_RESET_PENDING_KEY, False):
+        for widget_key in _SCORECARD_SETTING_WIDGET_KEYS:
+            st.session_state.pop(widget_key, None)
+
+
+def _coerce_naive_time_input(raw_value: object, field_name: str) -> time:
+    """Validates a local PT `datetime.time` value from UI input before policy construction."""
+    if not isinstance(raw_value, time):
+        raise TypeError(f"{field_name} must be a valid local time (HH:MM).")
+    if raw_value.tzinfo is not None:
+        raise ValueError(f"{field_name} must be a naive local PT time without tzinfo.")
+    return raw_value
+
+
+def _coerce_positive_int_input(raw_value: object, field_name: str) -> int:
+    """Validates an integer UI input cleanly (rejecting bools, NaNs, and fractions)."""
+    if raw_value is None or isinstance(raw_value, bool):
+        raise ValueError(f"{field_name} must be a whole number >= 1.")
+    if isinstance(raw_value, int):
+        return raw_value
+    if isinstance(raw_value, float):
+        if not math.isfinite(raw_value) or not raw_value.is_integer():
+            raise ValueError(f"{field_name} must be a finite whole number >= 1.")
+        return int(raw_value)
+    try:
+        parsed = float(str(raw_value).strip())
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{field_name} must be a whole number >= 1.") from exc
+    if not math.isfinite(parsed) or not parsed.is_integer():
+        raise ValueError(f"{field_name} must be a finite whole number >= 1.")
+    return int(parsed)
+
+
+def _coerce_scorecard_weight_input(raw_value: object, field_name: str) -> Decimal:
+    """Converts a UI weight input to `Decimal` before `RankingPolicyConfig` validation."""
+    if isinstance(raw_value, bool):
+        raise TypeError(f"{field_name} must be a finite number, got bool.")
+    if isinstance(raw_value, Decimal):
+        return raw_value
+    if isinstance(raw_value, int):
+        return Decimal(raw_value)
+    if isinstance(raw_value, float):
+        if not math.isfinite(raw_value):
+            raise ValueError(f"{field_name} must be finite, got {raw_value!r}.")
+        return Decimal(str(raw_value))
+    if isinstance(raw_value, str):
+        try:
+            return Decimal(raw_value.strip())
+        except (InvalidOperation, ValueError) as exc:
+            raise ValueError(
+                f"{field_name} must be a valid decimal number, got {raw_value!r}."
+            ) from exc
+    raise TypeError(
+        f"{field_name} must be a finite number, got {type(raw_value).__name__}."
+    )
 
 
 def _clamp_hard_min_wkly(raw_hard_min: object, min_wkly: int) -> int:
@@ -250,6 +332,104 @@ def _save_ranking_policy_action(
     saved_policy = run_async(
         update_ranking_policy(
             validated, auth_context=ctx, session_factory=session_factory
+        )
+    )
+    _clear_ranking_rerun_memo()
+    return saved_policy
+
+
+def _save_scorecard_policy_action(
+    current_policy: RankingPolicyConfig,
+    *,
+    morning_shift_start_time: object,
+    shift_midpoint_cutoff_time: object,
+    afternoon_shift_start_time: object,
+    min_performance_shifts: object,
+    driving_target_minutes: object,
+    short_shift_display_minutes: object,
+    scorecard_drive_weight: object,
+    scorecard_on_time_weight: object,
+    scorecard_speed_weight: object,
+    scorecard_target_weight: object,
+    scorecard_incomplete_weight: object,
+    auth_context: AuthContext | None | object = _UNSET_AUTH_CONTEXT,
+    session_factory: SessionFactory | None = None,
+) -> RankingPolicyConfig:
+    """Validates and persists the 11 D-014 scorecard settings while preserving all legacy fields and mode."""
+    ctx = _require_rankings_manager(auth_context)
+    _ensure_not_db_degraded()
+    updated_policy = replace(
+        current_policy,
+        morning_shift_start_time=_coerce_naive_time_input(
+            morning_shift_start_time, "morning_shift_start_time"
+        ),
+        shift_midpoint_cutoff_time=_coerce_naive_time_input(
+            shift_midpoint_cutoff_time, "shift_midpoint_cutoff_time"
+        ),
+        afternoon_shift_start_time=_coerce_naive_time_input(
+            afternoon_shift_start_time, "afternoon_shift_start_time"
+        ),
+        min_performance_shifts=_coerce_positive_int_input(
+            min_performance_shifts, "min_performance_shifts"
+        ),
+        driving_target_minutes=_coerce_positive_int_input(
+            driving_target_minutes, "driving_target_minutes"
+        ),
+        short_shift_display_minutes=_coerce_positive_int_input(
+            short_shift_display_minutes, "short_shift_display_minutes"
+        ),
+        scorecard_drive_weight=_coerce_scorecard_weight_input(
+            scorecard_drive_weight, "scorecard_drive_weight"
+        ),
+        scorecard_on_time_weight=_coerce_scorecard_weight_input(
+            scorecard_on_time_weight, "scorecard_on_time_weight"
+        ),
+        scorecard_speed_weight=_coerce_scorecard_weight_input(
+            scorecard_speed_weight, "scorecard_speed_weight"
+        ),
+        scorecard_target_weight=_coerce_scorecard_weight_input(
+            scorecard_target_weight, "scorecard_target_weight"
+        ),
+        scorecard_incomplete_weight=_coerce_scorecard_weight_input(
+            scorecard_incomplete_weight, "scorecard_incomplete_weight"
+        ),
+    )
+    saved_policy = run_async(
+        update_ranking_policy(
+            updated_policy, auth_context=ctx, session_factory=session_factory
+        )
+    )
+    _clear_ranking_rerun_memo()
+    return saved_policy
+
+
+def _reset_scorecard_policy_defaults_action(
+    current_policy: RankingPolicyConfig,
+    *,
+    auth_context: AuthContext | None | object = _UNSET_AUTH_CONTEXT,
+    session_factory: SessionFactory | None = None,
+) -> RankingPolicyConfig:
+    """Resets only the 11 D-014 numerical/clock settings to defaults, preserving legacy fields and mode."""
+    ctx = _require_rankings_manager(auth_context)
+    _ensure_not_db_degraded()
+    defaults = RankingPolicyConfig()
+    reset_policy = replace(
+        current_policy,
+        driving_target_minutes=defaults.driving_target_minutes,
+        min_performance_shifts=defaults.min_performance_shifts,
+        morning_shift_start_time=defaults.morning_shift_start_time,
+        afternoon_shift_start_time=defaults.afternoon_shift_start_time,
+        shift_midpoint_cutoff_time=defaults.shift_midpoint_cutoff_time,
+        short_shift_display_minutes=defaults.short_shift_display_minutes,
+        scorecard_drive_weight=defaults.scorecard_drive_weight,
+        scorecard_on_time_weight=defaults.scorecard_on_time_weight,
+        scorecard_speed_weight=defaults.scorecard_speed_weight,
+        scorecard_target_weight=defaults.scorecard_target_weight,
+        scorecard_incomplete_weight=defaults.scorecard_incomplete_weight,
+    )
+    saved_policy = run_async(
+        update_ranking_policy(
+            reset_policy, auth_context=ctx, session_factory=session_factory
         )
     )
     _clear_ranking_rerun_memo()
@@ -840,6 +1020,199 @@ def _render_rankings_tab(
         except (SQLAlchemyError, DatabaseConfigurationError, OSError, TimeoutError):
             logger.exception("Failed to save ranking policy.")
             st.error("Unable to save reliability policy right now.")
+
+    st.divider()
+
+    # ------------------------------------------------------------------
+    # 2b. Performance Scorecard Settings (`D-014` 11 Preserved Config Controls)
+    # ------------------------------------------------------------------
+    _apply_pending_scorecard_widget_reset()
+    st.markdown("### Performance Scorecard Settings")
+    active_input_mode = (
+        "Scorecard Inputs" if policy.use_scorecard_ranking_inputs else "Legacy Metrics"
+    )
+    st.caption(
+        f"Current within-tier ranking source: **{active_input_mode}** (mode switching requires "
+        "a reviewed comparison). Configure the 11 Samsara scorecard clock boundaries (PT, strict "
+        "`Morning < Midpoint < Afternoon`), sample/duration thresholds, and scorecard weights "
+        "(`Numeric(7, 4)`, legacy `available_days_per_wk` is never used). Saving or resetting "
+        "here preserves all legacy Attendance Priority settings, custom metrics, driver stats, "
+        "Hard Floors, and manual rank overrides."
+    )
+
+    sc_clk1, sc_clk2, sc_clk3 = st.columns(3)
+    with sc_clk1:
+        sc_morning_start = st.time_input(
+            "Morning Shift Start (PT)",
+            value=policy.morning_shift_start_time,
+            step=60,
+            key="ranking_perf_morning_start",
+        )
+    with sc_clk2:
+        sc_midpoint_cutoff = st.time_input(
+            "Shift Midpoint Cutoff (PT)",
+            value=policy.shift_midpoint_cutoff_time,
+            step=60,
+            key="ranking_perf_midpoint_cutoff",
+        )
+    with sc_clk3:
+        sc_afternoon_start = st.time_input(
+            "Afternoon Shift Start (PT)",
+            value=policy.afternoon_shift_start_time,
+            step=60,
+            key="ranking_perf_afternoon_start",
+        )
+
+    sc_thr1, sc_thr2, sc_thr3 = st.columns(3)
+    with sc_thr1:
+        sc_min_shifts = st.number_input(
+            "Min Performance Shifts",
+            min_value=1,
+            value=int(policy.min_performance_shifts),
+            step=1,
+            key="ranking_perf_min_shifts",
+        )
+    with sc_thr2:
+        sc_driving_target = st.number_input(
+            "Driving Target (min)",
+            min_value=1,
+            value=int(policy.driving_target_minutes),
+            step=15,
+            key="ranking_perf_driving_target",
+        )
+    with sc_thr3:
+        sc_short_shift_min = st.number_input(
+            "Short Shift Threshold (min)",
+            min_value=1,
+            value=int(policy.short_shift_display_minutes),
+            step=15,
+            key="ranking_perf_short_shift_min",
+        )
+
+    sc_w1, sc_w2, sc_w3, sc_w4, sc_w5 = st.columns(5)
+    with sc_w1:
+        sc_drive_w = st.number_input(
+            "Credited Drive Weight",
+            min_value=0.0,
+            max_value=float(MAX_SCORECARD_WEIGHT),
+            value=float(policy.scorecard_drive_weight),
+            step=5.0,
+            format="%.4f",
+            key="ranking_perf_drive_weight",
+        )
+    with sc_w2:
+        sc_on_time_w = st.number_input(
+            "On-Time Arrival Weight",
+            min_value=0.0,
+            max_value=float(MAX_SCORECARD_WEIGHT),
+            value=float(policy.scorecard_on_time_weight),
+            step=5.0,
+            format="%.4f",
+            key="ranking_perf_on_time_weight",
+        )
+    with sc_w3:
+        sc_speed_w = st.number_input(
+            "Pooled Speeding Weight",
+            min_value=0.0,
+            max_value=float(MAX_SCORECARD_WEIGHT),
+            value=float(policy.scorecard_speed_weight),
+            step=5.0,
+            format="%.4f",
+            key="ranking_perf_speed_weight",
+        )
+    with sc_w4:
+        sc_target_w = st.number_input(
+            "Target Attainment Weight",
+            min_value=0.0,
+            max_value=float(MAX_SCORECARD_WEIGHT),
+            value=float(policy.scorecard_target_weight),
+            step=5.0,
+            format="%.4f",
+            key="ranking_perf_target_weight",
+        )
+    with sc_w5:
+        sc_incomplete_w = st.number_input(
+            "Short/Incomplete Weight",
+            min_value=0.0,
+            max_value=float(MAX_SCORECARD_WEIGHT),
+            value=float(policy.scorecard_incomplete_weight),
+            step=5.0,
+            format="%.4f",
+            key="ranking_perf_incomplete_weight",
+        )
+
+    sc_btn1, sc_btn2 = st.columns([1.2, 1.2])
+    with sc_btn1:
+        if st.button(
+            "💾 Save Scorecard Settings",
+            type="primary",
+            key="ranking_btn_save_perf_settings",
+            disabled=db_degraded,
+        ):
+            try:
+                _save_scorecard_policy_action(
+                    policy,
+                    morning_shift_start_time=sc_morning_start,
+                    shift_midpoint_cutoff_time=sc_midpoint_cutoff,
+                    afternoon_shift_start_time=sc_afternoon_start,
+                    min_performance_shifts=sc_min_shifts,
+                    driving_target_minutes=sc_driving_target,
+                    short_shift_display_minutes=sc_short_shift_min,
+                    scorecard_drive_weight=sc_drive_w,
+                    scorecard_on_time_weight=sc_on_time_w,
+                    scorecard_speed_weight=sc_speed_w,
+                    scorecard_target_weight=sc_target_w,
+                    scorecard_incomplete_weight=sc_incomplete_w,
+                    auth_context=ctx,
+                    session_factory=session_factory,
+                )
+                st.success("Saved performance scorecard settings to PostgreSQL.")
+                st.rerun()
+            except (
+                AuthorizationError,
+                TypeError,
+                ValueError,
+                _DegradedDatabaseError,
+            ) as exc:
+                st.error(f"Could not save scorecard settings: {exc}")
+            except (
+                SQLAlchemyError,
+                DatabaseConfigurationError,
+                OSError,
+                TimeoutError,
+                RuntimeError,
+            ):
+                logger.exception("Failed to save performance scorecard settings.")
+                st.error("Unable to save scorecard settings right now.")
+    with sc_btn2:
+        if st.button(
+            "↩️ Reset Scorecard Defaults",
+            key="ranking_btn_reset_perf_defaults",
+            disabled=db_degraded,
+        ):
+            try:
+                _reset_scorecard_policy_defaults_action(
+                    policy, auth_context=ctx, session_factory=session_factory
+                )
+                st.session_state[_SCORECARD_RESET_PENDING_KEY] = True
+                st.success("Reset performance scorecard settings to defaults.")
+                st.rerun()
+            except (
+                AuthorizationError,
+                TypeError,
+                ValueError,
+                _DegradedDatabaseError,
+            ) as exc:
+                st.error(f"Could not reset scorecard settings: {exc}")
+            except (
+                SQLAlchemyError,
+                DatabaseConfigurationError,
+                OSError,
+                TimeoutError,
+                RuntimeError,
+            ):
+                logger.exception("Failed to reset performance scorecard settings.")
+                st.error("Unable to reset scorecard settings right now.")
 
     st.divider()
 
