@@ -23,6 +23,10 @@ from src.models import (
     _set_driver_qualified_attr,
     get_default_driver_email_domain,
 )
+from src.schedule_block_windows import (
+    analyze_published_block_coverage,
+    classify_block_role_badge,
+)
 from src.schedule_manager import (
     _activate_schedule_result_as_primary,
     _add_or_update_stacked_schedule_block,
@@ -423,22 +427,30 @@ def _render_published_blocks_manager_card(key_suffix: str) -> None:
 
     db_degraded = bool(st.session_state.get("db_read_error", False))
     published = _get_published_schedule_blocks()
+    coverage_summary = analyze_published_block_coverage(published)
     with st.expander(
-        f"📚 Published 2-Week Schedule Blocks Live for Drivers ({len(published)} Active Block{'s' if len(published) != 1 else ''} • {len(published) * 2} Weeks Visible to Drivers)",
+        f"📚 Published 2-Week Schedule Blocks Live for Drivers ({len(published)} Active Block{'s' if len(published) != 1 else ''} • {coverage_summary.coverage_label} Visible to Drivers{coverage_summary.short_status_suffix})",
         expanded=True,
     ):
         st.caption(
             "Drivers can view and submit shift swap or open-shift requests for **all** published 2-week blocks listed below."
         )
+        if coverage_summary.warning_message:
+            st.warning(
+                f"⚠️ **{coverage_summary.warning_message}**\n\n"
+                "**Safe Remediation:** If you need a backup first, copy into Draft or export Excel "
+                "(**🧪 Copy into Draft Sandbox** / Excel export), then select the superseded or conflicting "
+                "stacked block below and click **🗑️ Unpublish Stacked Block**."
+            )
         b_rows = []
         for idx, (b_id, _b_lbl, b_res, is_prim) in enumerate(published, start=1):
             open_cnt = _count_open_slots(b_res)
             b_rows.append(
                 {
                     "Block #": f"Block {idx}",
-                    "Role": "🟢 Primary Active Schedule"
-                    if is_prim
-                    else "➕ Stacked Active Block",
+                    "Role": classify_block_role_badge(
+                        b_res.cycle_dates, is_primary=is_prim
+                    ),
                     "2-Week Window": b_res.cycle_dates.window_summary,
                     "Week 1 Start": b_id,
                     "Assigned Shifts": len(b_res.assignments),
@@ -482,9 +494,12 @@ def _render_published_blocks_manager_card(key_suffix: str) -> None:
                         notes="Generated & stacked via Quick-Stack",
                         auth_context=auth_ctx,
                     )
+                    cov_after = analyze_published_block_coverage(
+                        _get_published_schedule_blocks()
+                    )
                     st.success(
                         f"Stacked **{stacked_out.cycle_dates.window_summary}** on top of your schedule! "
-                        f"{len(_get_published_schedule_blocks()) * 2} weeks are now live across all tabs."
+                        f"{cov_after.coverage_label} are now live across all tabs."
                     )
                     st.rerun()
                 except (AuthorizationError, ValueError) as exc:
@@ -529,7 +544,7 @@ def _render_published_blocks_manager_card(key_suffix: str) -> None:
                         _activate_schedule_result_as_primary(
                             target_res,
                             archive_outgoing=True,
-                            outgoing_notes="Auto-archived when promoting upcoming stacked schedule block to Primary",
+                            outgoing_notes="Auto-archived when promoting stacked schedule block to Primary",
                             remove_from_stacked_if_present=True,
                             preserve_active_roster_profiles=False,
                             auth_context=auth_ctx,
