@@ -2674,3 +2674,636 @@ def test_daily_quick_log_sheet_exposes_verified_tardy_and_callout_timing_details
     assert by_driver["Bob"]["callout_scheduled_start_time"] == pm_sched_utc
     assert by_driver["Bob"]["callout_cancelled_at"] == canc_utc
     assert by_driver["Bob"]["callout_notice_minutes"] == 60
+
+
+# ==============================================================================
+# ROW 38a — RECIPROCAL NAVIGATION & QUICK-LOG OPTIONAL TIMING FIELDS (APPTEST)
+# ==============================================================================
+
+
+def _setup_38a_sqlite_db(
+    tmp_path: Any,
+    name: str,
+    *,
+    week1_start: date = date(2026, 10, 25),
+) -> tuple[str, ScheduleResult]:
+    """Creates an isolated file-backed SQLite DB with real schedule rows for Row 38a AppTest."""
+    _, res = _build_fixture_state(week1_start=week1_start)
+    # 2026-10-26 (day_idx=1, Mon), 2026-10-27 (day_idx=2, Tue), 2026-10-28 (day_idx=3, Wed)
+    res.grid_lookup[(1, "101", "Morning")] = "Alice"
+    res.grid_lookup[(1, "101", "Afternoon")] = "Bob"
+    res.grid_lookup[(2, "101", "Morning")] = "Alice"
+    res.grid_lookup[(2, "101", "Afternoon")] = "Bob"
+    res.grid_lookup[(3, "101", "Morning")] = "Alice"
+    res.grid_lookup[(3, "101", "Afternoon")] = "Bob"
+
+    db_file = tmp_path / name
+    engine, _maker = _seed_sqlite_schedule_db(db_file, res)
+    asyncio.run(engine.dispose())
+    return f"sqlite+aiosqlite:///{db_file.as_posix()}", res
+
+
+def _run_38a_callout_and_perf_apptest_script(
+    *,
+    db_url_arg: str,
+    today_iso: str,
+    render_callout_tab: bool = True,
+    render_perf_tab: bool = True,
+    as_driver: bool = False,
+) -> None:
+    """Real Streamlit AppTest harness for Call-Out & Reliability Stats <-> Performance & Rankings."""
+    import asyncio
+    from contextlib import asynccontextmanager
+    from datetime import date
+
+    import streamlit as st
+    from sqlalchemy import event
+    from sqlalchemy.ext.asyncio import (
+        AsyncSession,
+        async_sessionmaker,
+        create_async_engine,
+    )
+
+    from src import attendance_service as att_mod
+    from src import database as db_mod
+    from src import history_store as hs_mod
+    from src import schedule_manager as sm_mod
+    from src import swap_routes as sr_mod
+    from src.auth import (
+        SESSION_MANAGER_EMAIL_KEY,
+        SESSION_PASSCODE_VERIFIED_KEY,
+        SESSION_PASSCODE_VERSION_KEY,
+        AuthContext,
+    )
+    from src.models import (
+        CycleDateConfig,
+        DriverProfile,
+        ScheduleResult,
+        SolverConfig,
+        SystemConstraintParams,
+        VehicleSpec,
+    )
+    from src.ui import callout_stats_tab as stats_ui
+    from src.ui.performance_tab import render_performance_tab
+
+    today_dt = date.fromisoformat(today_iso)
+    w1_start = date(2026, 10, 25)
+    cd = CycleDateConfig(week1_start=w1_start, cycle_length_days=14)
+    fleet = [
+        VehicleSpec(vehicle_id="101", status="Active", shifts_per_day=2, crew_size=1)
+    ]
+    drivers = [
+        DriverProfile(
+            name="Alice",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=5,
+            min_wkly=3,
+            max_wkly=5,
+            target_2wk=8,
+            target_w1=4,
+            target_w2=4,
+            available_weekdays=[0, 1, 2, 3, 4],
+            unavailable_days=[],
+        ),
+        DriverProfile(
+            name="Bob",
+            shift_type="Afternoon",
+            status="Active",
+            avail_days_per_wk=5,
+            min_wkly=3,
+            max_wkly=5,
+            target_2wk=8,
+            target_w1=4,
+            target_w2=4,
+            available_weekdays=[0, 1, 2, 3, 4],
+            unavailable_days=[],
+        ),
+    ]
+    grid_lookup: dict[tuple[int, str, str], str] = {
+        (1, "101", "Morning"): "Alice",
+        (1, "101", "Afternoon"): "Bob",
+        (2, "101", "Morning"): "Alice",
+        (2, "101", "Afternoon"): "Bob",
+        (3, "101", "Morning"): "Alice",
+        (3, "101", "Afternoon"): "Bob",
+    }
+    res = ScheduleResult(
+        status="OPTIMAL",
+        objective_value=0.0,
+        solve_time_seconds=0.1,
+        fleet=fleet,
+        system_params=SystemConstraintParams(),
+        cycle_dates=cd,
+        driver_profiles=drivers,
+        assignments=[],
+        grid_lookup=grid_lookup,
+        driver_lookup={},
+        config=SolverConfig(),
+    )
+
+    if as_driver:
+        auth_ctx = AuthContext.driver(
+            passcode_version=1,
+            driver_name="Alice",
+            driver_pin_verified=True,
+            driver_pin_version=1,
+        )
+        st.session_state[SESSION_PASSCODE_VERIFIED_KEY] = True
+        st.session_state[SESSION_PASSCODE_VERSION_KEY] = 1
+        st.session_state.pop(SESSION_MANAGER_EMAIL_KEY, None)
+    else:
+        auth_ctx = AuthContext.manager("fleet.manager@example.com", passcode_version=1)
+        st.session_state[SESSION_PASSCODE_VERIFIED_KEY] = True
+        st.session_state[SESSION_PASSCODE_VERSION_KEY] = 1
+        st.session_state[SESSION_MANAGER_EMAIL_KEY] = "fleet.manager@example.com"
+
+    if "schedule_result" not in st.session_state:
+        st.session_state["schedule_result"] = res
+        st.session_state["cycle_dates"] = cd
+        st.session_state["fleet"] = fleet
+        st.session_state["drivers"] = drivers
+        st.session_state["system_params"] = SystemConstraintParams()
+        st.session_state["config"] = SolverConfig()
+        st.session_state["db_read_error"] = False
+
+    engine = create_async_engine(db_url_arg)
+
+    @event.listens_for(engine.sync_engine, "connect")
+    def _on_connect(dbapi_connection: object, _conn_record: object) -> None:
+        cursor = dbapi_connection.cursor()  # type: ignore[attr-defined]
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.close()
+
+    maker = async_sessionmaker(
+        bind=engine, class_=AsyncSession, expire_on_commit=False, autoflush=False
+    )
+
+    @asynccontextmanager
+    async def _local_session():  # type: ignore[no-untyped-def]
+        async with maker() as s:
+            yield s
+
+    async def _noop_init() -> None:
+        return None
+
+    orig_db_sess = db_mod.get_db_session
+    orig_att_sess = att_mod.get_db_session
+    orig_sr_sess = sr_mod.get_db_session
+    orig_db_init = db_mod.init_db
+    orig_att_init = att_mod.init_db
+    orig_sr_init = sr_mod.init_db
+    orig_att_run = att_mod.run_async
+    orig_stats_run = stats_ui.run_async
+    orig_hs_run = hs_mod.run_async
+    orig_stats_today = stats_ui.get_hub_today
+    orig_att_today = att_mod.get_hub_today
+    orig_sm_pub = sm_mod._get_published_schedule_blocks
+    orig_stats_pub = stats_ui._get_published_schedule_blocks
+    orig_stats_refresh = stats_ui._refresh_session_cache_from_db
+    orig_stats_auth = stats_ui.get_current_auth_context
+
+    def _run_sync(coro):  # type: ignore[no-untyped-def]
+        return asyncio.run(coro)
+
+    db_mod.get_db_session = _local_session  # type: ignore[assignment]
+    att_mod.get_db_session = _local_session  # type: ignore[assignment]
+    sr_mod.get_db_session = _local_session  # type: ignore[assignment]
+    db_mod.init_db = _noop_init  # type: ignore[assignment]
+    att_mod.init_db = _noop_init  # type: ignore[assignment]
+    sr_mod.init_db = _noop_init  # type: ignore[assignment]
+    att_mod.run_async = _run_sync  # type: ignore[assignment]
+    stats_ui.run_async = _run_sync  # type: ignore[assignment]
+    hs_mod.run_async = _run_sync  # type: ignore[assignment]
+    stats_ui.get_hub_today = lambda: today_dt  # type: ignore[assignment]
+    att_mod.get_hub_today = lambda: today_dt  # type: ignore[assignment]
+    sm_mod._get_published_schedule_blocks = lambda: [("Primary", res, True)]  # type: ignore[assignment]
+    stats_ui._get_published_schedule_blocks = lambda: [("Primary", res, True)]  # type: ignore[assignment]
+    stats_ui._refresh_session_cache_from_db = lambda **_k: None  # type: ignore[assignment]
+    stats_ui.get_current_auth_context = lambda: auth_ctx  # type: ignore[assignment]
+
+    try:
+        if render_callout_tab:
+            stats_ui._render_callout_stats_tab()
+        if render_perf_tab:
+            render_performance_tab(
+                auth_context=auth_ctx,
+                db_degraded=False,
+                session_factory=maker,
+                as_of_date=today_dt,
+                async_runner=_run_sync,
+            )
+    finally:
+        db_mod.get_db_session = orig_db_sess
+        att_mod.get_db_session = orig_att_sess
+        sr_mod.get_db_session = orig_sr_sess
+        db_mod.init_db = orig_db_init
+        att_mod.init_db = orig_att_init
+        sr_mod.init_db = orig_sr_init
+        att_mod.run_async = orig_att_run
+        stats_ui.run_async = orig_stats_run
+        hs_mod.run_async = orig_hs_run
+        stats_ui.get_hub_today = orig_stats_today
+        att_mod.get_hub_today = orig_att_today
+        sm_mod._get_published_schedule_blocks = orig_sm_pub
+        stats_ui._get_published_schedule_blocks = orig_stats_pub
+        stats_ui._refresh_session_cache_from_db = orig_stats_refresh
+        stats_ui.get_current_auth_context = orig_stats_auth
+        asyncio.run(engine.dispose())
+
+
+def test_38a_reciprocal_navigation_callout_stats_and_performance_tab_apptest(
+    tmp_path: Any,
+) -> None:
+    """Row 38a: Reciprocal Manager-only navigation works both ways via real Streamlit AppTest."""
+    from streamlit.testing.v1 import AppTest
+
+    from src.ui import performance_tab as perf_tab_mod
+
+    db_url, _ = _setup_38a_sqlite_db(tmp_path, "38a_nav.db")
+
+    # 1. Manager clicks Scorecard shortcut for Bob from Call-Out & Reliability Stats -> Tab 9
+    at = AppTest.from_function(
+        _run_38a_callout_and_perf_apptest_script,
+        kwargs={
+            "db_url_arg": db_url,
+            "today_iso": "2026-10-26",
+            "render_callout_tab": True,
+            "render_perf_tab": True,
+            "as_driver": False,
+        },
+        default_timeout=30,
+    )
+    at.run()
+    assert not at.exception
+
+    at.selectbox(key="callout_stats_scorecard_driver_select").select("Bob")
+    at.button(key="callout_stats_open_scorecard_btn").click()
+    at.run()
+    assert not at.exception
+    assert (
+        at.session_state[perf_tab_mod.PERF_ACTIVE_SUBVIEW_KEY]
+        == perf_tab_mod.SUBVIEW_DRIVER_SCORECARDS
+    )
+    assert at.session_state["scorecard_driver_key"] == "scheduler:bob"
+    assert at.session_state["scorecard_active_driver_key"] == "scheduler:bob"
+    assert any(perf_tab_mod.PERFORMANCE_TAB_LABEL in s.value for s in at.success), (
+        "Expected Tab 9 success cue after queuing scorecard navigation"
+    )
+    assert any(perf_tab_mod.CALLOUT_STATS_TAB_LABEL in c.value for c in at.caption), (
+        "Expected reciprocal cue back to Call-Out & Reliability Stats in Driver Scorecards"
+    )
+
+    # 2. Manager clicks Performance Exceptions shortcut from Call-Out & Reliability Stats -> Tab 9
+    at.button(key="callout_stats_open_exceptions_btn").click()
+    at.run()
+    assert not at.exception
+    assert (
+        at.session_state[perf_tab_mod.PERF_ACTIVE_SUBVIEW_KEY]
+        == perf_tab_mod.SUBVIEW_PERFORMANCE_EXCEPTIONS
+    )
+    assert any(perf_tab_mod.CALLOUT_STATS_TAB_LABEL in c.value for c in at.caption), (
+        "Expected reciprocal cue back to Call-Out & Reliability Stats in Performance Exceptions"
+    )
+
+
+@pytest.mark.parametrize(
+    ("role_name", "auth_ctx"),
+    [
+        ("none", None),
+        ("unauthenticated", AuthContext.unauthenticated()),
+        ("driver_no_pin", AuthContext.driver(passcode_version=1)),
+        (
+            "driver_with_pin",
+            AuthContext.driver(
+                passcode_version=1,
+                driver_name="Alice",
+                driver_pin_verified=True,
+                driver_pin_version=1,
+            ),
+        ),
+    ],
+)
+def test_38a_reciprocal_navigation_strictly_fail_closed_for_non_managers(
+    monkeypatch: pytest.MonkeyPatch,
+    role_name: str,
+    auth_ctx: AuthContext | None,
+) -> None:
+    """Row 38a: Reciprocal navigation helpers & cues are strictly Manager-only and fail-closed."""
+    from src.ui import performance_tab as perf_tab_mod
+
+    state = _FakeSessionState()
+    fake_st = _FakeStreamlit(state)
+    monkeypatch.setattr(perf_tab_mod, "st", fake_st)
+
+    assert (
+        perf_tab_mod.render_manager_performance_exceptions_shortcut_button(
+            source=perf_tab_mod.CALLOUT_STATS_TAB_LABEL,
+            button_key=f"exc_btn_{role_name}",
+            auth_context=auth_ctx,
+        )
+        is False
+    )
+    assert (
+        perf_tab_mod.render_manager_callout_stats_return_cue(auth_context=auth_ctx)
+        is False
+    )
+    assert fake_st.button_calls == []
+    assert fake_st.captions == []
+    assert perf_tab_mod.PERF_PENDING_NAV_TARGET_KEY not in state
+
+
+def test_38a_reciprocal_navigation_denied_for_driver_apptest(
+    tmp_path: Any,
+) -> None:
+    """Row 38a: Real AppTest confirms Driver role sees error and zero reciprocal cue on Tab 8/9."""
+    from streamlit.testing.v1 import AppTest
+
+    from src.ui import performance_tab as perf_tab_mod
+
+    db_url, _ = _setup_38a_sqlite_db(tmp_path, "38a_nav_denied.db")
+    at = AppTest.from_function(
+        _run_38a_callout_and_perf_apptest_script,
+        kwargs={
+            "db_url_arg": db_url,
+            "today_iso": "2026-10-26",
+            "render_callout_tab": True,
+            "render_perf_tab": True,
+            "as_driver": True,
+        },
+        default_timeout=30,
+    )
+    at.run()
+    assert not at.exception
+    assert len(at.error) >= 2
+    assert not any(perf_tab_mod.CALLOUT_STATS_TAB_LABEL in c.value for c in at.caption)
+    assert perf_tab_mod.PERF_PENDING_NAV_TARGET_KEY not in at.session_state
+
+
+def test_38a_quicklog_callout_optional_notice_minutes_none_zero_positive_and_invalid_apptest(
+    tmp_path: Any,
+) -> None:
+    """Row 38a: Quick-Log Call-Out persists notice_minutes as None (blank), 0 (explicit zero), and 45, and rejects malformed input cleanly."""
+    from sqlalchemy import select
+    from sqlalchemy.ext.asyncio import (
+        AsyncSession,
+        async_sessionmaker,
+        create_async_engine,
+    )
+    from streamlit.testing.v1 import AppTest
+
+    from src.database import CallOutRecordORM
+
+    db_url, _ = _setup_38a_sqlite_db(tmp_path, "38a_callout_timing.db")
+
+    # 1. Invalid notice_minutes ("-5" and "abc") rejected with friendly st.error, zero DB write
+    at = AppTest.from_function(
+        _run_38a_callout_and_perf_apptest_script,
+        kwargs={
+            "db_url_arg": db_url,
+            "today_iso": "2026-10-26",
+            "render_callout_tab": True,
+            "render_perf_tab": False,
+            "as_driver": False,
+        },
+        default_timeout=30,
+    )
+    at.run()
+    assert not at.exception
+
+    alice_d1_key = "2026-10-26_Alice_101_Morning"
+    bob_d1_key = "2026-10-26_Bob_101_Afternoon"
+
+    at.text_input(key=f"qlog_notice_min_{alice_d1_key}").set_value("-5")
+    at.button(key=f"btn_qlog_callout_{alice_d1_key}").click()
+    at.run()
+    assert not at.exception
+    assert len(at.error) >= 1
+
+    at.text_input(key=f"qlog_notice_min_{alice_d1_key}").set_value("abc")
+    at.button(key=f"btn_qlog_callout_{alice_d1_key}").click()
+    at.run()
+    assert not at.exception
+    assert len(at.error) >= 1
+
+    # 2. Blank notice_minutes -> persisted as None (does not slow down 1-click quick-log)
+    at.text_input(key=f"qlog_notice_min_{alice_d1_key}").set_value("")
+    at.button(key=f"btn_qlog_callout_{alice_d1_key}").click()
+    at.run()
+    assert not at.exception
+    assert len(at.error) == 0
+
+    # 3. Explicit "0" -> persisted as 0 (NOT None!)
+    at.text_input(key=f"qlog_notice_min_{bob_d1_key}").set_value("0")
+    at.button(key=f"btn_qlog_callout_{bob_d1_key}").click()
+    at.run()
+    assert not at.exception
+    assert len(at.error) == 0
+
+    # 4. Positive "45" on 2026-10-27 -> persisted as 45
+    at2 = AppTest.from_function(
+        _run_38a_callout_and_perf_apptest_script,
+        kwargs={
+            "db_url_arg": db_url,
+            "today_iso": "2026-10-27",
+            "render_callout_tab": True,
+            "render_perf_tab": False,
+            "as_driver": False,
+        },
+        default_timeout=30,
+    )
+    at2.run()
+    assert not at2.exception
+    alice_d2_key = "2026-10-27_Alice_101_Morning"
+    at2.text_input(key=f"qlog_notice_min_{alice_d2_key}").set_value("45")
+    at2.button(key=f"btn_qlog_callout_{alice_d2_key}").click()
+    at2.run()
+    assert not at2.exception
+    assert len(at2.error) == 0
+
+    async def _load_callouts() -> list[CallOutRecordORM]:
+        eng = create_async_engine(db_url)
+        sf = async_sessionmaker(bind=eng, class_=AsyncSession, expire_on_commit=False)
+        try:
+            async with sf() as s:
+                rows = (
+                    (
+                        await s.execute(
+                            select(CallOutRecordORM).order_by(
+                                CallOutRecordORM.calendar_date,
+                                CallOutRecordORM.driver,
+                            )
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                return list(rows)
+        finally:
+            await eng.dispose()
+
+    saved = asyncio.run(_load_callouts())
+    assert len(saved) == 3
+    by_key = {(r.calendar_date, r.driver): r for r in saved}
+    assert by_key[("2026-10-26", "Alice")].notice_minutes is None
+    assert by_key[("2026-10-26", "Bob")].notice_minutes == 0
+    assert by_key[("2026-10-26", "Bob")].notice_minutes is not None
+    assert by_key[("2026-10-27", "Alice")].notice_minutes == 45
+
+
+def test_38a_quicklog_tardiness_optional_timing_none_zero_populated_and_invalid_apptest(
+    tmp_path: Any,
+) -> None:
+    """Row 38a: Quick-Log Tardiness persists omitted (None), explicit 0, and populated start/arrival/minutes_late, and rejects invalid input cleanly."""
+    from datetime import UTC, datetime
+
+    from sqlalchemy import select
+    from sqlalchemy.ext.asyncio import (
+        AsyncSession,
+        async_sessionmaker,
+        create_async_engine,
+    )
+    from streamlit.testing.v1 import AppTest
+
+    from src.attendance_time import coerce_db_utc_datetime
+    from src.database import TardinessRecordORM
+
+    db_url, _ = _setup_38a_sqlite_db(tmp_path, "38a_tardy_timing.db")
+
+    at = AppTest.from_function(
+        _run_38a_callout_and_perf_apptest_script,
+        kwargs={
+            "db_url_arg": db_url,
+            "today_iso": "2026-10-26",
+            "render_callout_tab": True,
+            "render_perf_tab": False,
+            "as_driver": False,
+        },
+        default_timeout=30,
+    )
+    at.run()
+    assert not at.exception
+
+    alice_d1_key = "2026-10-26_Alice_101_Morning"
+    bob_d1_key = "2026-10-26_Bob_101_Afternoon"
+
+    # 1. Malformed clock time ("25:99", bare number "15") and inconsistent minutes rejected cleanly with zero DB write
+    at.text_input(key=f"qlog_sched_start_{alice_d1_key}").set_value("25:99")
+    at.button(key=f"btn_qlog_tardy_{alice_d1_key}").click()
+    at.run()
+    assert not at.exception
+    assert len(at.error) >= 1
+
+    at.text_input(key=f"qlog_sched_start_{alice_d1_key}").set_value("15")
+    at.button(key=f"btn_qlog_tardy_{alice_d1_key}").click()
+    at.run()
+    assert not at.exception
+    assert len(at.error) >= 1
+
+    at.text_input(key=f"qlog_sched_start_{alice_d1_key}").set_value("06:00")
+    at.text_input(key=f"qlog_actual_arrival_{alice_d1_key}").set_value("06:15")
+    at.text_input(key=f"qlog_minutes_late_{alice_d1_key}").set_value("5")
+    at.button(key=f"btn_qlog_tardy_{alice_d1_key}").click()
+    at.run()
+    assert not at.exception
+    assert len(at.error) >= 1
+
+    # 2. All optional fields omitted (blank) -> persisted as (None, None, None)
+    at.text_input(key=f"qlog_sched_start_{alice_d1_key}").set_value("")
+    at.text_input(key=f"qlog_actual_arrival_{alice_d1_key}").set_value("")
+    at.text_input(key=f"qlog_minutes_late_{alice_d1_key}").set_value("")
+    at.button(key=f"btn_qlog_tardy_{alice_d1_key}").click()
+    at.run()
+    assert not at.exception
+    assert len(at.error) == 0
+
+    # 3. Explicit "0" for minutes_late -> persisted as 0 (NOT None!)
+    at.text_input(key=f"qlog_minutes_late_{bob_d1_key}").set_value("0")
+    at.button(key=f"btn_qlog_tardy_{bob_d1_key}").click()
+    at.run()
+    assert not at.exception
+    assert len(at.error) == 0
+
+    # 4. Populated start/arrival/minutes on 2026-10-27 (PDT = UTC-7 -> 06:00 PT = 13:00 UTC)
+    at2 = AppTest.from_function(
+        _run_38a_callout_and_perf_apptest_script,
+        kwargs={
+            "db_url_arg": db_url,
+            "today_iso": "2026-10-27",
+            "render_callout_tab": True,
+            "render_perf_tab": False,
+            "as_driver": False,
+        },
+        default_timeout=30,
+    )
+    at2.run()
+    assert not at2.exception
+    alice_d2_key = "2026-10-27_Alice_101_Morning"
+    at2.text_input(key=f"qlog_sched_start_{alice_d2_key}").set_value("06:00")
+    at2.text_input(key=f"qlog_actual_arrival_{alice_d2_key}").set_value("06:15")
+    at2.text_input(key=f"qlog_minutes_late_{alice_d2_key}").set_value("15")
+    at2.button(key=f"btn_qlog_tardy_{alice_d2_key}").click()
+    at2.run()
+    assert not at2.exception
+    assert len(at2.error) == 0
+
+    async def _load_tardies() -> list[TardinessRecordORM]:
+        eng = create_async_engine(db_url)
+        sf = async_sessionmaker(bind=eng, class_=AsyncSession, expire_on_commit=False)
+        try:
+            async with sf() as s:
+                rows = (
+                    (
+                        await s.execute(
+                            select(TardinessRecordORM).order_by(
+                                TardinessRecordORM.calendar_date,
+                                TardinessRecordORM.driver,
+                            )
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                return list(rows)
+        finally:
+            await eng.dispose()
+
+    saved = asyncio.run(_load_tardies())
+    assert len(saved) == 3
+    by_key = {(r.calendar_date, r.driver): r for r in saved}
+
+    alice_d1 = by_key[("2026-10-26", "Alice")]
+    assert alice_d1.scheduled_start_time is None
+    assert alice_d1.actual_arrival_time is None
+    assert alice_d1.minutes_late is None
+
+    bob_d1 = by_key[("2026-10-26", "Bob")]
+    assert bob_d1.scheduled_start_time is None
+    assert bob_d1.actual_arrival_time is None
+    assert bob_d1.minutes_late == 0
+    assert bob_d1.minutes_late is not None
+
+    alice_d2 = by_key[("2026-10-27", "Alice")]
+    assert coerce_db_utc_datetime(alice_d2.scheduled_start_time) == datetime(
+        2026, 10, 27, 13, 0, tzinfo=UTC
+    )
+    assert coerce_db_utc_datetime(alice_d2.actual_arrival_time) == datetime(
+        2026, 10, 27, 13, 15, tzinfo=UTC
+    )
+    assert alice_d2.minutes_late == 15
+
+    # 5. Re-render Call-Out & Reliability Stats after durable writes -> analytics & ledger intact
+    at3 = AppTest.from_function(
+        _run_38a_callout_and_perf_apptest_script,
+        kwargs={
+            "db_url_arg": db_url,
+            "today_iso": "2026-10-27",
+            "render_callout_tab": True,
+            "render_perf_tab": False,
+            "as_driver": False,
+        },
+        default_timeout=30,
+    )
+    at3.run()
+    assert not at3.exception
+    assert len(at3.dataframe) >= 2

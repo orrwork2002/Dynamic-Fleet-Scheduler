@@ -33,6 +33,7 @@ from src.ui.samsara_import_view import render_samsara_import_view
 logger = logging.getLogger(__name__)
 
 PERFORMANCE_TAB_LABEL: str = "📈 Performance & Rankings"
+CALLOUT_STATS_TAB_LABEL: str = "📊 Call-Out & Reliability Stats"
 
 SUBVIEW_HUB_OVERVIEW: str = "Hub Overview"
 SUBVIEW_DRIVER_SCORECARDS: str = "Driver Scorecards"
@@ -246,6 +247,66 @@ def render_manager_scorecard_shortcut_button(
     return False
 
 
+def render_manager_performance_exceptions_shortcut_button(
+    *,
+    source: str,
+    button_key: str,
+    auth_context: AuthContext | None = None,
+    db_degraded: bool = False,
+    label: str | None = None,
+) -> bool:
+    """Renders a Manager-only shortcut button that queues Tab 9 Performance Exceptions."""
+    try:
+        ctx = require_explicit_manager(auth_context)
+    except AuthorizationError:
+        return False
+
+    btn_label = label or "🚨 Open Performance Exceptions"
+    if st.button(
+        btn_label,
+        key=button_key,
+        disabled=db_degraded,
+    ):
+        try:
+            request_performance_navigation(
+                cast(MutableMapping[str, Any], st.session_state),
+                subview=SUBVIEW_PERFORMANCE_EXCEPTIONS,
+                source=source,
+                auth_context=ctx,
+            )
+        except AuthorizationError:
+            st.error(
+                "Dispatch Manager authorization is required to view Performance & Rankings."
+            )
+            return False
+        except ValueError:
+            st.info("Unable to open Performance Exceptions right now.")
+            return False
+        st.success(
+            f"Performance Exceptions queued — open the "
+            f"**{PERFORMANCE_TAB_LABEL}** tab (Tab 9) to view it."
+        )
+        return True
+    return False
+
+
+def render_manager_callout_stats_return_cue(
+    *,
+    auth_context: AuthContext | None = None,
+) -> bool:
+    """Renders a Manager-only reciprocal cue back to Call-Out & Reliability Stats (Tab 8)."""
+    try:
+        require_explicit_manager(auth_context)
+    except AuthorizationError:
+        return False
+
+    st.caption(
+        "↩️ Need to log, reclassify, or revert attendance incidents? Switch to the "
+        f"**{CALLOUT_STATS_TAB_LABEL}** tab (Tab 8)."
+    )
+    return True
+
+
 def consume_pending_performance_navigation(
     session_state: MutableMapping[str, Any],
 ) -> PerformanceNavigationTarget | None:
@@ -424,6 +485,7 @@ def render_performance_tab(
                     "No active roster profile or performance shifts were found for "
                     "the requested driver in this reporting window."
                 )
+            render_manager_callout_stats_return_cue(auth_context=ctx)
         elif active_subview == SUBVIEW_PERFORMANCE_EXCEPTIONS:
             child_result = render_performance_exceptions_view(
                 auth_context=ctx,
@@ -431,6 +493,7 @@ def render_performance_tab(
                 as_of_date=as_of_date,
                 async_runner=async_runner,
             )
+            render_manager_callout_stats_return_cue(auth_context=ctx)
         elif active_subview == SUBVIEW_SAMSARA_IMPORTS:
             child_result = render_samsara_import_view(
                 auth_context=ctx,
@@ -470,6 +533,7 @@ def render_performance_tab(
 
 
 __all__ = [
+    "CALLOUT_STATS_TAB_LABEL",
     "DEFAULT_PERFORMANCE_SUBVIEW",
     "PERFORMANCE_SUBVIEWS",
     "PERFORMANCE_TAB_LABEL",
@@ -484,6 +548,8 @@ __all__ = [
     "PerformanceNavigationTarget",
     "PerformanceTabResult",
     "consume_pending_performance_navigation",
+    "render_manager_callout_stats_return_cue",
+    "render_manager_performance_exceptions_shortcut_button",
     "render_manager_scorecard_shortcut_button",
     "render_performance_tab",
     "request_performance_navigation",
