@@ -821,22 +821,40 @@ Authorize one row from @docs/SCORECARD_STEPS.md at a time. Check scope, review, 
 - **Outcome & Guardrails:** Pin a clean candidate SHA/tree. Run the complete verification protocol below. Record observed counts, timings, failures, skips, unverified dependencies, browser evidence and open issues separately.
 - **Verification:** 43a. Full. No stale receipts or UI captures. If recording a handoff commit changes HEAD, rebind proof to the final SHA as specified. Keep reviewer independent.
 
-### Chat 9B: Blind independent decision
+### Chat 9B: Blind independent decision (5 blind slice chats + final cross-slice check)
 
 **Model:** Gemini 4 Carbon (Medium) - independent cross-layer privacy and solver review beyond routine integration *(Fresh chat)*
 
 ```text
 First run `python -B "$HOME/repos/agy-config/dev-kit/hooks/_receipt.py" check --scoped`. Stop and report on failure.
-Run read-only adversarial-code-review for 62eecbbdfd94b42c8f013a79476d1bfe5081b996..HEAD. Start with @docs/ROADMAP.md, @docs/INVARIANTS.md and `python -B "$HOME/repos/agy-config/dev-kit/skills/adversarial-code-review/scripts/blind_diff.py" 62eecbbdfd94b42c8f013a79476d1bfe5081b996` only. Run fresh Stage 2 for both stacks without reuse, confirm _evidence.py check, persist the independent Ship/Block verdict before reviewing prior records. No edits or release actions.
+Run Task 44 read-only adversarial-code-review for 62eecbbdfd94b42c8f013a79476d1bfe5081b996..HEAD as five blind fresh-chat slice reviews (44.1–44.5) followed by one fresh-chat final cross-slice check (44.6):
+- For each slice (44.1–44.5), open a fresh read-only chat starting ONLY with @docs/ROADMAP.md, @docs/INVARIANTS.md, `git diff --name-status 62eecbbdfd94b42c8f013a79476d1bfe5081b996..HEAD`, and the blind diff for that slice (via `blind_diff.py 62eecbbdfd94b42c8f013a79476d1bfe5081b996` or read-only `git diff --no-color 62eecbbdfd94b42c8f013a79476d1bfe5081b996..HEAD -- <slice paths>`, excluding `docs/HANDOFF.md` and `docs/archive/HANDOFF-*.md`). Trace callers outside the slice and record an independent Ship/Block verdict (outside tracked files) BEFORE seeing builder summaries, `docs/HANDOFF.md`, or other slice reviews.
+- Any Block holds release. After repairs on a new frozen SHA, rerun every affected slice blindly at the new SHA.
+- Once 44.1–44.5 all record Ship (with every repair-affected slice rerun blindly on the latest frozen SHA), run 44.6 in a fresh read-only chat to verify cross-slice integration, confirm unaffected prior Ship verdicts have zero overlap with any repair delta, verify 100% changed-file coverage, run fresh Stage 2 for both stacks without reuse, confirm `_evidence.py check`, and emit the final Ship/Block recommendation. No edits or release actions.
 ```
 
 #### Task 44: [isolated] Read-only adversarial-code-review
 
 - **Model:** Gemini 4 Carbon (Medium) - independent judgment across privacy, data loss and solver behavior over a routine integration review
-- **Files:** Read-only review of the frozen range. No file edits.
+- **Files:** Read-only review of the frozen range across five blind slices plus one final cross-slice check. No file edits.
 - **Serves:** A10
-- **Outcome & Guardrails:** Blind first pass on the entire base-to-candidate diff, then trace affected callers and failure cases. No builder summaries on entry. No edits. Report reproduced issues, severity, evidence and Ship or Block.
-- **Verification:** Full. Run Stage 2 independently, verify evidence and compare all acceptance checks to candidate behavior. Owner alone decides release.
+- **Outcome & Guardrails:** Split the frozen base-to-candidate diff into five blind, read-only fresh-chat reviews (`44.1`–`44.5`). Each reviewer inspects its slice with no builder summaries or other reviews on entry, traces affected callers outside its area, and records an independent Ship or Block verdict before seeing prior records. Any Block holds release; after repairs, rerun affected slices blindly, then run one final fresh-chat check (`44.6`) that all parts work together. No edits.
+- **Verification:** Full. Each slice runs its scoped checks and counterexamples read-only; once all five record Ship (with every repair-affected slice rerun on the final SHA), the final cross-slice check runs fresh Stage 2 independently for both stacks without reuse, verifies `_evidence.py check`, `_receipt.py check --scoped`, and independent oracles, and maps A1–A10 to candidate behavior. Owner alone decides release.
+
+##### Task 44 Blind Review Split (5 Fresh Chats + Final Check)
+
+| Slice | Fresh-chat focus | Primary diff scope (read-only) | Cross-slice callers to trace | Checks |
+|---|---|---|---|---|
+| **44.1** | Migration, database and locking | `src/database.py`, `alembic/versions/0005_driver_performance_scorecards.py`, `src/performance_store.py`, `src/schedule_ledger_store.py`, `src/ranking_history_store.py`, `src/attendance_time.py`, `src/attendance_service.py`, `src/swap_routes.py`, and their persistence/migration/Neon tests | D-008 lock ordering (`SystemConstraintParamsORM(1)` first), flush-only store callers in `performance_service`, `samsara_import_service`, `samsara_reversal`, `ranking_store`, and `0001..0004` preservation / `0004 -> 0005 -> 0004 -> 0005` + restore | A1, A3, A5, A10 |
+| **44.2** | Import, commit and reversal | `src/samsara_csv.py`, `src/samsara_preview.py`, `src/samsara_import_store.py`, `src/samsara_import_service.py`, `src/samsara_reversal.py`, `docs/SAMSARA_AI_EXPORT_PROMPT.md`, `tests/fixtures/scorecards/`, and all Samsara CSV/matching/preview/commit/rollback/export-contract tests | UI callers in `samsara_import_view` / `samsara_import_history`, consent & snapshot hooks in `scorecard_comparison` / `ranking_history_store`, exception preservation in `performance_store`, and post-commit cache epoch invalidation | A2, A3, A10 |
+| **44.3** | Scoring, ranking and solver | `src/performance_models.py`, `src/performance_engine.py`, `src/performance_service.py` (scoring/aggregation seams), `src/ranking_engine.py`, `src/ranking_store.py`, `src/scorecard_comparison.py`, `src/schedule_manager.py`, scoring/ranking/activation/solver tests, and `test_d013a_weekend_rest.py` | UI callers in `rankings_tab`, `performance_overview_view`, `driver_scorecard_view`, import ranking-impact preview/commit, default `use_scorecard_ranking_inputs=False`, worker-thread isolation, and all six solver trigger paths | A4, A6, A7, A10 |
+| **44.4** | Permissions, privacy and print | `src/auth.py`, `src/scorecard_export.py`, `src/performance_service.py` (auth & print seams), `app.py` (entry gate, role routing, session purge), and auth/RBAC/export/privacy/UI-auth-gate tests | Every privileged store/service/UI entry point across `src/` and `src/ui/`, logout & role downgrade purges, PIN-verified Driver Individual Schedule, `.ics`/`.xlsx`/Swap Portal/email/broadcast payloads, and preview vs downloaded print HTML bytes | A8, A10 |
+| **44.5** | Manager screens and the full weekly journey | `app.py` (9/3 tab layout & routing), `src/ui/performance_tab.py`, `src/ui/performance_overview_view.py`, `src/ui/driver_scorecard_view.py`, `src/ui/scorecard_coaching.py`, `src/ui/samsara_import_view.py`, `src/ui/samsara_import_history.py`, `src/ui/performance_exceptions_view.py`, `src/ui/rankings_tab.py`, `src/ui/individual_schedule.py`, `src/ui/master_board.py`, `src/ui/availability_rules_tab.py`, `src/ui/callout_stats_tab.py`, `src/ui/board_dialogs.py`, operator/architecture docs, UI/E2E/failure tests, and `swarm_regression.py` | Service calls behind every button/form/rerun, interactive board & static fallback parity, session-key purge prefixes, optional Quick-Log timing fields, degraded DB -> healthy retry, and S01–S21 browser journey (desktop, `<640 CSS px`, touch, print, `<= 2`-click shortcuts, `<2 min` weekly update) | A5, A8, A9, A10 |
+| **44.6** | Final cross-slice integration check | Runs in a fresh read-only chat ONLY after `44.1`–`44.5` all hold **Ship** (with every repair-affected slice rerun on the final frozen SHA) | Cross-slice contracts, zero repair-delta overlap with any retained unaffected verdict, 100% changed-file coverage across `62eecbbdfd94b42c8f013a79476d1bfe5081b996..HEAD`, fresh two-stack Stage 2 without reuse, `_evidence.py check`, `_receipt.py check --scoped`, independent oracles, and consolidated Ship/Block recommendation | A1–A10 |
+
+- **Blindness & independence:** Each reviewer (`44.1`–`44.5`) runs in a separate fresh chat, starts without `docs/HANDOFF.md`, `docs/archive/HANDOFF-*.md`, builder summaries, or other slice verdicts, traces callers outside its slice, and persists its independent **Ship** or **Block** verdict (pinned to the reviewed SHA, outside tracked files) before inspecting any prior records.
+- **Blocking & repair reruns:** Any **Block** holds the release. After targeted repairs commit on a new frozen SHA, rerun every slice affected by the repaired files or their callers blindly on the new SHA; do not reuse a prior verdict for any modified or caller-impacted slice.
+- **Final check (`44.6`):** Only after all five slices hold **Ship** (with all affected slices cleared at the final frozen SHA), run one final read-only fresh chat verifying that all five parts work together end to end, confirming zero unreviewed files across the full diff and zero unverified overlap with any repair delta, running fresh Stage 2 without reuse on Python and TypeScript stacks, and delivering the final advisory recommendation to the owner.
 
 ## Wave Execution & Fresh-Chat Map
 
@@ -859,4 +877,4 @@ Run read-only adversarial-code-review for 62eecbbdfd94b42c8f013a79476d1bfe5081b9
 | Wave 8 / Chat 8B | Tasks 38-39 | batched chat | Gemini 4 Neon (High) | P2 · shared UI permissions |
 | Wave 8 / Chat 8C | Tasks 40-41 | batched chat | Gemini 4 Neon (High) | P2 · joined workflows |
 | Wave 9 / Chat 9A | Tasks 42-43 | batched chat | Gemini 4 Neon (High) | Full · both stacks and real application |
-| Wave 9 / Chat 9B | Task 44 | isolated chat | Gemini 4 Carbon (Medium) | Full · repeat, no reuse |
+| Wave 9 / Chat 9B | Task 44 | isolated chat | Gemini 4 Carbon (Medium) | Full · 5 blind slice chats (44.1–44.5) + repair reruns + final cross-slice check (44.6), no reuse |
