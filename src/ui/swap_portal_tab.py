@@ -74,6 +74,7 @@ from src.models import (
     normalize_driver_name,
     normalize_raw_shift,
 )
+from src.schedule_block_windows import analyze_published_block_coverage
 from src.schedule_manager import (
     _get_published_schedule_blocks,
     _refresh_session_cache_from_db,
@@ -985,11 +986,12 @@ def _render_shift_swap_portal_tab(
         )
 
         if len(blocks_list) > 1:
+            coverage_summary = analyze_published_block_coverage(blocks_list)
             block_scope_choice = st.radio(
                 "📅 Schedule Horizon for Shift / Time-Off Selection:",
                 options=["ALL"] + [str(i) for i in range(len(blocks_list))],
                 format_func=lambda v: (
-                    f"📚 All Published Weeks Combined ({len(blocks_list) * 2} Weeks: "
+                    f"📚 All Published Weeks Combined ({coverage_summary.coverage_label}{coverage_summary.short_status_suffix}: "
                     f"{blocks_list[0][2].cycle_dates.week1_start.strftime('%b %d')} – "
                     f"{blocks_list[-1][2].cycle_dates.week2_end.strftime('%b %d, %Y')})"
                     if v == "ALL"
