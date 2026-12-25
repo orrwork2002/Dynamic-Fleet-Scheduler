@@ -48,13 +48,23 @@ _MGR_CTX = AuthContext.manager("fleet.manager@example.com")
 @pytest.fixture(autouse=True)
 def _isolate_smtp_env_and_secrets(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep SMTP unit tests hermetic when local `.env` or `secrets.toml` is populated."""
-    for env_key in ("SMTP_HOST", "SMTP_PORT", "SMTP_USER", "SMTP_PASSWORD", "SMTP_FROM"):
+    for env_key in (
+        "SMTP_HOST",
+        "SMTP_PORT",
+        "SMTP_USER",
+        "SMTP_PASSWORD",
+        "SMTP_FROM",
+    ):
         monkeypatch.delenv(env_key, raising=False)
     monkeypatch.setattr(st, "secrets", {})
 
 
-def _make_driver(name: str, *, available_weekdays: list[int] | None = None) -> DriverProfile:
-    wkdays = available_weekdays if available_weekdays is not None else [0, 1, 2, 3, 4, 5, 6]
+def _make_driver(
+    name: str, *, available_weekdays: list[int] | None = None
+) -> DriverProfile:
+    wkdays = (
+        available_weekdays if available_weekdays is not None else [0, 1, 2, 3, 4, 5, 6]
+    )
     return DriverProfile(
         name=name,
         shift_type="Morning",
@@ -201,7 +211,9 @@ def test_notify_eligible_drivers_broadcast_role_matrix(
         }
     )
     monkeypatch.setattr(st, "session_state", fake_state)
-    monkeypatch.setattr(email_mod, "_persist_email_dispatch_log_safely", lambda _entry: None)
+    monkeypatch.setattr(
+        email_mod, "_persist_email_dispatch_log_safely", lambda _entry: None
+    )
     monkeypatch.delenv("SMTP_PASSWORD", raising=False)
 
     sched = _make_mini_schedule()
@@ -215,7 +227,9 @@ def test_notify_eligible_drivers_broadcast_role_matrix(
                 raw_shift="Morning",
                 auth_context=ctx,
             )
-        assert fake_state["email_dispatch_log"] == [], f"{role_name} must not send broadcast"
+        assert fake_state["email_dispatch_log"] == [], (
+            f"{role_name} must not send broadcast"
+        )
         return
 
     res = email_mod._notify_eligible_drivers_of_open_shift(
@@ -234,7 +248,9 @@ def test_notify_eligible_drivers_broadcast_role_matrix(
 # ==============================================================================
 
 
-def test_secret_and_env_precedence_over_db_host(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_secret_and_env_precedence_over_db_host(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """`st.secrets` and env take precedence over DB `persisted_smtp_config`, preventing exfiltration."""
     fake_state = AttrDict(
         {
@@ -298,7 +314,9 @@ def test_deliver_smtp_ssl_uses_default_tls_context() -> None:
     mock_cm = MagicMock()
     mock_cm.__enter__.return_value = mock_server
 
-    with patch.object(email_mod.smtplib, "SMTP_SSL", return_value=mock_cm) as mock_ssl_cls:
+    with patch.object(
+        email_mod.smtplib, "SMTP_SSL", return_value=mock_cm
+    ) as mock_ssl_cls:
         email_mod._deliver_smtp_message(
             {
                 "host": "smtp.gmail.com",
@@ -449,7 +467,11 @@ async def test_append_email_dispatch_log_does_not_mutate_id5(
 ) -> None:
     """Appending email dispatch logs writes to `email_dispatch_logs` and never touches `id=5`."""
     sentinel_payload = {
-        "smtp_config": {"host": "smtp.gmail.com", "port": 587, "user": "ops@example.com"},
+        "smtp_config": {
+            "host": "smtp.gmail.com",
+            "port": 587,
+            "user": "ops@example.com",
+        },
         "custom_driver_emails": {"Alex": "alex@example.com"},
     }
     sentinel_saved_at = datetime(2026, 10, 1, 12, 0, 0, tzinfo=UTC)
@@ -493,10 +515,14 @@ async def test_append_email_dispatch_log_does_not_mutate_id5(
     await async_db_session.commit()
 
     logs = (
-        await async_db_session.execute(
-            select(EmailDispatchLogORM).order_by(EmailDispatchLogORM.id.asc())
+        (
+            await async_db_session.execute(
+                select(EmailDispatchLogORM).order_by(EmailDispatchLogORM.id.asc())
+            )
         )
-    ).scalars().all()
+        .scalars()
+        .all()
+    )
     assert len(logs) == 2
     assert logs[0].delivery_status == "sent"
     assert logs[1].delivery_status == "error"
@@ -509,7 +535,9 @@ async def test_append_email_dispatch_log_does_not_mutate_id5(
             )
         )
     ).scalar_one()
-    assert json.loads(id5_row.grid_lookup_serialized[PAYLOAD_JSON_KEY]) == sentinel_payload
+    assert (
+        json.loads(id5_row.grid_lookup_serialized[PAYLOAD_JSON_KEY]) == sentinel_payload
+    )
 
 
 def test_smtp_error_sanitizes_secret_password_and_uses_utc_timestamp(
@@ -523,7 +551,9 @@ def test_smtp_error_sanitizes_secret_password_and_uses_utc_timestamp(
     monkeypatch.setenv("SMTP_PORT", "587")
     monkeypatch.setenv("SMTP_USER", "dispatch@example.org")
     monkeypatch.setenv("SMTP_PASSWORD", "TopSecretAppPw99")
-    monkeypatch.setattr(email_mod, "_persist_email_dispatch_log_safely", lambda _entry: None)
+    monkeypatch.setattr(
+        email_mod, "_persist_email_dispatch_log_safely", lambda _entry: None
+    )
 
     def _boom(_cfg: dict[str, Any], _msg: EmailMessage) -> None:
         raise RuntimeError("Auth failed for TopSecretAppPw99\r\nstacktrace")
@@ -609,7 +639,9 @@ def test_send_status_notification_email_backwards_compatible(
     )
     monkeypatch.setattr(st, "secrets", {})
     monkeypatch.delenv("SMTP_PASSWORD", raising=False)
-    monkeypatch.setattr(email_mod, "_persist_email_dispatch_log_safely", lambda _entry: None)
+    monkeypatch.setattr(
+        email_mod, "_persist_email_dispatch_log_safely", lambda _entry: None
+    )
 
     fake_req = SimpleNamespace(
         id="SR-100",
@@ -652,7 +684,9 @@ async def test_email_helpers_use_explicit_snapshots_with_zero_foreign_session_ac
         },
         fail_on_foreign_write=True,
     )
-    monkeypatch.setattr(email_mod, "_persist_email_dispatch_log_safely", lambda _entry: None)
+    monkeypatch.setattr(
+        email_mod, "_persist_email_dispatch_log_safely", lambda _entry: None
+    )
 
     captured_cfg: list[dict[str, Any]] = []
 
@@ -725,7 +759,9 @@ async def test_email_dispatch_log_json_safe_and_manager_guarded_load_recent(
     """
     fake_state = AttrDict({"email_dispatch_log": []})
     monkeypatch.setattr(st, "session_state", fake_state)
-    monkeypatch.setattr(email_mod, "_persist_email_dispatch_log_safely", lambda _entry: None)
+    monkeypatch.setattr(
+        email_mod, "_persist_email_dispatch_log_safely", lambda _entry: None
+    )
 
     out = email_mod._send_hub_email_notification(
         recipients=["alex@example.com"],
@@ -745,11 +781,21 @@ async def test_email_dispatch_log_json_safe_and_manager_guarded_load_recent(
     older_ts = (datetime.now(UTC) - timedelta(minutes=5)).isoformat()
     newer_ts = datetime.now(UTC).isoformat()
     await email_mod.append_email_dispatch_log(
-        {**entry, "created_at": older_ts, "timestamp": older_ts, "subject": "Older Event"},
+        {
+            **entry,
+            "created_at": older_ts,
+            "timestamp": older_ts,
+            "subject": "Older Event",
+        },
         session=async_db_session,
     )
     await email_mod.append_email_dispatch_log(
-        {**entry, "created_at": newer_ts, "timestamp": newer_ts, "subject": "Newer Event"},
+        {
+            **entry,
+            "created_at": newer_ts,
+            "timestamp": newer_ts,
+            "subject": "Newer Event",
+        },
         session=async_db_session,
     )
     await async_db_session.commit()
@@ -769,7 +815,10 @@ async def test_email_dispatch_log_json_safe_and_manager_guarded_load_recent(
         auth_context=_MGR_CTX, session=async_db_session
     )
     assert [row["subject"] for row in recent] == ["Newer Event", "Older Event"]
-    assert all(isinstance(row["timestamp"], str) and isinstance(row["created_at"], str) for row in recent)
+    assert all(
+        isinstance(row["timestamp"], str) and isinstance(row["created_at"], str)
+        for row in recent
+    )
     json.dumps(recent)
 
 
@@ -790,7 +839,9 @@ def test_notify_eligible_drivers_uses_base_shift_for_seat2_time_window(
         available_weekdays=[0, 1, 2, 3, 4, 5, 6],
         two_person_qualified=True,
     )
-    fleet = [VehicleSpec(vehicle_id="101", status="Active", shifts_per_day=2, crew_size=2)]
+    fleet = [
+        VehicleSpec(vehicle_id="101", status="Active", shifts_per_day=2, crew_size=2)
+    ]
     sched = ScheduleResult(
         status="OPTIMAL",
         objective_value=0.0,
@@ -806,7 +857,9 @@ def test_notify_eligible_drivers_uses_base_shift_for_seat2_time_window(
     )
     fake_state = AttrDict({"email_dispatch_log": []})
     monkeypatch.setattr(st, "session_state", fake_state)
-    monkeypatch.setattr(email_mod, "_persist_email_dispatch_log_safely", lambda _entry: None)
+    monkeypatch.setattr(
+        email_mod, "_persist_email_dispatch_log_safely", lambda _entry: None
+    )
 
     res = email_mod._notify_eligible_drivers_of_open_shift(
         sched,
@@ -852,7 +905,9 @@ def test_open_shift_email_excludes_removed_driver_on_stale_stacked_block(
         avail_days_per_wk=7,
         available_weekdays=[0, 1, 2, 3, 4, 5, 6],
     )
-    fleet = [VehicleSpec(vehicle_id="102", status="Active", shifts_per_day=2, crew_size=1)]
+    fleet = [
+        VehicleSpec(vehicle_id="102", status="Active", shifts_per_day=2, crew_size=1)
+    ]
     stale_stacked_res = ScheduleResult(
         status="OPTIMAL",
         objective_value=0.0,
@@ -892,7 +947,9 @@ def test_open_shift_email_excludes_removed_driver_on_stale_stacked_block(
         "session_state",
         AttrDict({"drivers": [active_drv], "email_dispatch_log": []}),
     )
-    monkeypatch.setattr(email_mod, "_persist_email_dispatch_log_safely", lambda _entry: None)
+    monkeypatch.setattr(
+        email_mod, "_persist_email_dispatch_log_safely", lambda _entry: None
+    )
     elig_session = email_mod._find_eligible_drivers_for_open_shift(
         stale_stacked_res,
         day_idx=0,
@@ -1078,7 +1135,9 @@ def test_find_eligible_drivers_overlays_only_unavailable_days_from_stacked_block
         target_w2=0,
         avail_days_per_wk=7,
         available_weekdays=[0, 1, 2, 3, 4, 5, 6],
-        unavailable_days=[5],  # Primary-block PTO day; must NOT bleed into stacked block
+        unavailable_days=[
+            5
+        ],  # Primary-block PTO day; must NOT bleed into stacked block
         two_person_qualified=True,
         is_fill_in=True,
     )
@@ -1203,6 +1262,3 @@ def test_find_eligible_drivers_overlays_only_unavailable_days_from_stacked_block
         driver_email_map=emails,
     )
     assert [d.name for d, _, _ in elig_d5] == ["DriverA"]
-
-
-
