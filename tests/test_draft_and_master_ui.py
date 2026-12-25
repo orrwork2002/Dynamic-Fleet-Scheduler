@@ -1040,7 +1040,7 @@ def test_publish_and_stack_persists_driver_fill_in_atomically_and_refreshes_sess
             is False
         )
 
-        # 1. Valid Publish & Stack: 1 commit, canonical id=3 -> id=5 lock order, immediate session driver refresh
+        # 1. Valid Publish & Stack: 1 commit, canonical id=1 -> id=3 -> id=5 lock order (D-008), immediate session driver refresh
         lock_events.clear()
         commit_count = 0
         fill_map = {d.name: (d.name == target_name) for d in drivers}
@@ -1052,8 +1052,8 @@ def test_publish_and_stack_persists_driver_fill_in_atomically_and_refreshes_sess
         )
         assert commit_count == 1
         assert lock_events == sorted(lock_events)
-        assert lock_events[0] == 3 and lock_events[-1] == 5
-        assert set(lock_events) == {3, 5}
+        assert lock_events[0] == 1 and lock_events[-1] == 5
+        assert set(lock_events) == {1, 3, 5}
         # `st.session_state.drivers` and `schedule_result.driver_profiles` immediately reflect `is_fill_in=True`
         assert (
             next(
