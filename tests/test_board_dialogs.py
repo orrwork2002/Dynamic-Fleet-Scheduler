@@ -2184,3 +2184,112 @@ def test_38b_live_quicklog_second_manager_race_conflict_apptest(
             await eng.dispose()
 
     assert asyncio.run(_count_rows()) == (1, 1)
+
+
+def test_task4_quicklog_immediate_inline_timing_warnings_and_zero_db_writes_apptest(
+    tmp_path: Any,
+) -> None:
+    """Task 4 (A7): Call-Out and Tardy Quick-Log render immediate st.warning on 99:99 / -5 before submit, keep submit enabled, and write 0 DB rows on submit."""
+    import asyncio
+
+    from sqlalchemy import select
+    from streamlit.testing.v1 import AppTest
+
+    from src.database import CallOutRecordORM, TardinessRecordORM
+
+    db_url = _setup_38b_sqlite_db(tmp_path, "task4_inline_timing.db")
+
+    # 1. Call-Out Quick-Log: invalid "-5" notice and "99:99" scheduled start
+    at_co = AppTest.from_function(
+        _run_38b_quick_log_apptest_script,
+        kwargs={
+            "db_url_arg": db_url,
+            "action": "callout",
+            "driver_name": "Alice",
+            "day_idx": 0,
+            "vehicle_id": "101",
+            "shift_key": "Morning",
+            "iso_date": "2026-07-05",
+            "key_prefix": "ql_inline_co",
+        },
+        default_timeout=30,
+    )
+    at_co.run()
+    assert not at_co.exception
+    assert len(at_co.warning) == 0
+
+    at_co.text_input(key="_iboard_attendance_ql_inline_co_notice_min").set_value("-5")
+    at_co.text_input(key="_iboard_attendance_ql_inline_co_sched_start").set_value(
+        "99:99"
+    )
+    at_co.run()
+    assert not at_co.exception
+    # Immediate inline warnings BEFORE clicking submit
+    assert len(at_co.warning) >= 2
+    assert any("notice" in w.value.lower() for w in at_co.warning)
+    assert any("scheduled start" in w.value.lower() for w in at_co.warning)
+    # Submit button stays enabled
+    assert not at_co.button(key="_iboard_attendance_ql_inline_co_submit_btn").disabled
+
+    # Clicking submit still triggers save-time error gate and writes 0 DB rows
+    at_co.button(key="_iboard_attendance_ql_inline_co_submit_btn").click()
+    at_co.run()
+    assert not at_co.exception
+    assert len(at_co.error) >= 1
+
+    # 2. Tardy Quick-Log: invalid "99:99" sched start, "25:99" arrival, "-5" minutes late
+    at_td = AppTest.from_function(
+        _run_38b_quick_log_apptest_script,
+        kwargs={
+            "db_url_arg": db_url,
+            "action": "tardy",
+            "driver_name": "Bob",
+            "day_idx": 0,
+            "vehicle_id": "102",
+            "shift_key": "Afternoon",
+            "iso_date": "2026-07-05",
+            "key_prefix": "ql_inline_td",
+        },
+        default_timeout=30,
+    )
+    at_td.run()
+    assert not at_td.exception
+    assert len(at_td.warning) == 0
+
+    at_td.text_input(key="_iboard_attendance_ql_inline_td_sched_start").set_value(
+        "99:99"
+    )
+    at_td.text_input(key="_iboard_attendance_ql_inline_td_actual_arrival").set_value(
+        "25:99"
+    )
+    at_td.text_input(key="_iboard_attendance_ql_inline_td_mins_late").set_value("-5")
+    at_td.run()
+    assert not at_td.exception
+    # Immediate inline warnings BEFORE clicking submit
+    assert len(at_td.warning) >= 3
+    assert any("scheduled start" in w.value.lower() for w in at_td.warning)
+    assert any("actual arrival" in w.value.lower() for w in at_td.warning)
+    assert any("minutes late" in w.value.lower() for w in at_td.warning)
+    # Submit button stays enabled
+    assert not at_td.button(key="_iboard_attendance_ql_inline_td_submit_btn").disabled
+
+    # Clicking submit still triggers save-time error gate and writes 0 DB rows
+    at_td.button(key="_iboard_attendance_ql_inline_td_submit_btn").click()
+    at_td.run()
+    assert not at_td.exception
+    assert len(at_td.error) >= 1
+
+    async def _count_rows() -> tuple[int, int]:
+        eng = create_async_engine(db_url)
+        sf = async_sessionmaker(bind=eng, class_=AsyncSession, expire_on_commit=False)
+        try:
+            async with sf() as s:
+                cos = list((await s.execute(select(CallOutRecordORM))).scalars().all())
+                tds = list(
+                    (await s.execute(select(TardinessRecordORM))).scalars().all()
+                )
+                return len(cos), len(tds)
+        finally:
+            await eng.dispose()
+
+    assert asyncio.run(_count_rows()) == (0, 0)

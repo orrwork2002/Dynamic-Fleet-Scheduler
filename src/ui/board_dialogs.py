@@ -855,6 +855,18 @@ def _render_attendance_quick_log_body(
                     )
                     or ""
                 )
+            _, inline_notice_err = _parse_optional_non_negative_int(
+                notice_raw, field_label="Call-Out Notice (min)"
+            )
+            _, inline_co_sched_err = _parse_optional_shift_clock_time(
+                co_sched_start_raw,
+                calendar_date_iso=iso_dt or event.iso_date,
+                field_label="Scheduled Start",
+            )
+            if inline_notice_err:
+                st.warning(inline_notice_err)
+            if inline_co_sched_err:
+                st.warning(inline_co_sched_err)
 
         btn_col1, btn_col2 = st.columns(2)
         with btn_col1:
@@ -1032,6 +1044,27 @@ def _render_attendance_quick_log_body(
                     )
                     or ""
                 )
+            td_inline_iso = iso_dt or event.iso_date
+            _, inline_td_sched_err = _parse_optional_shift_clock_time(
+                td_sched_start_raw,
+                calendar_date_iso=td_inline_iso,
+                field_label="Scheduled Start",
+            )
+            _, inline_td_arr_err = _parse_optional_shift_clock_time(
+                td_actual_arrival_raw,
+                calendar_date_iso=td_inline_iso,
+                field_label="Actual Arrival",
+            )
+            _, inline_td_min_err = _parse_optional_non_negative_int(
+                td_mins_late_raw,
+                field_label="Minutes Late",
+            )
+            if inline_td_sched_err:
+                st.warning(inline_td_sched_err)
+            if inline_td_arr_err:
+                st.warning(inline_td_arr_err)
+            if inline_td_min_err:
+                st.warning(inline_td_min_err)
 
         btn_col1, btn_col2 = st.columns(2)
         with btn_col1:
