@@ -727,7 +727,7 @@ async def _seed_rich_scorecard_db(
                     category=PerformanceExceptionCategory.VEHICLE_FAILURE.value,
                     notes="Vehicle failure",
                     is_excused=True,
-                    exclude_from_attendance=False,
+                    exclude_from_attendance=True,
                     exclude_from_punctuality=False,
                     exclude_from_drive_time=True,
                     exclude_from_target_rate=True,
@@ -2330,3 +2330,185 @@ async def test_constant_o1_sql_count_zero_writes_and_zero_per_driver_queries_wit
     assert small_live_q == large_live_q
     assert small_bundle_q == small_live_q
     assert large_live_q <= 30
+
+
+@pytest.mark.asyncio
+async def test_rem06_ce2_worked_shift_vehicle_failure_default_flags_preserves_on_time_and_rank(
+    tmp_path: Path,
+) -> None:
+    """REM-06 (44.3-H2 CE2): Real create_performance_exception(VEHICLE_FAILURE) keeps Alex Rank #1."""
+    from src.database import SystemConstraintParamsORM
+    from src.performance_service import (
+        create_performance_exception,
+        load_driver_scorecard,
+    )
+
+    db_url = f"sqlite+aiosqlite:///{tmp_path / 'rem06_ce2.db'}"
+    engine = create_async_engine(db_url, future=True)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    factory = async_sessionmaker(
+        bind=engine, class_=AsyncSession, expire_on_commit=False
+    )
+
+    try:
+        drivers = [
+            _make_driver("Alex", shift_type="Morning"),
+            _make_driver("Blair", shift_type="Morning"),
+        ]
+        now_utc = datetime(2026, 12, 22, 18, 0, tzinfo=UTC)
+        async with factory() as db:
+            db.add(SystemConstraintParamsORM(id=1))
+            db.add(
+                RankingPolicyConfigORM(
+                    id=1,
+                    enabled=True,
+                    lookback_days=14,
+                    use_scorecard_ranking_inputs=True,
+                    updated_by="fleet.manager@example.com",
+                    updated_at=now_utc,
+                )
+            )
+            db.add(
+                CycleDateConfigORM(
+                    id=1, week1_start=_WINDOW_START, cycle_length_days=14
+                )
+            )
+            for idx, drv in enumerate(drivers):
+                db.add(
+                    DriverProfileORM(
+                        name=drv.name,
+                        shift_type=drv.shift_type,
+                        status="Active",
+                        roster_order=idx,
+                    )
+                )
+            batch = SamsaraImportBatchORM(
+                status="committed",
+                window_start_date=_WINDOW_START,
+                window_end_date=_AS_OF,
+                source_basenames_json=["shifts.csv"],
+                file_sha256_hashes_json={"shifts.csv": "sha-ce2"},
+                content_set_digest="digest-ce2",
+                preview_digest="preview-ce2",
+                inserted_shift_count=12,
+                actor="fleet.manager@example.com",
+                committed_at=now_utc,
+            )
+            db.add(batch)
+            await db.flush()
+
+            alex_short_shift: SamsaraShiftRecordORM | None = None
+            for day_off in range(6):
+                s_date = _WINDOW_START + timedelta(days=day_off)
+                cal_iso = s_date.isoformat()
+                for v_id, drv_name in (("V1", "Alex"), ("V2", "Blair")):
+                    db.add(
+                        AssignmentRecordORM(
+                            day_idx=day_off,
+                            week_num=1 if day_off < 7 else 2,
+                            day_label=f"Day {day_off + 1}",
+                            calendar_date=cal_iso,
+                            vehicle=v_id,
+                            shift="Morning",
+                            driver=drv_name,
+                        )
+                    )
+                # Alex: 5 shifts at 6:30 + Day 5 (day_off=4) short 2:00 shift (vehicle failure)
+                alex_drive_s = 120 * 60 if day_off == 4 else 390 * 60
+                alex_row = SamsaraShiftRecordORM(
+                    canonical_driver_key="scheduler:alex",
+                    shift_date=s_date,
+                    driving_seconds=alex_drive_s,
+                    break_seconds=30 * 60,
+                    speeding_seconds=0,
+                    on_duty_seconds=alex_drive_s + 30 * 60,
+                    speed_tracked_seconds=alex_drive_s,
+                    duty_record_incomplete=False,
+                    quality_codes_json=[],
+                    samsara_shift_id=f"SH-ALEX-{day_off}",
+                    natural_shift_key=f"scheduler:alex|sid:SH-ALEX-{day_off}",
+                    source_import_batch_id=batch.id,
+                    last_updated_batch_id=batch.id,
+                    version=1,
+                )
+                # Blair: 6 shifts at 6:20 with 1 tardy too
+                blair_row = SamsaraShiftRecordORM(
+                    canonical_driver_key="scheduler:blair",
+                    shift_date=s_date,
+                    driving_seconds=380 * 60,
+                    break_seconds=30 * 60,
+                    speeding_seconds=0,
+                    on_duty_seconds=410 * 60,
+                    speed_tracked_seconds=380 * 60,
+                    duty_record_incomplete=False,
+                    quality_codes_json=[],
+                    samsara_shift_id=f"SH-BLAIR-{day_off}",
+                    natural_shift_key=f"scheduler:blair|sid:SH-BLAIR-{day_off}",
+                    source_import_batch_id=batch.id,
+                    last_updated_batch_id=batch.id,
+                    version=1,
+                )
+                db.add_all([alex_row, blair_row])
+                if day_off == 4:
+                    alex_short_shift = alex_row
+
+            # Both Alex and Blair have 1 prior unexcused tardy on Day 1
+            for v_id, drv_name in (("V1", "Alex"), ("V2", "Blair")):
+                db.add(
+                    TardinessRecordORM(
+                        week_of=_WINDOW_START.isoformat(),
+                        day_idx=0,
+                        day_label="Day 1",
+                        calendar_date=_WINDOW_START.isoformat(),
+                        vehicle=v_id,
+                        shift="Morning",
+                        driver=drv_name,
+                        is_excused=False,
+                        incident_category="unexcused_tardy",
+                        minutes_late=10,
+                        created_at=now_utc,
+                    )
+                )
+            await db.flush()
+            assert alex_short_shift is not None
+            alex_short_id = int(alex_short_shift.id)
+            alex_short_key = str(alex_short_shift.natural_shift_key)
+            await db.commit()
+
+        # Excuse Alex's Day 5 short worked shift via real service with default VEHICLE_FAILURE flags
+        exc_dto = await create_performance_exception(
+            driver_identity="scheduler:alex",
+            shift_date=_WINDOW_START + timedelta(days=4),
+            category=PerformanceExceptionCategory.VEHICLE_FAILURE,
+            linked_shift_record_id=alex_short_id,
+            linked_logical_shift_key=alex_short_key,
+            notes="Mid-route alternator failure",
+            auth_context=_MGR,
+            session_factory=factory,
+        )
+        assert exc_dto.exclusion_flags.exclude_from_attendance is True
+
+        alex_sc = await load_driver_scorecard(
+            "scheduler:alex",
+            window=DateWindow(_WINDOW_START, _AS_OF),
+            as_of_date=_AS_OF,
+            auth_context=_MGR,
+            session_factory=factory,
+        )
+        assert alex_sc.attendance.verified_worked_opportunities == 6
+        assert alex_sc.attendance.on_time_pct == pytest.approx(
+            100.0 * (5.0 / 6.0), abs=0.01
+        )
+
+        snaps = await compute_live_ranking_snapshots_db(
+            None,
+            drivers,
+            auth_context=_MGR,
+            as_of_date=_AS_OF,
+            session_factory=factory,
+        )
+        assert snaps["Alex"].final_shift_rank == 1
+        assert snaps["Blair"].final_shift_rank == 2
+    finally:
+        await engine.dispose()

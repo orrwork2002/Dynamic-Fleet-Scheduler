@@ -521,3 +521,147 @@ def test_punctuality_exclusion_removes_matching_unexcused_tardy_from_on_time() -
     )
     assert att.verified_worked_opportunities == 4
     assert att.on_time_pct == pytest.approx(100.0)
+
+
+def test_rem06_combined_attendance_and_punctuality_excuses_tardy_and_worked_shift_preserves_denom() -> (
+    None
+):
+    """REM-06 (44.3-H1 & 44.3-H2): CE1, CE2b, and CE2c regression tests."""
+    from src.performance_engine import (
+        build_scorecard_metric_inputs,
+        reduce_productivity,
+    )
+    from src.performance_models import DriverSafetySummaryDTO, SpeedingProvenance
+
+    drv = CanonicalDriverIdentity.for_scheduler("Frank")
+
+    # CE1: 5 shifts + 1 unexcused tardy + WEATHER_INTERRUPTION with BOTH
+    # exclude_from_attendance=True AND exclude_from_punctuality=True -> on_time_pct == 100.0%
+    tardy = VerifiedAttendanceEventDTO(
+        event_kind="tardiness",
+        driver_identity=drv,
+        shift_date=date(2026, 12, 10),
+        is_excused=False,
+        incident_category="unexcused_tardy",
+        scheduled_vehicle_id="V1",
+        scheduled_shift_key="AM",
+        minutes_late=12,
+        record_id=10,
+    )
+    exc_both = PerformanceExceptionDTO(
+        exception_id=11,
+        driver_identity=drv,
+        shift_date=date(2026, 12, 10),
+        category=PerformanceExceptionCategory.WEATHER_INTERRUPTION,
+        is_excused=True,
+        scheduled_vehicle_id="V1",
+        scheduled_shift_key="AM",
+        exclusion_flags=ExceptionExclusionFlags(
+            exclude_from_attendance=True,
+            exclude_from_punctuality=True,
+        ),
+    )
+    att_ce1 = reduce_attendance(
+        drv,
+        total_scheduled_shifts=5,
+        attendance_events=[tardy],
+        exceptions=[exc_both],
+        window=WINDOW_CUR,
+    )
+    assert att_ce1.effective_scheduled_shifts == 4
+    assert att_ce1.verified_worked_opportunities == 4
+    assert att_ce1.on_time_pct == pytest.approx(100.0)
+    assert att_ce1.attendance_reliability_pct == pytest.approx(100.0)
+
+    # CE2b: 5 punctual shifts + 1 worked-shift VEHICLE_FAILURE default excuse
+    # (linked_shift_record_id=105, exclude_from_attendance=True) -> stays eligible (n=5)
+    exc_worked = PerformanceExceptionDTO(
+        exception_id=12,
+        driver_identity=drv,
+        shift_date=date(2026, 12, 11),
+        category=PerformanceExceptionCategory.VEHICLE_FAILURE,
+        is_excused=True,
+        linked_shift_record_id=105,
+        linked_logical_shift_key="scheduler:frank|sid:SH-105",
+        exclusion_flags=ExceptionExclusionFlags.default_for_category(
+            PerformanceExceptionCategory.VEHICLE_FAILURE
+        ),
+    )
+    assert exc_worked.exclusion_flags.exclude_from_attendance is True
+    att_ce2b = reduce_attendance(
+        drv,
+        total_scheduled_shifts=5,
+        attendance_events=[],
+        exceptions=[exc_worked],
+        window=WINDOW_CUR,
+    )
+    assert att_ce2b.effective_scheduled_shifts == 5
+    assert att_ce2b.verified_worked_opportunities == 5
+    assert att_ce2b.on_time_pct == pytest.approx(100.0)
+    prod_dummy = reduce_productivity([], exceptions=[], window=WINDOW_CUR)
+    safety_dummy = DriverSafetySummaryDTO(
+        total_speeding_seconds=0,
+        total_speed_tracked_seconds=None,
+        pooled_speeding_pct=None,
+        provenance=SpeedingProvenance.UNAVAILABLE,
+        eligible_n=0,
+    )
+    inputs_ce2b = build_scorecard_metric_inputs(
+        "Frank",
+        productivity=prod_dummy,
+        attendance=att_ce2b,
+        safety=safety_dummy,
+    )
+    assert inputs_ce2b.on_time_pct.is_eligible is True
+    assert inputs_ce2b.on_time_pct.eligible_n == 5
+
+    # CE2c (i): Excused call-out + date-level exclude_from_attendance -> zero double subtraction
+    excused_co = VerifiedAttendanceEventDTO(
+        event_kind="callout",
+        driver_identity=drv,
+        shift_date=date(2026, 12, 12),
+        is_excused=True,
+        incident_category="excused_sick",
+        scheduled_vehicle_id="101",
+        scheduled_shift_key="Morning",
+        record_id=20,
+    )
+    exc_date_att = PerformanceExceptionDTO(
+        exception_id=21,
+        driver_identity=drv,
+        shift_date=date(2026, 12, 12),
+        category=PerformanceExceptionCategory.WEATHER_INTERRUPTION,
+        is_excused=True,
+        exclusion_flags=ExceptionExclusionFlags(exclude_from_attendance=True),
+    )
+    att_ce2c_excused = reduce_attendance(
+        drv,
+        total_scheduled_shifts=5,
+        attendance_events=[excused_co],
+        exceptions=[exc_date_att],
+        window=WINDOW_CUR,
+    )
+    assert att_ce2c_excused.effective_scheduled_shifts == 4
+    assert att_ce2c_excused.verified_worked_opportunities == 4
+
+    # CE2c (ii): Unexcused call-out + matching exclude_from_attendance -> excused cleanly
+    unexcused_co = VerifiedAttendanceEventDTO(
+        event_kind="callout",
+        driver_identity=drv,
+        shift_date=date(2026, 12, 12),
+        is_excused=False,
+        incident_category="unexcused_callout",
+        scheduled_vehicle_id="101",
+        scheduled_shift_key="Morning",
+        record_id=22,
+    )
+    att_ce2c_unexcused = reduce_attendance(
+        drv,
+        total_scheduled_shifts=5,
+        attendance_events=[unexcused_co],
+        exceptions=[exc_date_att],
+        window=WINDOW_CUR,
+    )
+    assert att_ce2c_unexcused.effective_scheduled_shifts == 4
+    assert att_ce2c_unexcused.verified_worked_opportunities == 4
+    assert att_ce2c_unexcused.attendance_reliability_pct == pytest.approx(100.0)

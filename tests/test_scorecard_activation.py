@@ -1789,6 +1789,10 @@ async def test_consent_invalidated_by_exception_add_edit_and_deactivation(
             session_factory=factory,
         )
     comp_2 = exc_2.value.fresh_comparison
+    # Enabling exclude_from_punctuality alongside exclude_from_attendance must never lower Blair's score
+    blair_snap_1 = comp_1.scorecard_snapshots["Blair"]
+    blair_snap_2 = comp_2.scorecard_snapshots["Blair"]
+    assert blair_snap_2.performance_score >= blair_snap_1.performance_score
 
     # 3. Soft-delete exception (`is_active=False`) -> invalidates comp_2 AND differs from comp_0
     async with factory() as db:
@@ -2545,6 +2549,10 @@ async def test_mode_switching_handles_unseeded_policy_table_cleanly(
     """Deactivating on an empty policy table is a zero-write no-op; activating on an empty table creates row id=1 + 1 snapshot."""
     engine, factory = sqlite_env
     drivers = [_make_driver("Alex", shift_type="Morning")]
+    # Seed D-008 lock anchor only; leave `ranking_policy_configs` completely empty.
+    async with factory() as db:
+        db.add(SystemConstraintParamsORM(id=1))
+        await db.commit()
 
     # 1. Deactivate on completely empty policy table -> zero writes, zero snapshots
     stmts, listener = _capture_sql(engine)
