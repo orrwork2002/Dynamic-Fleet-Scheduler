@@ -2878,8 +2878,18 @@ def _render_shift_swap_portal_tab(
                                 active_roster=active_roster_snap,
                                 **blast_email_snap,
                             )
+                            log_entry = blast_out.get("log_entry")
                             delivery_status = (
-                                str(blast_out.get("delivery_status") or "")
+                                str(
+                                    blast_out.get("delivery_status")
+                                    or (
+                                        log_entry.get("delivery_status")
+                                        if isinstance(log_entry, Mapping)
+                                        else None
+                                    )
+                                    or blast_out.get("mode")
+                                    or ""
+                                )
                                 .strip()
                                 .lower()
                             )
@@ -2894,6 +2904,11 @@ def _render_shift_swap_portal_tab(
                             elif delivery_status == "skipped":
                                 st.warning(
                                     f"Open Shift email broadcast skipped ({blast_out.get('error') or 'no eligible recipients'})."
+                                )
+                            elif delivery_status == "prepared":
+                                st.info(
+                                    f"Prepared Open Shift email alert for {len(blast_out.get('recipients', []))} recipient(s) "
+                                    f"({', '.join(blast_out.get('eligible_drivers', []))}) — open Sent Email Activity Log or configure SMTP App Password to auto-send."
                                 )
                             else:
                                 st.success(

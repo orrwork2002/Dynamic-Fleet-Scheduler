@@ -2269,17 +2269,18 @@ def test_task14_email_blast_past_date_guard_and_delivery_status_feedback(
     assert blast_past_btn["disabled"] is True
     assert any("past" in w.lower() for w in rec_past["warnings"])
 
-    # 2. Live/future date + delivery_status == "error" -> st.error, zero st.success
+    # 2. Live/future date + real email_service shape ("error") -> st.error, zero st.success
     monkeypatch.setattr(portal_mod, "get_hub_today", lambda: date(2026, 12, 6))
     monkeypatch.setattr(
         portal_mod,
         "_notify_eligible_drivers_of_open_shift",
         lambda *_a, **_kw: {
             "sent": False,
-            "delivery_status": "error",
+            "mode": "error",
             "error": "SMTP auth rejected",
             "recipients": ["d01@example.com"],
             "eligible_drivers": ["D01"],
+            "log_entry": {"delivery_status": "error"},
         },
     )
     rec_err = _install_fake_widgets(
@@ -2292,16 +2293,17 @@ def test_task14_email_blast_past_date_guard_and_delivery_status_feedback(
     assert any("smtp auth rejected" in e.lower() for e in rec_err["errors"])
     assert rec_err["successes"] == []
 
-    # 3. Live/future date + delivery_status == "skipped" -> st.warning, zero st.success
+    # 3. Live/future date + real email_service shape ("skipped") -> st.warning, zero st.error/st.success
     monkeypatch.setattr(
         portal_mod,
         "_notify_eligible_drivers_of_open_shift",
         lambda *_a, **_kw: {
             "sent": False,
-            "delivery_status": "skipped",
-            "error": "No recipients with valid email",
+            "mode": "skipped",
+            "error": "No recipients",
             "recipients": [],
             "eligible_drivers": [],
+            "log_entry": {"delivery_status": "skipped"},
         },
     )
     rec_skip = _install_fake_widgets(
@@ -2315,4 +2317,55 @@ def test_task14_email_blast_past_date_guard_and_delivery_status_feedback(
         "no recipients" in w.lower() or "skipped" in w.lower()
         for w in rec_skip["warnings"]
     )
+    assert rec_skip["errors"] == []
     assert rec_skip["successes"] == []
+
+    # 4. Live/future date + real email_service shape ("prepared") -> st.info, zero st.error/st.success
+    monkeypatch.setattr(
+        portal_mod,
+        "_notify_eligible_drivers_of_open_shift",
+        lambda *_a, **_kw: {
+            "sent": False,
+            "mode": "prepared",
+            "error": "SMTP credentials not configured",
+            "recipients": ["d01@example.com"],
+            "eligible_drivers": ["D01"],
+            "log_entry": {"delivery_status": "prepared"},
+        },
+    )
+    rec_prep = _install_fake_widgets(
+        monkeypatch,
+        button_clicks={"btn_send_open_blast_2026-12-06_8_102_Morning": True},
+    )
+    portal_mod._render_shift_swap_portal_tab(
+        result=b2, is_manager=True, published_blocks=blocks
+    )
+    assert any("prepared" in info.lower() for info in rec_prep["infos"])
+    assert rec_prep["errors"] == []
+    assert rec_prep["successes"] == []
+
+    # 5. Live/future date + real email_service shape ("smtp"/"sent") -> st.success, zero st.error
+    monkeypatch.setattr(st, "rerun", lambda: None)
+    monkeypatch.setattr(
+        portal_mod,
+        "_notify_eligible_drivers_of_open_shift",
+        lambda *_a, **_kw: {
+            "sent": True,
+            "mode": "smtp",
+            "error": None,
+            "recipients": ["d01@example.com"],
+            "eligible_drivers": ["D01"],
+            "log_entry": {"delivery_status": "sent"},
+        },
+    )
+    rec_sent = _install_fake_widgets(
+        monkeypatch,
+        button_clicks={"btn_send_open_blast_2026-12-06_8_102_Morning": True},
+    )
+    portal_mod._render_shift_swap_portal_tab(
+        result=b2, is_manager=True, published_blocks=blocks
+    )
+    assert any(
+        "dispatched open shift email alert" in s.lower() for s in rec_sent["successes"]
+    )
+    assert rec_sent["errors"] == []
