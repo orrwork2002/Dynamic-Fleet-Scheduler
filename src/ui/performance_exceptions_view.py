@@ -935,7 +935,9 @@ def _render_create_exception_section(
             return "error", msg, None
 
         msg = f"Created performance exception #{saved.exception_id}."
+        st.session_state["perf_exc_feedback_success"] = msg
         st.success(msg)
+        st.rerun()
         return "created", msg, saved.exception_id
 
     return None, None, None
@@ -965,6 +967,9 @@ def _render_edit_and_soft_delete_section(
         st.info("No active performance exceptions in the current view to edit.")
         return None, None, None
 
+    prev_loaded_id = st.session_state.get("perf_exc_edit_loaded_id")
+    target_disappeared = prev_loaded_id is not None and prev_loaded_id not in exc_by_id
+
     if st.session_state.get("perf_exc_edit_target_id") not in exc_by_id:
         st.session_state["perf_exc_edit_target_id"] = exc_ids[0]
 
@@ -982,9 +987,10 @@ def _render_edit_and_soft_delete_section(
         )
     )
     target = exc_by_id[edit_target_id]
+    target_changed = prev_loaded_id is not None and prev_loaded_id != edit_target_id
 
     # Pre-widget state load (tracks loaded id + expected_version so stale concurrent edits conflict cleanly)
-    if st.session_state.get("perf_exc_edit_loaded_id") != edit_target_id:
+    if prev_loaded_id != edit_target_id:
         t_flags = target.exclusion_flags or ExceptionExclusionFlags()
         st.session_state["perf_exc_edit_expected_version"] = int(target.version or 1)
         st.session_state["perf_exc_edit_category"] = target.category
@@ -1010,6 +1016,12 @@ def _render_edit_and_soft_delete_section(
         )
         st.session_state["perf_exc_edit_notes"] = target.notes or ""
         st.session_state["perf_exc_edit_loaded_id"] = edit_target_id
+
+    if target_disappeared:
+        st.warning(
+            f"Previously selected exception #{prev_loaded_id} is no longer active; "
+            f"selection refreshed to #{edit_target_id}."
+        )
 
     expected_version = int(
         st.session_state.get("perf_exc_edit_expected_version", target.version or 1)
@@ -1078,15 +1090,23 @@ def _render_edit_and_soft_delete_section(
     with b_col1:
         save_clicked = st.button(
             "Save Changes",
-            key="perf_exc_btn_edit_save",
+            key=f"perf_exc_btn_edit_save_{edit_target_id}",
             disabled=db_degraded,
         )
     with b_col2:
         delete_clicked = st.button(
             "Soft Delete Exception",
-            key="perf_exc_btn_soft_delete",
+            key=f"perf_exc_btn_soft_delete_{edit_target_id}",
             disabled=db_degraded,
         )
+
+    if (save_clicked or delete_clicked) and target_changed:
+        msg = (
+            f"Selection changed from exception #{prev_loaded_id} to #{edit_target_id}; "
+            "action cancelled. Please review the refreshed record and try again."
+        )
+        st.warning(msg)
+        return "stale_target", msg, edit_target_id
 
     if save_clicked:
         flags = ExceptionExclusionFlags(
@@ -1117,7 +1137,9 @@ def _render_edit_and_soft_delete_section(
                 "This exception was modified by another manager. "
                 "Reloaded latest version — please review and submit again."
             )
+            st.session_state["perf_exc_feedback_warning"] = msg
             st.warning(msg)
+            st.rerun()
             return "conflict", msg, edit_target_id
         except ValueError:
             msg = (
@@ -1139,7 +1161,9 @@ def _render_edit_and_soft_delete_section(
 
         st.session_state.pop("perf_exc_edit_loaded_id", None)
         msg = f"Updated exception #{updated.exception_id} (v{updated.version})."
+        st.session_state["perf_exc_feedback_success"] = msg
         st.success(msg)
+        st.rerun()
         return "updated", msg, updated.exception_id
 
     if delete_clicked:
@@ -1159,7 +1183,9 @@ def _render_edit_and_soft_delete_section(
                 "This exception was modified by another manager before soft delete. "
                 "Please review the latest version and try again."
             )
+            st.session_state["perf_exc_feedback_warning"] = msg
             st.warning(msg)
+            st.rerun()
             return "conflict", msg, edit_target_id
         except AuthorizationError:
             msg = (
@@ -1174,8 +1200,11 @@ def _render_edit_and_soft_delete_section(
             return "error", msg, edit_target_id
 
         st.session_state.pop("perf_exc_edit_loaded_id", None)
+        st.session_state.pop("perf_exc_edit_target_id", None)
         msg = f"Soft-deleted exception #{deleted.exception_id} (v{deleted.version})."
+        st.session_state["perf_exc_feedback_success"] = msg
         st.success(msg)
+        st.rerun()
         return "soft_deleted", msg, deleted.exception_id
 
     return None, None, None
@@ -1200,6 +1229,11 @@ def _render_attendance_reclassification_section(
     att_keys = [_attendance_item_key(item) for item in attendance_items]
     att_by_key = {_attendance_item_key(item): item for item in attendance_items}
 
+    prev_loaded_key = st.session_state.get("perf_exc_reclass_loaded_key")
+    reclass_disappeared = (
+        prev_loaded_key is not None and prev_loaded_key not in att_by_key
+    )
+
     if st.session_state.get("perf_exc_reclass_target_key") not in att_by_key:
         st.session_state["perf_exc_reclass_target_key"] = att_keys[0]
 
@@ -1218,8 +1252,9 @@ def _render_attendance_reclassification_section(
         )
     )
     att_item = att_by_key[reclass_key]
+    reclass_changed = prev_loaded_key is not None and prev_loaded_key != reclass_key
 
-    if st.session_state.get("perf_exc_reclass_loaded_key") != reclass_key:
+    if prev_loaded_key != reclass_key:
         st.session_state["perf_exc_reclass_expected_excused"] = bool(
             att_item.is_excused
         )
@@ -1231,6 +1266,12 @@ def _render_attendance_reclassification_section(
         )
         st.session_state["perf_exc_reclass_notes"] = att_item.notes or ""
         st.session_state["perf_exc_reclass_loaded_key"] = reclass_key
+
+    if reclass_disappeared:
+        st.warning(
+            "Previously selected attendance incident is no longer in the current view; "
+            "selection refreshed."
+        )
 
     expected_excused = bool(
         st.session_state.get("perf_exc_reclass_expected_excused", att_item.is_excused)
@@ -1253,9 +1294,16 @@ def _render_attendance_reclassification_section(
 
     if st.button(
         "Save Classification",
-        key="perf_exc_btn_reclass_save",
+        key=f"perf_exc_btn_reclass_save_{reclass_key}",
         disabled=db_degraded,
     ):
+        if reclass_changed:
+            msg = (
+                "Attendance incident selection changed before save; action cancelled. "
+                "Please review the refreshed entry and try again."
+            )
+            st.warning(msg)
+            return "stale_target", msg
         try:
             updated_att = submit_reclassify_attendance_incident(
                 incident_kind=att_item.source_kind,
@@ -1282,7 +1330,9 @@ def _render_attendance_reclassification_section(
                 "This attendance incident was reclassified by another manager. "
                 "Please review the latest status and try again."
             )
+            st.session_state["perf_exc_feedback_warning"] = msg
             st.warning(msg)
+            st.rerun()
             return "conflict", msg
         except AuthorizationError:
             msg = "Dispatch Manager authorization is required to reclassify attendance incidents."
@@ -1297,7 +1347,9 @@ def _render_attendance_reclassification_section(
         st.session_state.pop("perf_exc_reclass_loaded_key", None)
         status_txt = "Excused" if updated_att.is_excused else "Unexcused"
         msg = f"Reclassified {format_source_badge(att_item.source_kind)} {_incident_record_tag(att_item)} to {status_txt}."
+        st.session_state["perf_exc_feedback_success"] = msg
         st.success(msg)
+        st.rerun()
         return "reclassified", msg
 
     return None, None
@@ -1332,6 +1384,13 @@ def render_performance_exceptions_view(
         "Unified single-source ledger of Call-Outs, Tardiness, and Operational Exceptions "
         "with provenance, independent metric exclusion flags, and immutable audit history."
     )
+
+    flash_success = st.session_state.pop("perf_exc_feedback_success", None)
+    if isinstance(flash_success, str) and flash_success.strip():
+        st.success(flash_success)
+    flash_warning = st.session_state.pop("perf_exc_feedback_warning", None)
+    if isinstance(flash_warning, str) and flash_warning.strip():
+        st.warning(flash_warning)
 
     ref_today = as_of_date if as_of_date is not None else get_hub_today()
 

@@ -1562,6 +1562,11 @@ def test_34b_real_streamlit_apptest_end_to_end_flows(
     assert at.checkbox(key="perf_exc_create_excl_punctuality").value is False
     assert at.checkbox(key="perf_exc_create_excl_drive_time").value is True
 
+    def _find_btn_prefix(prefix: str) -> Any:
+        matches = [b for b in at.button if (b.key or "").startswith(prefix)]
+        assert len(matches) == 1, f"Expected 1 button starting with {prefix!r}"
+        return matches[0]
+
     # Toggle punctuality flag independently & create exception
     at.checkbox(key="perf_exc_create_excl_punctuality").check().run(timeout=15)
     at.text_input(key="perf_exc_create_notes").input("Created via AppTest 34b").run(
@@ -1569,17 +1574,27 @@ def test_34b_real_streamlit_apptest_end_to_end_flows(
     )
     at.button(key="perf_exc_btn_create_submit").click().run(timeout=15)
     assert list(at.exception) == []
+    assert any(
+        "Created via AppTest 34b" in str(v)
+        for v in at.dataframe[0].value.values.ravel()
+    )
 
-    # 2. Edit an existing exception & save changes
+    # 2. Edit an existing exception & save changes -> immediately refreshed in dataframe
     at.text_input(key="perf_exc_edit_notes").input("Edited via AppTest 34b").run(
         timeout=15
     )
-    at.button(key="perf_exc_btn_edit_save").click().run(timeout=15)
+    _find_btn_prefix("perf_exc_btn_edit_save_").click().run(timeout=15)
     assert list(at.exception) == []
+    assert any(
+        "Edited via AppTest 34b" in str(v)
+        for v in at.dataframe[0].value.values.ravel()
+    )
 
-    # 3. Soft delete selected exception
-    at.button(key="perf_exc_btn_soft_delete").click().run(timeout=15)
+    # 3. Soft delete selected exception -> immediately removed from active table
+    rows_before_del = len(at.dataframe[0].value)
+    _find_btn_prefix("perf_exc_btn_soft_delete_").click().run(timeout=15)
     assert list(at.exception) == []
+    assert len(at.dataframe[0].value) == rows_before_del - 1
 
     # 4. Switch to All History (Outside Rolling) and reclassify the 95-day-old call-out
     at.selectbox(key="perf_exc_date_mode").select("All History (Outside Rolling)").run(
@@ -1595,7 +1610,7 @@ def test_34b_real_streamlit_apptest_end_to_end_flows(
     reclass_sb.select_index(old_co_idx).run(timeout=15)
     assert list(at.exception) == []
     at.checkbox(key="perf_exc_reclass_is_excused").uncheck().run(timeout=15)
-    at.button(key="perf_exc_btn_reclass_save").click().run(timeout=15)
+    _find_btn_prefix("perf_exc_btn_reclass_save_").click().run(timeout=15)
     assert list(at.exception) == []
 
     # Verify all session keys owned by view are strictly perf_exc_*
@@ -1663,3 +1678,189 @@ def test_34b_edit_clear_duration_and_partial_update_preserve_fields(
     assert partial_updated.custom_reason == "Yard gate outage"
     assert partial_updated.duration_minutes == 55
     assert partial_updated.notes == "Updated note only"
+
+
+def test_rem09_apptest_guards_concurrent_soft_delete_preserves_checkbox_and_refreshes_table(
+    tmp_path: Path,
+) -> None:
+    """REM-09 (44.5-H1): Concurrent soft-delete never deletes #2; edits refresh table immediately & preserve checkbox toggles."""
+    from streamlit.testing.v1 import AppTest
+
+    from src.performance_service import (
+        create_performance_exception,
+        get_performance_exception,
+        soft_delete_performance_exception,
+    )
+
+    db_file = tmp_path / "rem09_apptest.db"
+    db_url = f"sqlite+aiosqlite:///{db_file.as_posix()}"
+
+    async def _seed_two() -> tuple[int, int]:
+        eng = create_async_engine(db_url)
+        _enable_sqlite_fks(eng)
+        async with eng.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        fac = async_sessionmaker(
+            bind=eng, class_=AsyncSession, expire_on_commit=False, autoflush=False
+        )
+        try:
+            async with fac() as db:
+                db.add_all(
+                    [
+                        DriverProfileORM(
+                            name="Alex",
+                            shift_type="Morning",
+                            status="Active",
+                            avail_days_per_wk=5,
+                            min_wkly=3,
+                            max_wkly=5,
+                            target_2wk=8,
+                            target_w1=4,
+                            target_w2=4,
+                            hard_min_wkly=2,
+                        ),
+                        DriverProfileORM(
+                            name="Blake",
+                            shift_type="Afternoon",
+                            status="Active",
+                            avail_days_per_wk=5,
+                            min_wkly=3,
+                            max_wkly=5,
+                            target_2wk=8,
+                            target_w1=4,
+                            target_w2=4,
+                            hard_min_wkly=2,
+                        ),
+                    ]
+                )
+                await db.commit()
+
+            exc_alex = await create_performance_exception(
+                driver_identity="scheduler:alex",
+                shift_date=date(2026, 12, 18),
+                category=PerformanceExceptionCategory.VEHICLE_FAILURE,
+                notes="Alex v1 note",
+                auth_context=_MGR,
+                session_factory=fac,
+            )
+            exc_blake = await create_performance_exception(
+                driver_identity="scheduler:blake",
+                shift_date=date(2026, 12, 17),
+                category=PerformanceExceptionCategory.WEATHER_INTERRUPTION,
+                notes="Blake protected note",
+                auth_context=_MGR,
+                session_factory=fac,
+            )
+            assert exc_alex.exception_id is not None
+            assert exc_blake.exception_id is not None
+            return int(exc_alex.exception_id), int(exc_blake.exception_id)
+        finally:
+            await eng.dispose()
+
+    alex_id, blake_id = asyncio.run(_seed_two())
+
+    def _app_script(db_url_arg: str, today_iso: str) -> None:
+        import asyncio as _asyncio
+        from datetime import date as _date
+
+        from sqlalchemy.ext.asyncio import (
+            AsyncSession as _AsyncSession,
+        )
+        from sqlalchemy.ext.asyncio import (
+            async_sessionmaker as _async_sessionmaker,
+        )
+        from sqlalchemy.ext.asyncio import (
+            create_async_engine as _create_async_engine,
+        )
+
+        from src.auth import AuthContext as _AuthContext
+        from src.ui import performance_exceptions_view as _view
+
+        _eng = _create_async_engine(db_url_arg)
+        _fac = _async_sessionmaker(
+            bind=_eng, class_=_AsyncSession, expire_on_commit=False, autoflush=False
+        )
+        try:
+            _view.render_performance_exceptions_view(
+                auth_context=_AuthContext.manager("fleet.manager@example.com"),
+                session_factory=_fac,
+                as_of_date=_date.fromisoformat(today_iso),
+                async_runner=_asyncio.run,
+            )
+        finally:
+            _asyncio.run(_eng.dispose())
+
+    def _find_btn(at_inst: Any, prefix: str) -> Any:
+        matches = [b for b in at_inst.button if (b.key or "").startswith(prefix)]
+        assert len(matches) == 1, f"Expected 1 button starting with {prefix!r}, got {[b.key for b in at_inst.button]}"
+        return matches[0]
+
+    at = AppTest.from_function(
+        _app_script,
+        kwargs={"db_url_arg": db_url, "today_iso": _TODAY.isoformat()},
+    )
+    at.run(timeout=15)
+    assert list(at.exception) == []
+    # Select Alex's exception explicitly
+    edit_sb = at.selectbox(key="perf_exc_edit_target_id")
+    alex_idx = next(i for i, opt in enumerate(edit_sb.options) if f"#{alex_id}" in str(opt))
+    edit_sb.select_index(alex_idx).run(timeout=15)
+
+    # 1. Edit Alex's note -> post-save dataframe immediately shows 'Alex v2 note'
+    at.text_input(key="perf_exc_edit_notes").input("Alex v2 note").run(timeout=15)
+    _find_btn(at, "perf_exc_btn_edit_save").click().run(timeout=15)
+    assert list(at.exception) == []
+    df_after_save = at.dataframe[0].value
+    assert any("Alex v2 note" in str(v) for v in df_after_save.values.ravel()), (
+        f"Expected 'Alex v2 note' immediately in dataframe, got:\n{df_after_save}"
+    )
+
+    # 2. Consecutive checkbox toggle right after Save must stick (not be overwritten back to DB value)
+    before_punc = bool(at.checkbox(key="perf_exc_edit_excl_punctuality").value)
+    at.checkbox(key="perf_exc_edit_excl_punctuality").set_value(not before_punc).run(timeout=15)
+    assert bool(at.checkbox(key="perf_exc_edit_excl_punctuality").value) is (
+        not before_punc
+    ), "Checkbox toggle after save was swallowed by stale loaded_id pop"
+
+    # 3. Simulate concurrent Manager B soft-deleting Alex's exception in DB,
+    # then Manager A clicking Soft Delete on the button they rendered for Alex -> Blake #2 MUST STAY ACTIVE!
+    async def _concurrent_delete_alex() -> None:
+        eng = create_async_engine(db_url)
+        fac = async_sessionmaker(
+            bind=eng, class_=AsyncSession, expire_on_commit=False, autoflush=False
+        )
+        try:
+            cur = await get_performance_exception(
+                alex_id, auth_context=_MGR, session_factory=fac
+            )
+            await soft_delete_performance_exception(
+                alex_id,
+                expected_version=cur.version,
+                notes="Deleted by Manager B",
+                auth_context=_MGR,
+                session_factory=fac,
+            )
+        finally:
+            await eng.dispose()
+
+    asyncio.run(_concurrent_delete_alex())
+
+    _find_btn(at, "perf_exc_btn_soft_delete").click().run(timeout=15)
+    assert list(at.exception) == []
+
+    async def _check_blake_active() -> bool:
+        eng = create_async_engine(db_url)
+        fac = async_sessionmaker(
+            bind=eng, class_=AsyncSession, expire_on_commit=False, autoflush=False
+        )
+        try:
+            blake_row = await get_performance_exception(
+                blake_id, auth_context=_MGR, session_factory=fac
+            )
+            return bool(blake_row.is_active)
+        finally:
+            await eng.dispose()
+
+    assert asyncio.run(_check_blake_active()) is True, (
+        "Concurrent soft-delete of Alex #1 silently soft-deleted Blake #2!"
+    )
