@@ -554,3 +554,74 @@ def test_past_schedules_clicking_record_b_targets_strictly_record_b_even_with_li
         assert after_db["primary_week1_start"] == _PRIMARY_START
         assert after_db["draft_week1_start"] == _REC_B_START.isoformat()
         assert after_db["draft_block_label"] == "Draft from Archive B: Nov 22–Dec 5"
+
+
+def test_past_schedules_summary_only_archive_renders_notice_and_disables_actions(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """
+    Summary-only archives (no fleet/grid snapshot) must display a clear info notice
+    and disable `btn_activate_past_<id>`, `btn_stack_past_<id>`, and `btn_draft_past_<id>`,
+    while full-snapshot archives keep those buttons enabled.
+    """
+    monkeypatch.setenv("DESIGNATED_MANAGER_EMAILS", "fleet.manager@example.com")
+    monkeypatch.setenv("MANAGER_PIN", "987654")
+    monkeypatch.setenv("DEV_DEMO_AUTH", "false")
+
+    summary_rec_id = "hist_rec_summary_oct11"
+    db_url = _setup_past_schedules_db(tmp_path, "past_summary_only.db")
+
+    async def _add_summary_record() -> None:
+        eng = create_async_engine(db_url)
+        _enable_sqlite_fks(eng)
+        sf = async_sessionmaker(
+            bind=eng, class_=AsyncSession, expire_on_commit=False, autoflush=False
+        )
+        async with sf() as session:
+            session.add(
+                HistoricalCycleRecordORM(
+                    record_id=summary_rec_id,
+                    cycle_label="Prior 2-Week Cycle: Oct 11, 2026 – Oct 24, 2026",
+                    saved_at="2026-12-08 09:00",
+                    driver_shift_counts={"Alex": 8, "Blake": 6},
+                    driver_targets={"Alex": 8, "Blake": 8},
+                    grid_lookup_serialized={},
+                    notes="Summary-only historical record without grid snapshot",
+                )
+            )
+            await session.commit()
+        await eng.dispose()
+
+    asyncio.run(_add_summary_record())
+
+    at = AppTest.from_function(
+        _run_past_schedules_apptest_script,
+        kwargs={"db_url_arg": db_url},
+    )
+    # Summary record has latest saved_at ("2026-12-08 09:00"), so it is index 0
+    at.session_state["hist_archive_record_select"] = 0
+    at.run(timeout=20)
+    assert list(at.exception) == []
+    assert list(at.error) == []
+
+    info_texts = [str(item.value).lower() for item in at.info]
+    assert any(
+        "summary" in txt and ("fleet" in txt or "grid" in txt) for txt in info_texts
+    ), f"Expected summary-only info notice, got: {info_texts}"
+
+    assert at.button(key=f"btn_activate_past_{summary_rec_id}").disabled is True
+    assert at.button(key=f"btn_stack_past_{summary_rec_id}").disabled is True
+    assert at.button(key=f"btn_draft_past_{summary_rec_id}").disabled is True
+    # Priority Boost controls remain enabled for summary-only records
+    assert at.button(key=f"btn_save_hist_counts_{summary_rec_id}").disabled is False
+    assert at.button(key=f"btn_auto_boost_{summary_rec_id}").disabled is False
+
+    # Switching to full-snapshot Record A (index 1) re-enables all 3 action buttons
+    at.selectbox(key="hist_archive_record_select").set_value(1)
+    at.run(timeout=20)
+    assert list(at.exception) == []
+    assert list(at.error) == []
+    assert at.button(key=f"btn_activate_past_{_REC_A_ID}").disabled is False
+    assert at.button(key=f"btn_stack_past_{_REC_A_ID}").disabled is False
+    assert at.button(key=f"btn_draft_past_{_REC_A_ID}").disabled is False

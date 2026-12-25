@@ -2531,3 +2531,162 @@ async def test_remove_stacked_schedule_block_always_succeeds_on_overlapping_lega
     after_promote = await _snapshot_overlap_guard_db(session_factory)
     assert after_promote["cycle_dates"] == ("2026-11-08", 14)
     assert after_promote["stacked"] == []
+
+
+@pytest.mark.asyncio
+async def test_summary_only_archive_rejected_by_activate_and_stack_with_zero_db_mutations(
+    async_db_engine: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Summary-only archives (no fleet/grid snapshot) MUST fail closed with `ValueError`
+    in both `_activate_schedule_result_as_primary` and `_add_or_update_stacked_schedule_block`
+    BEFORE any DB write or session-state mutation (`vehicle_specs`, `assignment_records`,
+    `ActiveScheduleMetadataORM(1, 3, 4, 5)` remain untouched), while fail-closed auth
+    still takes precedence for non-managers.
+    """
+    import json
+    from unittest.mock import AsyncMock
+
+    from sqlalchemy import select
+    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+    from src.auth import AuthorizationError
+    from src.database import (
+        EMAIL_SETTINGS_META_ID,
+        PAYLOAD_JSON_KEY,
+        ActiveScheduleMetadataORM,
+        VehicleSpecORM,
+    )
+    from src.models import HistoricalCycleRecord
+    from src.serialization import _reconstruct_schedule_from_history_record
+
+    session_factory = async_sessionmaker(
+        bind=async_db_engine, class_=AsyncSession, expire_on_commit=False
+    )
+    mgr_ctx = AuthContext.manager("fleet.manager@example.com", passcode_version=1)
+    primary_res = _make_task10_schedule_result(
+        date(2026, 10, 25), status="LIVE_PRIMARY"
+    )
+    stacked_res = _make_task10_schedule_result(date(2026, 11, 8), status="LIVE_STACKED")
+    raw_stacked = await _seed_primary_and_stacked_blocks(
+        session_factory, primary_res, [stacked_res], mgr_ctx
+    )
+    async with session_factory() as seed_sess:
+        seed_sess.add(
+            ActiveScheduleMetadataORM(
+                id=EMAIL_SETTINGS_META_ID,
+                status="EMAIL_SETTINGS",
+                grid_lookup_serialized={
+                    PAYLOAD_JSON_KEY: json.dumps(
+                        {
+                            "vehicle_crew_sizes": {"101": 1},
+                            "driver_two_person_qualified": {
+                                "Alice": False,
+                                "Bob": False,
+                            },
+                            "driver_fill_in": {"Alice": False, "Bob": False},
+                        }
+                    )
+                },
+                driver_lookup_serialized={},
+            )
+        )
+        await seed_sess.commit()
+
+    async def _snapshot_with_vehicles() -> dict[str, Any]:
+        base = await _snapshot_overlap_guard_db(session_factory)
+        async with session_factory() as sess:
+            v_rows = (
+                (
+                    await sess.execute(
+                        select(VehicleSpecORM).order_by(VehicleSpecORM.vehicle_id)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            base["vehicles"] = [
+                (v.vehicle_id, v.status, int(v.shifts_per_day)) for v in v_rows
+            ]
+        return base
+
+    before = await _snapshot_with_vehicles()
+    assert before["vehicles"] == [("101", "Active", 2)]
+
+    summary_rec = HistoricalCycleRecord(
+        record_id="cycle-summary-2026-10-11",
+        cycle_label="Prior 2-Week Cycle: Oct 11, 2026 – Oct 24, 2026",
+        saved_at="2026-10-24T17:30:00+00:00",
+        driver_shift_counts={"Alice": 8, "Bob": 6},
+        driver_targets={"Alice": 8, "Bob": 8},
+        grid_lookup_serialized={},
+        notes="Summary-only seeded archive",
+    )
+    summary_res = _reconstruct_schedule_from_history_record(
+        summary_rec,
+        ext_snapshots={},
+        base_fleet=primary_res.fleet,
+        base_drivers=primary_res.driver_profiles,
+        base_sys_params=primary_res.system_params,
+        base_config=primary_res.config,
+    )
+    assert summary_res.fleet == []
+    assert summary_res.grid_lookup == {}
+
+    state = _FakeSessionState(
+        schedule_result=primary_res,
+        fleet=primary_res.fleet,
+        drivers=primary_res.driver_profiles,
+        stacked_blocks_raw=deepcopy(raw_stacked),
+        vehicle_crew_sizes={"101": 1},
+        driver_two_person_qualified={"Alice": False, "Bob": False},
+        driver_fill_in={"Alice": False, "Bob": False},
+    )
+    pending_coros: list[Any] = []
+    monkeypatch.setattr(sm, "st", _FakeStreamlit(state))
+    monkeypatch.setattr(sm, "init_db", AsyncMock())
+    monkeypatch.setattr(
+        sm, "get_db_session", _make_lock_spying_db_ctx(session_factory, [])
+    )
+    monkeypatch.setattr(sm, "run_async", lambda coro: pending_coros.append(coro))
+    monkeypatch.setattr(sm, "_refresh_session_cache_from_db", lambda **_kw: None)
+
+    # 1. Fail-closed auth still precedes ValueError for non-managers
+    driver_ctx = AuthContext.driver(passcode_version=1, driver_name="Alice")
+    with pytest.raises(AuthorizationError):
+        sm._activate_schedule_result_as_primary(summary_res, auth_context=driver_ctx)
+    with pytest.raises(AuthorizationError):
+        sm._add_or_update_stacked_schedule_block(summary_res, auth_context=driver_ctx)
+    assert pending_coros == []
+
+    # 2. Activating summary-only archive (even if caller overwrote status) raises ValueError with 0 DB/session mutations
+    activate_copy = deepcopy(summary_res)
+    activate_copy.status = f"ACTIVE (Restored from {summary_rec.cycle_label})"
+    with pytest.raises(ValueError, match="(?i)summary-only|fleet"):
+        sm._activate_schedule_result_as_primary(
+            activate_copy,
+            archive_outgoing=True,
+            preserve_active_roster_profiles=True,
+            auth_context=mgr_ctx,
+        )
+    assert pending_coros == []
+    assert state["vehicle_crew_sizes"] == {"101": 1}
+    assert state["stacked_blocks_raw"] == raw_stacked
+    assert await _snapshot_with_vehicles() == before
+
+    # 3. Stacking summary-only archive (even with driver_fill_in updates and rewritten status) raises ValueError with 0 DB/session mutations
+    stack_copy = deepcopy(summary_res)
+    stack_copy.status = f"ACTIVE BLOCK ({summary_rec.cycle_label})"
+    with pytest.raises(ValueError, match="(?i)summary-only|fleet"):
+        sm._add_or_update_stacked_schedule_block(
+            stack_copy,
+            block_label=summary_rec.cycle_label,
+            notes=summary_rec.notes,
+            driver_fill_in={"Alice": True},
+            auth_context=mgr_ctx,
+        )
+    assert pending_coros == []
+    assert state["driver_fill_in"] == {"Alice": False, "Bob": False}
+    assert state["stacked_blocks_raw"] == raw_stacked
+    assert await _snapshot_with_vehicles() == before

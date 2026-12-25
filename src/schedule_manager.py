@@ -719,6 +719,15 @@ def build_next_block_schedule_for_stack(
     return solver.solve(anchor_to_reference=False)
 
 
+def _is_summary_only_schedule_result(res: ScheduleResult) -> bool:
+    """Returns True when `res` lacks a fleet snapshot (e.g., a summary-only historical archive)."""
+    return (not res.fleet) or (
+        "summary only" in str(res.status or "").lower()
+        and not res.grid_lookup
+        and not res.assignments
+    )
+
+
 def _add_or_update_stacked_schedule_block(
     new_block_res: ScheduleResult,
     block_label: str = "",
@@ -742,6 +751,10 @@ def _add_or_update_stacked_schedule_block(
     Requires Dispatch Manager authorization.
     """
     ctx = require_manager(auth_context)
+    if _is_summary_only_schedule_result(new_block_res):
+        raise ValueError(
+            "Cannot stack a summary-only archive or schedule without a fleet/grid snapshot."
+        )
 
     primary_res: ScheduleResult = st.session_state.schedule_result
     published = _get_published_schedule_blocks()
@@ -973,6 +986,10 @@ def _activate_schedule_result_as_primary(
     Requires Dispatch Manager authorization.
     """
     ctx = require_manager(auth_context)
+    if _is_summary_only_schedule_result(target_res):
+        raise ValueError(
+            "Cannot activate a summary-only archive or schedule without a fleet/grid snapshot."
+        )
 
     outgoing_res: ScheduleResult | None = st.session_state.get("schedule_result")
     active_roster_snapshot: list[DriverProfile] = list(
@@ -1186,6 +1203,8 @@ def _apply_imported_excel_schedule(
     Requires Dispatch Manager authorization.
     """
     ctx = require_manager(auth_context)
+    if _is_summary_only_schedule_result(imported_res):
+        raise ValueError("Cannot apply a schedule without a fleet/grid snapshot.")
 
     existing_fill_in_snapshot = dict(st.session_state.get("driver_fill_in", {}))
     for v_spec in imported_res.fleet:
