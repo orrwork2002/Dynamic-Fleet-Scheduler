@@ -10,7 +10,7 @@ import ssl
 import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from email.message import EmailMessage
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
@@ -48,11 +48,14 @@ from src.models import (
     DriverProfile,
     ScheduleResult,
     _get_vehicle_crew_size,
+    _is_called_out_label,
     _is_driver_fill_in,
     _is_driver_two_person_qualified,
     _parse_shift_and_seat,
     get_default_driver_email_domain,
+    get_hub_today,
     is_open_shift_entity,
+    is_synthetic_slot_status,
     is_worked_driver_lookup_entry,
     normalize_driver_name,
     normalize_raw_shift,
@@ -67,7 +70,9 @@ _EMAIL_ADDRESS_RE = re.compile(
     r"^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$"
 )
 _ALLOWED_TLS_PORTS: frozenset[int] = frozenset({465, 587, 25, 2525})
-_ALLOWED_DELIVERY_STATUSES: frozenset[str] = frozenset({"sent", "prepared", "skipped", "error"})
+_ALLOWED_DELIVERY_STATUSES: frozenset[str] = frozenset(
+    {"sent", "prepared", "skipped", "error"}
+)
 
 
 def _has_header_injection_chars(value: str) -> bool:
@@ -77,9 +82,13 @@ def _has_header_injection_chars(value: str) -> bool:
 def _validate_recipient_email(raw_email: str) -> str:
     """Validates a single email address, rejecting comma/semicolon/CRLF header injection."""
     if _has_header_injection_chars(raw_email):
-        raise ValueError("Invalid email address: control characters (CR/LF/NUL) are not allowed.")
+        raise ValueError(
+            "Invalid email address: control characters (CR/LF/NUL) are not allowed."
+        )
     if "," in raw_email or ";" in raw_email:
-        raise ValueError("Invalid email address: multiple addresses or delimiters are not allowed.")
+        raise ValueError(
+            "Invalid email address: multiple addresses or delimiters are not allowed."
+        )
     cleaned = raw_email.strip()
     if not cleaned or not _EMAIL_ADDRESS_RE.match(cleaned):
         raise ValueError(f"Invalid email address format: {cleaned!r}")
@@ -115,7 +124,11 @@ def _sanitize_smtp_error(exc: Exception, *, secret_values: Sequence[str] = ()) -
     for secret in secret_values:
         if secret and len(secret) >= 3:
             sanitized = sanitized.replace(secret, "[REDACTED]")
-    summary = f"{type(exc).__name__}: {sanitized}" if sanitized != type(exc).__name__ else sanitized
+    summary = (
+        f"{type(exc).__name__}: {sanitized}"
+        if sanitized != type(exc).__name__
+        else sanitized
+    )
     return summary[:300]
 
 
@@ -183,7 +196,10 @@ def _get_smtp_configuration(
                     logger.warning("Ignoring invalid DB SMTP port value.")
         if db_smtp.get("user") is not None and str(db_smtp.get("user", "")).strip():
             cfg["user"] = str(db_smtp["user"]).strip()
-        if db_smtp.get("from_email") is not None and str(db_smtp.get("from_email", "")).strip():
+        if (
+            db_smtp.get("from_email") is not None
+            and str(db_smtp.get("from_email", "")).strip()
+        ):
             cfg["from_email"] = str(db_smtp["from_email"]).strip()
 
     # 2. Environment variables override DB settings
@@ -220,7 +236,11 @@ def _get_smtp_configuration(
         if str(ephemeral_smtp_password).strip():
             cfg["password"] = str(ephemeral_smtp_password).strip()
     elif allow_session_read:
-        for session_pw_key in ("smtp_password", "SMTP_PASSWORD", "ephemeral_smtp_password"):
+        for session_pw_key in (
+            "smtp_password",
+            "SMTP_PASSWORD",
+            "ephemeral_smtp_password",
+        ):
             raw_session_pw = st.session_state.get(session_pw_key)
             if raw_session_pw is not None and str(raw_session_pw).strip():
                 cfg["password"] = str(raw_session_pw).strip()
@@ -275,7 +295,11 @@ async def save_smtp_configuration(
     require_manager(auth_context)
 
     host = str(smtp_config.get("host", "")).strip()
-    if not host or _has_header_injection_chars(host) or any(ch.isspace() for ch in host):
+    if (
+        not host
+        or _has_header_injection_chars(host)
+        or any(ch.isspace() for ch in host)
+    ):
         raise ValueError("Invalid SMTP host.")
     port = int(smtp_config.get("port", 587))
     if port not in _ALLOWED_TLS_PORTS:
@@ -366,7 +390,9 @@ async def append_email_dispatch_log(
     without mutating `ActiveScheduleMetadataORM` `id=5`.
     """
     raw_status = str(entry.get("delivery_status") or "prepared").strip().lower()
-    delivery_status = raw_status if raw_status in _ALLOWED_DELIVERY_STATUSES else "error"
+    delivery_status = (
+        raw_status if raw_status in _ALLOWED_DELIVERY_STATUSES else "error"
+    )
 
     raw_ts = entry.get("created_at") or entry.get("timestamp")
     if isinstance(raw_ts, datetime):
@@ -375,7 +401,9 @@ async def append_email_dispatch_log(
         try:
             parsed_ts = datetime.fromisoformat(raw_ts.strip())
             created_at = (
-                parsed_ts if parsed_ts.tzinfo is not None else parsed_ts.replace(tzinfo=UTC)
+                parsed_ts
+                if parsed_ts.tzinfo is not None
+                else parsed_ts.replace(tzinfo=UTC)
             )
         except ValueError:
             created_at = datetime.now(UTC)
@@ -426,7 +454,9 @@ async def load_recent_email_dispatch_logs(
     async def _query(active_session: AsyncSession) -> list[dict[str, Any]]:
         stmt = (
             select(EmailDispatchLogORM)
-            .order_by(EmailDispatchLogORM.created_at.desc(), EmailDispatchLogORM.id.desc())
+            .order_by(
+                EmailDispatchLogORM.created_at.desc(), EmailDispatchLogORM.id.desc()
+            )
             .limit(bounded_limit)
         )
         rows = (await active_session.execute(stmt)).scalars().all()
@@ -435,7 +465,9 @@ async def load_recent_email_dispatch_logs(
             item = row.to_dict()
             ts_val = row.created_at
             if isinstance(ts_val, datetime):
-                ts_utc = ts_val if ts_val.tzinfo is not None else ts_val.replace(tzinfo=UTC)
+                ts_utc = (
+                    ts_val if ts_val.tzinfo is not None else ts_val.replace(tzinfo=UTC)
+                )
                 ts_iso = ts_utc.isoformat()
                 item["timestamp"] = ts_iso
                 item["created_at"] = ts_iso
@@ -505,9 +537,7 @@ def _build_gmail_and_mailto_links(
         f"&body={quote(body)}"
     )
     mailto_url = (
-        f"mailto:{quote(to_joined)}"
-        f"?subject={quote(subject)}"
-        f"&body={quote(body)}"
+        f"mailto:{quote(to_joined)}?subject={quote(subject)}&body={quote(body)}"
     )
     return gmail_url, mailto_url
 
@@ -520,7 +550,11 @@ def _deliver_smtp_message(smtp_cfg: dict[str, Any], msg: EmailMessage) -> None:
     Refuses plaintext authentication or unsupported non-TLS ports.
     """
     host = str(smtp_cfg.get("host", "")).strip()
-    if not host or _has_header_injection_chars(host) or any(ch.isspace() for ch in host):
+    if (
+        not host
+        or _has_header_injection_chars(host)
+        or any(ch.isspace() for ch in host)
+    ):
         raise ValueError("Invalid SMTP host.")
     port = int(smtp_cfg.get("port", 587))
     if port not in _ALLOWED_TLS_PORTS:
@@ -591,15 +625,16 @@ def _send_hub_email_notification(
     timestamp_str = now_utc.isoformat()
 
     should_touch_session = (
-        (update_session_state if update_session_state is not None else True)
-        and not _is_background_db_thread()
-    )
+        update_session_state if update_session_state is not None else True
+    ) and not _is_background_db_thread()
     smtp_cfg = _get_smtp_configuration(
         persisted_smtp_config=persisted_smtp_config,
         ephemeral_smtp_password=ephemeral_smtp_password,
         read_session_state=should_touch_session,
     )
-    gmail_url, mailto_url = _build_gmail_and_mailto_links(clean_recipients, clean_subject, body)
+    gmail_url, mailto_url = _build_gmail_and_mailto_links(
+        clean_recipients, clean_subject, body
+    )
 
     def _record_entry(entry: dict[str, Any]) -> None:
         if should_touch_session:
@@ -633,7 +668,9 @@ def _send_hub_email_notification(
             "log_entry": entry,
         }
 
-    has_creds = bool(smtp_cfg.get("host") and smtp_cfg.get("user") and smtp_cfg.get("password"))
+    has_creds = bool(
+        smtp_cfg.get("host") and smtp_cfg.get("user") and smtp_cfg.get("password")
+    )
     if not has_creds:
         entry = {
             "created_at": timestamp_str,
@@ -695,7 +732,13 @@ def _send_hub_email_notification(
             "mailto_url": mailto_url,
             "log_entry": entry,
         }
-    except (smtplib.SMTPException, ssl.SSLError, OSError, RuntimeError, ValueError) as exc:
+    except (
+        smtplib.SMTPException,
+        ssl.SSLError,
+        OSError,
+        RuntimeError,
+        ValueError,
+    ) as exc:
         safe_err = _sanitize_smtp_error(exc, secret_values=secrets_to_redact)
         logger.warning("SMTP dispatch failed (%s): %s", category, safe_err)
         entry = {
@@ -727,6 +770,54 @@ def _calendar_weekday_for_day_idx(block_res: ScheduleResult, day_idx: int) -> in
     """Computes the Sun=0..Sat=6 weekday index from `cycle_dates.week1_start + day_idx`."""
     target_date = block_res.cycle_dates.week1_start + timedelta(days=day_idx)
     return (target_date.weekday() + 1) % 7
+
+
+def _collect_busy_drivers_on_iso_date(
+    blocks: Sequence[tuple[str, str, ScheduleResult, bool]],
+    target_iso_date: str,
+) -> set[str]:
+    """
+    Returns lowercase normalized names of drivers already working or called out on
+    `target_iso_date` in any published schedule block of `blocks`.
+    """
+    busy_lower: set[str] = set()
+    clean_iso = target_iso_date[:10]
+    if not clean_iso:
+        return busy_lower
+
+    def _record_driver(raw_name: str) -> None:
+        raw_clean = str(raw_name or "").strip()
+        if not raw_clean:
+            return
+        busy_lower.add(raw_clean.lower())
+        norm = normalize_driver_name(raw_clean).strip().lower()
+        if norm:
+            busy_lower.add(norm)
+
+    for _, _, b_res, _ in blocks:
+        matching_day_indices = {
+            d_i
+            for d_i, _, _, iso_val in b_res.cycle_dates.day_labels
+            if str(iso_val or "").strip()[:10] == clean_iso
+        }
+        if not matching_day_indices:
+            continue
+
+        for (drv_key, d_i), entry in b_res.driver_lookup.items():
+            if d_i not in matching_day_indices:
+                continue
+            if is_worked_driver_lookup_entry(entry) or _is_called_out_label(entry[0]):
+                _record_driver(drv_key)
+
+        for (d_i, _veh, _shf), occ in b_res.grid_lookup.items():
+            if d_i not in matching_day_indices:
+                continue
+            if not is_synthetic_slot_status(occ):
+                _record_driver(occ)
+            elif _is_called_out_label(occ) and ":" in str(occ):
+                _record_driver(str(occ).split(":", 1)[1])
+
+    return busy_lower
 
 
 def _find_eligible_drivers_for_open_shift(
@@ -788,9 +879,23 @@ def _find_eligible_drivers_for_open_shift(
         )
     )
     all_blks = blocks_list or [
-        (block_res.cycle_dates.week1_start.isoformat(), f"Cycle: {block_res.cycle_dates.window_summary}", block_res, True)
+        (
+            block_res.cycle_dates.week1_start.isoformat(),
+            f"Cycle: {block_res.cycle_dates.window_summary}",
+            block_res,
+            True,
+        )
     ]
     blk_id = block_res.cycle_dates.week1_start.isoformat()
+    target_iso_date = next(
+        (
+            str(iso_val or "").strip()[:10]
+            for d_i, _, _, iso_val in block_res.cycle_dates.day_labels
+            if d_i == day_idx
+        ),
+        (block_res.cycle_dates.week1_start + timedelta(days=day_idx)).isoformat(),
+    )
+    busy_on_target_date = _collect_busy_drivers_on_iso_date(all_blks, target_iso_date)
     eligible: list[tuple[DriverProfile, str, bool]] = []
     target_weekday = _calendar_weekday_for_day_idx(block_res, day_idx)
 
@@ -806,7 +911,10 @@ def _find_eligible_drivers_for_open_shift(
     for d in candidate_drivers:
         if d.status.strip().lower() != "active":
             continue
-        if active_roster_lower is not None and d.name.strip().lower() not in active_roster_lower:
+        if (
+            active_roster_lower is not None
+            and d.name.strip().lower() not in active_roster_lower
+        ):
             continue
         is_fill_in = _is_driver_fill_in(
             d,
@@ -815,12 +923,19 @@ def _find_eligible_drivers_for_open_shift(
         )
         if match_shift_type_only and not is_fill_in and d.shift_type != base_raw_shift:
             continue
-        if requires_two_person and not _is_driver_two_person_qualified(d, result=block_res):
+        if requires_two_person and not _is_driver_two_person_qualified(
+            d, result=block_res
+        ):
             continue
         cur_entry = block_res.driver_lookup.get((d.name, day_idx), ("OFF", "—"))
         if is_worked_driver_lookup_entry(cur_entry):
             continue
-        if "CALLED OUT" in str(cur_entry[0]).upper():
+        if _is_called_out_label(cur_entry[0]):
+            continue
+        if (
+            d.name.strip().lower() in busy_on_target_date
+            or normalize_driver_name(d.name).strip().lower() in busy_on_target_date
+        ):
             continue
         if target_weekday not in d.available_weekdays:
             continue
@@ -848,6 +963,7 @@ def _notify_eligible_drivers_of_open_shift(
     reason_context: str = "New Open Shift Posted",
     blocks_list: list[tuple[str, str, ScheduleResult, bool]] | None = None,
     *,
+    today: date | None = None,
     auth_context: AuthContext | None = None,
     active_roster: Sequence[DriverProfile] | None = None,
     driver_email_map: Mapping[str, str] | None = None,
@@ -859,14 +975,29 @@ def _notify_eligible_drivers_of_open_shift(
     """
     Manager-only broadcast: sends an Open Shift Available email alert to all eligible off-duty drivers
     (excluding drivers who would exceed 6 consecutive working days, or noting them).
+    Blocks broadcasts for past calendar dates (`iso_dt < effective_today`) before any lookup or send.
     """
     require_manager(auth_context)
 
     day_labels = block_res.cycle_dates.day_labels
     _, wk_num, day_lbl, iso_dt = next(
         (d for d in day_labels if d[0] == day_idx),
-        (day_idx, (day_idx // 7) + 1, f"Day {day_idx}", ""),
+        (
+            day_idx,
+            (day_idx // 7) + 1,
+            f"Day {day_idx}",
+            (block_res.cycle_dates.week1_start + timedelta(days=day_idx)).isoformat(),
+        ),
     )
+    effective_today = today if today is not None else get_hub_today()
+    target_iso = str(iso_dt or "").strip()[:10]
+    if not target_iso:
+        raise ValueError(f"Cannot resolve calendar date for day_idx={day_idx}.")
+    if date.fromisoformat(target_iso) < effective_today:
+        raise ValueError(
+            f"Cannot broadcast open shift alert for past date {target_iso} "
+            f"(hub today is {effective_today.isoformat()})."
+        )
     base_shf, _seat_num = _parse_shift_and_seat(raw_shift)
     eligible = _find_eligible_drivers_for_open_shift(
         block_res,
@@ -887,7 +1018,9 @@ def _notify_eligible_drivers_of_open_shift(
     driver_names = [d.name for d, _, _ in target_pool]
     _, _, human_hours = SHIFT_TIME_WINDOWS.get(base_shf, ("", "", raw_shift))
 
-    subject = f"🚐 Open {raw_shift} Shift Available: {day_lbl} ({iso_dt}) • Van {vehicle_id}"
+    subject = (
+        f"🚐 Open {raw_shift} Shift Available: {day_lbl} ({iso_dt}) • Van {vehicle_id}"
+    )
     body = (
         f"Hello Fleet Hub {raw_shift} Team ({', '.join(driver_names) or 'Available Drivers'}),\n\n"
         f"An open shift is now available to claim in the Fleet Hub Driver Portal:\n\n"
@@ -942,7 +1075,11 @@ def _notify_on_new_driver_request(
     d1_em = email_map.get(req.driver1)
     if d1_em:
         recipients.append(d1_em)
-    if req.driver2 and not is_open_shift_entity(req.driver2) and not _is_time_off_request(req.driver2, req.notes):
+    if (
+        req.driver2
+        and not is_open_shift_entity(req.driver2)
+        and not _is_time_off_request(req.driver2, req.notes)
+    ):
         d2_em = email_map.get(req.driver2)
         if d2_em:
             recipients.append(d2_em)
@@ -953,22 +1090,28 @@ def _notify_on_new_driver_request(
         else (
             "Shift Giveaway Request"
             if _is_shift_giveaway_request(req)
-            else ("Open Shift Pickup" if req.openShiftRequestMode == "pickup" else "2-Way Shift Swap")
+            else (
+                "Open Shift Pickup"
+                if req.openShiftRequestMode == "pickup"
+                else "2-Way Shift Swap"
+            )
         )
     )
     consec_flag = (
-        _check_swap_request_consecutive_flag(req, blocks_list)
-        if blocks_list
-        else None
+        _check_swap_request_consecutive_flag(req, blocks_list) if blocks_list else None
     )
     qual_flag = (
         _check_swap_request_qualification_flag(req, blocks_list)
         if blocks_list
         else None
     )
-    flag_line = f"\n⚠️ FATIGUE GUARDRAIL FLAG (>6 Consecutive Days): {consec_flag}\n" if consec_flag else ""
+    flag_line = (
+        f"\n⚠️ FATIGUE GUARDRAIL FLAG (>6 Consecutive Days): {consec_flag}\n"
+        if consec_flag
+        else ""
+    )
     if qual_flag:
-        flag_line += f"\n{qual_flag}\n" ""
+        flag_line += f"\n{qual_flag}\n"
 
     subject = f"📨 New {req_type_str} Submitted ({req.id}): {req.driver1} — Cycle {req.weekOf}"
     body = (
@@ -1047,9 +1190,7 @@ def send_status_notification_email(
         and not _is_time_off_request(driver2_raw, notes)
     )
     recipient2 = (
-        (email_map.get(driver2) or email_map.get(driver2_raw))
-        if has_partner
-        else None
+        (email_map.get(driver2) or email_map.get(driver2_raw)) if has_partner else None
     )
 
     recipients: list[str] = []
@@ -1097,4 +1238,3 @@ def send_status_notification_email(
 
 
 _notify_on_swap_status_change = send_status_notification_email
-
