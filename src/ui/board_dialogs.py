@@ -46,6 +46,7 @@ from src.models import (
     MAX_CONSECUTIVE_DAYS_LIMIT,
     DriverProfile,
     ScheduleResult,
+    get_hub_today,
     normalize_driver_name,
 )
 from src.schedule_diff import ScheduleDiffReport
@@ -259,6 +260,7 @@ def _render_open_shift_pickup_body(
     published_blocks: list[tuple[str, str, ScheduleResult, bool]] | None = None,
     key_prefix: str = "iboard",
     flash_notice_target: str | None = None,
+    today: date | None = None,
 ) -> None:
     """
     Renders the Driver PIN–gated open-shift pickup confirmation workflow (`D-009`).
@@ -291,6 +293,15 @@ def _render_open_shift_pickup_body(
         f"**Target Shift:** {day_lbl} (Week {wk_num}, `{iso_dt}`) • "
         f"**Van {slot.vehicle_id}** • `{slot.shift_key}`"
     )
+
+    active_today = today if today is not None else get_hub_today()
+    if iso_dt and iso_dt[:10] < active_today.isoformat():
+        st.session_state.pop(PENDING_PICKUP_EVENT_KEY, None)
+        st.error(
+            f"Cannot pick up past-date shift on {day_lbl} ({iso_dt[:10]}). "
+            f"Only today ({active_today.isoformat()}) or future open shifts can be claimed."
+        )
+        return
 
     session_drivers = st.session_state.get("drivers")
     active_roster = _resolve_active_roster_names(
@@ -350,6 +361,7 @@ def _render_open_shift_pickup_body(
             driver_name=selected_driver,
             auth_context=auth_ctx,
             all_blocks=published_blocks,
+            today=active_today,
         )
     except AuthorizationError as exc:
         st.error(str(exc))
@@ -440,6 +452,7 @@ def _render_open_shift_pickup_body(
                     notes=notes,
                     auth_context=auth_ctx,
                     all_blocks=published_blocks,
+                    today=active_today,
                 )
             )
         except AuthorizationError as exc:

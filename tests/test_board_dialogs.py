@@ -280,6 +280,7 @@ def test_pickup_dialog_prompts_driver_selector_and_pin_gate_when_unverified(
         res,
         BoardSlotRef(day_idx=1, vehicle_id="101", shift_key="Morning"),
         key_prefix="test_unverified",
+        today=date(2026, 7, 5),
     )
 
     pin_gate_mock.assert_called_once()
@@ -317,6 +318,7 @@ def test_pickup_dialog_blocks_on_rate_limit(
         res,
         BoardSlotRef(day_idx=1, vehicle_id="101", shift_key="Morning"),
         key_prefix="test_rl",
+        today=date(2026, 7, 5),
     )
 
     assert any("rate limit" in msg.lower() for msg in captured["error"])
@@ -345,6 +347,36 @@ def test_pickup_dialog_blocks_when_db_degraded(
         "read-only" in msg.lower() or "degraded" in msg.lower()
         for msg in captured["error"]
     )
+
+
+def test_pickup_dialog_rejects_past_date_before_driver_pin_gate(
+    isolated_session_state: _AttrDict,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Task 3: Past-date open shift displays past-date error immediately BEFORE Driver PIN gate."""
+    res = _make_schedule()
+    isolated_session_state[SESSION_PASSCODE_VERIFIED_KEY] = True
+    isolated_session_state[SESSION_PASSCODE_VERSION_KEY] = 1
+    isolated_session_state[PENDING_PICKUP_EVENT_KEY] = {
+        "slot": BoardSlotRef(day_idx=1, vehicle_id="101", shift_key="Morning"),
+        "awaiting_pin": True,
+    }
+
+    captured = _patch_basic_streamlit_ui(monkeypatch, selectbox_value="Alice")
+    pin_gate_mock = MagicMock()
+    monkeypatch.setattr("src.ui.board_dialogs._render_driver_pin_gate", pin_gate_mock)
+
+    # Day 1 is 2026-07-06; today=2026-07-07 makes it a past-date shift
+    _render_open_shift_pickup_body(
+        res,
+        BoardSlotRef(day_idx=1, vehicle_id="101", shift_key="Morning"),
+        key_prefix="test_past_date",
+        today=date(2026, 7, 7),
+    )
+
+    assert any("past" in msg.lower() for msg in captured["error"])
+    pin_gate_mock.assert_not_called()
+    assert PENDING_PICKUP_EVENT_KEY not in isolated_session_state
 
 
 def test_live_edit_review_denies_driver_and_unauthenticated(
@@ -509,6 +541,7 @@ def test_pickup_dialog_surfaces_conflict_and_reloads_on_second_rerun(
         res,
         slot,
         key_prefix="test_pconflict",
+        today=date(2026, 7, 5),
     )
     assert any("no longer open" in msg.lower() for msg in captured_p1["error"])
     sync_spy.assert_not_called()
@@ -523,6 +556,7 @@ def test_pickup_dialog_surfaces_conflict_and_reloads_on_second_rerun(
         res,
         slot,
         key_prefix="test_pconflict",
+        today=date(2026, 7, 5),
     )
     sync_spy.assert_called_once()
     assert PENDING_PICKUP_EVENT_KEY not in isolated_session_state
@@ -534,6 +568,7 @@ def test_pickup_dialog_surfaces_conflict_and_reloads_on_second_rerun(
         res,
         slot,
         key_prefix="test_pconflict",
+        today=date(2026, 7, 5),
     )
     assert not captured_p3["error"]
 
@@ -886,6 +921,7 @@ def test_pickup_dialog_verified_driver_submits_pending_request_and_notifies_mana
             res,
             BoardSlotRef(day_idx=1, vehicle_id="101", shift_key="Morning"),
             key_prefix="test_drv_ok",
+            today=date(2026, 7, 5),
         )
 
         assert not captured["error"]
@@ -1185,6 +1221,10 @@ def test_attendance_quick_log_callout_persists_excused_and_sends_redacted_email(
 
     # Mock only external SMTP delivery; keep real _notify_eligible_drivers_of_open_shift
     monkeypatch.setattr(email_mod, "_send_hub_email_notification", _capture_smtp)
+    monkeypatch.setattr("src.models.get_hub_today", lambda: date(2026, 7, 5))
+    monkeypatch.setattr(
+        email_mod, "get_hub_today", lambda: date(2026, 7, 5), raising=False
+    )
 
     captured_ui = _patch_basic_streamlit_ui(
         monkeypatch,
@@ -1481,6 +1521,7 @@ def _run_38b_quick_log_apptest_script(
     from src import attendance_service as att_mod
     from src import database as db_mod
     from src import email_service as em_mod
+    from src import models as models_mod
     from src import swap_routes as sr_mod
     from src.auth import (
         SESSION_MANAGER_EMAIL_KEY,
@@ -1617,6 +1658,9 @@ def _run_38b_quick_log_apptest_script(
     orig_sync = bd_mod._sync_session_schedule_from_db
     orig_send = em_mod._send_hub_email_notification
     orig_email_map = em_mod._get_driver_email_map
+    orig_models_today = models_mod.get_hub_today
+    _has_em_today = hasattr(em_mod, "get_hub_today")
+    orig_em_today = getattr(em_mod, "get_hub_today", None)
 
     db_mod.get_db_session = _local_session  # type: ignore[assignment]
     att_mod.get_db_session = _local_session  # type: ignore[assignment]
@@ -1631,6 +1675,9 @@ def _run_38b_quick_log_apptest_script(
         "Alice": "alice@example.com",
         "Bob": "bob@example.com",
     }
+    models_mod.get_hub_today = lambda: date(2026, 7, 5)  # type: ignore[assignment]
+    if _has_em_today:
+        em_mod.get_hub_today = lambda: date(2026, 7, 5)  # type: ignore[attr-defined]
 
     ev = InteractiveBoardAttendanceEvent(
         event_id=901,
@@ -1663,6 +1710,9 @@ def _run_38b_quick_log_apptest_script(
         bd_mod._sync_session_schedule_from_db = orig_sync
         em_mod._send_hub_email_notification = orig_send
         em_mod._get_driver_email_map = orig_email_map
+        models_mod.get_hub_today = orig_models_today
+        if _has_em_today:
+            em_mod.get_hub_today = orig_em_today  # type: ignore[attr-defined]
         asyncio.run(engine.dispose())
 
 
