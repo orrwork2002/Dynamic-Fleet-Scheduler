@@ -85,6 +85,11 @@ from src.ranking_store import (
     _execute_get_ranking_policy,
     compute_live_ranking_snapshots_db,
 )
+from src.schedule_block_windows import (
+    extract_cycle_dates_from_raw_stacked_blocks,
+    find_overlapping_block_windows,
+    format_primary_overlap_error,
+)
 from src.serialization import (
     _deserialize_schedule_result,
     _rebuild_assignments_and_lookups_from_grid,
@@ -478,6 +483,59 @@ def _shift_schedule_result_to_start_date(
     return shifted
 
 
+def _raw_stacked_block_matches_week_of(
+    raw_block: Mapping[str, Any],
+    week_of: str,
+) -> bool:
+    """Returns True when a persisted raw stacked-block payload matches `week_of`."""
+    raw_id = str(
+        raw_block.get("block_id")
+        or (raw_block.get("cycle_dates") or {}).get("week1_start", "")
+    ).strip()
+    if raw_id == week_of:
+        return True
+    parsed = extract_cycle_dates_from_raw_stacked_blocks([raw_block])
+    return bool(parsed and parsed[0].week1_start.isoformat() == week_of)
+
+
+def _format_stack_window_conflict(
+    stack_cd: CycleDateConfig,
+    primary_cd: CycleDateConfig,
+    stacked_windows: Sequence[CycleDateConfig],
+) -> str | None:
+    """
+    Returns an error message when stacking `stack_cd` overlaps `primary_cd` or partially
+    overlaps any window in `stacked_windows` (re-stacking on an existing stacked block's
+    exact `week1_start` is allowed via `allow_exact_start`), else `None`.
+    """
+    latest_end = max([primary_cd.week2_end, *(w.week2_end for w in stacked_windows)])
+    next_free_start = latest_end + timedelta(days=1)
+    guidance = (
+        f"Pick a Cycle Start on or after **{next_free_start.strftime('%b %d, %Y')}** to stack a new "
+        "2-week block, or use **⚡ Save & Re-Solve Primary Schedule** to change the live cycle."
+    )
+
+    if find_overlapping_block_windows(stack_cd, [primary_cd]):
+        return (
+            f"The selected window ({stack_cd.window_summary}) overlaps the live Primary Active "
+            f"cycle ({primary_cd.window_summary}); stacking there would replace the live schedule. "
+            f"{guidance}"
+        )
+
+    stacked_conflicts = find_overlapping_block_windows(
+        stack_cd,
+        stacked_windows,
+        allow_exact_start=stack_cd.week1_start,
+    )
+    if stacked_conflicts:
+        blk_cd = stacked_conflicts[0]
+        return (
+            f"The selected window ({stack_cd.window_summary}) partially overlaps the stacked "
+            f"block {blk_cd.window_summary}. {guidance}"
+        )
+    return None
+
+
 def _find_stack_window_conflict(
     stack_cd: CycleDateConfig,
     primary_cd: CycleDateConfig,
@@ -491,41 +549,12 @@ def _find_stack_window_conflict(
     that partially overlaps an existing stacked block. Re-stacking on an existing stacked
     block's exact `week1_start` is allowed and updates that block in place.
     """
-    latest_end = max(
-        [
-            primary_cd.week2_end,
-            *(blk[2].cycle_dates.week2_end for blk in published_blocks),
-        ]
-    )
-    next_free_start = latest_end + timedelta(days=1)
-    guidance = (
-        f"Pick a Cycle Start on or after **{next_free_start.strftime('%b %d, %Y')}** to stack a new "
-        "2-week block, or use **⚡ Save & Re-Solve Primary Schedule** to change the live cycle."
-    )
-
-    if (
-        stack_cd.week1_start <= primary_cd.week2_end
-        and stack_cd.week2_end >= primary_cd.week1_start
-    ):
-        return (
-            f"The selected window ({stack_cd.window_summary}) overlaps the live Primary Active "
-            f"cycle ({primary_cd.window_summary}); stacking there would replace the live schedule. "
-            f"{guidance}"
-        )
-
-    for _, _, blk_res, is_primary in published_blocks:
-        blk_cd = blk_res.cycle_dates
-        if is_primary or blk_cd.week1_start == stack_cd.week1_start:
-            continue
-        if (
-            stack_cd.week1_start <= blk_cd.week2_end
-            and stack_cd.week2_end >= blk_cd.week1_start
-        ):
-            return (
-                f"The selected window ({stack_cd.window_summary}) partially overlaps the stacked "
-                f"block {blk_cd.window_summary}. {guidance}"
-            )
-    return None
+    stacked_windows = [
+        blk_res.cycle_dates
+        for _, _, blk_res, is_primary in published_blocks
+        if not is_primary
+    ]
+    return _format_stack_window_conflict(stack_cd, primary_cd, stacked_windows)
 
 
 async def _load_live_ranking_snapshots_for_solve_async(
@@ -756,7 +785,29 @@ def _add_or_update_stacked_schedule_block(
     async def _persist_stacked_block_locked() -> list[dict[str, Any]]:
         await init_db()
         async with get_db_session() as session:
-            # Canonical ascending lock order: Meta(3) -> Meta(5)
+            # Canonical ascending lock order (D-008):
+            # SystemConstraintParamsORM(1) -> Meta(1) -> CycleDateConfigORM(1) -> Meta(3) -> Meta(5)
+            await session.execute(
+                select(SystemConstraintParamsORM)
+                .where(SystemConstraintParamsORM.id == 1)
+                .with_for_update()
+            )
+            await session.execute(
+                select(ActiveScheduleMetadataORM)
+                .where(ActiveScheduleMetadataORM.id == PRIMARY_ACTIVE_META_ID)
+                .with_for_update()
+            )
+            cd_row = (
+                (
+                    await session.execute(
+                        select(CycleDateConfigORM)
+                        .where(CycleDateConfigORM.id == 1)
+                        .with_for_update()
+                    )
+                )
+                .scalars()
+                .first()
+            )
             meta_row, wrapper = await _load_json_meta_row_locked(
                 session, STACKED_BLOCKS_META_ID
             )
@@ -765,13 +816,26 @@ def _add_or_update_stacked_schedule_block(
                 if isinstance(wrapper, dict) and isinstance(wrapper.get("blocks"), list)
                 else []
             )
+
+            # Re-verify against live DB Primary & Stacked windows inside the row lock
+            # so stale-session concurrent stack races cannot slip through.
+            live_primary_cd = (
+                cd_row.to_domain() if cd_row is not None else primary_res.cycle_dates
+            )
+            live_stacked_windows = extract_cycle_dates_from_raw_stacked_blocks(
+                current_raw
+            )
+            db_conflict_msg = _format_stack_window_conflict(
+                target_block.cycle_dates,
+                live_primary_cd,
+                live_stacked_windows,
+            )
+            if db_conflict_msg is not None:
+                raise ValueError(db_conflict_msg)
+
             replaced = False
             for idx, existing in enumerate(current_raw):
-                ex_id = str(
-                    existing.get("block_id")
-                    or (existing.get("cycle_dates") or {}).get("week1_start", "")
-                )
-                if ex_id == new_id:
+                if _raw_stacked_block_matches_week_of(existing, new_id):
                     current_raw[idx] = serialized_new
                     replaced = True
                     break
@@ -924,14 +988,50 @@ def _activate_schedule_result_as_primary(
         await init_db()
         async with get_db_session() as session:
             # Canonical lock order (D-008):
-            # SystemConstraintParamsORM(1) -> DriverProfileORM -> Meta(1) -> Meta(3) -> Meta(4) -> Meta(5)
-            # Lock SystemConstraintParamsORM(1) BEFORE reading `driver_profiles` so concurrent
-            # roster add/remove mutations commit first and stale sessions never resurrect removed drivers.
+            # SystemConstraintParamsORM(1) -> Meta(1) -> Meta(3) -> Meta(4) -> Meta(5)
+            # Lock SystemConstraintParamsORM(1), Meta(1), and Meta(3) BEFORE reading
+            # `driver_profiles` or mutating state so overlap rejections perform 0 DB writes
+            # and stale sessions never resurrect removed drivers.
             await session.execute(
                 select(SystemConstraintParamsORM)
                 .where(SystemConstraintParamsORM.id == 1)
                 .with_for_update()
             )
+            await session.execute(
+                select(ActiveScheduleMetadataORM)
+                .where(ActiveScheduleMetadataORM.id == PRIMARY_ACTIVE_META_ID)
+                .with_for_update()
+            )
+            stk_row, stk_wrapper = await _load_json_meta_row_locked(
+                session, STACKED_BLOCKS_META_ID
+            )
+            existing_stacked: list[dict[str, Any]] = (
+                list(stk_wrapper["blocks"])
+                if isinstance(stk_wrapper, dict)
+                and isinstance(stk_wrapper.get("blocks"), list)
+                else []
+            )
+            live_stacked_windows = extract_cycle_dates_from_raw_stacked_blocks(
+                existing_stacked
+            )
+            overlapping_stacked = find_overlapping_block_windows(
+                target_res.cycle_dates,
+                live_stacked_windows,
+                allow_exact_start=(
+                    target_res.cycle_dates.week1_start
+                    if remove_from_stacked_if_present
+                    else None
+                ),
+            )
+            if overlapping_stacked:
+                raise ValueError(
+                    format_primary_overlap_error(
+                        target_res.cycle_dates,
+                        overlapping_stacked,
+                        action_label="activate Primary schedule",
+                    )
+                )
+
             db_roster = await _load_roster_drivers_from_db(session)
             effective_active_roster = (
                 db_roster if db_roster else list(active_roster_snapshot)
@@ -965,7 +1065,7 @@ def _activate_schedule_result_as_primary(
                 for d in roster_to_persist
             }
 
-            # 1. Single-pass primary state persistence (re-acquires SystemConstraintParams(1) then locks Meta(1))
+            # 1. Single-pass primary state persistence (SystemConstraintParams(1) & Meta(1) already locked)
             await save_persistent_app_state(
                 fleet=target_res.fleet,
                 drivers=roster_to_persist,
@@ -977,25 +1077,12 @@ def _activate_schedule_result_as_primary(
                 auth_context=ctx,
             )
 
-            # 2. Optionally prune activated block from stacked blocks under row lock (`id=3`)
+            # 2. Optionally prune activated block from stacked blocks under held row lock (`id=3`)
             if remove_from_stacked_if_present:
-                stk_row, stk_wrapper = await _load_json_meta_row_locked(
-                    session, STACKED_BLOCKS_META_ID
-                )
-                existing_stacked = (
-                    list(stk_wrapper["blocks"])
-                    if isinstance(stk_wrapper, dict)
-                    and isinstance(stk_wrapper.get("blocks"), list)
-                    else []
-                )
                 remaining_stacked = [
                     b
                     for b in existing_stacked
-                    if str(
-                        b.get("block_id")
-                        or (b.get("cycle_dates") or {}).get("week1_start", "")
-                    )
-                    != target_week_of
+                    if not _raw_stacked_block_matches_week_of(b, target_week_of)
                 ]
                 if len(remaining_stacked) != len(existing_stacked):
                     await _save_json_meta_row_locked(
@@ -1144,7 +1231,8 @@ def _apply_imported_excel_schedule(
         await init_db()
         now_utc = datetime.now(UTC)
         async with get_db_session() as session:
-            # Canonical lock order (D-008): SystemConstraintParamsORM(1) -> Meta(1) -> Meta(4) -> Meta(5)
+            # Canonical lock order (D-008):
+            # SystemConstraintParamsORM(1) -> Meta(1) -> Meta(3) -> Meta(4) -> Meta(5)
             sp_orm = (
                 (
                     await session.execute(
@@ -1167,6 +1255,30 @@ def _apply_imported_excel_schedule(
                 .scalars()
                 .first()
             )
+            _, stk_wrapper = await _load_json_meta_row_locked(
+                session, STACKED_BLOCKS_META_ID
+            )
+            existing_stacked: list[dict[str, Any]] = (
+                list(stk_wrapper["blocks"])
+                if isinstance(stk_wrapper, dict)
+                and isinstance(stk_wrapper.get("blocks"), list)
+                else []
+            )
+            live_stacked_windows = extract_cycle_dates_from_raw_stacked_blocks(
+                existing_stacked
+            )
+            overlapping_stacked = find_overlapping_block_windows(
+                imported_res.cycle_dates,
+                live_stacked_windows,
+            )
+            if overlapping_stacked:
+                raise ValueError(
+                    format_primary_overlap_error(
+                        imported_res.cycle_dates,
+                        overlapping_stacked,
+                        action_label="import Excel schedule as Primary",
+                    )
+                )
 
             cd_stmt = (
                 select(CycleDateConfigORM)
