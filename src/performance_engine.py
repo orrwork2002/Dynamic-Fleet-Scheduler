@@ -1999,7 +1999,7 @@ def compute_data_coverage(
     if total_shifts == 0:
         is_stale = True
         is_incomplete = True
-        warnings.append("No shift data recorded in selected window.")
+        warnings.append("No Samsara shift telemetry recorded in selected window.")
     else:
         ref_date = as_of_date if as_of_date is not None else window.end_date
         if (

@@ -1130,6 +1130,103 @@ def test_zero_shifts_and_zero_scheduled_driver_renders_clean_unavailable_and_no_
     assert all(val == "No prior data" for val in vm.period_deltas.values())
 
 
+def test_scheduled_active_driver_with_zero_samsara_shifts_distinguishes_telemetry_across_all_surfaces(
+    monkeypatch: pytest.MonkeyPatch,
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    _, sf = sqlite_env
+    asyncio.run(_seed_scorecard_fixture(sf))
+
+    async def _seed_dana_schedule_and_tardy() -> None:
+        async with sf() as db:
+            day_labels = ("Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+            for offset, d_lbl in enumerate(day_labels):
+                cal_d = date(2026, 12, 13 + offset)
+                db.add(
+                    AssignmentRecordORM(
+                        day_idx=offset,
+                        week_num=1 if offset < 7 else 2,
+                        day_label=d_lbl,
+                        calendar_date=cal_d.isoformat(),
+                        vehicle="101",
+                        shift="Afternoon",
+                        driver="Dana",
+                    )
+                )
+            db.add(
+                TardinessRecordORM(
+                    week_of="2026-12-13",
+                    day_idx=1,
+                    day_label="Mon",
+                    calendar_date="2026-12-14",
+                    vehicle="101",
+                    shift="Afternoon",
+                    driver="Dana",
+                    minutes_late=12,
+                    is_excused=False,
+                    incident_category="unexcused_tardy",
+                )
+            )
+            await db.commit()
+
+    asyncio.run(_seed_dana_schedule_and_tardy())
+
+    recorded = _install_fake_widgets(
+        monkeypatch,
+        inputs={"scorecard_date_preset": "Last 14 days"},
+    )
+    res = sc_mod.render_driver_scorecard_view(
+        selected_driver_key="scheduler:dana",
+        auth_context=_MGR,
+        session_factory=sf,
+        as_of_date=_TODAY,
+    )
+    assert res is not None
+    vm = res.view_model
+
+    # Intact scheduler attendance metrics despite 0 Samsara telemetry shifts
+    assert vm.total_shifts == 0
+    assert vm.attendance.total_scheduled_shifts == 8
+    assert vm.attendance.effective_scheduled_shifts == 8
+    assert vm.attendance.verified_worked_opportunities == 8
+    assert vm.attendance.unexcused_tardies == 1
+    assert vm.attendance.on_time_pct_text == "87.5%"
+    assert vm.attendance.reliability_pct_text == "93.8%"
+    assert vm.attendance.avg_minutes_late_text == "12.0 min (n=1)"
+    assert vm.productivity.total_shifts == 0
+    assert vm.productivity.raw_avg_driving_hm == "Unavailable"
+
+    # Surface 1: Driver dropdown fallback label (active + archived)
+    driver_select = recorded["selectboxes"]["scorecard_driver_key"]
+    dropdown_label = driver_select["format_func"]("scheduler:dana")
+    assert "(Active · No Samsara shifts in window)" in dropdown_label
+    assert (
+        sc_mod._fallback_driver_option("archived:42").formatted_label
+        == "Archived #42 (Archived · No Samsara shifts in window)"
+    )
+
+    # Surface 2: Coverage warning banner with Samsara wording + scheduler-attendance note
+    assert len(recorded["warnings"]) == 1
+    warning_text = recorded["warnings"][0]
+    assert "No Samsara shift telemetry recorded in selected window." in warning_text
+    assert "scheduler attendance metrics" in warning_text.lower()
+    assert "hub schedule" in warning_text.lower()
+    assert "8 scheduled shift" in warning_text.lower()
+
+    # Surface 3: Header caption distinguishing Samsara telemetry vs Scheduled shifts
+    header_caption = recorded["captions"][0]
+    assert "Samsara days with data: 0" in header_caption
+    assert "Samsara shifts: 0" in header_caption
+    assert "Scheduled shifts: 8" in header_caption
+
+    # Surface 4: Section 4 empty state (preserving "no shift records" case-insensitively)
+    assert any(
+        info == "No shift records (Samsara telemetry) in the selected reporting window."
+        and "no shift records" in info.lower()
+        for info in recorded["infos"]
+    )
+
+
 # ---------------------------------------------------------------------------
 # 6. Repeated Identity Change & Date Range Change (Zero Stale Leakage)
 # ---------------------------------------------------------------------------
