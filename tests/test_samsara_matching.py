@@ -655,7 +655,9 @@ def test_same_sid_shift_date_change_cross_driver_decision_and_new_id_adoption() 
     )
 
 
-def test_rem05_shift_match_decision_collisions_and_cleared_sid_reinsert_blocked() -> None:
+def test_rem05_shift_match_decision_collisions_and_cleared_sid_reinsert_blocked() -> (
+    None
+):
     """REM-05 (44.2-H2): Probes 3a, 3b, 3c, and 4a emit RED issues instead of passing preview."""
     avery = CanonicalDriverIdentity.for_scheduler("Avery")
     dana = CanonicalDriverIdentity.for_scheduler("Dana")
@@ -772,8 +774,12 @@ def test_rem05_shift_match_decision_collisions_and_cleared_sid_reinsert_blocked(
     )
 
     # Probe 3d: Two distinct incoming rows (Avery & Dana) sharing one samsara_shift_id -> RED
-    in_batch_dup_1 = _shift_row(physical_row=2, driver_name="Avery", shift_id="SH-SHARED")
-    in_batch_dup_2 = _shift_row(physical_row=3, driver_name="Dana", shift_id="SH-SHARED")
+    in_batch_dup_1 = _shift_row(
+        physical_row=2, driver_name="Avery", shift_id="SH-SHARED"
+    )
+    in_batch_dup_2 = _shift_row(
+        physical_row=3, driver_name="Dana", shift_id="SH-SHARED"
+    )
     res_3d = match_and_diff_shifts(
         shift_rows=[in_batch_dup_1, in_batch_dup_2],
         resolved_identities=resolved,

@@ -1586,8 +1586,7 @@ def test_34b_real_streamlit_apptest_end_to_end_flows(
     _find_btn_prefix("perf_exc_btn_edit_save_").click().run(timeout=15)
     assert list(at.exception) == []
     assert any(
-        "Edited via AppTest 34b" in str(v)
-        for v in at.dataframe[0].value.values.ravel()
+        "Edited via AppTest 34b" in str(v) for v in at.dataframe[0].value.values.ravel()
     )
 
     # 3. Soft delete selected exception -> immediately removed from active table
@@ -1792,7 +1791,9 @@ def test_rem09_apptest_guards_concurrent_soft_delete_preserves_checkbox_and_refr
 
     def _find_btn(at_inst: Any, prefix: str) -> Any:
         matches = [b for b in at_inst.button if (b.key or "").startswith(prefix)]
-        assert len(matches) == 1, f"Expected 1 button starting with {prefix!r}, got {[b.key for b in at_inst.button]}"
+        assert len(matches) == 1, (
+            f"Expected 1 button starting with {prefix!r}, got {[b.key for b in at_inst.button]}"
+        )
         return matches[0]
 
     at = AppTest.from_function(
@@ -1803,7 +1804,9 @@ def test_rem09_apptest_guards_concurrent_soft_delete_preserves_checkbox_and_refr
     assert list(at.exception) == []
     # Select Alex's exception explicitly
     edit_sb = at.selectbox(key="perf_exc_edit_target_id")
-    alex_idx = next(i for i, opt in enumerate(edit_sb.options) if f"#{alex_id}" in str(opt))
+    alex_idx = next(
+        i for i, opt in enumerate(edit_sb.options) if f"#{alex_id}" in str(opt)
+    )
     edit_sb.select_index(alex_idx).run(timeout=15)
 
     # 1. Edit Alex's note -> post-save dataframe immediately shows 'Alex v2 note'
@@ -1817,7 +1820,9 @@ def test_rem09_apptest_guards_concurrent_soft_delete_preserves_checkbox_and_refr
 
     # 2. Consecutive checkbox toggle right after Save must stick (not be overwritten back to DB value)
     before_punc = bool(at.checkbox(key="perf_exc_edit_excl_punctuality").value)
-    at.checkbox(key="perf_exc_edit_excl_punctuality").set_value(not before_punc).run(timeout=15)
+    at.checkbox(key="perf_exc_edit_excl_punctuality").set_value(not before_punc).run(
+        timeout=15
+    )
     assert bool(at.checkbox(key="perf_exc_edit_excl_punctuality").value) is (
         not before_punc
     ), "Checkbox toggle after save was swallowed by stale loaded_id pop"

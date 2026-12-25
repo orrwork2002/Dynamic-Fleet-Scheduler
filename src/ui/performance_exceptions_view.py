@@ -957,7 +957,9 @@ def _render_edit_and_soft_delete_section(
         st.info("No active performance exceptions in the current view to edit.")
         return None, None, None
 
-    exc_ids = [int(item.record_id) for item in active_exceptions if item.record_id is not None]
+    exc_ids = [
+        int(item.record_id) for item in active_exceptions if item.record_id is not None
+    ]
     exc_by_id = {
         int(item.record_id): item
         for item in active_exceptions

@@ -1291,10 +1291,7 @@ async def test_rem07_print_scrubs_off_window_departed_driver_and_driver_qualifie
 
     # 1. Direct secret scrub check for SQLAlchemy driver-qualified DB URLs (44.4-M1)
     dsn = "postgresql+asyncpg://postgres:SuperSecret99@localhost:5432/fleet_db"
-    assert (
-        scrub_employee_free_text(f"Check {dsn} logs")
-        == REDACTED_UNSAFE_CONTENT_TEXT
-    )
+    assert scrub_employee_free_text(f"Check {dsn} logs") == REDACTED_UNSAFE_CONTENT_TEXT
     assert (
         scrub_employee_free_text("mysql+pymysql://root:pw@127.0.0.1:3306/app")
         == REDACTED_UNSAFE_CONTENT_TEXT

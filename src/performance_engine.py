@@ -1715,8 +1715,7 @@ def reduce_attendance(
             or exc.linked_logical_shift_key is not None
         )
         has_explicit_slot = (
-            exc.scheduled_vehicle_id is not None
-            and exc.scheduled_shift_key is not None
+            exc.scheduled_vehicle_id is not None and exc.scheduled_shift_key is not None
         )
         matched_excused_co = any(
             _matches_event(exc, ev, allow_date_only=not is_worked_shift_link)

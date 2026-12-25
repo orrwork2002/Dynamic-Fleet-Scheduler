@@ -503,9 +503,7 @@ async def _db_update_tardiness_excused(
                 .scalars()
                 .all()
             )
-            return [
-                r for r in sib_rows if normalize_raw_shift(r.shift) == base_shift
-            ]
+            return [r for r in sib_rows if normalize_raw_shift(r.shift) == base_shift]
 
         def _tardy_slot_winner(
             rows: list[TardinessRecordORM],

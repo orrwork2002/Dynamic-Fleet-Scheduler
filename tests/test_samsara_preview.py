@@ -3384,7 +3384,8 @@ async def test_rem04_duplicate_csv1_and_csv3_keys_block_conflict_and_deduplicate
             session,
             [
                 RawCsvUpload(
-                    "drv.csv", _make_csv_bytes(csv1_headers, [c1_row_a, c1_row_conflict])
+                    "drv.csv",
+                    _make_csv_bytes(csv1_headers, [c1_row_a, c1_row_conflict]),
                 )
             ],
             selected_window=FIXTURE_WINDOW,

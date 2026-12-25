@@ -1892,7 +1892,8 @@ async def load_performance_data_bundle_in_session(
             latest_rows = next(iter(batches_map.values()))
             if (
                 len(latest_rows) == 1
-                and latest_rows[0].validation_result is SummaryValidationResult.VALIDATED
+                and latest_rows[0].validation_result
+                is SummaryValidationResult.VALIDATED
             ):
                 resolved[c_key] = latest_rows[0]
         return resolved

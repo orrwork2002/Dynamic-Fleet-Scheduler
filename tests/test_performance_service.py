@@ -2954,9 +2954,7 @@ async def test_rem02_inactive_roster_driver_excluded_from_active_keys_and_snapsh
     assert by_key["scheduler:alice_active"].is_active_roster is True
     assert by_key["scheduler:bob_inactive"].is_active_roster is False
 
-    active_only = filter_and_sort_overview_rows(
-        overview.rows, include_inactive=False
-    )
+    active_only = filter_and_sort_overview_rows(overview.rows, include_inactive=False)
     assert [r.driver_identity.canonical_key for r in active_only] == [
         "scheduler:alice_active"
     ]

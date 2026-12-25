@@ -3677,9 +3677,7 @@ async def _execute_update_call_out_excused(
                 .scalars()
                 .all()
             )
-            return [
-                r for r in sib_rows if normalize_raw_shift(r.shift) == base_shift
-            ]
+            return [r for r in sib_rows if normalize_raw_shift(r.shift) == base_shift]
 
         def _slot_winner(rows: list[CallOutRecordORM]) -> CallOutRecordORM | None:
             if not rows:
