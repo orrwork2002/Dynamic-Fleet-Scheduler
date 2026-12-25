@@ -51,6 +51,7 @@ from src.ui.interactive_board import (
     InteractiveBoardSaveEvent,
     render_interactive_board,
 )
+from src.ui.performance_tab import render_manager_scorecard_shortcut_button
 
 logger = logging.getLogger(__name__)
 
@@ -841,6 +842,15 @@ def _render_master_schedule_section(
             ["🎨 Visual Dispatch Board", "📊 Color-Coded Grid"],
             horizontal=True,
             key=f"{key_prefix}_master_display_mode",
+        )
+
+    if eff_is_manager and hl_driver != "ALL":
+        render_manager_scorecard_shortcut_button(
+            hl_driver,
+            source="Master Schedule Board",
+            button_key=f"perf_master_open_scorecard_{key_prefix}",
+            auth_context=auth_ctx,
+            db_degraded=db_degraded,
         )
 
     component_mode: BoardMode | None = None

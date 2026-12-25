@@ -21,7 +21,8 @@ from typing import Any, cast
 import streamlit as st
 
 from src.auth import AuthContext, AuthorizationError, require_explicit_manager
-from src.performance_models import DateWindow
+from src.models import normalize_driver_name
+from src.performance_models import CanonicalDriverIdentity, DateWindow
 from src.performance_service import SessionFactory
 from src.ui.driver_scorecard_view import render_driver_scorecard_view
 from src.ui.performance_exceptions_view import render_performance_exceptions_view
@@ -179,6 +180,70 @@ def request_performance_navigation(
         window=window,
         source=clean_source,
     )
+
+
+def resolve_scheduler_scorecard_driver_key(driver_name: str) -> str | None:
+    """Resolves a scheduler driver name into its canonical performance scorecard key."""
+    normalized = normalize_driver_name(str(driver_name or "")).strip()
+    if not normalized:
+        return None
+    try:
+        return CanonicalDriverIdentity.for_scheduler(normalized).canonical_key
+    except (TypeError, ValueError):
+        return None
+
+
+def render_manager_scorecard_shortcut_button(
+    driver_name: str,
+    *,
+    source: str,
+    button_key: str,
+    auth_context: AuthContext | None = None,
+    db_degraded: bool = False,
+    label: str | None = None,
+) -> bool:
+    """Renders a Manager-only shortcut button that queues Tab 9 Driver Scorecard navigation."""
+    try:
+        ctx = require_explicit_manager(auth_context)
+    except AuthorizationError:
+        return False
+
+    clean_name = str(driver_name or "").strip()
+    if not clean_name:
+        return False
+
+    canonical_key = resolve_scheduler_scorecard_driver_key(clean_name)
+    btn_label = label or f"📈 Open {clean_name}'s Performance Scorecard"
+    if st.button(
+        btn_label,
+        key=button_key,
+        disabled=db_degraded,
+    ):
+        if canonical_key is None:
+            st.info("Unable to open a performance scorecard for this driver selection.")
+            return False
+        try:
+            request_performance_navigation(
+                cast(MutableMapping[str, Any], st.session_state),
+                subview=SUBVIEW_DRIVER_SCORECARDS,
+                driver_key=canonical_key,
+                source=source,
+                auth_context=ctx,
+            )
+        except AuthorizationError:
+            st.error(
+                "Dispatch Manager authorization is required to view Performance & Rankings."
+            )
+            return False
+        except ValueError:
+            st.info("Unable to open a performance scorecard for this driver selection.")
+            return False
+        st.success(
+            f"Performance Scorecard queued for **{clean_name}** — open the "
+            f"**{PERFORMANCE_TAB_LABEL}** tab (Tab 9) to view it."
+        )
+        return True
+    return False
 
 
 def consume_pending_performance_navigation(
@@ -419,6 +484,8 @@ __all__ = [
     "PerformanceNavigationTarget",
     "PerformanceTabResult",
     "consume_pending_performance_navigation",
+    "render_manager_scorecard_shortcut_button",
     "render_performance_tab",
     "request_performance_navigation",
+    "resolve_scheduler_scorecard_driver_key",
 ]
