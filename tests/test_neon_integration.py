@@ -1235,6 +1235,7 @@ async def test_neon_concurrent_swap_row_locking_and_structured_pto(
             ),
             session=session,
             auth_context=alex_ctx,
+            today=cycle_dates.week1_start,
         )
         await session.commit()
         assert created.status == "Pending"
@@ -1255,6 +1256,7 @@ async def test_neon_concurrent_swap_row_locking_and_structured_pto(
                     session=tx_session,
                     auth_context=_MGR_CTX,
                     dispatch_email=False,
+                    today=cycle_dates.week1_start,
                 )
                 await tx_session.commit()
                 return f"approved:{res_mut.status}"
@@ -1297,6 +1299,7 @@ async def test_neon_concurrent_swap_row_locking_and_structured_pto(
             ),
             session=session,
             auth_context=alex_ctx,
+            today=cycle_dates.week1_start,
         )
         assert pto_created.request.ptoDayIndices == [2, 3]
         assert pto_created.request.vacatedSlots == [
@@ -1309,6 +1312,7 @@ async def test_neon_concurrent_swap_row_locking_and_structured_pto(
             session=session,
             auth_context=_MGR_CTX,
             dispatch_email=False,
+            today=cycle_dates.week1_start,
         )
         await session.commit()
         assert pto_approved.status == "Approved"
@@ -1626,7 +1630,10 @@ async def test_neon_role_enforcement_matrix_and_email_log_isolation(
 
         # Own PIN-verified Driver allowed to submit
         submitted = await submit_swap_request_db(
-            alex_payload, session=session, auth_context=alex_pin_ctx
+            alex_payload,
+            session=session,
+            auth_context=alex_pin_ctx,
+            today=cycle_dates.week1_start,
         )
         await session.commit()
         assert submitted.status == "Pending"
@@ -1855,6 +1862,7 @@ async def test_neon_canonical_lock_order_and_concurrent_roster_writes(
                 ),
                 session=session,
                 auth_context=_MGR_CTX,
+                today=cycle_dates.week1_start,
             )
             await session.commit()
 
@@ -1863,6 +1871,7 @@ async def test_neon_canonical_lock_order_and_concurrent_roster_writes(
             "neon-lock-order-swap-1",
             SwapStatusUpdatePayload(status="Approved"),
             auth_context=_MGR_CTX,
+            today=cycle_dates.week1_start,
         )
         assert approved_swap.status == "Approved"
         assert approved_swap.scheduleUpdated is True
@@ -1875,6 +1884,7 @@ async def test_neon_canonical_lock_order_and_concurrent_roster_writes(
             SwapStatusUpdatePayload(status="Pending"),
             auth_context=_MGR_CTX,
             allow_revert=True,
+            today=cycle_dates.week1_start,
         )
         assert reverted_swap.status == "Pending"
         assert reverted_swap.scheduleUpdated is True
@@ -1900,6 +1910,7 @@ async def test_neon_canonical_lock_order_and_concurrent_roster_writes(
                 SwapStatusUpdatePayload(status="Approved"),
                 session=tx_session,
                 auth_context=_MGR_CTX,
+                today=cycle_dates.week1_start,
             )
             assert mut_res.status == "Approved"
             assert mut_res.emailSent is False
@@ -2379,6 +2390,7 @@ async def test_neon_stale_versions_swap_revert_and_wrong_cycle_guard(
             ),
             session=session,
             auth_context=fresh_alex_ctx,
+            today=cycle_dates.week1_start,
         )
         await update_swap_status_db(
             "neon-revert-swap-1",
@@ -2386,6 +2398,7 @@ async def test_neon_stale_versions_swap_revert_and_wrong_cycle_guard(
             session=session,
             auth_context=_MGR_CTX,
             dispatch_email=False,
+            today=cycle_dates.week1_start,
         )
         await session.commit()
 
@@ -2399,6 +2412,7 @@ async def test_neon_stale_versions_swap_revert_and_wrong_cycle_guard(
                 auth_context=_MGR_CTX,
                 allow_revert=False,
                 dispatch_email=False,
+                today=cycle_dates.week1_start,
             )
 
         # Approved -> Pending with allow_revert=True restores original {1: Alex, 2: Jordan}
@@ -2409,6 +2423,7 @@ async def test_neon_stale_versions_swap_revert_and_wrong_cycle_guard(
             auth_context=_MGR_CTX,
             allow_revert=True,
             dispatch_email=False,
+            today=cycle_dates.week1_start,
         )
         await session.commit()
         assert reverted.status == "Pending"
@@ -2435,6 +2450,7 @@ async def test_neon_stale_versions_swap_revert_and_wrong_cycle_guard(
             session=session,
             auth_context=_MGR_CTX,
             dispatch_email=False,
+            today=cycle_dates.week1_start,
         )
         day1_row = (
             await session.execute(
@@ -2457,33 +2473,52 @@ async def test_neon_stale_versions_swap_revert_and_wrong_cycle_guard(
                 auth_context=_MGR_CTX,
                 allow_revert=True,
                 dispatch_email=False,
+                today=cycle_dates.week1_start,
             )
         await session.rollback()
 
-        # Wrong-cycle weekOf approval raises LookupError without mutating primary assignments
-        await submit_swap_request_db(
-            SwapRequestCreatePayload(
+        # Wrong-cycle weekOf submit fails closed with LookupError (0 rows inserted)
+        with pytest.raises(LookupError, match="2026-11-08"):
+            await submit_swap_request_db(
+                SwapRequestCreatePayload(
+                    id="neon-wrong-cycle-1",
+                    weekOf="2026-11-08",
+                    driver1="Alex",
+                    driver2="TIME OFF",
+                    requestKind="time_off",
+                    ptoDayIndices=[2],
+                    vacatedSlots=[{"day_idx": 2, "shift": "Morning", "vehicle": "102"}],
+                    notes="Different cycle",
+                ),
+                session=session,
+                auth_context=fresh_alex_ctx,
+                today=cycle_dates.week1_start,
+            )
+        # Pre-existing orphaned wrong-cycle approval also raises LookupError without mutating primary assignments
+        session.add(
+            SwapRequest(
                 id="neon-wrong-cycle-1",
+                submittedAt="2026-10-25",
                 weekOf="2026-11-08",
                 driver1="Alex",
                 driver2="TIME OFF",
-                requestKind="time_off",
-                ptoDayIndices=[2],
-                vacatedSlots=[{"day_idx": 2, "shift": "Morning", "vehicle": "102"}],
+                request_kind="time_off",
+                pto_day_indices=[2],
+                vacated_slots=[{"day_idx": 2, "shift": "Morning", "vehicle": "102"}],
                 notes="Different cycle",
-            ),
-            session=session,
-            auth_context=fresh_alex_ctx,
+                status="Pending",
+            )
         )
         await session.flush()
 
-        with pytest.raises(LookupError, match="does not match"):
+        with pytest.raises(LookupError, match="2026-11-08"):
             await update_swap_status_db(
                 "neon-wrong-cycle-1",
                 SwapStatusUpdatePayload(status="Approved"),
                 session=session,
                 auth_context=_MGR_CTX,
                 dispatch_email=False,
+                today=cycle_dates.week1_start,
             )
         await session.rollback()
 
@@ -5433,3 +5468,303 @@ async def test_neon_samsara_free_race_import_vs_exception_mutation_no_deadlock(
             )
             == 1
         )
+
+
+# ==============================================================================
+# TASK 5: POSTGRESQL TWO-SESSION SWAP CONCURRENCY RACES (`swap_concurrency`)
+# ==============================================================================
+
+
+@pytest.mark.asyncio
+async def test_neon_swap_concurrency_duplicate_pending_submits(
+    neon_migrated_factory: tuple[async_sessionmaker[AsyncSession], AsyncEngine, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two PG sessions racing to submit identical Pending swaps serialize on Meta(1)->Meta(3): 1 succeeds, 1 raises SwapConflictError."""
+    factory, schema_engine, schema_name = neon_migrated_factory
+    await _assert_current_schema(schema_engine, schema_name)
+    monkeypatch.setenv("APP_ACCESS_PASSCODE", "neon-conc-dup-2026")
+    fleet, drivers, sys_params, cycle_dates, config, res = _make_two_person_bundle()
+    week_of = cycle_dates.week1_start.isoformat()
+    alex_state = AttrDict()
+
+    async with factory() as session:
+        await save_persistent_app_state(
+            fleet,
+            drivers,
+            sys_params,
+            cycle_dates,
+            config,
+            res,
+            session=session,
+            auth_context=_MGR_CTX,
+        )
+        ok_gate, _ = await authenticate_app_passcode(
+            "neon-conc-dup-2026", session=session, session_state=alex_state
+        )
+        assert ok_gate is True
+        await register_driver_pin(
+            "Alex", "4829", session=session, session_state=alex_state
+        )
+        await session.commit()
+
+    alex_ctx = AuthContext.driver(
+        passcode_version=int(alex_state["app_passcode_version"]),
+        driver_name="Alex",
+        driver_pin_verified=True,
+        driver_pin_version=int(alex_state["verified_driver_pin_version"]),
+    )
+    payload = SwapRequestCreatePayload(
+        weekOf=week_of,
+        driver1="Alex",
+        driver2="Jordan",
+        driver1DayIdx=1,
+        driver1Shift="Morning",
+        driver1Vehicle="102",
+        driver2DayIdx=2,
+        driver2Shift="Morning",
+        driver2Vehicle="102",
+        openShiftRequestMode="swap",
+        notes="Concurrent duplicate submit race",
+    )
+
+    barrier = asyncio.Barrier(2)
+
+    async def _submit_race() -> str:
+        async with factory() as tx_sess:
+            await barrier.wait()
+            try:
+                out = await submit_swap_request_db(
+                    payload,
+                    tx_sess,
+                    auth_context=alex_ctx,
+                    today=cycle_dates.week1_start,
+                )
+                await tx_sess.commit()
+                return f"ok:{out.id}"
+            except SwapConflictError:
+                await tx_sess.rollback()
+                return "conflict"
+
+    outcomes = await asyncio.gather(_submit_race(), _submit_race())
+    ok_outcomes = [o for o in outcomes if o.startswith("ok:")]
+    conflict_outcomes = [o for o in outcomes if o == "conflict"]
+    assert len(ok_outcomes) == 1
+    assert len(conflict_outcomes) == 1
+
+    async with factory() as v_sess:
+        rows = (await v_sess.execute(select(SwapRequest))).scalars().all()
+        assert len(rows) == 1
+        assert rows[0].status == "Pending"
+
+
+@pytest.mark.asyncio
+async def test_neon_swap_concurrency_conflicting_pickups_and_swaps_approve_vs_approve(
+    neon_migrated_factory: tuple[async_sessionmaker[AsyncSession], AsyncEngine, str],
+) -> None:
+    """Two PG sessions racing to approve competing Pending pickups for the same OPEN slot: strictly 1 succeeds, 1 raises SwapConflictError."""
+    factory, schema_engine, schema_name = neon_migrated_factory
+    await _assert_current_schema(schema_engine, schema_name)
+    fleet, drivers, sys_params, cycle_dates, config, res = _make_two_person_bundle()
+    week_of = cycle_dates.week1_start.isoformat()
+    # Add an OPEN slot on Day 5 Van 101 Morning
+    res.grid_lookup[(5, "101", "Morning")] = "OPEN SHIFT"
+
+    async with factory() as session:
+        await save_persistent_app_state(
+            fleet,
+            drivers,
+            sys_params,
+            cycle_dates,
+            config,
+            res,
+            session=session,
+            auth_context=_MGR_CTX,
+        )
+        p_alex = await submit_swap_request_db(
+            SwapRequestCreatePayload(
+                id="neon-race-pick-alex",
+                weekOf=week_of,
+                driver1="Alex",
+                driver2="OPEN SHIFTS",
+                driver2DayIdx=5,
+                driver2Shift="Morning",
+                driver2Vehicle="101",
+            ),
+            session,
+            auth_context=_MGR_CTX,
+            today=cycle_dates.week1_start,
+        )
+        p_jordan = await submit_swap_request_db(
+            SwapRequestCreatePayload(
+                id="neon-race-pick-jordan",
+                weekOf=week_of,
+                driver1="Jordan",
+                driver2="OPEN SHIFTS",
+                driver2DayIdx=5,
+                driver2Shift="Morning",
+                driver2Vehicle="101",
+            ),
+            session,
+            auth_context=_MGR_CTX,
+            today=cycle_dates.week1_start,
+        )
+        await session.commit()
+
+    barrier = asyncio.Barrier(2)
+
+    async def _approve_race(swap_id: str) -> str:
+        async with factory() as tx_sess:
+            await barrier.wait()
+            try:
+                out = await update_swap_status_db(
+                    swap_id,
+                    SwapStatusUpdatePayload(status="Approved"),
+                    tx_sess,
+                    auth_context=_MGR_CTX,
+                    dispatch_email=False,
+                    today=cycle_dates.week1_start,
+                )
+                await tx_sess.commit()
+                return f"approved:{out.id}"
+            except SwapConflictError:
+                await tx_sess.rollback()
+                return f"conflict:{swap_id}"
+
+    outcomes = await asyncio.gather(
+        _approve_race(p_alex.id),
+        _approve_race(p_jordan.id),
+    )
+    approved = [o for o in outcomes if o.startswith("approved:")]
+    conflicts = [o for o in outcomes if o.startswith("conflict:")]
+    assert len(approved) == 1
+    assert len(conflicts) == 1
+
+    async with factory() as v_sess:
+        winner_assign = (
+            await v_sess.execute(
+                select(AssignmentRecordORM).where(
+                    AssignmentRecordORM.day_idx == 5,
+                    AssignmentRecordORM.vehicle == "101",
+                    AssignmentRecordORM.shift == "Morning",
+                )
+            )
+        ).scalar_one()
+        expected_winner = "Alex" if approved[0].endswith(p_alex.id) else "Jordan"
+        assert winner_assign.driver == expected_winner
+        swaps = {
+            r.id: r.status
+            for r in (await v_sess.execute(select(SwapRequest))).scalars().all()
+        }
+        assert sorted(swaps.values()) == ["Approved", "Pending"]
+
+
+@pytest.mark.asyncio
+async def test_neon_swap_concurrency_approve_vs_submit_revalidation_no_deadlock(
+    neon_migrated_factory: tuple[async_sessionmaker[AsyncSession], AsyncEngine, str],
+) -> None:
+    """Two PG sessions racing Approve(SWP-112 moving Alex Day 1 -> Jordan) vs Submit(new giveaway of Alex Day 1) never deadlock."""
+    factory, schema_engine, schema_name = neon_migrated_factory
+    await _assert_current_schema(schema_engine, schema_name)
+    fleet, drivers, sys_params, cycle_dates, config, res = _make_two_person_bundle()
+    week_of = cycle_dates.week1_start.isoformat()
+
+    async with factory() as session:
+        await save_persistent_app_state(
+            fleet,
+            drivers,
+            sys_params,
+            cycle_dates,
+            config,
+            res,
+            session=session,
+            auth_context=_MGR_CTX,
+        )
+        swp112 = await submit_swap_request_db(
+            SwapRequestCreatePayload(
+                id="SWP-112",
+                weekOf=week_of,
+                driver1="Alex",
+                driver2="Jordan",
+                driver1DayIdx=1,
+                driver1Shift="Morning",
+                driver1Vehicle="102",
+                openShiftRequestMode="giveaway",
+            ),
+            session,
+            auth_context=_MGR_CTX,
+            today=cycle_dates.week1_start,
+        )
+        await session.commit()
+
+    barrier = asyncio.Barrier(2)
+
+    async def _approve_112() -> str:
+        async with factory() as tx_sess:
+            await barrier.wait()
+            out = await update_swap_status_db(
+                swp112.id,
+                SwapStatusUpdatePayload(status="Approved"),
+                tx_sess,
+                auth_context=_MGR_CTX,
+                dispatch_email=False,
+                today=cycle_dates.week1_start,
+            )
+            await tx_sess.commit()
+            return f"approved:{out.id}"
+
+    async def _submit_competing() -> str:
+        async with factory() as tx_sess:
+            await barrier.wait()
+            try:
+                out = await submit_swap_request_db(
+                    SwapRequestCreatePayload(
+                        id="SWP-113",
+                        weekOf=week_of,
+                        driver1="Alex",
+                        driver2="D" * 64,
+                        driver1DayIdx=1,
+                        driver1Shift="Morning",
+                        driver1Vehicle="102",
+                        openShiftRequestMode="giveaway",
+                    ),
+                    tx_sess,
+                    auth_context=_MGR_CTX,
+                    today=cycle_dates.week1_start,
+                )
+                await tx_sess.commit()
+                return f"submitted:{out.id}"
+            except SwapConflictError:
+                await tx_sess.rollback()
+                return "submit_conflict"
+
+    approve_out, submit_out = await asyncio.gather(_approve_112(), _submit_competing())
+    assert approve_out == "approved:SWP-112"
+    assert submit_out in ("submit_conflict", "submitted:SWP-113")
+
+    async with factory() as v_sess:
+        slot = (
+            await v_sess.execute(
+                select(AssignmentRecordORM).where(
+                    AssignmentRecordORM.day_idx == 1,
+                    AssignmentRecordORM.vehicle == "102",
+                    AssignmentRecordORM.shift == "Morning",
+                )
+            )
+        ).scalar_one()
+        assert slot.driver == "Jordan"
+
+        if submit_out == "submitted:SWP-113":
+            # If Submit won the lock first, approving SWP-113 now MUST fail closed with SwapConflictError
+            with pytest.raises(SwapConflictError, match="occupied by 'Jordan'"):
+                await update_swap_status_db(
+                    "SWP-113",
+                    SwapStatusUpdatePayload(status="Approved"),
+                    v_sess,
+                    auth_context=_MGR_CTX,
+                    dispatch_email=False,
+                    today=cycle_dates.week1_start,
+                )
+            await v_sess.rollback()
+        else:
+            assert await v_sess.get(SwapRequest, "SWP-113") is None
