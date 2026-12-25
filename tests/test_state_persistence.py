@@ -1479,7 +1479,8 @@ async def test_canonical_lock_order_and_single_id5_lock_across_persistence_trans
 
         return _spied_db_ctx
 
-    # 1. _persist_and_sync_state_async: Meta(1) must be locked BEFORE Meta(5)
+    # 1. _persist_and_sync_state_async: D-008 canonical order
+    #    SystemConstraintParams(1) -> Meta(1) -> Meta(3) -> Meta(5)
     persist_locks: list[tuple[str, int | None]] = []
     with (
         patch.object(sp_mod, "init_db", AsyncMock()),
@@ -1497,10 +1498,12 @@ async def test_canonical_lock_order_and_single_id5_lock_across_persistence_trans
             updated_driver_qual={"Alex": True, "Taylor": False},
             auth_context=_MGR_CTX,
         )
-    meta_ids_persist = [
-        row_id for tbl, row_id in persist_locks if tbl == "active_schedule_metadata"
+    assert persist_locks == [
+        ("system_constraint_params", 1),
+        ("active_schedule_metadata", 1),
+        ("active_schedule_metadata", 3),
+        ("active_schedule_metadata", 5),
     ]
-    assert meta_ids_persist == [1, 5]
 
     # 2. _add_new_driver_to_roster_db:
     #    SystemConstraintParams(1) -> DriverProfileORM -> Meta(1) -> Meta(5) (once!)
@@ -2382,3 +2385,398 @@ def test_build_next_block_schedule_for_stack_wires_db_rankings_and_enforces_rbac
             assert sum(1 for a in legacy_stack.assignments if a.driver == "Alex") == 7
     finally:
         run_async(bg_engine.dispose())
+
+
+# ==============================================================================
+# 11. TASK 9: PRIMARY CYCLE-DATE OVERLAP GUARD IN `_persist_and_sync_state_async`
+# ==============================================================================
+
+
+def _make_d008_lock_spied_db_ctx(
+    session_factory: async_sessionmaker[AsyncSession],
+    lock_events: list[tuple[str, int | None]],
+):
+    """Returns a `get_db_session` replacement that records D-008 `FOR UPDATE` locks."""
+
+    @asynccontextmanager
+    async def _spied_db_ctx():
+        async with session_factory() as sess:
+            orig_execute = sess.execute
+
+            async def _wrapped_execute(statement, *args, **kwargs):
+                if getattr(statement, "_for_update_arg", None) is not None:
+                    compiled_str = str(
+                        statement.compile(compile_kwargs={"literal_binds": True})
+                    ).upper()
+                    if "SYSTEM_CONSTRAINT_PARAMS" in compiled_str:
+                        lock_events.append(("system_constraint_params", 1))
+                    elif "ACTIVE_SCHEDULE_METADATA" in compiled_str:
+                        meta_id: int | None = None
+                        for cand in (1, 2, 3, 4, 5):
+                            if (
+                                f".ID = {cand}" in compiled_str
+                                or f"ID = {cand}" in compiled_str
+                            ):
+                                meta_id = cand
+                                break
+                        lock_events.append(("active_schedule_metadata", meta_id))
+                return await orig_execute(statement, *args, **kwargs)
+
+            sess.execute = _wrapped_execute  # type: ignore[method-assign]
+            yield sess
+
+    return _spied_db_ctx
+
+
+@pytest.mark.parametrize("re_solve", [False, True], ids=["save_only", "re_solve"])
+@pytest.mark.asyncio
+async def test_persist_and_sync_rejects_primary_overlap_with_stacked_block_zero_mutation(
+    re_solve: bool,
+    async_db_engine: AsyncEngine,
+) -> None:
+    """
+    Task 9 (A1): Attempting to persist a Primary schedule whose `cycle_dates` overlaps
+    an existing stacked block in `Meta(3)` fails closed with `ValueError` naming the
+    conflicting block(s), locks in strict D-008 order (`SystemConstraintParamsORM(1) ->
+    Meta(1) -> Meta(3)`), and leaves ZERO DB mutations verified on an independent session.
+    """
+    session_factory = async_sessionmaker(
+        bind=async_db_engine, class_=AsyncSession, expire_on_commit=False
+    )
+
+    fleet, drivers, sys_params, primary_cd, config, primary_res = _make_small_bundle(
+        week1_start=date(2026, 10, 25), cycle_length_days=14
+    )
+    stacked_cd = CycleDateConfig(week1_start=date(2026, 11, 8), cycle_length_days=14)
+    _, _, _, _, _, stacked_res = _make_small_bundle(
+        week1_start=stacked_cd.week1_start, cycle_length_days=14
+    )
+    stacked_serialized = _serialize_schedule_result(
+        stacked_res, block_label=f"Cycle: {stacked_cd.window_summary}"
+    )
+    original_saved_at = datetime(2026, 10, 25, 9, 0, tzinfo=UTC)
+
+    async with session_factory() as seed_sess:
+        seed_sess.add(SystemConstraintParamsORM.from_domain(sys_params, row_id=1))
+        seed_sess.add(CycleDateConfigORM.from_domain(primary_cd, row_id=1))
+        for idx, v in enumerate(fleet):
+            seed_sess.add(VehicleSpecORM.from_domain(v, display_order=idx))
+        await seed_sess.flush()
+        for idx, d in enumerate(drivers):
+            seed_sess.add(
+                DriverProfileORM.from_domain(
+                    d, roster_order=idx, valid_vehicle_ids={"102", "101"}
+                )
+            )
+        await seed_sess.flush()
+        seed_sess.add(AssignmentRecordORM.from_domain(primary_res.assignments[0]))
+        seed_sess.add(
+            ActiveScheduleMetadataORM(
+                id=PRIMARY_ACTIVE_META_ID,
+                status="OPTIMAL",
+                objective_value=10.0,
+                solve_time_seconds=0.1,
+                grid_lookup_serialized={"3|102|Morning": "Alex"},
+                driver_lookup_serialized={"Alex|3": ["Morning", "102"]},
+                saved_at=original_saved_at,
+            )
+        )
+        seed_sess.add(
+            ActiveScheduleMetadataORM(
+                id=STACKED_BLOCKS_META_ID,
+                status="STACKED_BLOCKS (1)",
+                objective_value=0.0,
+                solve_time_seconds=0.0,
+                grid_lookup_serialized={
+                    PAYLOAD_JSON_KEY: json.dumps({"blocks": [stacked_serialized]})
+                },
+                driver_lookup_serialized={},
+                saved_at=original_saved_at,
+            )
+        )
+        seed_sess.add(
+            ActiveScheduleMetadataORM(
+                id=EMAIL_SETTINGS_META_ID,
+                status="SETTINGS",
+                objective_value=0.0,
+                solve_time_seconds=0.0,
+                grid_lookup_serialized={
+                    PAYLOAD_JSON_KEY: json.dumps(
+                        {
+                            "custom_driver_emails": {"Alex": "alex@example.com"},
+                            "smtp_config": {},
+                            "vehicle_crew_sizes": {"102": 1, "101": 2},
+                            "driver_two_person_qualified": {
+                                "Alex": True,
+                                "Taylor": False,
+                            },
+                            "driver_fill_in": {"Alex": False, "Taylor": False},
+                        }
+                    )
+                },
+                driver_lookup_serialized={},
+                saved_at=original_saved_at,
+            )
+        )
+        await seed_sess.commit()
+
+    lock_events: list[tuple[str, int | None]] = []
+    spied_db_ctx = _make_d008_lock_spied_db_ctx(session_factory, lock_events)
+
+    # Candidate Primary cycle (Nov 01 – Nov 14) overlaps stacked block (Nov 08 – Nov 21) by 7 days
+    overlapping_cd = CycleDateConfig(
+        week1_start=date(2026, 11, 1), cycle_length_days=14
+    )
+    mutated_sys_params = SystemConstraintParams(
+        total_driver_headcount=99,
+        morning_drivers_headcount=50,
+        afternoon_drivers_headcount=49,
+    )
+    mutated_drivers = [
+        DriverProfile(
+            name="Alex",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=7,
+            min_wkly=4,
+            max_wkly=5,
+            target_2wk=9,
+            target_w1=5,
+            target_w2=4,
+            two_person_qualified=True,
+        ),
+        drivers[1],
+    ]
+    _, _, _, _, _, fake_solved_res = _make_small_bundle(
+        week1_start=overlapping_cd.week1_start, cycle_length_days=14
+    )
+    fake_solved_res.assignments = [
+        AssignmentRecord(
+            day_idx=0,
+            week_num=1,
+            day_label="Sun 01st",
+            calendar_date="2026-11-01",
+            vehicle="102",
+            shift="Morning",
+            driver="Taylor",
+        )
+    ]
+    fake_solved_res.grid_lookup = {(0, "102", "Morning"): "Taylor"}
+    fake_solved_res.driver_lookup = {("Taylor", 0): ("Morning", "102")}
+
+    with (
+        patch.object(sp_mod, "init_db", AsyncMock()),
+        patch.object(sp_mod, "get_db_session", spied_db_ctx),
+        patch.object(
+            sp_mod.FleetScheduleSolver,
+            "solve",
+            lambda self, anchor_to_reference=False: fake_solved_res,
+        ),
+        pytest.raises(ValueError) as exc_info,
+    ):
+        await sp_mod._persist_and_sync_state_async(
+            re_solve=re_solve,
+            anchor_ref=False,
+            target_fleet=fleet,
+            target_drivers=mutated_drivers,
+            target_sys_params=mutated_sys_params,
+            target_cycle_dates=overlapping_cd,
+            target_config=config,
+            updated_crew_sizes={"102": 2, "101": 1},
+            updated_driver_qual={"Alex": False, "Taylor": True},
+            auth_context=_MGR_CTX,
+        )
+
+    err_msg = str(exc_info.value)
+    assert overlapping_cd.window_summary in err_msg
+    assert stacked_cd.window_summary in err_msg
+    assert "7 days" in err_msg
+
+    # D-008 canonical ascending lock order up to Meta(3), failing closed before Meta(5)
+    assert lock_events == [
+        ("system_constraint_params", 1),
+        ("active_schedule_metadata", 1),
+        ("active_schedule_metadata", 3),
+    ]
+
+    # Verify ZERO DB mutations on an independent session
+    async with session_factory() as verify_sess:
+        cd_row = await verify_sess.get(CycleDateConfigORM, 1)
+        assert cd_row is not None
+        assert cd_row.week1_start == date(2026, 10, 25)
+
+        sp_row = await verify_sess.get(SystemConstraintParamsORM, 1)
+        assert sp_row is not None
+        assert sp_row.total_driver_headcount == 2
+
+        alex_row = await verify_sess.get(DriverProfileORM, "Alex")
+        assert alex_row is not None
+        assert alex_row.min_wkly == 3
+
+        assigns = (
+            (await verify_sess.execute(select(AssignmentRecordORM))).scalars().all()
+        )
+        assert len(assigns) == 1
+        assert assigns[0].day_idx == 3
+        assert assigns[0].driver == "Alex"
+        assert assigns[0].vehicle == "102"
+
+        meta1 = await verify_sess.get(ActiveScheduleMetadataORM, PRIMARY_ACTIVE_META_ID)
+        assert meta1 is not None
+        assert meta1.status == "OPTIMAL"
+        assert meta1.grid_lookup_serialized == {"3|102|Morning": "Alex"}
+        assert meta1.driver_lookup_serialized == {"Alex|3": ["Morning", "102"]}
+        assert sp_mod._normalize_utc_dt(meta1.saved_at) == original_saved_at
+
+        meta3 = await verify_sess.get(ActiveScheduleMetadataORM, STACKED_BLOCKS_META_ID)
+        assert meta3 is not None
+        decoded3 = json.loads(meta3.grid_lookup_serialized[PAYLOAD_JSON_KEY])
+        assert len(decoded3["blocks"]) == 1
+        assert decoded3["blocks"][0]["block_id"] == "2026-11-08"
+
+        meta5 = await verify_sess.get(ActiveScheduleMetadataORM, EMAIL_SETTINGS_META_ID)
+        assert meta5 is not None
+        decoded5 = json.loads(meta5.grid_lookup_serialized[PAYLOAD_JSON_KEY])
+        assert decoded5["vehicle_crew_sizes"] == {"102": 1, "101": 2}
+        assert decoded5["driver_two_person_qualified"] == {
+            "Alex": True,
+            "Taylor": False,
+        }
+
+
+@pytest.mark.asyncio
+async def test_persist_and_sync_names_multiple_overlapping_stacked_blocks_and_allows_non_overlapping(
+    async_db_engine: AsyncEngine,
+) -> None:
+    """
+    Task 9 (A1): Verifies `_persist_and_sync_state_async`:
+    1. Names ALL conflicting stacked blocks when a candidate Primary window overlaps multiple
+       stacked blocks in `Meta(3)`, with zero DB mutations.
+    2. Succeeds cleanly (preserving D-008 lock order `SystemConstraintParamsORM(1) -> Meta(1) ->
+       Meta(3) -> Meta(5)`) when the candidate Primary window does not overlap any stacked block.
+    """
+    session_factory = async_sessionmaker(
+        bind=async_db_engine, class_=AsyncSession, expire_on_commit=False
+    )
+
+    fleet, drivers, sys_params, initial_cd, config, _ = _make_small_bundle(
+        week1_start=date(2026, 9, 27), cycle_length_days=14
+    )
+    stk_a_cd = CycleDateConfig(week1_start=date(2026, 10, 11), cycle_length_days=14)
+    stk_b_cd = CycleDateConfig(week1_start=date(2026, 11, 1), cycle_length_days=14)
+    _, _, _, _, _, stk_a_res = _make_small_bundle(week1_start=stk_a_cd.week1_start)
+    _, _, _, _, _, stk_b_res = _make_small_bundle(week1_start=stk_b_cd.week1_start)
+    stk_a_ser = _serialize_schedule_result(stk_a_res, block_label="Stacked A")
+    stk_b_ser = _serialize_schedule_result(stk_b_res, block_label="Stacked B")
+
+    async with session_factory() as seed_sess:
+        seed_sess.add(SystemConstraintParamsORM.from_domain(sys_params, row_id=1))
+        seed_sess.add(CycleDateConfigORM.from_domain(initial_cd, row_id=1))
+        for idx, v in enumerate(fleet):
+            seed_sess.add(VehicleSpecORM.from_domain(v, display_order=idx))
+        await seed_sess.flush()
+        for idx, d in enumerate(drivers):
+            seed_sess.add(
+                DriverProfileORM.from_domain(
+                    d, roster_order=idx, valid_vehicle_ids={"102", "101"}
+                )
+            )
+        await seed_sess.flush()
+        seed_sess.add(
+            ActiveScheduleMetadataORM(
+                id=PRIMARY_ACTIVE_META_ID,
+                status="OPTIMAL",
+                grid_lookup_serialized={"3|102|Morning": "Alex"},
+                driver_lookup_serialized={"Alex|3": ["Morning", "102"]},
+                saved_at=datetime.now(UTC),
+            )
+        )
+        seed_sess.add(
+            ActiveScheduleMetadataORM(
+                id=STACKED_BLOCKS_META_ID,
+                status="STACKED_BLOCKS (2)",
+                grid_lookup_serialized={
+                    PAYLOAD_JSON_KEY: json.dumps({"blocks": [stk_a_ser, stk_b_ser]})
+                },
+                driver_lookup_serialized={},
+                saved_at=datetime.now(UTC),
+            )
+        )
+        await seed_sess.commit()
+
+    lock_events: list[tuple[str, int | None]] = []
+    spied_db_ctx = _make_d008_lock_spied_db_ctx(session_factory, lock_events)
+
+    # 1. Candidate Oct 20 – Nov 02 overlaps BOTH Stacked A (Oct 11 – Oct 24) and Stacked B (Nov 01 – Nov 14)
+    multi_overlap_cd = CycleDateConfig(
+        week1_start=date(2026, 10, 20), cycle_length_days=14
+    )
+    with (
+        patch.object(sp_mod, "init_db", AsyncMock()),
+        patch.object(sp_mod, "get_db_session", spied_db_ctx),
+        pytest.raises(ValueError) as exc_info,
+    ):
+        await sp_mod._persist_and_sync_state_async(
+            re_solve=False,
+            anchor_ref=False,
+            target_fleet=fleet,
+            target_drivers=drivers,
+            target_sys_params=sys_params,
+            target_cycle_dates=multi_overlap_cd,
+            target_config=config,
+            updated_crew_sizes={"102": 1, "101": 2},
+            updated_driver_qual={"Alex": True, "Taylor": False},
+            auth_context=_MGR_CTX,
+        )
+
+    err_msg = str(exc_info.value)
+    assert stk_a_cd.window_summary in err_msg
+    assert stk_b_cd.window_summary in err_msg
+
+    async with session_factory() as check_unchanged:
+        cd_row = await check_unchanged.get(CycleDateConfigORM, 1)
+        assert cd_row is not None
+        assert cd_row.week1_start == date(2026, 9, 27)
+
+    # 2. Non-overlapping candidate immediately after Stacked B (Nov 15 – Nov 28) succeeds cleanly
+    lock_events.clear()
+    non_overlap_cd = CycleDateConfig(
+        week1_start=date(2026, 11, 15), cycle_length_days=14
+    )
+    with (
+        patch.object(sp_mod, "init_db", AsyncMock()),
+        patch.object(sp_mod, "get_db_session", spied_db_ctx),
+    ):
+        await sp_mod._persist_and_sync_state_async(
+            re_solve=False,
+            anchor_ref=False,
+            target_fleet=fleet,
+            target_drivers=drivers,
+            target_sys_params=sys_params,
+            target_cycle_dates=non_overlap_cd,
+            target_config=config,
+            updated_crew_sizes={"102": 1, "101": 2},
+            updated_driver_qual={"Alex": True, "Taylor": False},
+            auth_context=_MGR_CTX,
+        )
+
+    assert lock_events == [
+        ("system_constraint_params", 1),
+        ("active_schedule_metadata", 1),
+        ("active_schedule_metadata", 3),
+        ("active_schedule_metadata", 5),
+    ]
+
+    async with session_factory() as check_updated:
+        cd_row = await check_updated.get(CycleDateConfigORM, 1)
+        assert cd_row is not None
+        assert cd_row.week1_start == date(2026, 11, 15)
+        meta3 = await check_updated.get(
+            ActiveScheduleMetadataORM, STACKED_BLOCKS_META_ID
+        )
+        assert meta3 is not None
+        decoded3 = json.loads(meta3.grid_lookup_serialized[PAYLOAD_JSON_KEY])
+        assert [b["block_id"] for b in decoded3["blocks"]] == [
+            "2026-10-11",
+            "2026-11-01",
+        ]
