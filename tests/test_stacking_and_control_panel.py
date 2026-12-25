@@ -1712,3 +1712,822 @@ def test_control_panel_forwards_ranking_snapshots_to_stack_and_draft_solves(
     cp_mod._render_control_panel_tab()
     assert len(solver_inits) == 1
     assert solver_inits[0]["ranking_snapshots"] is None
+
+
+# ==============================================================================
+# TASK 10: TRANSACTIONAL OVERLAP GUARDS IN `src/schedule_manager.py`
+# ==============================================================================
+
+
+def _make_task10_schedule_result(
+    week1_start: date,
+    *,
+    status: str = "OPTIMAL",
+    driver_name: str = "Alice",
+    vehicle_id: str = "101",
+    cycle_length_days: int = 14,
+) -> ScheduleResult:
+    """Builds a minimal self-consistent `ScheduleResult` for Task 10 SQLite tests."""
+    from src.models import AssignmentRecord
+
+    cd = CycleDateConfig(week1_start=week1_start, cycle_length_days=cycle_length_days)
+    fleet = [
+        VehicleSpec(
+            vehicle_id=vehicle_id, status="Active", shifts_per_day=2, crew_size=1
+        )
+    ]
+    drivers = [
+        DriverProfile(
+            name="Alice",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=5,
+            min_wkly=3,
+            max_wkly=5,
+            target_2wk=8,
+            target_w1=4,
+            target_w2=4,
+            available_weekdays=[0, 1, 2, 3, 4],
+            two_person_qualified=True,
+        ),
+        DriverProfile(
+            name="Bob",
+            shift_type="Afternoon",
+            status="Active",
+            avail_days_per_wk=5,
+            min_wkly=3,
+            max_wkly=5,
+            target_2wk=8,
+            target_w1=4,
+            target_w2=4,
+            available_weekdays=[0, 1, 2, 3, 4],
+            two_person_qualified=False,
+        ),
+    ]
+    day0_lbl = cd.day_labels[0][2]
+    day0_iso = week1_start.isoformat()
+    return ScheduleResult(
+        status=status,
+        objective_value=1.0,
+        solve_time_seconds=0.05,
+        fleet=fleet,
+        system_params=SystemConstraintParams(total_driver_headcount=len(drivers)),
+        cycle_dates=cd,
+        driver_profiles=drivers,
+        assignments=[
+            AssignmentRecord(
+                day_idx=0,
+                week_num=1,
+                day_label=day0_lbl,
+                calendar_date=day0_iso,
+                vehicle=vehicle_id,
+                shift="Morning",
+                driver=driver_name,
+            )
+        ],
+        grid_lookup={(0, vehicle_id, "Morning"): driver_name},
+        driver_lookup={(driver_name, 0): ("Morning", vehicle_id)},
+        config=SolverConfig(),
+    )
+
+
+async def _snapshot_overlap_guard_db(session_factory: Any) -> dict[str, Any]:
+    """Captures authoritative DB state on an independent session to verify 0 mutations."""
+    import json
+
+    from sqlalchemy import select
+
+    from src.database import (
+        ARCHIVE_SNAPSHOTS_META_ID,
+        EMAIL_SETTINGS_META_ID,
+        PAYLOAD_JSON_KEY,
+        PRIMARY_ACTIVE_META_ID,
+        STACKED_BLOCKS_META_ID,
+        ActiveScheduleMetadataORM,
+        AssignmentRecordORM,
+        CycleDateConfigORM,
+        HistoricalCycleRecordORM,
+    )
+
+    async with session_factory() as sess:
+        cd_row = await sess.get(CycleDateConfigORM, 1)
+        cd_snap = (
+            (cd_row.week1_start.isoformat(), int(cd_row.cycle_length_days))
+            if cd_row is not None
+            else None
+        )
+        assigns = [
+            (int(r.day_idx), r.calendar_date, r.vehicle, r.shift, r.driver)
+            for r in (
+                await sess.execute(
+                    select(AssignmentRecordORM).order_by(
+                        AssignmentRecordORM.day_idx,
+                        AssignmentRecordORM.vehicle,
+                        AssignmentRecordORM.shift,
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        ]
+        meta1 = await sess.get(ActiveScheduleMetadataORM, PRIMARY_ACTIVE_META_ID)
+        meta1_snap = (
+            (meta1.status, dict(meta1.grid_lookup_serialized or {}))
+            if meta1 is not None
+            else None
+        )
+        meta3 = await sess.get(ActiveScheduleMetadataORM, STACKED_BLOCKS_META_ID)
+        stacked_snap: list[tuple[str, str]] = []
+        if meta3 is not None and PAYLOAD_JSON_KEY in (
+            meta3.grid_lookup_serialized or {}
+        ):
+            raw_blocks = json.loads(meta3.grid_lookup_serialized[PAYLOAD_JSON_KEY]).get(
+                "blocks", []
+            )
+            stacked_snap = [
+                (
+                    str(
+                        b.get("block_id")
+                        or (b.get("cycle_dates") or {}).get("week1_start", "")
+                    ),
+                    str(b.get("status", "")),
+                )
+                for b in raw_blocks
+            ]
+        meta4 = await sess.get(ActiveScheduleMetadataORM, ARCHIVE_SNAPSHOTS_META_ID)
+        meta4_snap = (
+            dict(meta4.grid_lookup_serialized or {}) if meta4 is not None else None
+        )
+        meta5 = await sess.get(ActiveScheduleMetadataORM, EMAIL_SETTINGS_META_ID)
+        meta5_snap = (
+            dict(meta5.grid_lookup_serialized or {}) if meta5 is not None else None
+        )
+        hist_labels = [
+            r.cycle_label
+            for r in (
+                await sess.execute(
+                    select(HistoricalCycleRecordORM).order_by(
+                        HistoricalCycleRecordORM.record_id
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        ]
+        return {
+            "cycle_dates": cd_snap,
+            "assignments": assigns,
+            "meta1": meta1_snap,
+            "stacked": stacked_snap,
+            "meta4": meta4_snap,
+            "meta5": meta5_snap,
+            "history": hist_labels,
+        }
+
+
+async def _seed_primary_and_stacked_blocks(
+    session_factory: Any,
+    primary_res: ScheduleResult,
+    stacked_results: list[ScheduleResult],
+    mgr_ctx: AuthContext,
+) -> list[dict[str, Any]]:
+    """Seeds Primary (`save_persistent_app_state`) and `Meta(3)` stacked blocks in SQLite."""
+    import json
+    from datetime import UTC, datetime
+
+    from src.database import (
+        PAYLOAD_JSON_KEY,
+        STACKED_BLOCKS_META_ID,
+        ActiveScheduleMetadataORM,
+    )
+    from src.history_store import save_persistent_app_state
+    from src.serialization import _serialize_schedule_result
+
+    serialized_blocks = [
+        _serialize_schedule_result(
+            blk, block_label=f"Cycle: {blk.cycle_dates.window_summary}"
+        )
+        for blk in stacked_results
+    ]
+    async with session_factory() as seed_sess:
+        await save_persistent_app_state(
+            fleet=primary_res.fleet,
+            drivers=primary_res.driver_profiles,
+            system_params=primary_res.system_params,
+            cycle_dates=primary_res.cycle_dates,
+            config=primary_res.config,
+            schedule_result=primary_res,
+            session=seed_sess,
+            auth_context=mgr_ctx,
+        )
+        existing_m3 = await seed_sess.get(
+            ActiveScheduleMetadataORM, STACKED_BLOCKS_META_ID
+        )
+        encoded = {PAYLOAD_JSON_KEY: json.dumps({"blocks": serialized_blocks})}
+        if existing_m3 is not None:
+            existing_m3.status = f"STACKED_BLOCKS ({len(serialized_blocks)})"
+            existing_m3.grid_lookup_serialized = encoded
+            existing_m3.saved_at = datetime.now(UTC)
+        else:
+            seed_sess.add(
+                ActiveScheduleMetadataORM(
+                    id=STACKED_BLOCKS_META_ID,
+                    status=f"STACKED_BLOCKS ({len(serialized_blocks)})",
+                    grid_lookup_serialized=encoded,
+                    driver_lookup_serialized={},
+                    saved_at=datetime.now(UTC),
+                )
+            )
+        await seed_sess.commit()
+    return serialized_blocks
+
+
+def _make_lock_spying_db_ctx(session_factory: Any, lock_events: list[str]) -> Any:
+    """Returns a `get_db_session` replacement that records D-008 `FOR UPDATE` lock order."""
+    from contextlib import asynccontextmanager
+
+    @asynccontextmanager
+    async def _spied_ctx():
+        async with session_factory() as sess:
+            orig_execute = sess.execute
+
+            async def _wrapped_execute(
+                statement: Any, *args: Any, **kwargs: Any
+            ) -> Any:
+                is_for_update = getattr(statement, "_for_update_arg", None) is not None
+                if is_for_update:
+                    compiled = str(
+                        statement.compile(compile_kwargs={"literal_binds": True})
+                    ).upper()
+                    if "SYSTEM_CONSTRAINT_PARAMS" in compiled:
+                        lock_events.append("LOCK:system_constraint_params(1)")
+                    elif "ACTIVE_SCHEDULE_METADATA" in compiled:
+                        for row_id in (1, 2, 3, 4, 5):
+                            if f"ID = {row_id}" in compiled:
+                                lock_events.append(f"LOCK:meta({row_id})")
+                                break
+                    elif "CYCLE_DATE_CONFIGS" in compiled:
+                        lock_events.append("LOCK:cycle_date_configs(1)")
+                return await orig_execute(statement, *args, **kwargs)
+
+            sess.execute = _wrapped_execute  # type: ignore[method-assign]
+            yield sess
+
+    return _spied_ctx
+
+
+@pytest.mark.asyncio
+async def test_draft_primary_publish_overlap_rejected_with_zero_db_mutations(
+    async_db_engine: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Draft Primary publish overlapping a live stacked block is rejected with 0 DB mutations in D-008 order."""
+    from unittest.mock import AsyncMock
+
+    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+    session_factory = async_sessionmaker(
+        bind=async_db_engine, class_=AsyncSession, expire_on_commit=False
+    )
+    mgr_ctx = AuthContext.manager("fleet.manager@example.com", passcode_version=1)
+    primary_res = _make_task10_schedule_result(
+        date(2026, 10, 25), status="LIVE_PRIMARY"
+    )
+    stacked_res = _make_task10_schedule_result(date(2026, 11, 8), status="LIVE_STACKED")
+    raw_stacked = await _seed_primary_and_stacked_blocks(
+        session_factory, primary_res, [stacked_res], mgr_ctx
+    )
+    before = await _snapshot_overlap_guard_db(session_factory)
+
+    state = _FakeSessionState(
+        schedule_result=primary_res,
+        fleet=primary_res.fleet,
+        drivers=primary_res.driver_profiles,
+        stacked_blocks_raw=raw_stacked,
+    )
+    lock_events: list[str] = []
+    pending_coros: list[Any] = []
+
+    monkeypatch.setattr(sm, "st", _FakeStreamlit(state))
+    monkeypatch.setattr(sm, "init_db", AsyncMock())
+    monkeypatch.setattr(
+        sm, "get_db_session", _make_lock_spying_db_ctx(session_factory, lock_events)
+    )
+    monkeypatch.setattr(sm, "run_async", lambda coro: pending_coros.append(coro) or {})
+    monkeypatch.setattr(sm, "_refresh_session_cache_from_db", lambda **_kw: None)
+
+    overlapping_draft = _make_task10_schedule_result(
+        date(2026, 11, 1), status="DRAFT_OVERLAP", driver_name="Bob"
+    )
+    sm._activate_schedule_result_as_primary(
+        overlapping_draft,
+        archive_outgoing=True,
+        outgoing_label="Outgoing Primary",
+        auth_context=mgr_ctx,
+    )
+    assert len(pending_coros) == 1
+    with pytest.raises(ValueError, match="overlaps published stacked block"):
+        await pending_coros.pop()
+
+    after = await _snapshot_overlap_guard_db(session_factory)
+    assert after == before
+    assert lock_events[:3] == [
+        "LOCK:system_constraint_params(1)",
+        "LOCK:meta(1)",
+        "LOCK:meta(3)",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_past_schedule_restore_overlap_rejected_with_zero_db_mutations(
+    async_db_engine: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Past schedule restore overlapping a live stacked block (partial or exact without removal) is rejected with 0 DB mutations."""
+    from unittest.mock import AsyncMock
+
+    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+    session_factory = async_sessionmaker(
+        bind=async_db_engine, class_=AsyncSession, expire_on_commit=False
+    )
+    mgr_ctx = AuthContext.manager("fleet.manager@example.com", passcode_version=1)
+    primary_res = _make_task10_schedule_result(
+        date(2026, 10, 25), status="LIVE_PRIMARY"
+    )
+    stacked_res = _make_task10_schedule_result(date(2026, 11, 8), status="LIVE_STACKED")
+    raw_stacked = await _seed_primary_and_stacked_blocks(
+        session_factory, primary_res, [stacked_res], mgr_ctx
+    )
+    before = await _snapshot_overlap_guard_db(session_factory)
+
+    state = _FakeSessionState(
+        schedule_result=primary_res,
+        fleet=primary_res.fleet,
+        drivers=primary_res.driver_profiles,
+        stacked_blocks_raw=raw_stacked,
+    )
+    lock_events: list[str] = []
+    pending_coros: list[Any] = []
+    monkeypatch.setattr(sm, "st", _FakeStreamlit(state))
+    monkeypatch.setattr(sm, "init_db", AsyncMock())
+    monkeypatch.setattr(
+        sm, "get_db_session", _make_lock_spying_db_ctx(session_factory, lock_events)
+    )
+    monkeypatch.setattr(sm, "run_async", lambda coro: pending_coros.append(coro) or {})
+    monkeypatch.setattr(sm, "_refresh_session_cache_from_db", lambda **_kw: None)
+
+    # 1. Partial overlap with stacked block Nov 08 - Nov 21
+    partial_past = _make_task10_schedule_result(
+        date(2026, 11, 15), status="RESTORED_PARTIAL", driver_name="Bob"
+    )
+    sm._activate_schedule_result_as_primary(
+        partial_past,
+        archive_outgoing=True,
+        preserve_active_roster_profiles=True,
+        auth_context=mgr_ctx,
+    )
+    assert len(pending_coros) == 1
+    with pytest.raises(ValueError, match="overlaps published stacked block"):
+        await pending_coros.pop()
+    assert await _snapshot_overlap_guard_db(session_factory) == before
+
+    # 2. Exact-start overlap when remove_from_stacked_if_present=False
+    exact_past = _make_task10_schedule_result(
+        date(2026, 11, 8), status="RESTORED_EXACT", driver_name="Bob"
+    )
+    sm._activate_schedule_result_as_primary(
+        exact_past,
+        archive_outgoing=True,
+        remove_from_stacked_if_present=False,
+        preserve_active_roster_profiles=True,
+        auth_context=mgr_ctx,
+    )
+    assert len(pending_coros) == 1
+    with pytest.raises(ValueError, match="overlaps published stacked block"):
+        await pending_coros.pop()
+    assert await _snapshot_overlap_guard_db(session_factory) == before
+
+
+@pytest.mark.asyncio
+async def test_stacked_promotion_rejects_overlap_with_other_stacked_and_allows_clean_promotion(
+    async_db_engine: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Promoting a stacked block rejects when it overlaps ANOTHER remaining stacked block (0 DB mutations),
+    and succeeds cleanly when non-overlapping with remaining stacked blocks (atomically pruning itself).
+    """
+    from unittest.mock import AsyncMock
+
+    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+    session_factory = async_sessionmaker(
+        bind=async_db_engine, class_=AsyncSession, expire_on_commit=False
+    )
+    mgr_ctx = AuthContext.manager("fleet.manager@example.com", passcode_version=1)
+    primary_res = _make_task10_schedule_result(
+        date(2026, 10, 25), status="LIVE_PRIMARY"
+    )
+    stk_b1 = _make_task10_schedule_result(
+        date(2026, 11, 8), status="STACKED_B1", driver_name="Bob"
+    )
+    stk_b2_overlap = _make_task10_schedule_result(
+        date(2026, 11, 15), status="STACKED_B2_OVERLAP"
+    )
+
+    # Case A: Legacy DB has two overlapping stacked blocks B1 (Nov 08-21) & B2 (Nov 15-28)
+    raw_overlap = await _seed_primary_and_stacked_blocks(
+        session_factory, primary_res, [stk_b1, stk_b2_overlap], mgr_ctx
+    )
+    before_overlap = await _snapshot_overlap_guard_db(session_factory)
+
+    state = _FakeSessionState(
+        schedule_result=primary_res,
+        fleet=primary_res.fleet,
+        drivers=primary_res.driver_profiles,
+        stacked_blocks_raw=raw_overlap,
+    )
+    lock_events: list[str] = []
+    pending_coros: list[Any] = []
+    monkeypatch.setattr(sm, "st", _FakeStreamlit(state))
+    monkeypatch.setattr(sm, "init_db", AsyncMock())
+    monkeypatch.setattr(
+        sm, "get_db_session", _make_lock_spying_db_ctx(session_factory, lock_events)
+    )
+    monkeypatch.setattr(sm, "run_async", lambda coro: pending_coros.append(coro) or {})
+    monkeypatch.setattr(sm, "_refresh_session_cache_from_db", lambda **_kw: None)
+
+    sm._activate_schedule_result_as_primary(
+        stk_b1,
+        archive_outgoing=True,
+        outgoing_label="Outgoing Before Conflict",
+        remove_from_stacked_if_present=True,
+        preserve_active_roster_profiles=False,
+        auth_context=mgr_ctx,
+    )
+    assert len(pending_coros) == 1
+    with pytest.raises(ValueError, match="Nov 15, 2026"):
+        await pending_coros.pop()
+    assert await _snapshot_overlap_guard_db(session_factory) == before_overlap
+
+    # Case B: Non-overlapping stacked blocks B1 (Nov 08-21) & B3 (Nov 22-Dec 05) -> clean promotion
+    stk_b3_clean = _make_task10_schedule_result(
+        date(2026, 11, 22), status="STACKED_B3_CLEAN"
+    )
+    raw_clean = await _seed_primary_and_stacked_blocks(
+        session_factory, primary_res, [stk_b1, stk_b3_clean], mgr_ctx
+    )
+    state["stacked_blocks_raw"] = raw_clean
+    lock_events.clear()
+
+    sm._activate_schedule_result_as_primary(
+        stk_b1,
+        archive_outgoing=True,
+        outgoing_label="Archived Oct 25 Primary",
+        remove_from_stacked_if_present=True,
+        preserve_active_roster_profiles=False,
+        auth_context=mgr_ctx,
+    )
+    assert len(pending_coros) == 1
+    await pending_coros.pop()
+
+    after_clean = await _snapshot_overlap_guard_db(session_factory)
+    assert after_clean["cycle_dates"] == ("2026-11-08", 14)
+    assert after_clean["stacked"] == [("2026-11-22", "STACKED_B3_CLEAN")]
+    assert "Archived Oct 25 Primary" in after_clean["history"]
+
+
+@pytest.mark.asyncio
+async def test_excel_import_overlap_rejected_with_zero_db_mutations(
+    async_db_engine: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Excel import overlapping a live stacked block (partial or exact) is rejected with 0 DB mutations in D-008 order."""
+    from unittest.mock import AsyncMock
+
+    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+    session_factory = async_sessionmaker(
+        bind=async_db_engine, class_=AsyncSession, expire_on_commit=False
+    )
+    mgr_ctx = AuthContext.manager("fleet.manager@example.com", passcode_version=1)
+    primary_res = _make_task10_schedule_result(
+        date(2026, 10, 25), status="LIVE_PRIMARY"
+    )
+    stacked_res = _make_task10_schedule_result(date(2026, 11, 8), status="LIVE_STACKED")
+    raw_stacked = await _seed_primary_and_stacked_blocks(
+        session_factory, primary_res, [stacked_res], mgr_ctx
+    )
+    before = await _snapshot_overlap_guard_db(session_factory)
+
+    state = _FakeSessionState(
+        schedule_result=primary_res,
+        fleet=primary_res.fleet,
+        drivers=primary_res.driver_profiles,
+        stacked_blocks_raw=raw_stacked,
+    )
+    lock_events: list[str] = []
+    pending_coros: list[Any] = []
+    monkeypatch.setattr(sm, "st", _FakeStreamlit(state))
+    monkeypatch.setattr(sm, "init_db", AsyncMock())
+    monkeypatch.setattr(
+        sm, "get_db_session", _make_lock_spying_db_ctx(session_factory, lock_events)
+    )
+    monkeypatch.setattr(sm, "run_async", lambda coro: pending_coros.append(coro))
+    monkeypatch.setattr(sm, "_refresh_session_cache_from_db", lambda **_kw: None)
+
+    # 1. Partial overlap import -> rejected with 0 DB mutations
+    partial_import = _make_task10_schedule_result(
+        date(2026, 11, 15), status="IMPORTED_PARTIAL", driver_name="Bob"
+    )
+    sm._apply_imported_excel_schedule(
+        partial_import,
+        also_archive_and_sync_history=True,
+        archive_label="Should Not Archive",
+        archive_notes="Overlap test",
+        auth_context=mgr_ctx,
+    )
+    assert len(pending_coros) == 1
+    with pytest.raises(ValueError, match="overlaps published stacked block"):
+        await pending_coros.pop()
+    assert await _snapshot_overlap_guard_db(session_factory) == before
+    assert lock_events[:3] == [
+        "LOCK:system_constraint_params(1)",
+        "LOCK:meta(1)",
+        "LOCK:meta(3)",
+    ]
+
+    # 2. Exact-start overlap import -> rejected (Excel import does not prune stacked blocks)
+    exact_import = _make_task10_schedule_result(
+        date(2026, 11, 8), status="IMPORTED_EXACT", driver_name="Bob"
+    )
+    sm._apply_imported_excel_schedule(
+        exact_import,
+        also_archive_and_sync_history=False,
+        archive_label="",
+        archive_notes="",
+        auth_context=mgr_ctx,
+    )
+    assert len(pending_coros) == 1
+    with pytest.raises(ValueError, match="overlaps published stacked block"):
+        await pending_coros.pop()
+    assert await _snapshot_overlap_guard_db(session_factory) == before
+
+    # 3. Non-overlapping import (Oct 11 - Oct 24) -> succeeds cleanly
+    clean_import = _make_task10_schedule_result(
+        date(2026, 10, 11), status="IMPORTED_CLEAN", driver_name="Bob"
+    )
+    sm._apply_imported_excel_schedule(
+        clean_import,
+        also_archive_and_sync_history=False,
+        archive_label="",
+        archive_notes="",
+        auth_context=mgr_ctx,
+    )
+    assert len(pending_coros) == 1
+    await pending_coros.pop()
+    after_clean = await _snapshot_overlap_guard_db(session_factory)
+    assert after_clean["cycle_dates"] == ("2026-10-11", 14)
+    assert after_clean["stacked"] == [("2026-11-08", "LIVE_STACKED")]
+
+
+@pytest.mark.asyncio
+async def test_stale_session_concurrent_stack_race_rejected_inside_db_lock(
+    async_db_engine: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Concurrent stale-session stack races against live DB Primary (`CycleDateConfigORM(1)`)
+    or live DB Stacked (`Meta(3)`) are rejected inside the D-008 DB lock with 0 DB mutations,
+    while exact-start in-place stacked replacement succeeds.
+    """
+    from unittest.mock import AsyncMock
+
+    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+    session_factory = async_sessionmaker(
+        bind=async_db_engine, class_=AsyncSession, expire_on_commit=False
+    )
+    mgr_ctx = AuthContext.manager("fleet.manager@example.com", passcode_version=1)
+    primary_oct25 = _make_task10_schedule_result(
+        date(2026, 10, 25), status="LIVE_PRIMARY"
+    )
+    concurrent_stacked_nov15 = _make_task10_schedule_result(
+        date(2026, 11, 15), status="CONCURRENT_STACKED"
+    )
+    await _seed_primary_and_stacked_blocks(
+        session_factory, primary_oct25, [concurrent_stacked_nov15], mgr_ctx
+    )
+    before_stacked_race = await _snapshot_overlap_guard_db(session_factory)
+
+    # Manager B's stale session does NOT know about `concurrent_stacked_nov15`
+    stale_state = _FakeSessionState(
+        schedule_result=primary_oct25,
+        fleet=primary_oct25.fleet,
+        drivers=primary_oct25.driver_profiles,
+        stacked_blocks_raw=[],
+    )
+    lock_events: list[str] = []
+    pending_coros: list[Any] = []
+    monkeypatch.setattr(sm, "st", _FakeStreamlit(stale_state))
+    monkeypatch.setattr(sm, "init_db", AsyncMock())
+    monkeypatch.setattr(
+        sm, "get_db_session", _make_lock_spying_db_ctx(session_factory, lock_events)
+    )
+    monkeypatch.setattr(sm, "run_async", lambda coro: pending_coros.append(coro) or [])
+    monkeypatch.setattr(sm, "_refresh_session_cache_from_db", lambda **_kw: None)
+
+    # Case A: Stale session attempts to stack Nov 08 - Nov 21 -> overlaps live DB stacked Nov 15 - Nov 28
+    cand_nov08 = _make_task10_schedule_result(date(2026, 11, 8), status="RACE_STACK")
+    sm._add_or_update_stacked_schedule_block(cand_nov08, auth_context=mgr_ctx)
+    assert len(pending_coros) == 1
+    with pytest.raises(ValueError, match="partially overlaps the stacked block"):
+        await pending_coros.pop()
+    assert await _snapshot_overlap_guard_db(session_factory) == before_stacked_race
+    assert lock_events[:4] == [
+        "LOCK:system_constraint_params(1)",
+        "LOCK:meta(1)",
+        "LOCK:cycle_date_configs(1)",
+        "LOCK:meta(3)",
+    ]
+
+    # Case B: Live DB Primary moved concurrently to Nov 08 - Nov 21 while stale session still sees Oct 25
+    primary_nov08 = _make_task10_schedule_result(
+        date(2026, 11, 8), status="CONCURRENT_PRIMARY"
+    )
+    await _seed_primary_and_stacked_blocks(session_factory, primary_nov08, [], mgr_ctx)
+    before_primary_race = await _snapshot_overlap_guard_db(session_factory)
+    lock_events.clear()
+
+    sm._add_or_update_stacked_schedule_block(cand_nov08, auth_context=mgr_ctx)
+    assert len(pending_coros) == 1
+    with pytest.raises(ValueError, match="overlaps the live Primary Active"):
+        await pending_coros.pop()
+    assert await _snapshot_overlap_guard_db(session_factory) == before_primary_race
+
+    # Case C: Live DB Primary is Oct 25 and Stacked is Nov 08; stale session updates Nov 08 in place
+    existing_nov08 = _make_task10_schedule_result(date(2026, 11, 8), status="OLD_STK")
+    await _seed_primary_and_stacked_blocks(
+        session_factory, primary_oct25, [existing_nov08], mgr_ctx
+    )
+    updated_nov08 = _make_task10_schedule_result(
+        date(2026, 11, 8), status="UPDATED_STK"
+    )
+    sm._add_or_update_stacked_schedule_block(updated_nov08, auth_context=mgr_ctx)
+    assert len(pending_coros) == 1
+    await pending_coros.pop()
+    after_inplace = await _snapshot_overlap_guard_db(session_factory)
+    assert after_inplace["stacked"] == [("2026-11-08", "UPDATED_STK")]
+
+
+@pytest.mark.parametrize(
+    ("role_label", "denied_ctx"),
+    [
+        ("unauthenticated", AuthContext.unauthenticated()),
+        (
+            "driver_with_pin",
+            AuthContext.driver(
+                passcode_version=1,
+                driver_name="Alice",
+                driver_pin_verified=True,
+                driver_pin_version=1,
+            ),
+        ),
+        ("absent_none", None),
+    ],
+)
+@pytest.mark.asyncio
+async def test_schedule_manager_write_paths_auth_denied_zero_db_mutations(
+    role_label: str,
+    denied_ctx: AuthContext | None,
+    async_db_engine: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unauthenticated, Driver, and absent non-manager contexts fail closed with 0 DB mutations on all 4 write paths."""
+    from unittest.mock import AsyncMock
+
+    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+    from src.auth import AuthorizationError
+
+    session_factory = async_sessionmaker(
+        bind=async_db_engine, class_=AsyncSession, expire_on_commit=False
+    )
+    mgr_ctx = AuthContext.manager("fleet.manager@example.com", passcode_version=1)
+    primary_res = _make_task10_schedule_result(
+        date(2026, 10, 25), status="LIVE_PRIMARY"
+    )
+    stacked_res = _make_task10_schedule_result(date(2026, 11, 8), status="LIVE_STACKED")
+    raw_stacked = await _seed_primary_and_stacked_blocks(
+        session_factory, primary_res, [stacked_res], mgr_ctx
+    )
+    before = await _snapshot_overlap_guard_db(session_factory)
+
+    state = _FakeSessionState(
+        schedule_result=primary_res,
+        fleet=primary_res.fleet,
+        drivers=primary_res.driver_profiles,
+        stacked_blocks_raw=raw_stacked,
+    )
+    pending_coros: list[Any] = []
+    monkeypatch.setattr(sm, "st", _FakeStreamlit(state))
+    monkeypatch.setattr(sm, "init_db", AsyncMock())
+    monkeypatch.setattr(
+        sm,
+        "get_db_session",
+        _make_lock_spying_db_ctx(session_factory, []),
+    )
+    monkeypatch.setattr(sm, "run_async", lambda coro: pending_coros.append(coro))
+    monkeypatch.setattr(sm, "_refresh_session_cache_from_db", lambda **_kw: None)
+    monkeypatch.setattr(
+        "src.auth.get_current_auth_context",
+        lambda **_kw: AuthContext.unauthenticated(),
+    )
+
+    candidate = _make_task10_schedule_result(date(2026, 11, 22), status="UNAUTHORIZED")
+    with pytest.raises(AuthorizationError):
+        sm._add_or_update_stacked_schedule_block(candidate, auth_context=denied_ctx)
+    with pytest.raises(AuthorizationError):
+        sm._activate_schedule_result_as_primary(candidate, auth_context=denied_ctx)
+    with pytest.raises(AuthorizationError):
+        sm._apply_imported_excel_schedule(
+            candidate, False, "", "", auth_context=denied_ctx
+        )
+    with pytest.raises(AuthorizationError):
+        sm._remove_stacked_schedule_block("2026-11-08", auth_context=denied_ctx)
+
+    assert pending_coros == [], f"Unexpected DB coroutine for {role_label}"
+    assert await _snapshot_overlap_guard_db(session_factory) == before
+
+
+@pytest.mark.asyncio
+async def test_remove_stacked_schedule_block_always_succeeds_on_overlapping_legacy_db_state(
+    async_db_engine: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    CRITICAL GUARDRAIL 2: `_remove_stacked_schedule_block` MUST NEVER be blocked by overlap guards,
+    allowing managers to safely unpublish conflicting legacy overlapping blocks and then promote cleanly.
+    """
+    from unittest.mock import AsyncMock
+
+    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+    session_factory = async_sessionmaker(
+        bind=async_db_engine, class_=AsyncSession, expire_on_commit=False
+    )
+    mgr_ctx = AuthContext.manager("fleet.manager@example.com", passcode_version=1)
+    primary_res = _make_task10_schedule_result(
+        date(2026, 10, 25), status="LIVE_PRIMARY"
+    )
+    legacy_overlap_with_primary = _make_task10_schedule_result(
+        date(2026, 11, 1), status="LEGACY_OVERLAP"
+    )
+    stacked_next = _make_task10_schedule_result(
+        date(2026, 11, 8), status="STACKED_NEXT", driver_name="Bob"
+    )
+
+    # Seed legacy overlapping DB: Primary Oct 25-Nov 7 overlaps stacked Nov 01-14 which overlaps stacked Nov 08-21
+    raw_legacy = await _seed_primary_and_stacked_blocks(
+        session_factory,
+        primary_res,
+        [legacy_overlap_with_primary, stacked_next],
+        mgr_ctx,
+    )
+    state = _FakeSessionState(
+        schedule_result=primary_res,
+        fleet=primary_res.fleet,
+        drivers=primary_res.driver_profiles,
+        stacked_blocks_raw=raw_legacy,
+    )
+    pending_coros: list[Any] = []
+    monkeypatch.setattr(sm, "st", _FakeStreamlit(state))
+    monkeypatch.setattr(sm, "init_db", AsyncMock())
+    monkeypatch.setattr(
+        sm, "get_db_session", _make_lock_spying_db_ctx(session_factory, [])
+    )
+    monkeypatch.setattr(sm, "run_async", lambda coro: pending_coros.append(coro) or {})
+    monkeypatch.setattr(sm, "_refresh_session_cache_from_db", lambda **_kw: None)
+
+    # Unpublishing the conflicting legacy block MUST always succeed
+    sm._remove_stacked_schedule_block("2026-11-01", auth_context=mgr_ctx)
+    assert len(pending_coros) == 1
+    await pending_coros.pop()
+
+    after_remove = await _snapshot_overlap_guard_db(session_factory)
+    assert after_remove["stacked"] == [("2026-11-08", "STACKED_NEXT")]
+
+    # Once the conflicting legacy block is unpublished, promoting Nov 08-21 succeeds cleanly
+    sm._activate_schedule_result_as_primary(
+        stacked_next,
+        archive_outgoing=False,
+        remove_from_stacked_if_present=True,
+        auth_context=mgr_ctx,
+    )
+    assert len(pending_coros) == 1
+    await pending_coros.pop()
+
+    after_promote = await _snapshot_overlap_guard_db(session_factory)
+    assert after_promote["cycle_dates"] == ("2026-11-08", 14)
+    assert after_promote["stacked"] == []
