@@ -1571,6 +1571,7 @@ async def test_callout_cancellation_details_redacted_for_non_managers_and_exclud
             vehicle_id="102",
             raw_shift="Morning",
             reason_context="Driver Called Out — Shift Vacated to OPEN",
+            today=res.cycle_dates.week1_start,
             auth_context=_MGR_CTX,
             active_roster=drivers,
             driver_email_map={

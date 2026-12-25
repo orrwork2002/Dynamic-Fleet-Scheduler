@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import smtplib
 import ssl
 from datetime import UTC, date, datetime, timedelta
 from email.message import EmailMessage
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Self
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -225,6 +226,7 @@ def test_notify_eligible_drivers_broadcast_role_matrix(
                 day_idx=0,
                 vehicle_id="101",
                 raw_shift="Morning",
+                today=date(2026, 10, 25),
                 auth_context=ctx,
             )
         assert fake_state["email_dispatch_log"] == [], (
@@ -237,6 +239,7 @@ def test_notify_eligible_drivers_broadcast_role_matrix(
         day_idx=0,
         vehicle_id="101",
         raw_shift="Morning",
+        today=date(2026, 10, 25),
         auth_context=ctx,
     )
     assert res["mode"] == "prepared"
@@ -866,6 +869,7 @@ def test_notify_eligible_drivers_uses_base_shift_for_seat2_time_window(
         day_idx=0,
         vehicle_id="101",
         raw_shift="Afternoon (Seat 2)",
+        today=date(2026, 10, 25),
         auth_context=_MGR_CTX,
         driver_email_map={"Jordan": "jordan@example.com"},
     )
@@ -968,6 +972,7 @@ def test_open_shift_email_excludes_removed_driver_on_stale_stacked_block(
         day_idx=0,
         vehicle_id="102",
         raw_shift="Morning",
+        today=date(2026, 11, 8),
         auth_context=_MGR_CTX,
         active_roster=[active_drv],
         driver_email_map={
@@ -1262,3 +1267,384 @@ def test_find_eligible_drivers_overlays_only_unavailable_days_from_stacked_block
         driver_email_map=emails,
     )
     assert [d.name for d, _, _ in elig_d5] == ["DriverA"]
+
+
+# ==============================================================================
+# 8. TASK 8: CROSS-BLOCK ELIGIBILITY, PAST-DATE BLOCKING & DELIVERY-STATUS LOGS
+# ==============================================================================
+
+
+def _make_dec11_cross_block_fixture() -> tuple[
+    list[DriverProfile],
+    dict[str, str],
+    ScheduleResult,
+    ScheduleResult,
+    list[tuple[str, str, ScheduleResult, bool]],
+]:
+    """Builds Block 2 (Dec 9-22) and Block 3 (Dec 10-23) sharing Fri Dec 11."""
+    drv_01 = _make_driver("Driver 01")
+    drv_02 = _make_driver("Driver 02")
+    drv_03 = _make_driver("Driver 03")
+    roster = [drv_01, drv_02, drv_03]
+    emails = {
+        "Driver 01": "driver01@example.com",
+        "Driver 02": "driver02@example.com",
+        "Driver 03": "driver03@example.com",
+    }
+
+    # Block 2: Dec 9-22 -> day_idx=2 is Fri Dec 11
+    b2_fleet = [
+        VehicleSpec(vehicle_id="105", status="Active", shifts_per_day=2, crew_size=2)
+    ]
+    b2_res = ScheduleResult(
+        status="OPTIMAL",
+        objective_value=0.0,
+        solve_time_seconds=0.1,
+        assignments=[],
+        fleet=b2_fleet,
+        driver_profiles=roster,
+        system_params=SystemConstraintParams(),
+        cycle_dates=CycleDateConfig(week1_start=date(2026, 12, 9)),
+        config=SolverConfig(),
+        grid_lookup={
+            (2, "105", "Morning"): "Driver 01",
+            (2, "105", "Morning (Seat 2)"): "CALLED OUT: Driver 03",
+        },
+        driver_lookup={
+            ("Driver 01", 2): ("Morning", "105"),
+            ("Driver 02", 2): ("OFF", "—"),
+            ("Driver 03", 2): ("CALLED OUT (Morning)", "105"),
+        },
+    )
+
+    # Block 3: Dec 10-23 -> day_idx=1 is Fri Dec 11
+    b3_fleet = [
+        VehicleSpec(vehicle_id="763", status="Active", shifts_per_day=2, crew_size=1)
+    ]
+    b3_res = ScheduleResult(
+        status="OPTIMAL",
+        objective_value=0.0,
+        solve_time_seconds=0.1,
+        assignments=[],
+        fleet=b3_fleet,
+        driver_profiles=roster,
+        system_params=SystemConstraintParams(),
+        cycle_dates=CycleDateConfig(week1_start=date(2026, 12, 10)),
+        config=SolverConfig(),
+        grid_lookup={(1, "763", "Morning"): "OPEN (Unfilled)"},
+        driver_lookup={
+            ("Driver 01", 1): ("OFF", "—"),
+            ("Driver 02", 1): ("OFF", "—"),
+            ("Driver 03", 1): ("OFF", "—"),
+        },
+    )
+    all_blks = [
+        ("2026-12-09", "Block 2 (Dec 9–22)", b2_res, False),
+        ("2026-12-10", "Block 3 (Dec 10–23)", b3_res, True),
+    ]
+    return roster, emails, b2_res, b3_res, all_blks
+
+
+def test_open_shift_cross_block_excludes_working_and_called_out_driver_on_same_date(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Driver 01 working Dec 11 AM Van 105 in Block 2 (and Driver 03 called out on Dec 11 in Block 2)
+    must be excluded from Block 3 Dec 11 AM OPEN Van 763 eligibility preview and broadcast,
+    while respecting D-003 (no called-out attribution leaks).
+    """
+    roster, emails, _b2_res, b3_res, all_blks = _make_dec11_cross_block_fixture()
+    fake_state = AttrDict({"email_dispatch_log": []})
+    monkeypatch.setattr(st, "session_state", fake_state)
+    monkeypatch.setattr(
+        email_mod, "_persist_email_dispatch_log_safely", lambda _entry: None
+    )
+
+    eligible = email_mod._find_eligible_drivers_for_open_shift(
+        b3_res,
+        day_idx=1,
+        raw_shift="Morning",
+        match_shift_type_only=True,
+        blocks_list=all_blks,
+        vehicle_id="763",
+        active_roster=roster,
+        driver_email_map=emails,
+    )
+    assert [d.name for d, _, _ in eligible] == ["Driver 02"]
+
+    sent_messages: list[EmailMessage] = []
+
+    class _FakeSMTP:
+        def __init__(self, _host: str, _port: int, timeout: int = 12) -> None:
+            self.timeout = timeout
+
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *_args: object) -> bool:
+            return False
+
+        def ehlo(self) -> None:
+            return None
+
+        def has_extn(self, name: str) -> bool:
+            return name.lower() == "starttls"
+
+        def starttls(self, context: Any = None) -> None:
+            _ = context
+
+        def login(self, _user: str, _pw: str) -> None:
+            return None
+
+        def send_message(self, msg: EmailMessage) -> None:
+            sent_messages.append(msg)
+
+    with patch.object(smtplib, "SMTP", _FakeSMTP):
+        res = email_mod._notify_eligible_drivers_of_open_shift(
+            b3_res,
+            day_idx=1,
+            vehicle_id="763",
+            raw_shift="Morning",
+            reason_context="Open Shift Coverage Needed",
+            blocks_list=all_blks,
+            today=date(2026, 12, 10),
+            auth_context=_MGR_CTX,
+            active_roster=roster,
+            driver_email_map=emails,
+            persisted_smtp_config={
+                "host": "smtp.example.org",
+                "port": 587,
+                "user": "dispatch@example.org",
+                "from_email": "dispatch@example.org",
+            },
+            ephemeral_smtp_password="test-smtp-password",
+            update_session_state=True,
+        )
+
+    assert res["sent"] is True
+    assert res["eligible_drivers"] == ["Driver 02"]
+    assert res["recipients"] == ["driver02@example.com"]
+    assert len(sent_messages) == 1
+    assert sent_messages[0]["To"] == "driver02@example.com"
+    body_text = sent_messages[0].get_content()
+    assert "Driver 01" not in body_text
+    assert "Driver 03" not in body_text
+    assert "CALLED OUT" not in body_text
+    assert "excused" not in body_text.lower()
+    assert "medical" not in body_text.lower()
+
+
+def test_open_shift_past_date_broadcast_fails_closed_zero_smtp_and_log_writes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Past-date open-shift broadcast must fail closed with `ValueError`, issuing 0 SMTP calls
+    and 0 dispatch log writes (both session state and PostgreSQL/SQLite log store).
+    """
+    roster, emails, _b2_res, b3_res, all_blks = _make_dec11_cross_block_fixture()
+    fake_state = AttrDict({"email_dispatch_log": []})
+    monkeypatch.setattr(st, "session_state", fake_state)
+    persisted_entries: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        email_mod,
+        "_persist_email_dispatch_log_safely",
+        lambda entry: persisted_entries.append(entry),
+    )
+
+    smtp_mock = MagicMock()
+    monkeypatch.setattr(email_mod, "get_hub_today", lambda: date(2026, 12, 25))
+    with (
+        patch.object(smtplib, "SMTP", smtp_mock),
+        patch.object(smtplib, "SMTP_SSL", smtp_mock),
+        pytest.raises(ValueError, match="past date"),
+    ):
+        email_mod._notify_eligible_drivers_of_open_shift(
+            b3_res,
+            day_idx=1,  # 2026-12-11 < default get_hub_today() (2026-12-25)
+            vehicle_id="763",
+            raw_shift="Morning",
+            reason_context="Open Shift Coverage Needed",
+            blocks_list=all_blks,
+            auth_context=_MGR_CTX,
+            active_roster=roster,
+            driver_email_map=emails,
+            persisted_smtp_config={
+                "host": "smtp.example.org",
+                "port": 587,
+                "user": "dispatch@example.org",
+                "from_email": "dispatch@example.org",
+            },
+            ephemeral_smtp_password="test-smtp-password",
+            update_session_state=True,
+        )
+
+    # Explicit today=date(2026, 12, 12) also blocks 2026-12-11
+    with (
+        patch.object(smtplib, "SMTP", smtp_mock),
+        patch.object(smtplib, "SMTP_SSL", smtp_mock),
+        pytest.raises(ValueError, match="past date"),
+    ):
+        email_mod._notify_eligible_drivers_of_open_shift(
+            b3_res,
+            day_idx=1,
+            vehicle_id="763",
+            raw_shift="Morning",
+            reason_context="Open Shift Coverage Needed",
+            blocks_list=all_blks,
+            today=date(2026, 12, 12),
+            auth_context=_MGR_CTX,
+            active_roster=roster,
+            driver_email_map=emails,
+            persisted_smtp_config={
+                "host": "smtp.example.org",
+                "port": 587,
+                "user": "dispatch@example.org",
+                "from_email": "dispatch@example.org",
+            },
+            ephemeral_smtp_password="test-smtp-password",
+            update_session_state=True,
+        )
+
+    smtp_mock.assert_not_called()
+    assert fake_state["email_dispatch_log"] == []
+    assert persisted_entries == []
+
+    # Positive control: same-day broadcast (today == 2026-12-11) is allowed
+    same_day_res = email_mod._notify_eligible_drivers_of_open_shift(
+        b3_res,
+        day_idx=1,
+        vehicle_id="763",
+        raw_shift="Morning",
+        reason_context="Open Shift Coverage Needed",
+        blocks_list=all_blks,
+        today=date(2026, 12, 11),
+        auth_context=_MGR_CTX,
+        active_roster=roster,
+        driver_email_map=emails,
+        update_session_state=True,
+    )
+    assert same_day_res["mode"] == "prepared"
+    assert same_day_res["eligible_drivers"] == ["Driver 02"]
+
+
+def test_open_shift_sunday_availability_omission_positive_control(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Tue-Sat driver is omitted on Sun Dec 13 & Sun Dec 20 while Sun-available driver is included."""
+    monkeypatch.setattr(st, "session_state", AttrDict())
+    tue_sat_drv = _make_driver("TueSatDrv", available_weekdays=[2, 3, 4, 5, 6])
+    all_week_drv = _make_driver("AllWeekDrv", available_weekdays=[0, 1, 2, 3, 4, 5, 6])
+    roster = [tue_sat_drv, all_week_drv]
+    emails = {
+        "TueSatDrv": "tuesat@example.com",
+        "AllWeekDrv": "allweek@example.com",
+    }
+    sched = _make_mini_schedule(
+        week1_start=date(2026, 12, 13),  # Sun Dec 13 (day 0), Sun Dec 20 (day 7)
+        drivers=roster,
+        driver_lookup={},
+    )
+
+    elig_dec13 = email_mod._find_eligible_drivers_for_open_shift(
+        sched,
+        day_idx=0,
+        raw_shift="Morning",
+        vehicle_id="101",
+        active_roster=roster,
+        driver_email_map=emails,
+    )
+    assert [d.name for d, _, _ in elig_dec13] == ["AllWeekDrv"]
+
+    elig_dec20 = email_mod._find_eligible_drivers_for_open_shift(
+        sched,
+        day_idx=7,
+        raw_shift="Morning",
+        vehicle_id="101",
+        active_roster=roster,
+        driver_email_map=emails,
+    )
+    assert [d.name for d, _, _ in elig_dec20] == ["AllWeekDrv"]
+
+    elig_tue_dec15 = email_mod._find_eligible_drivers_for_open_shift(
+        sched,
+        day_idx=2,
+        raw_shift="Morning",
+        vehicle_id="101",
+        active_roster=roster,
+        driver_email_map=emails,
+    )
+    assert [d.name for d, _, _ in elig_tue_dec15] == ["TueSatDrv", "AllWeekDrv"]
+
+
+def test_open_shift_invalid_placeholder_sender_logs_error_and_missing_recipients_logs_skipped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Invalid placeholder SMTP sender logs `delivery_status='error'` cleanly without crashing,
+    while missing recipients log `delivery_status='skipped'`.
+    """
+    fake_state = AttrDict({"email_dispatch_log": []})
+    monkeypatch.setattr(st, "session_state", fake_state)
+    persisted_entries: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        email_mod,
+        "_persist_email_dispatch_log_safely",
+        lambda entry: persisted_entries.append(entry),
+    )
+
+    drv = _make_driver("AllWeekDrv")
+    future_sched = _make_mini_schedule(
+        week1_start=date(2026, 12, 27),
+        drivers=[drv],
+        driver_lookup={},
+    )
+
+    smtp_mock = MagicMock()
+    with patch.object(smtplib, "SMTP", smtp_mock):
+        err_res = email_mod._notify_eligible_drivers_of_open_shift(
+            future_sched,
+            day_idx=0,
+            vehicle_id="101",
+            raw_shift="Morning",
+            auth_context=_MGR_CTX,
+            active_roster=[drv],
+            driver_email_map={"AllWeekDrv": "allweek@example.com"},
+            persisted_smtp_config={
+                "host": "smtp.example.org",
+                "port": 587,
+                "user": "dispatch@example.org",
+                "from_email": "invalid-placeholder-sender",
+            },
+            ephemeral_smtp_password="test-smtp-password",
+            update_session_state=True,
+        )
+
+    smtp_mock.assert_not_called()
+    assert err_res["sent"] is False
+    assert err_res["mode"] == "error"
+    assert err_res["log_entry"]["delivery_status"] == "error"
+    assert persisted_entries[-1]["delivery_status"] == "error"
+
+    skip_res = email_mod._notify_eligible_drivers_of_open_shift(
+        future_sched,
+        day_idx=0,
+        vehicle_id="101",
+        raw_shift="Morning",
+        auth_context=_MGR_CTX,
+        active_roster=[drv],
+        driver_email_map={"AllWeekDrv": ""},
+        persisted_smtp_config={
+            "host": "smtp.example.org",
+            "port": 587,
+            "user": "dispatch@example.org",
+            "from_email": "dispatch@example.org",
+        },
+        ephemeral_smtp_password="test-smtp-password",
+        update_session_state=True,
+    )
+
+    assert skip_res["sent"] is False
+    assert skip_res["mode"] == "skipped"
+    assert skip_res["recipients"] == []
+    assert skip_res["log_entry"]["delivery_status"] == "skipped"
+    assert persisted_entries[-1]["delivery_status"] == "skipped"

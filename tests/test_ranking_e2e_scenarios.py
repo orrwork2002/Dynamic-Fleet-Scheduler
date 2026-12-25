@@ -1262,6 +1262,7 @@ async def test_e2e_scenario_5_d003_cross_layer_privacy_and_rbac_denial(
             vehicle_id="101",
             raw_shift="Morning",
             reason_context=REDACTED_OPEN_SHIFT_BROADCAST_CONTEXT,
+            today=_CYCLE_START,
             auth_context=_MGR_CTX,
             driver_email_map={
                 "Alice": "alice@example.com",

@@ -10,7 +10,7 @@ import ssl
 import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from email.message import EmailMessage
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
@@ -48,11 +48,14 @@ from src.models import (
     DriverProfile,
     ScheduleResult,
     _get_vehicle_crew_size,
+    _is_called_out_label,
     _is_driver_fill_in,
     _is_driver_two_person_qualified,
     _parse_shift_and_seat,
     get_default_driver_email_domain,
+    get_hub_today,
     is_open_shift_entity,
+    is_synthetic_slot_status,
     is_worked_driver_lookup_entry,
     normalize_driver_name,
     normalize_raw_shift,
@@ -769,6 +772,54 @@ def _calendar_weekday_for_day_idx(block_res: ScheduleResult, day_idx: int) -> in
     return (target_date.weekday() + 1) % 7
 
 
+def _collect_busy_drivers_on_iso_date(
+    blocks: Sequence[tuple[str, str, ScheduleResult, bool]],
+    target_iso_date: str,
+) -> set[str]:
+    """
+    Returns lowercase normalized names of drivers already working or called out on
+    `target_iso_date` in any published schedule block of `blocks`.
+    """
+    busy_lower: set[str] = set()
+    clean_iso = target_iso_date[:10]
+    if not clean_iso:
+        return busy_lower
+
+    def _record_driver(raw_name: str) -> None:
+        raw_clean = str(raw_name or "").strip()
+        if not raw_clean:
+            return
+        busy_lower.add(raw_clean.lower())
+        norm = normalize_driver_name(raw_clean).strip().lower()
+        if norm:
+            busy_lower.add(norm)
+
+    for _, _, b_res, _ in blocks:
+        matching_day_indices = {
+            d_i
+            for d_i, _, _, iso_val in b_res.cycle_dates.day_labels
+            if str(iso_val or "").strip()[:10] == clean_iso
+        }
+        if not matching_day_indices:
+            continue
+
+        for (drv_key, d_i), entry in b_res.driver_lookup.items():
+            if d_i not in matching_day_indices:
+                continue
+            if is_worked_driver_lookup_entry(entry) or _is_called_out_label(entry[0]):
+                _record_driver(drv_key)
+
+        for (d_i, _veh, _shf), occ in b_res.grid_lookup.items():
+            if d_i not in matching_day_indices:
+                continue
+            if not is_synthetic_slot_status(occ):
+                _record_driver(occ)
+            elif _is_called_out_label(occ) and ":" in str(occ):
+                _record_driver(str(occ).split(":", 1)[1])
+
+    return busy_lower
+
+
 def _find_eligible_drivers_for_open_shift(
     block_res: ScheduleResult,
     day_idx: int,
@@ -836,6 +887,15 @@ def _find_eligible_drivers_for_open_shift(
         )
     ]
     blk_id = block_res.cycle_dates.week1_start.isoformat()
+    target_iso_date = next(
+        (
+            str(iso_val or "").strip()[:10]
+            for d_i, _, _, iso_val in block_res.cycle_dates.day_labels
+            if d_i == day_idx
+        ),
+        (block_res.cycle_dates.week1_start + timedelta(days=day_idx)).isoformat(),
+    )
+    busy_on_target_date = _collect_busy_drivers_on_iso_date(all_blks, target_iso_date)
     eligible: list[tuple[DriverProfile, str, bool]] = []
     target_weekday = _calendar_weekday_for_day_idx(block_res, day_idx)
 
@@ -870,7 +930,12 @@ def _find_eligible_drivers_for_open_shift(
         cur_entry = block_res.driver_lookup.get((d.name, day_idx), ("OFF", "—"))
         if is_worked_driver_lookup_entry(cur_entry):
             continue
-        if "CALLED OUT" in str(cur_entry[0]).upper():
+        if _is_called_out_label(cur_entry[0]):
+            continue
+        if (
+            d.name.strip().lower() in busy_on_target_date
+            or normalize_driver_name(d.name).strip().lower() in busy_on_target_date
+        ):
             continue
         if target_weekday not in d.available_weekdays:
             continue
@@ -898,6 +963,7 @@ def _notify_eligible_drivers_of_open_shift(
     reason_context: str = "New Open Shift Posted",
     blocks_list: list[tuple[str, str, ScheduleResult, bool]] | None = None,
     *,
+    today: date | None = None,
     auth_context: AuthContext | None = None,
     active_roster: Sequence[DriverProfile] | None = None,
     driver_email_map: Mapping[str, str] | None = None,
@@ -909,14 +975,29 @@ def _notify_eligible_drivers_of_open_shift(
     """
     Manager-only broadcast: sends an Open Shift Available email alert to all eligible off-duty drivers
     (excluding drivers who would exceed 6 consecutive working days, or noting them).
+    Blocks broadcasts for past calendar dates (`iso_dt < effective_today`) before any lookup or send.
     """
     require_manager(auth_context)
 
     day_labels = block_res.cycle_dates.day_labels
     _, wk_num, day_lbl, iso_dt = next(
         (d for d in day_labels if d[0] == day_idx),
-        (day_idx, (day_idx // 7) + 1, f"Day {day_idx}", ""),
+        (
+            day_idx,
+            (day_idx // 7) + 1,
+            f"Day {day_idx}",
+            (block_res.cycle_dates.week1_start + timedelta(days=day_idx)).isoformat(),
+        ),
     )
+    effective_today = today if today is not None else get_hub_today()
+    target_iso = str(iso_dt or "").strip()[:10]
+    if not target_iso:
+        raise ValueError(f"Cannot resolve calendar date for day_idx={day_idx}.")
+    if date.fromisoformat(target_iso) < effective_today:
+        raise ValueError(
+            f"Cannot broadcast open shift alert for past date {target_iso} "
+            f"(hub today is {effective_today.isoformat()})."
+        )
     base_shf, _seat_num = _parse_shift_and_seat(raw_shift)
     eligible = _find_eligible_drivers_for_open_shift(
         block_res,

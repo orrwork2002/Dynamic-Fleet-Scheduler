@@ -1264,6 +1264,7 @@ async def test_email_service_rendered_smtp_payloads_zero_canaries(
             vehicle_id="102",
             raw_shift="Morning",
             reason_context="Driver Called Out — Shift Vacated to OPEN",
+            today=_CYCLE_START,
             auth_context=mgr_ctx,
             active_roster=state.drivers,
             driver_email_map=driver_emails,
