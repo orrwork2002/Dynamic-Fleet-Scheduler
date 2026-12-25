@@ -167,6 +167,7 @@ async def create_performance_exception(
     duration_minutes: int | None = None,
     custom_reason: str | None = None,
     notes: str | None = None,
+    today: date | None = None,
     session_factory: SessionFactory | None = None,
 ) -> PerformanceExceptionDTO:
     """Creates a versioned performance exception and its `'create'` audit row atomically."""
@@ -190,6 +191,7 @@ async def create_performance_exception(
             duration_minutes=duration_minutes,
             custom_reason=custom_reason,
             notes=notes,
+            today=today,
         )
 
     return await _run_write(_op, session_factory=session_factory)
@@ -212,6 +214,7 @@ async def update_performance_exception(
     duration_minutes: Any = _UNSET,
     custom_reason: Any = _UNSET,
     notes: Any = _UNSET,
+    today: date | None = None,
     session_factory: SessionFactory | None = None,
 ) -> PerformanceExceptionDTO:
     """Updates an active performance exception under optimistic locking + `'update'` audit."""
@@ -236,6 +239,7 @@ async def update_performance_exception(
             duration_minutes=duration_minutes,
             custom_reason=custom_reason,
             notes=notes,
+            today=today,
         )
 
     return await _run_write(_op, session_factory=session_factory)
@@ -251,6 +255,7 @@ async def reclassify_performance_exception(
     apply_category_defaults: bool = False,
     custom_reason: Any = _UNSET,
     notes: Any = _UNSET,
+    today: date | None = None,
     auth_context: AuthContext | None = None,
     session_factory: SessionFactory | None = None,
 ) -> PerformanceExceptionDTO:
@@ -270,6 +275,7 @@ async def reclassify_performance_exception(
             apply_category_defaults=apply_category_defaults,
             custom_reason=custom_reason,
             notes=notes,
+            today=today,
         )
 
     return await _run_write(_op, session_factory=session_factory)

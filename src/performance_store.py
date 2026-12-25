@@ -251,6 +251,31 @@ def _validate_expected_version(expected_version: int) -> int:
     return int(expected_version)
 
 
+def _resolve_effective_today(today: date | None) -> date:
+    if today is not None and (
+        not isinstance(today, date) or isinstance(today, datetime)
+    ):
+        raise TypeError(
+            f"today must be datetime.date or None, got {type(today).__name__}"
+        )
+    return today if today is not None else get_hub_today()
+
+
+def _guard_future_tardiness_exception(
+    category: PerformanceExceptionCategory,
+    shift_date: date,
+    effective_today: date,
+) -> None:
+    if (
+        category is PerformanceExceptionCategory.TARDINESS
+        and shift_date > effective_today
+    ):
+        raise ValueError(
+            f"Cannot record tardiness exception for future shift date "
+            f"{shift_date.isoformat()} (hub today is {effective_today.isoformat()})."
+        )
+
+
 def parse_canonical_driver_identity(
     canonical_key: str,
     *,
@@ -563,6 +588,7 @@ async def create_performance_exception_in_session(
     duration_minutes: int | None = None,
     custom_reason: str | None = None,
     notes: str | None = None,
+    today: date | None = None,
 ) -> PerformanceExceptionDTO:
     """Creates a `performance_exceptions` row + `'create'` audit log in the same session."""
     ctx = require_explicit_manager(auth_context)
@@ -572,7 +598,9 @@ async def create_performance_exception_in_session(
             f"shift_date must be datetime.date, got {type(shift_date).__name__}"
         )
 
+    effective_today = _resolve_effective_today(today)
     cat = _coerce_category(category)
+    _guard_future_tardiness_exception(cat, shift_date, effective_today)
     resolved_excused = (
         ExceptionExclusionFlags.default_is_excused(cat)
         if is_excused is None
@@ -814,9 +842,11 @@ async def update_performance_exception_in_session(
     duration_minutes: Any = _UNSET,
     custom_reason: Any = _UNSET,
     notes: Any = _UNSET,
+    today: date | None = None,
 ) -> PerformanceExceptionDTO:
     """Optimistically locked update or reclassification of an active exception + audit log."""
     ctx = require_explicit_manager(auth_context)
+    effective_today = _resolve_effective_today(today)
     clean_action = str(action or "").strip().lower()
     if clean_action not in VALID_EXCEPTION_UPDATE_ACTIONS:
         raise ValueError(
@@ -858,6 +888,8 @@ async def update_performance_exception_in_session(
         if category is not None
         else PerformanceExceptionCategory(row.category)
     )
+    if category is not None:
+        _guard_future_tardiness_exception(new_cat, row.shift_date, effective_today)
 
     if is_excused is not None:
         if not isinstance(is_excused, bool):
