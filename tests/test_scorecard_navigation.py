@@ -601,7 +601,7 @@ def test_37a_manager_individual_schedule_shortcut_navigates_to_target_scorecard(
 
     # Click 1: Manager clicks the Individual Schedule scorecard shortcut for Blake
     clicks = 0
-    shortcut_btn = at.button(key="perf_indiv_open_scorecard_mgr_indiv")
+    shortcut_btn = at.button(key="perf_indiv_open_scorecard_mgr_indiv_scheduler:blake")
     shortcut_btn.click().run(timeout=20)
     clicks += 1
 
@@ -802,7 +802,9 @@ def test_37a_stale_nonexistent_driver_from_individual_schedule_degrades_graceful
     at.run(timeout=20)
     assert list(at.exception) == []
 
-    at.button(key="perf_indiv_open_scorecard_mgr_indiv").click().run(timeout=20)
+    at.button(
+        key="perf_indiv_open_scorecard_mgr_indiv_scheduler:ghost former driver"
+    ).click().run(timeout=20)
     assert list(at.exception) == []
     assert at.session_state["perf_active_subview"] == "Driver Scorecards"
     assert at.session_state["scorecard_driver_key"] == "scheduler:ghost former driver"
@@ -1333,10 +1335,14 @@ def test_37b_all_four_origins_navigate_to_driver_b_replacing_prior_driver_a(
         at.button(key="perf_overview_open_row_scheduler:blake").click().run(timeout=20)
         visible_clicks = 1
     elif origin == "individual":
-        at.button(key="perf_indiv_open_scorecard_mgr_indiv").click().run(timeout=20)
+        at.button(
+            key="perf_indiv_open_scorecard_mgr_indiv_scheduler:blake"
+        ).click().run(timeout=20)
         visible_clicks = 2
     elif origin == "master":
-        at.button(key="perf_master_open_scorecard_mgr_master").click().run(timeout=20)
+        at.button(
+            key="perf_master_open_scorecard_mgr_master_scheduler:blake"
+        ).click().run(timeout=20)
         visible_clicks = 2
     else:
         at.button(key="perf_rules_open_scorecard").click().run(timeout=20)
@@ -1393,7 +1399,9 @@ def test_37b_master_board_preserves_readonly_past_and_staged_live_edit_state(
     assert len(at_ro.toggle) == 0
     assert any("master-dispatch-table" in m.value for m in at_ro.markdown)
 
-    at_ro.button(key="perf_master_open_scorecard_mgr_master").click().run(timeout=20)
+    at_ro.button(
+        key="perf_master_open_scorecard_mgr_master_scheduler:blake"
+    ).click().run(timeout=20)
     assert list(at_ro.exception) == []
     assert len(at_ro.toggle) == 0
     assert at_ro.session_state["scorecard_driver_key"] == "scheduler:blake"
@@ -1421,7 +1429,9 @@ def test_37b_master_board_preserves_readonly_past_and_staged_live_edit_state(
         at_live.session_state["_published_schedule_sync_token"] == "rev-token-live-37b"
     )
 
-    at_live.button(key="perf_master_open_scorecard_mgr_master").click().run(timeout=20)
+    at_live.button(
+        key="perf_master_open_scorecard_mgr_master_scheduler:blake"
+    ).click().run(timeout=20)
     assert list(at_live.exception) == []
     assert at_live.session_state["mgr_master_live_edit_toggle"] is True
     assert at_live.session_state["mgr_master_live_edit_was_enabled"] is True
@@ -1562,7 +1572,9 @@ def test_37b_stale_former_driver_from_master_board_degrades_gracefully(
     at.run(timeout=20)
     assert list(at.exception) == []
 
-    at.button(key="perf_master_open_scorecard_mgr_master").click().run(timeout=20)
+    at.button(
+        key="perf_master_open_scorecard_mgr_master_scheduler:ghost former driver"
+    ).click().run(timeout=20)
     assert list(at.exception) == []
     assert at.session_state["perf_active_subview"] == "Driver Scorecards"
     assert at.session_state["scorecard_driver_key"] == "scheduler:ghost former driver"

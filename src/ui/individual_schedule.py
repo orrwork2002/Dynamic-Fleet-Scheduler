@@ -44,6 +44,10 @@ from src.models import (
     normalize_driver_name,
 )
 from src.performance_models import CanonicalDriverIdentity
+from src.schedule_block_windows import (
+    analyze_published_block_coverage,
+    classify_block_role_badge,
+)
 from src.serialization import (
     _build_archived_driver_profile,
     _collect_grid_driver_shift_votes,
@@ -132,9 +136,10 @@ def _render_manager_scorecard_shortcut(
         return
 
     canonical_key = _resolve_scorecard_driver_key(driver_name)
+    shortcut_key_suffix = canonical_key if canonical_key is not None else "invalid"
     if st.button(
         f"📈 Open {driver_name}'s Performance Scorecard",
-        key=f"perf_indiv_open_scorecard_{key_prefix}",
+        key=f"perf_indiv_open_scorecard_{key_prefix}_{shortcut_key_suffix}",
         disabled=db_degraded,
     ):
         if canonical_key is None:
@@ -807,6 +812,12 @@ def _render_individual_driver_schedule_view(
             )
         ]
     )
+    coverage_summary = analyze_published_block_coverage(blocks_to_render)
+    if auth_ctx.is_manager and show_manager_metrics:
+        if coverage_summary.warning_message:
+            st.warning(f"⚠️ {coverage_summary.warning_message}")
+    elif coverage_summary.driver_notice:
+        st.warning(f"⚠️ {coverage_summary.driver_notice}")
     if not driver_name:
         session_roster = list(st.session_state.get("drivers") or [])
         active_roster_profiles = (
@@ -934,11 +945,14 @@ def _render_individual_driver_schedule_view(
         else f"{qual_tag_str}{fill_in_badge} • Avail ({len(prof.available_weekdays)}d): {prof.available_weekdays_label}"
     )
 
-    horizon_lbl = (
-        f"Scheduled ({len(blocks_to_render) * 2}-Week Total)"
-        if len(blocks_to_render) > 1
-        else "2-Week Scheduled Shifts"
-    )
+    if len(blocks_to_render) > 1:
+        horizon_lbl = (
+            f"Scheduled ({coverage_summary.coverage_label} Total)"
+            if coverage_summary.is_contiguous
+            else f"Scheduled ({coverage_summary.coverage_label}{coverage_summary.short_status_suffix})"
+        )
+    else:
+        horizon_lbl = "2-Week Scheduled Shifts"
     if is_fill_in_prof:
         shift_kpi_val = f"{total_scheduled_all} Shifts"
         sub_breakdown = " • ".join(per_block_sub) + " (Fill-In • On-Demand)"
@@ -1047,7 +1061,11 @@ def _render_individual_driver_schedule_view(
         wk_offset = b_idx * 2
         b_tag = f"Block {b_idx + 1} ({b_res.cycle_dates.window_summary})"
         if len(blocks_to_render) > 1:
-            role_tag = "Primary Active Cycle" if is_prim else "Stacked Upcoming Cycle"
+            role_tag = classify_block_role_badge(
+                b_res.cycle_dates,
+                is_primary=is_prim,
+                today=active_today,
+            )
             cls_extra = "" if is_prim else "stacked"
             st.markdown(
                 f"""
@@ -1092,8 +1110,13 @@ def _render_individual_driver_schedule_view(
     combined_indiv_df = (
         pd.concat(all_dfs, ignore_index=True) if len(all_dfs) > 1 else all_dfs[0]
     )
+    table_expander_lbl = (
+        f"📋 View Detailed {coverage_summary.coverage_label} Table View (Color-Coded)"
+        if len(blocks_to_render) > 1
+        else f"📋 View Detailed {len(blocks_to_render[0][2].cycle_dates.day_labels)}-Day Table View (Color-Coded)"
+    )
     with st.expander(
-        f"📋 View Detailed {len(blocks_to_render) * 14}-Day Table View (Color-Coded)",
+        table_expander_lbl,
         expanded=False,
     ):
         st.dataframe(
