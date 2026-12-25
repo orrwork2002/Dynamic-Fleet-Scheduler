@@ -310,7 +310,7 @@ def _fallback_driver_option(canonical_key: str) -> ScorecardDriverOptionDTO:
             display_label=label or clean,
             is_active_roster=True,
             shift_type=None,
-            formatted_label=f"{label or clean} (Active · No shifts in window)",
+            formatted_label=f"{label or clean} (Active · No Samsara shifts in window)",
         )
     if clean.startswith("archived:"):
         arch_id = clean[len("archived:") :].strip()
@@ -320,7 +320,7 @@ def _fallback_driver_option(canonical_key: str) -> ScorecardDriverOptionDTO:
             display_label=label,
             is_active_roster=False,
             shift_type=None,
-            formatted_label=f"{label} (Archived · No shifts in window)",
+            formatted_label=f"{label} (Archived · No Samsara shifts in window)",
         )
     return ScorecardDriverOptionDTO(
         canonical_key=clean,
@@ -776,6 +776,14 @@ def build_driver_scorecard_view_model(
         else "None"
     )
 
+    coverage_warnings = list(cov.warning_messages)
+    if cov.total_shifts == 0 and att.total_scheduled_shifts > 0:
+        coverage_warnings.append(
+            f"Scheduler attendance metrics remain active from the hub schedule "
+            f"({att.total_scheduled_shifts} scheduled shift(s)), even though no "
+            "Samsara telemetry shifts were recorded in this window."
+        )
+
     return DriverScorecardViewModel(
         driver_key=projection.driver_identity.canonical_key,
         display_label=projection.driver_identity.display_label,
@@ -786,7 +794,7 @@ def build_driver_scorecard_view_model(
         latest_shift_date_text=latest_text,
         days_with_data=int(cov.days_with_data),
         total_shifts=int(cov.total_shifts),
-        coverage_warnings=tuple(cov.warning_messages),
+        coverage_warnings=tuple(coverage_warnings),
         attendance=attendance_vm,
         productivity=productivity_vm,
         safety=safety_vm,
@@ -1040,7 +1048,9 @@ def _render_shift_history_and_reason_section(
 
     if not shift_rows:
         _clear_reason_form_state(st.session_state)
-        st.info("No shift records in the selected reporting window.")
+        st.info(
+            "No shift records (Samsara telemetry) in the selected reporting window."
+        )
         return None, None
 
     st.dataframe(
@@ -1473,9 +1483,10 @@ def render_driver_scorecard_view(
     )
     st.caption(
         f"Window: {view_model.window_label} · "
-        f"Days with data: {view_model.days_with_data} · "
-        f"Shifts: {view_model.total_shifts} · "
-        f"Latest shift: {view_model.latest_shift_date_text}"
+        f"Samsara days with data: {view_model.days_with_data} · "
+        f"Samsara shifts: {view_model.total_shifts} · "
+        f"Scheduled shifts: {view_model.attendance.total_scheduled_shifts} · "
+        f"Latest Samsara shift: {view_model.latest_shift_date_text}"
     )
     if view_model.coverage_warnings:
         st.warning(" ".join(view_model.coverage_warnings))
