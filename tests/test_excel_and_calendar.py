@@ -16,6 +16,7 @@ from sqlalchemy import event, select
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from sqlalchemy.pool import StaticPool
 
+import src.calendar_export as cal_export
 import src.database as db_mod
 from src.auth import (
     ROLE_DRIVER,
@@ -1170,3 +1171,283 @@ async def test_apply_imported_excel_schedule_clamps_and_persists_hard_min_wkly(
     finally:
         run_async(bg_engine.dispose())
         db_mod.reset_engine_cache()
+
+
+# ==============================================================================
+# 5. STACKED-BLOCK .ICS & GOOGLE CALENDAR EXPORTS (TRACK 13 / TASK 16)
+# ==============================================================================
+
+
+def _extract_ics_uids(ics_text: str) -> list[str]:
+    """Unfolds an RFC 5545 .ics string and returns all UID property values in order."""
+    unfolded = ics_text.replace("\r\n ", "").split("\r\n")
+    return [ln[4:] for ln in unfolded if ln.startswith("UID:")]
+
+
+def test_stacked_three_blocks_ics_and_gcal_export_chronological_unique_uids() -> None:
+    """Primary + Stacked Block 2 + Stacked Block 3 export all shifts chronologically with unique UIDs and B1/B2/B3 labels."""
+    b1 = _make_schedule(
+        week1_start=date(2026, 10, 25),
+        driver_lookup={
+            ("Alex", 0): ("Morning", "101"),
+            ("Alex", 7): ("Morning", "102"),
+        },
+    )
+    b2 = _make_schedule(
+        week1_start=date(2026, 11, 8),
+        driver_lookup={("Alex", 1): ("Afternoon", "101")},
+    )
+    b3 = _make_schedule(
+        week1_start=date(2026, 11, 22),
+        driver_lookup={("Alex", 3): ("Morning", "102")},
+    )
+    # Provide blocks in display order [Primary, Stacked 2, Stacked 3]
+    blocks = [
+        ("blk-1", "Primary Cycle", b1, True),
+        ("blk-2", "Stacked Cycle 2", b2, False),
+        ("blk-3", "Stacked Cycle 3", b3, False),
+    ]
+
+    ics_text = _generate_driver_ics_calendar(blocks, "Alex")
+    assert "BEGIN:VTIMEZONE" in ics_text
+    for raw_line in ics_text.split("\r\n"):
+        assert len(raw_line.encode("utf-8")) <= 75, (
+            f"Line exceeds 75 octets: {raw_line!r}"
+        )
+
+    uids = _extract_ics_uids(ics_text)
+    assert len(uids) == 4
+    assert len(set(uids)) == 4
+
+    # Verify chronological order in both .ics and Google Calendar links
+    unfolded = ics_text.replace("\r\n ", "").split("\r\n")
+    dtstarts = [ln for ln in unfolded if ln.startswith("DTSTART;")]
+    assert [ln.split(":")[1][:8] for ln in dtstarts] == [
+        "20261025",
+        "20261101",
+        "20261109",
+        "20261125",
+    ]
+
+    links = _build_google_calendar_event_Links(blocks, "Alex")
+    assert [item["date"] for item in links] == [
+        "2026-10-25",
+        "2026-11-01",
+        "2026-11-09",
+        "2026-11-25",
+    ]
+    assert links[0]["day_label"].startswith("B1 • ")
+    assert links[1]["day_label"].startswith("B1 • ")
+    assert links[2]["day_label"].startswith("B2 • ")
+    assert links[3]["day_label"].startswith("B3 • ")
+    assert [item["is_primary"] for item in links] == ["true", "true", "false", "false"]
+    assert links[0]["block_label"] == "Primary Cycle"
+    assert links[2]["block_label"] == "Stacked Cycle 2"
+    assert links[3]["cycle_window"] == b3.cycle_dates.window_summary
+
+    # Passing blocks out of chronological order still sorts events chronologically
+    reordered_links = _build_google_calendar_event_Links(
+        [blocks[2], blocks[0], blocks[1]], "Alex"
+    )
+    assert [item["date"] for item in reordered_links] == [
+        "2026-10-25",
+        "2026-11-01",
+        "2026-11-09",
+        "2026-11-25",
+    ]
+
+    # Filename covers the full multi-block span (2026-10-25 to 2026-12-05)
+    assert (
+        cal_export.build_driver_ics_filename(blocks, "Alex")
+        == "Fleet_Hub_Alex_Shifts_2026-10-25_to_2026-12-05.ics"
+    )
+
+
+def test_standalone_single_stacked_block_export_and_filename_sanitization() -> None:
+    """Single non-primary stacked block exports cleanly without B1 prefix and produces safe .ics filenames."""
+    stacked = _make_schedule(
+        week1_start=date(2026, 12, 9),
+        driver_lookup={("Alice", 0): ("Morning", "101")},
+    )
+    blocks = [("blk-stack", "Upcoming Stacked", stacked, False)]
+
+    ics_text = _generate_driver_ics_calendar(blocks, "Alice")
+    assert len(_extract_ics_uids(ics_text)) == 1
+
+    links = _build_google_calendar_event_Links(blocks, "Alice")
+    assert len(links) == 1
+    assert links[0]["date"] == "2026-12-09"
+    assert not links[0]["day_label"].startswith("B1")
+    assert links[0]["day_label"].endswith("(W1)")
+    assert links[0]["is_primary"] == "false"
+    assert links[0]["block_label"] == "Upcoming Stacked"
+    assert links[0]["cycle_window"] == stacked.cycle_dates.window_summary
+
+    assert (
+        cal_export.build_driver_ics_filename(blocks, "Alice")
+        == "Fleet_Hub_Alice_Shifts_2026-12-09.ics"
+    )
+    unsafe_fname = cal_export.build_driver_ics_filename(
+        blocks, "Alice/Bob: ..\\Evil*?\r\n"
+    )
+    assert unsafe_fname.endswith("_Shifts_2026-12-09.ics")
+    assert not any(ch in unsafe_fname for ch in '/\\:*?"<>|\r\n')
+
+
+def test_overlapping_stacked_blocks_deduplicate_identical_shifts_and_keep_distinct_shifts() -> (
+    None
+):
+    """Overlapping blocks deduplicate exact (date, shift, van) preferring Primary while preserving distinct shift/van."""
+    # Primary: Oct 25 – Nov 7; Stacked: Nov 1 – Nov 14 (overlaps Nov 1..Nov 7)
+    primary = _make_schedule(
+        week1_start=date(2026, 10, 25),
+        driver_lookup={
+            ("Alex", 7): ("Morning", "101"),  # 2026-11-01 exact overlap with stacked
+            ("Alex", 8): ("Morning", "101"),  # 2026-11-02 different shift in stacked
+            ("Alex", 9): ("Morning", "101"),  # 2026-11-03 different van in stacked
+        },
+    )
+    stacked = _make_schedule(
+        week1_start=date(2026, 11, 1),
+        driver_lookup={
+            ("Alex", 0): ("Morning", "101"),  # 2026-11-01 exact duplicate -> deduped
+            ("Alex", 1): ("Afternoon", "101"),  # 2026-11-02 distinct shift -> kept
+            ("Alex", 2): ("Morning", "102"),  # 2026-11-03 distinct van -> kept
+        },
+    )
+    # Put stacked FIRST to prove Primary is still preferred on exact overlap
+    blocks = [
+        ("blk-stack", "Stacked Overlap", stacked, False),
+        ("blk-prim", "Primary Active", primary, True),
+    ]
+
+    ics_text = _generate_driver_ics_calendar(blocks, "Alex")
+    uids = _extract_ics_uids(ics_text)
+    assert len(uids) == 5
+    assert len(set(uids)) == 5
+
+    links = _build_google_calendar_event_Links(blocks, "Alex")
+    assert len(links) == 5
+    # 2026-11-01 deduplicated to a single event preferring Primary
+    nov1 = [item for item in links if item["date"] == "2026-11-01"]
+    assert len(nov1) == 1
+    assert nov1[0]["is_primary"] == "true"
+    assert nov1[0]["block_label"] == "Primary Active"
+
+    # 2026-11-02 preserves both Morning (Primary) and Afternoon (Stacked) chronologically
+    nov2 = [item for item in links if item["date"] == "2026-11-02"]
+    assert [(item["shift"], item["is_primary"]) for item in nov2] == [
+        ("Morning", "true"),
+        ("Afternoon", "false"),
+    ]
+
+    # 2026-11-03 preserves both Van 101 and Van 102
+    nov3 = [item for item in links if item["date"] == "2026-11-03"]
+    assert [item["vehicle"] for item in nov3] == ["101", "102"]
+
+
+def test_stacked_block_case_and_whitespace_driver_lookup_fallback() -> None:
+    """Driver names with differing casing or extra whitespace in a stacked block are not silently dropped."""
+    b1 = _make_schedule(
+        week1_start=date(2026, 10, 25),
+        driver_lookup={("Alice Smith", 0): ("Morning", "101")},
+    )
+    b2 = _make_schedule(
+        week1_start=date(2026, 11, 8),
+        driver_lookup={("  alice   SMITH ", 2): ("Afternoon", "102")},
+    )
+    blocks = [
+        ("blk-1", "Block 1", b1, True),
+        ("blk-2", "Block 2", b2, False),
+    ]
+
+    ics_text = _generate_driver_ics_calendar(blocks, "Alice Smith")
+    assert len(_extract_ics_uids(ics_text)) == 2
+
+    links = _build_google_calendar_event_Links(blocks, "Alice Smith")
+    assert [(item["date"], item["shift"], item["vehicle"]) for item in links] == [
+        ("2026-10-25", "Morning", "101"),
+        ("2026-11-10", "Afternoon", "102"),
+    ]
+
+
+def test_stacked_block_excluded_callout_dates_and_d003_co_driver_masking() -> None:
+    """`excluded_callout_dates` skips DB-logged call-outs in stacked blocks and D-003 masks co-driver call-outs."""
+    drivers = [
+        _make_driver("Alex", shift_type="Morning", two_person_qualified=True),
+        _make_driver("Jordan", shift_type="Morning", two_person_qualified=True),
+    ]
+    fleet = [
+        VehicleSpec(vehicle_id="101", status="Active", shifts_per_day=2, crew_size=2)
+    ]
+    b1 = _make_schedule(
+        week1_start=date(2026, 10, 25),
+        fleet=fleet,
+        drivers=drivers,
+        grid_lookup={
+            (0, "101", "Morning"): "Alex",
+            (0, "101", f"Morning{SEAT_2_SUFFIX}"): "Jordan",
+        },
+        driver_lookup={("Alex", 0): ("Morning", "101")},
+    )
+    b2 = _make_schedule(
+        week1_start=date(2026, 11, 8),
+        fleet=fleet,
+        drivers=drivers,
+        grid_lookup={
+            (0, "101", "Morning"): "Alex",
+            (0, "101", f"Morning{SEAT_2_SUFFIX}"): "CALLED OUT: Jordan",
+            (1, "101", "Morning"): "Alex",
+        },
+        driver_lookup={
+            ("Alex", 0): ("Morning", "101"),  # 2026-11-08: co-driver called out
+            ("Alex", 1): ("Morning", "101"),  # 2026-11-09: DB call-out excluded
+        },
+    )
+    blocks = [
+        ("blk-1", "Primary", b1, True),
+        ("blk-2", "Stacked 2", b2, False),
+    ]
+
+    # Non-manager view with excluded DB call-out date 2026-11-09
+    driver_ics = _generate_driver_ics_calendar(
+        blocks,
+        "Alex",
+        mask_callout_names=True,
+        excluded_callout_dates={"2026-11-09"},
+    )
+    driver_unfolded = driver_ics.replace("\r\n ", "")
+    assert len(_extract_ics_uids(driver_ics)) == 2
+    assert "20261109" not in driver_unfolded
+    assert "CALLED OUT" not in driver_unfolded
+    assert "★ OPEN SEAT" in driver_unfolded
+
+    driver_links = _build_google_calendar_event_Links(
+        blocks,
+        "Alex",
+        mask_callout_names=True,
+        excluded_callout_dates={"2026-11-09"},
+    )
+    assert [item["date"] for item in driver_links] == ["2026-10-25", "2026-11-08"]
+    assert "★ OPEN SEAT" in driver_links[1]["vehicle"]
+    assert "Jordan" not in driver_links[1]["vehicle"]
+    assert "Jordan" not in driver_links[1]["url"]
+
+    # Manager view retains co-driver call-out attribution while still honoring excluded_callout_dates
+    mgr_ics = _generate_driver_ics_calendar(
+        blocks,
+        "Alex",
+        mask_callout_names=False,
+        excluded_callout_dates={"2026-11-09"},
+    )
+    assert len(_extract_ics_uids(mgr_ics)) == 2
+    assert "CALLED OUT: Jordan" in mgr_ics.replace("\r\n ", "")
+
+    mgr_links = _build_google_calendar_event_Links(
+        blocks,
+        "Alex",
+        mask_callout_names=False,
+        excluded_callout_dates={"2026-11-09"},
+    )
+    assert [item["date"] for item in mgr_links] == ["2026-10-25", "2026-11-08"]
+    assert "CALLED OUT: Jordan" in mgr_links[1]["vehicle"]
