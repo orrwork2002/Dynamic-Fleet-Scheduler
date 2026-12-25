@@ -31,6 +31,7 @@ from src.auth import (
 from src.database import DatabaseConfigurationError
 from src.history_store import run_async
 from src.models import DriverProfile, normalize_driver_name
+from src.performance_models import RankingSnapshotDTO
 from src.ranking_engine import (
     BUILTIN_METRIC_ATTENDANCE_RELIABILITY,
     BUILTIN_METRIC_KEYS,
@@ -52,6 +53,7 @@ from src.ranking_engine import (
     get_default_ranking_metrics,
     parse_ranking_stats_csv,
 )
+from src.ranking_history_store import list_ranking_snapshots
 from src.ranking_store import (
     SessionFactory,
     acknowledge_legacy_review,
@@ -67,6 +69,14 @@ from src.ranking_store import (
     update_ranking_policy,
     upsert_driver_rank_override,
 )
+from src.scorecard_comparison import (
+    ScorecardModeComparisonResult,
+    ScorecardModeSwitchResult,
+    StaleActivationComparisonError,
+    activate_scorecard_ranking_inputs,
+    compute_scorecard_mode_comparison,
+    deactivate_scorecard_ranking_inputs,
+)
 from src.state_persistence import _persist_and_sync_state
 
 logger = logging.getLogger(__name__)
@@ -77,6 +87,13 @@ _NORM_MODE_OPTIONS: list[str] = [NORM_MODE_FLEET_MINMAX, NORM_MODE_PERCENT_0_100
 _CUSTOM_METRIC_KEY_RE = re.compile(r"^[a-zA-Z0-9_]+$")
 _METRICS_FLASH_INFO_KEY: str = "ranking_metrics_flash_info"
 _SCORECARD_RESET_PENDING_KEY: str = "ranking_perf_reset_pending"
+_SCORECARD_ACTIVATE_ACK_KEY: str = "ranking_perf_activate_ack"
+_SCORECARD_ACTIVATE_FP_KEY: str = "ranking_perf_activate_fp"
+_SCORECARD_ACTIVATE_ACK_RESET_PENDING_KEY: str = (
+    "ranking_perf_activate_ack_reset_pending"
+)
+_SCORECARD_STALE_NOTICE_KEY: str = "ranking_perf_stale_notice"
+_SNAPSHOT_HISTORY_DEFAULT_LIMIT: int = 50
 _SCORECARD_SETTING_WIDGET_KEYS: tuple[str, ...] = (
     "ranking_perf_morning_start",
     "ranking_perf_midpoint_cutoff",
@@ -103,15 +120,21 @@ _CONTRIBUTION_STATUS_LABELS: dict[str, str] = {
 
 __all__ = [
     "_acknowledge_legacy_review_action",
+    "_activate_scorecard_mode_action",
     "_build_driver_matrix_df",
     "_build_performance_breakdown_df",
+    "_build_ranking_snapshot_history_df",
+    "_build_scorecard_comparison_df",
     "_build_shift_leaderboard_df",
     "_clamp_hard_min_wkly",
     "_clear_rank_override_action",
+    "_deactivate_scorecard_mode_action",
     "_delete_ranking_metric_action",
     "_format_rank_preview",
     "_import_ranking_csv_action",
+    "_load_ranking_snapshots_action",
     "_load_rankings_tab_bundle",
+    "_load_scorecard_comparison_action",
     "_render_rankings_tab",
     "_reset_scorecard_policy_defaults_action",
     "_save_driver_matrix_action",
@@ -156,6 +179,23 @@ def _apply_pending_scorecard_widget_reset() -> None:
     if st.session_state.pop(_SCORECARD_RESET_PENDING_KEY, False):
         for widget_key in _SCORECARD_SETTING_WIDGET_KEYS:
             st.session_state.pop(widget_key, None)
+
+
+def _sync_scorecard_activation_consent_state(current_fingerprint: str) -> bool:
+    """Resets activation consent strictly pre-widget on reset flag or fingerprint change.
+
+    Returns True iff previously checked consent was invalidated by a fingerprint change.
+    """
+    reset_pending = bool(
+        st.session_state.pop(_SCORECARD_ACTIVATE_ACK_RESET_PENDING_KEY, False)
+    )
+    prior_fp = st.session_state.get(_SCORECARD_ACTIVATE_FP_KEY)
+    prior_ack = bool(st.session_state.get(_SCORECARD_ACTIVATE_ACK_KEY, False))
+    fp_changed = prior_fp is not None and str(prior_fp) != current_fingerprint
+    if reset_pending or fp_changed:
+        st.session_state.pop(_SCORECARD_ACTIVATE_ACK_KEY, None)
+    st.session_state[_SCORECARD_ACTIVATE_FP_KEY] = current_fingerprint
+    return bool(fp_changed and prior_ack and not reset_pending)
 
 
 def _coerce_naive_time_input(raw_value: object, field_name: str) -> time:
@@ -434,6 +474,90 @@ def _reset_scorecard_policy_defaults_action(
     )
     _clear_ranking_rerun_memo()
     return saved_policy
+
+
+def _load_scorecard_comparison_action(
+    drivers: Sequence[DriverProfile],
+    *,
+    auth_context: AuthContext | None | object = _UNSET_AUTH_CONTEXT,
+    session_factory: SessionFactory | None = None,
+    db_degraded: bool = False,
+) -> ScorecardModeComparisonResult | None:
+    """Loads read-only shadow comparison (Legacy vs Scorecard) with fail-closed RBAC."""
+    ctx = _require_rankings_manager(auth_context)
+    if db_degraded:
+        return None
+    return run_async(
+        compute_scorecard_mode_comparison(
+            list(drivers),
+            auth_context=ctx,
+            session_factory=session_factory,
+        )
+    )
+
+
+def _load_ranking_snapshots_action(
+    *,
+    limit: int = _SNAPSHOT_HISTORY_DEFAULT_LIMIT,
+    auth_context: AuthContext | None | object = _UNSET_AUTH_CONTEXT,
+    session_factory: SessionFactory | None = None,
+    db_degraded: bool = False,
+) -> list[RankingSnapshotDTO]:
+    """Loads immutable ranking snapshot history read-only with fail-closed RBAC."""
+    ctx = _require_rankings_manager(auth_context)
+    if db_degraded:
+        return []
+    return run_async(
+        list_ranking_snapshots(
+            auth_context=ctx,
+            limit=limit,
+            session_factory=session_factory,
+        )
+    )
+
+
+def _activate_scorecard_mode_action(
+    drivers: Sequence[DriverProfile],
+    *,
+    reviewed_fingerprint: str,
+    auth_context: AuthContext | None | object = _UNSET_AUTH_CONTEXT,
+    session_factory: SessionFactory | None = None,
+) -> ScorecardModeSwitchResult:
+    """Atomically activates scorecard ranking inputs after verifying actor-bound consent."""
+    ctx = _require_rankings_manager(auth_context)
+    _ensure_not_db_degraded()
+    result = run_async(
+        activate_scorecard_ranking_inputs(
+            list(drivers),
+            reviewed_fingerprint=reviewed_fingerprint,
+            auth_context=ctx,
+            session_factory=session_factory,
+        )
+    )
+    if result.changed:
+        _clear_ranking_rerun_memo()
+    return result
+
+
+def _deactivate_scorecard_mode_action(
+    drivers: Sequence[DriverProfile] | None = None,
+    *,
+    auth_context: AuthContext | None | object = _UNSET_AUTH_CONTEXT,
+    session_factory: SessionFactory | None = None,
+) -> ScorecardModeSwitchResult:
+    """Explicitly returns ranking mode to legacy while preserving D-014 settings and history."""
+    ctx = _require_rankings_manager(auth_context)
+    _ensure_not_db_degraded()
+    result = run_async(
+        deactivate_scorecard_ranking_inputs(
+            auth_context=ctx,
+            drivers=list(drivers) if drivers is not None else None,
+            session_factory=session_factory,
+        )
+    )
+    if result.changed:
+        _clear_ranking_rerun_memo()
+    return result
 
 
 def _acknowledge_legacy_review_action(
@@ -811,6 +935,93 @@ def _build_performance_breakdown_df(
                     ),
                 }
             )
+    return pd.DataFrame(rows)
+
+
+def _build_scorecard_comparison_df(
+    comparison: ScorecardModeComparisonResult,
+) -> pd.DataFrame:
+    """Formats side-by-side Legacy vs Scorecard shadow comparison rows for manager review."""
+    rows: list[dict[str, Any]] = []
+    for row in comparison.driver_rows:
+        tier_label = (
+            f"Tier {row.tier} (Grace)"
+            if row.tier == 1 and row.in_grace_period
+            else f"Tier {row.tier}"
+        )
+        rank_delta_str = (
+            f"+{row.rank_delta}"
+            if row.rank_delta > 0
+            else ("0" if row.rank_delta == 0 else str(row.rank_delta))
+        )
+        skipped_str = (
+            ", ".join(f"{k}: {reason}" for k, reason in row.scorecard_skipped_metrics)
+            if row.scorecard_skipped_metrics
+            else "—"
+        )
+        rows.append(
+            {
+                "Shift": row.shift_type,
+                "Driver": row.driver_name,
+                "Tier": tier_label,
+                "Legacy Rank": int(row.legacy_final_shift_rank),
+                "Scorecard Rank": int(row.scorecard_final_shift_rank),
+                "Rank Delta": rank_delta_str,
+                "Legacy Score": round(float(row.legacy_performance_score), 2),
+                "Scorecard Score": round(float(row.scorecard_performance_score), 2),
+                "Score Delta": round(float(row.score_delta), 2),
+                "Legacy Contributions": row.legacy_summary,
+                "Scorecard Contributions": row.scorecard_summary,
+                "Skipped Metrics": skipped_str,
+                "Attribution": row.attribution_summary,
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def _format_snapshot_summary(snap: RankingSnapshotDTO) -> str:
+    """Builds a concise, sanitized summary string for one immutable ranking snapshot."""
+    summary = snap.input_summary_payload
+    parts: list[str] = []
+    t1 = summary.get("tier1_driver_count")
+    t2 = summary.get("tier2_driver_count")
+    if t1 is not None and t2 is not None:
+        parts.append(f"T1: {t1}, T2: {t2}")
+    moved = summary.get("moved_driver_count")
+    if moved is not None:
+        parts.append(f"Moved: {moved}")
+    insuff = summary.get("insufficient_data_driver_count")
+    if insuff:
+        parts.append(f"Insuff. Data: {insuff}")
+    return "; ".join(parts) if parts else f"{len(snap.driver_entries)} driver(s)"
+
+
+def _build_ranking_snapshot_history_df(
+    snapshots: Sequence[RankingSnapshotDTO],
+) -> pd.DataFrame:
+    """Formats immutable ranking snapshot history rows newest-first (read-only)."""
+    rows: list[dict[str, Any]] = []
+    for snap in snapshots:
+        rows.append(
+            {
+                "Event ID": snap.event_id,
+                "Cause": snap.cause,
+                "Actor": snap.actor,
+                "Created (UTC)": snap.created_at_utc.strftime("%Y-%m-%d %H:%M:%S UTC"),
+                "Ranking Mode": snap.mode,
+                "Window": (
+                    f"{snap.window.start_date.isoformat()} -> "
+                    f"{snap.window.end_date.isoformat()}"
+                ),
+                "Import Batch ID": (
+                    str(snap.source_import_batch_id)
+                    if snap.source_import_batch_id is not None
+                    else "—"
+                ),
+                "Drivers": len(snap.driver_entries),
+                "Summary": _format_snapshot_summary(snap),
+            }
+        )
     return pd.DataFrame(rows)
 
 
@@ -1713,3 +1924,223 @@ def _render_rankings_tab(
             ]
         )
         st.dataframe(ov_df, width="stretch", hide_index=True)
+
+    st.divider()
+
+    # ------------------------------------------------------------------
+    # 7. Shadow Comparison & Reviewed Ranking Mode Switch (`35b`, `D-014c`)
+    # ------------------------------------------------------------------
+    st.markdown("### 6. Shadow Comparison & Ranking Mode Switch")
+    if policy.use_scorecard_ranking_inputs:
+        st.info(
+            "Active Ranking Mode: **Performance Scorecard** "
+            "(`use_scorecard_ranking_inputs=True`). Within-tier ranks use verified "
+            "Samsara scorecard inputs; you may return to Legacy mode at any time."
+        )
+    else:
+        st.info(
+            "Active Ranking Mode: **Legacy Metrics** "
+            "(`use_scorecard_ranking_inputs=False`). Review the read-only shadow "
+            "comparison below and confirm consent before activating Performance Scorecard mode."
+        )
+
+    stale_flash = st.session_state.pop(_SCORECARD_STALE_NOTICE_KEY, None)
+    if isinstance(stale_flash, str) and stale_flash.strip():
+        st.warning(stale_flash)
+
+    comparison: ScorecardModeComparisonResult | None = None
+    comparison_load_failed = False
+    if db_degraded:
+        st.warning(
+            "Shadow comparison and ranking mode switching are disabled while the "
+            "database is in degraded mode."
+        )
+    else:
+        try:
+            comparison = _load_scorecard_comparison_action(
+                drivers,
+                auth_context=ctx,
+                session_factory=session_factory,
+                db_degraded=False,
+            )
+        except AuthorizationError:
+            st.error(
+                "Dispatch Manager authorization is required to compare ranking modes."
+            )
+            comparison_load_failed = True
+        except (
+            SQLAlchemyError,
+            DatabaseConfigurationError,
+            OSError,
+            TimeoutError,
+            RuntimeError,
+            ValueError,
+        ):
+            logger.exception("Failed to load shadow scorecard mode comparison.")
+            st.error("Unable to load shadow scorecard comparison right now.")
+            comparison_load_failed = True
+
+    if comparison is not None:
+        st.caption(
+            f"Read-only shadow cut ({comparison.window.start_date.isoformat()} to "
+            f"{comparison.window.end_date.isoformat()}) | "
+            f"Moved drivers: **{comparison.moved_driver_count}** | "
+            f"Insufficient scorecard data: **{comparison.insufficient_data_driver_count}** | "
+            f"Reviewer: `{comparison.reviewer_actor}` | "
+            f"Fingerprint: `{comparison.comparison_fingerprint[:16]}…`"
+        )
+        comp_df = _build_scorecard_comparison_df(comparison)
+        if comp_df.empty:
+            st.info("No active drivers available for shadow comparison.")
+        else:
+            st.dataframe(comp_df, width="stretch", hide_index=True)
+
+        consent_invalidated = _sync_scorecard_activation_consent_state(
+            comparison.comparison_fingerprint
+        )
+        if consent_invalidated and not policy.use_scorecard_ranking_inputs:
+            st.warning(
+                "The shadow comparison changed since your last review (new import, "
+                "policy/data edit, or manager change). Please review the updated "
+                "comparison and re-confirm consent before activating."
+            )
+
+    if not policy.use_scorecard_ranking_inputs:
+        controls_locked = db_degraded or comparison is None or comparison_load_failed
+        activate_consent = bool(
+            st.checkbox(
+                "I have reviewed the Legacy vs. Performance Scorecard comparison above "
+                "and approve switching to Performance Scorecard ranking mode.",
+                value=False,
+                key=_SCORECARD_ACTIVATE_ACK_KEY,
+                disabled=controls_locked,
+            )
+        )
+        if st.button(
+            "✅ Activate Scorecard Ranking Mode",
+            type="primary",
+            key="ranking_btn_activate_perf_mode",
+            disabled=controls_locked or not activate_consent,
+        ):
+            assert comparison is not None
+            try:
+                _activate_scorecard_mode_action(
+                    drivers,
+                    reviewed_fingerprint=comparison.comparison_fingerprint,
+                    auth_context=ctx,
+                    session_factory=session_factory,
+                )
+                st.session_state[_SCORECARD_ACTIVATE_ACK_RESET_PENDING_KEY] = True
+                st.success("Activated Performance Scorecard ranking mode.")
+                st.rerun()
+            except StaleActivationComparisonError as exc:
+                st.session_state[_SCORECARD_ACTIVATE_ACK_RESET_PENDING_KEY] = True
+                st.session_state[_SCORECARD_ACTIVATE_FP_KEY] = (
+                    exc.fresh_comparison.comparison_fingerprint
+                )
+                stale_msg = (
+                    "Reviewed comparison is stale (underlying data or manager changed). "
+                    "Consent has been reset; review the refreshed comparison below before activating."
+                )
+                st.session_state[_SCORECARD_STALE_NOTICE_KEY] = stale_msg
+                st.warning(stale_msg)
+                fresh_df = _build_scorecard_comparison_df(exc.fresh_comparison)
+                if not fresh_df.empty:
+                    st.dataframe(fresh_df, width="stretch", hide_index=True)
+                st.rerun()
+            except (
+                AuthorizationError,
+                TypeError,
+                ValueError,
+                _DegradedDatabaseError,
+            ) as exc:
+                st.error(f"Could not activate scorecard ranking mode: {exc}")
+            except (
+                SQLAlchemyError,
+                DatabaseConfigurationError,
+                OSError,
+                TimeoutError,
+                RuntimeError,
+            ):
+                logger.exception("Failed to activate scorecard ranking mode.")
+                st.error("Unable to activate scorecard ranking mode right now.")
+    else:
+        if st.button(
+            "↩️ Return to Legacy Ranking Mode",
+            key="ranking_btn_return_legacy_mode",
+            disabled=db_degraded,
+        ):
+            try:
+                _deactivate_scorecard_mode_action(
+                    drivers,
+                    auth_context=ctx,
+                    session_factory=session_factory,
+                )
+                st.session_state[_SCORECARD_ACTIVATE_ACK_RESET_PENDING_KEY] = True
+                st.success(
+                    "Returned to Legacy ranking mode. Scorecard settings and "
+                    "performance history were preserved."
+                )
+                st.rerun()
+            except (
+                AuthorizationError,
+                TypeError,
+                ValueError,
+                _DegradedDatabaseError,
+            ) as exc:
+                st.error(f"Could not return to legacy ranking mode: {exc}")
+            except (
+                SQLAlchemyError,
+                DatabaseConfigurationError,
+                OSError,
+                TimeoutError,
+                RuntimeError,
+            ):
+                logger.exception("Failed to deactivate scorecard ranking mode.")
+                st.error("Unable to return to legacy ranking mode right now.")
+
+    st.divider()
+
+    # ------------------------------------------------------------------
+    # 8. Immutable Ranking Snapshot History (`35b`, `D-014i`, Read-Only)
+    # ------------------------------------------------------------------
+    st.markdown("### 7. Immutable Ranking Snapshot History")
+    st.caption(
+        "Append-only chronological audit history of policy changes, Samsara imports, "
+        "and ranking mode switches (strictly read-only — snapshots cannot be edited or deleted)."
+    )
+    if db_degraded:
+        st.info(
+            "Ranking snapshot history is unavailable while the database is in degraded mode."
+        )
+    else:
+        try:
+            history_snaps = _load_ranking_snapshots_action(
+                limit=_SNAPSHOT_HISTORY_DEFAULT_LIMIT,
+                auth_context=ctx,
+                session_factory=session_factory,
+                db_degraded=False,
+            )
+        except AuthorizationError:
+            st.error(
+                "Dispatch Manager authorization is required to view ranking snapshot history."
+            )
+        except (
+            SQLAlchemyError,
+            DatabaseConfigurationError,
+            OSError,
+            TimeoutError,
+            RuntimeError,
+            ValueError,
+        ):
+            logger.exception("Failed to load immutable ranking snapshot history.")
+            st.error("Unable to load ranking snapshot history right now.")
+        else:
+            if not history_snaps:
+                st.info("No ranking snapshots recorded yet.")
+            else:
+                st.dataframe(
+                    _build_ranking_snapshot_history_df(history_snaps),
+                    width="stretch",
+                    hide_index=True,
+                )
