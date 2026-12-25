@@ -1757,18 +1757,15 @@ async def submit_open_shift_pickup_db(
             raise SwapConflictError(" ".join(preview.blockers))
 
         # 5. Reject duplicate Pending pickup for the same (weekOf, driver1, day, vehicle, shift)
-        dup_stmt = (
-            select(SwapRequest.id)
-            .where(
-                SwapRequest.status == "Pending",
-                SwapRequest.openShiftRequestMode == "pickup",
-                SwapRequest.weekOf == preview.block_id,
-                func.lower(SwapRequest.driver1) == preview.driver_name.lower(),
-                SwapRequest.driver2DayIdx == preview.day_idx,
-                SwapRequest.driver2Vehicle == preview.vehicle_id,
-                SwapRequest.driver2Shift == preview.shift_key,
-            )
-            .with_for_update()
+        # Unlocked SELECT: Meta(1) -> Meta(3) already serializes submits; locking SwapRequest after Meta(1) causes an AB-BA deadlock against update_swap_status_db.
+        dup_stmt = select(SwapRequest.id).where(
+            SwapRequest.status == "Pending",
+            SwapRequest.openShiftRequestMode == "pickup",
+            SwapRequest.weekOf == preview.block_id,
+            func.lower(SwapRequest.driver1) == preview.driver_name.lower(),
+            SwapRequest.driver2DayIdx == preview.day_idx,
+            SwapRequest.driver2Vehicle == preview.vehicle_id,
+            SwapRequest.driver2Shift == preview.shift_key,
         )
         existing_pending_id = (await tx_session.execute(dup_stmt)).scalars().first()
         if existing_pending_id is not None:
