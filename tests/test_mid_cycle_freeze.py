@@ -811,3 +811,231 @@ def test_rank_weekend_rest_clamping_locked_over_cap_partial_snapshots_and_legacy
     )
     assert scaled_flag_off == scaled_legacy_baseline
     assert scaled_empty_snaps == scaled_legacy_baseline
+
+
+@pytest.mark.parametrize("strict_targets", [False, True], ids=["ordinary", "strict"])
+def test_mid_cycle_freeze_scorecard_enabled_preserves_frozen_edits_and_caps_boundary_streak(
+    strict_targets: bool,
+) -> None:
+    """Row 40b: With scorecard-enabled snapshots, frozen edits stay locked, cross-freeze streak caps at 6, and W2 follows scorecard rank."""
+    from src.performance_models import (
+        MetricSkipReason,
+        MetricValueWithEligibility,
+        ScorecardMetricInputsDTO,
+        SpeedingProvenance,
+    )
+    from src.ranking_engine import (
+        SCORECARD_METRIC_CREDITED_DRIVE,
+        SCORECARD_METRIC_ON_TIME,
+        SCORECARD_METRIC_POOLED_SPEEDING,
+        SCORECARD_METRIC_SHORT_SHIFT_RATE,
+        SCORECARD_METRIC_TARGET_ATTAINMENT,
+        RankingPolicyConfig,
+        evaluate_driver_rankings,
+    )
+
+    fleet = [
+        VehicleSpec(vehicle_id="101", status="Active", shifts_per_day=2, crew_size=1),
+        VehicleSpec(vehicle_id="102", status="Active", shifts_per_day=2, crew_size=1),
+    ]
+    drivers = [
+        DriverProfile(
+            name="Alex",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=6,
+            min_wkly=3,
+            max_wkly=5,
+            hard_min_wkly=2,
+            target_2wk=8,
+            target_w1=4,
+            target_w2=4,
+            preferred_vehicles=["101"],
+            available_weekdays=[0, 1, 2, 3, 4, 5],
+        ),
+        DriverProfile(
+            name="Blair",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=5,
+            min_wkly=3,
+            max_wkly=5,
+            hard_min_wkly=2,
+            target_2wk=8,
+            target_w1=4,
+            target_w2=4,
+            preferred_vehicles=["101"],
+            available_weekdays=[0, 1, 2, 3, 4],
+        ),
+        DriverProfile(
+            name="Cara",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=5,
+            min_wkly=3,
+            max_wkly=5,
+            hard_min_wkly=2,
+            target_2wk=8,
+            target_w1=4,
+            target_w2=4,
+            preferred_vehicles=["102"],
+            available_weekdays=[2, 3, 4, 5, 6],
+        ),
+        DriverProfile(
+            name="Dana",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=5,
+            min_wkly=3,
+            max_wkly=5,
+            hard_min_wkly=2,
+            target_2wk=8,
+            target_w1=4,
+            target_w2=4,
+            preferred_vehicles=["102"],
+            available_weekdays=[0, 1, 4, 5, 6],
+        ),
+    ]
+    cd = CycleDateConfig(week1_start=date(2026, 10, 25), cycle_length_days=14)
+
+    def _sc_dto(
+        name: str, drive_score: float, speed_pct: float
+    ) -> ScorecardMetricInputsDTO:
+        return ScorecardMetricInputsDTO(
+            driver_name=name,
+            credited_drive_score=MetricValueWithEligibility(
+                metric_key=SCORECARD_METRIC_CREDITED_DRIVE,
+                raw_value=drive_score,
+                adjusted_value=drive_score,
+                credited_value=drive_score,
+                eligible_n=6,
+                is_eligible=True,
+            ),
+            on_time_pct=MetricValueWithEligibility(
+                metric_key=SCORECARD_METRIC_ON_TIME,
+                raw_value=100.0,
+                adjusted_value=100.0,
+                eligible_n=6,
+                is_eligible=True,
+            ),
+            pooled_speeding_pct=MetricValueWithEligibility(
+                metric_key=SCORECARD_METRIC_POOLED_SPEEDING,
+                raw_value=speed_pct,
+                adjusted_value=speed_pct,
+                eligible_n=6,
+                is_eligible=True,
+                provenance=SpeedingProvenance.EXACT_SHIFT.value,
+            ),
+            target_attainment_pct=MetricValueWithEligibility(
+                metric_key=SCORECARD_METRIC_TARGET_ATTAINMENT,
+                raw_value=None,
+                adjusted_value=None,
+                eligible_n=0,
+                is_eligible=False,
+                skipped_reason=MetricSkipReason.ZERO_WEIGHT,
+            ),
+            short_shift_rate_pct=MetricValueWithEligibility(
+                metric_key=SCORECARD_METRIC_SHORT_SHIFT_RATE,
+                raw_value=None,
+                adjusted_value=None,
+                eligible_n=0,
+                is_eligible=False,
+                skipped_reason=MetricSkipReason.ZERO_WEIGHT,
+            ),
+        )
+
+    policy = RankingPolicyConfig(
+        enabled=True, use_scorecard_ranking_inputs=True, min_performance_shifts=3
+    )
+    snaps = evaluate_driver_rankings(
+        drivers,
+        policy=policy,
+        scorecard_inputs={
+            "Alex": _sc_dto("Alex", 100.0, 0.1),
+            "Cara": _sc_dto("Cara", 92.0, 1.0),
+            "Dana": _sc_dto("Dana", 85.0, 2.0),
+            "Blair": _sc_dto("Blair", 75.0, 4.0),
+        },
+    )
+    assert snaps["Alex"].final_shift_rank == 1
+    assert snaps["Blair"].final_shift_rank == 4
+
+    # Frozen Week 1: Cara works days 1..6 (6 consecutive days ending on day 6!) and Blair is manually placed on Van 101 day 2
+    grid_lookup: dict[tuple[int, str, str], str] = {}
+    driver_lookup: dict[tuple[str, int], tuple[str, str]] = {
+        (d.name, t): ("OFF", "—") for d in drivers for t in range(14)
+    }
+    w1_rows = [
+        ("Alex", "Dana"),  # day 0
+        ("Alex", "Cara"),  # day 1 (Cara streak 1)
+        ("Blair", "Cara"),  # day 2 — manual edit: Blair on 101 (Cara streak 2)
+        ("Blair", "Cara"),  # day 3 (Cara streak 3)
+        ("Alex", "Cara"),  # day 4 (Cara streak 4)
+        ("Alex", "Cara"),  # day 5 (Cara streak 5)
+        ("Dana", "Cara"),  # day 6 (Cara streak 6!)
+    ]
+    for t, (m1, m2) in enumerate(w1_rows):
+        grid_lookup[(t, "101", "Morning")] = m1
+        grid_lookup[(t, "102", "Morning")] = m2
+        driver_lookup[(m1, t)] = ("Morning", "101")
+        driver_lookup[(m2, t)] = ("Morning", "102")
+
+    lock_source = _make_schedule_result(
+        fleet, drivers, grid_lookup, driver_lookup, cycle_dates=cd
+    )
+    locked = extract_locked_cycle_state(
+        lock_source, fleet, drivers, 14, freeze_before_day_idx=7
+    )
+    assert locked.pre_cutoff_consecutive_streak["Cara"] == 6
+
+    res = solve_schedule(
+        fleet=fleet,
+        drivers=drivers,
+        system_params=SystemConstraintParams(),
+        cycle_dates=cd,
+        config=SolverConfig(
+            use_rank_priority_mode=True,
+            enforce_exact_weekly_targets=strict_targets,
+            freeze_before_day_idx=7,
+            num_search_workers=1,
+            time_limit_seconds=10.0,
+        ),
+        previous_result=lock_source,
+        ranking_snapshots=snaps,
+    )
+    assert res.status.startswith(("OPTIMAL", "FEASIBLE"))
+    # Frozen Week 1 manual edit preserved verbatim
+    for t in range(7):
+        assert (
+            res.grid_lookup[(t, "101", "Morning")] == grid_lookup[(t, "101", "Morning")]
+        )
+        assert (
+            res.grid_lookup[(t, "102", "Morning")] == grid_lookup[(t, "102", "Morning")]
+        )
+    # Cara worked 6 consecutive frozen days (1..6) -> day 7 MUST be OFF!
+    assert not is_worked_driver_lookup_entry(
+        res.driver_lookup.get(("Cara", 7), ("OFF", "—"))
+    )
+    # Unfrozen Week 2 honors scorecard rank #1 Alex over #4 Blair
+    alex_w2 = sum(
+        1
+        for t in range(7, 14)
+        if is_worked_driver_lookup_entry(
+            res.driver_lookup.get(("Alex", t), ("OFF", "—"))
+        )
+    )
+    blair_w2 = sum(
+        1
+        for t in range(7, 14)
+        if is_worked_driver_lookup_entry(
+            res.driver_lookup.get(("Blair", t), ("OFF", "—"))
+        )
+    )
+    assert alex_w2 >= blair_w2
+    for t in range(7, 14):
+        if is_worked_driver_lookup_entry(
+            res.driver_lookup.get(("Alex", t), ("OFF", "—"))
+        ) and is_worked_driver_lookup_entry(
+            res.driver_lookup.get(("Blair", t), ("OFF", "—"))
+        ):
+            assert res.driver_lookup[("Alex", t)][1] == "101"

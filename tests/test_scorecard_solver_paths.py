@@ -2082,3 +2082,1361 @@ async def test_shortage_and_manual_pins_tier_grace_waterfall_both_modes(
         assert res_pinned.driver_lookup[("Tier2Low", t)][1] == "101", (
             f"[{mode}] Pinned #1 Tier2Low failed to win contested Van 101 on day {t}"
         )
+
+
+# ==============================================================================
+# 5. ROW 40b: SOLVER INVARIANTS, FAILURE NO-WRITE SAFETY & 7-VAN/18-DRIVER BENCHMARK
+# ==============================================================================
+
+
+def _assert_consecutive_streak_cap(
+    result: ScheduleResult,
+    *,
+    preceding_block: ScheduleResult | None = None,
+    max_streak: int = 6,
+) -> None:
+    """Verifies every active driver respects the <=6 consecutive-day cap including cross-block history."""
+    num_days = int(result.cycle_dates.cycle_length_days)
+    for drv in result.driver_profiles:
+        if drv.status != "Active":
+            continue
+        prior_streak = 0
+        if preceding_block is not None:
+            prev_len = int(preceding_block.cycle_dates.cycle_length_days)
+            for t in range(prev_len - 1, -1, -1):
+                if is_worked_driver_lookup_entry(
+                    preceding_block.driver_lookup.get((drv.name, t), ("OFF", "—"))
+                ):
+                    prior_streak += 1
+                else:
+                    break
+        streak = prior_streak
+        for t in range(num_days):
+            if is_worked_driver_lookup_entry(
+                result.driver_lookup.get((drv.name, t), ("OFF", "—"))
+            ):
+                streak += 1
+                assert streak <= max_streak, (
+                    f"{drv.name} exceeded {max_streak}-day consecutive cap on day {t} (streak={streak})"
+                )
+            else:
+                streak = 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("strict_targets", [False, True], ids=["ordinary", "strict"])
+async def test_40b_strict_target_settings_both_modes_with_scorecard_inputs(
+    strict_targets: bool,
+    isolated_sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    """Proves both `enforce_exact_weekly_targets=False` and `True` honor enabled scorecard rankings."""
+    from src.solver import solve_schedule
+
+    _engine, factory = isolated_sqlite_env
+    primary_start, _ = _recent_cycle_starts()
+    fleet, drivers, cd, _ = await _seed_inversion_fixture(
+        factory, primary_start=primary_start
+    )
+
+    shadow = await compute_scorecard_mode_comparison(
+        drivers, auth_context=_MGR_CTX, session_factory=factory
+    )
+    act = await activate_scorecard_ranking_inputs(
+        drivers,
+        reviewed_fingerprint=shadow.comparison_fingerprint,
+        auth_context=_MGR_CTX,
+        event_id=f"evt-40b-strict-{strict_targets}",
+        session_factory=factory,
+    )
+    assert act.policy.use_scorecard_ranking_inputs is True
+
+    pol, _, _, _, _, snaps = await load_rankings_bundle_db(
+        drivers, auth_context=_MGR_CTX, seed_defaults=False, session_factory=factory
+    )
+    assert pol.use_scorecard_ranking_inputs is True
+    assert snaps["Alex"].final_shift_rank == 1
+    assert snaps["Blair"].final_shift_rank == 4
+
+    cfg = SolverConfig(
+        use_rank_priority_mode=True,
+        enforce_exact_weekly_targets=strict_targets,
+        num_search_workers=1,
+        time_limit_seconds=10.0,
+    )
+    res = solve_schedule(
+        fleet=fleet,
+        drivers=drivers,
+        system_params=SystemConstraintParams(
+            total_driver_headcount=len(drivers),
+            morning_drivers_headcount=4,
+            afternoon_drivers_headcount=4,
+        ),
+        cycle_dates=cd,
+        config=cfg,
+        ranking_snapshots=snaps,
+    )
+    assert res.status == "OPTIMAL"
+    _assert_schedule_invariants(res)
+    _assert_consecutive_streak_cap(res)
+    assert _count_open_slots(res) == 0
+    _assert_pair_priority(res, winner="Alex", loser="Blair", contested_van="101")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("strict_targets", [False, True], ids=["ordinary", "strict"])
+async def test_40b_weekend_rest_d013a_hierarchy_with_scorecard_inputs(
+    strict_targets: bool,
+    isolated_sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    """Proves D-013a Coverage > Weekend Rest > Tier 2 cap with enabled scorecard inputs from real SQLite."""
+    from src.solver import solve_schedule
+
+    _engine, factory = isolated_sqlite_env
+    primary_start, _ = _recent_cycle_starts()
+    # Use a Monday start (like the external D-013a oracle) so day 5 and day 12 are calendar Saturdays
+    monday_start = primary_start + timedelta(days=1)
+    assert monday_start.weekday() == 0
+    cd = CycleDateConfig(week1_start=monday_start, cycle_length_days=14)
+    fleet = [_make_van("101")]
+    now_utc = datetime.now(UTC)
+
+    def _build_cohort(*, c_can_work_sat: bool) -> list[DriverProfile]:
+        out: list[DriverProfile] = []
+        for shift in ("Morning", "Afternoon"):
+            for key, days, min_w, floor_w in (
+                ("A", [1, 2, 3, 6], 3, 3),
+                ("B", [3, 4], 2, 2),
+                ("C", [0, 5, 6] if c_can_work_sat else [0, 5], 2, 2),
+            ):
+                name = f"{key}{shift[0]}"
+                out.append(
+                    DriverProfile(
+                        name=name,
+                        shift_type=shift,
+                        status="Active",
+                        available_weekdays=days,
+                        avail_days_per_wk=len(days),
+                        min_weekend_days_off=0 if key == "C" else 2,
+                        min_wkly=min_w,
+                        hard_min_wkly=floor_w,
+                        max_wkly=len(days),
+                        target_w1=min_w,
+                        target_w2=min_w,
+                        target_2wk=2 * min_w,
+                        two_person_qualified=True,
+                        is_fill_in=False,
+                    )
+                )
+        return out
+
+    drivers_sat = _build_cohort(c_can_work_sat=True)
+    day_meta = {t: (wk, lbl, iso) for t, wk, lbl, iso in cd.day_labels}
+
+    async with factory() as db:
+        db.add(
+            SystemConstraintParamsORM.from_domain(
+                SystemConstraintParams(
+                    total_driver_headcount=6,
+                    morning_drivers_headcount=3,
+                    afternoon_drivers_headcount=3,
+                ),
+                row_id=1,
+            )
+        )
+        db.add(CycleDateConfigORM.from_domain(cd, row_id=1))
+        db.add(
+            SolverConfigORM.from_domain(
+                SolverConfig(
+                    use_rank_priority_mode=True,
+                    enforce_exact_weekly_targets=strict_targets,
+                    num_search_workers=1,
+                    time_limit_seconds=10.0,
+                ),
+                row_id=1,
+            )
+        )
+        db.add(VehicleSpecORM.from_domain(fleet[0], display_order=0))
+        await db.flush()
+        for idx, drv in enumerate(drivers_sat):
+            db.add(
+                DriverProfileORM.from_domain(
+                    drv, roster_order=idx, valid_vehicle_ids={"101"}
+                )
+            )
+
+        # Seed 10 historical scheduled shifts per driver via HistoricalCycleRecordORM/HistoricalGridCellORM
+        # (within the 60-day lookback window) so each driver has 10 scheduled shifts without FK collision on 1 van.
+        from src.database import HistoricalCycleRecordORM, HistoricalGridCellORM
+
+        hist_rec = HistoricalCycleRecordORM(
+            record_id=f"hist-40b-wknd-{strict_targets}",
+            cycle_label=f"Cycle: {monday_start.isoformat()} – {(monday_start + timedelta(days=13)).isoformat()}",
+            saved_at=now_utc.isoformat(),
+            driver_shift_counts={d.name: 10 for d in drivers_sat},
+            driver_targets={d.name: 10 for d in drivers_sat},
+            grid_lookup_serialized={},
+            notes="Seeded historical attendance for D-013a weekend rest test",
+            grid_cell_rows=[
+                HistoricalGridCellORM(
+                    record_id=f"hist-40b-wknd-{strict_targets}",
+                    day_idx=d_i,
+                    vehicle_id=f"H{idx + 1}",
+                    shift=drv.shift_type,
+                    assigned_value=drv.name,
+                )
+                for idx, drv in enumerate(drivers_sat)
+                for d_i in range(10)
+            ],
+        )
+        db.add(hist_rec)
+        db.add(
+            ActiveScheduleMetadataORM(
+                id=PRIMARY_ACTIVE_META_ID,
+                status="OPTIMAL",
+                objective_value=0.0,
+                solve_time_seconds=0.05,
+                grid_lookup_serialized={},
+                driver_lookup_serialized={},
+                saved_at=now_utc,
+            )
+        )
+        # Give CM and CA 4 unexcused call-outs -> 60% reliability -> Tier 2 (eff_max_wkly=2)
+        for drv_name in ("CM", "CA"):
+            for d_i in range(4):
+                db.add(
+                    CallOutRecordORM(
+                        week_of=monday_start.isoformat(),
+                        day_idx=d_i,
+                        day_label=day_meta[d_i][1],
+                        driver=drv_name,
+                        calendar_date=day_meta[d_i][2],
+                        vehicle="101",
+                        shift="Morning" if drv_name == "CM" else "Afternoon",
+                        notes="Unexcused call-out",
+                        is_excused=False,
+                        incident_category="unexcused_callout",
+                        created_at=now_utc,
+                    )
+                )
+        db.add(
+            RankingPolicyConfigORM(
+                id=1,
+                enabled=True,
+                tier1_reliability_threshold=95.0,
+                tier2_floor_reliability_pct=70.0,
+                tardy_weight=0.5,
+                lookback_days=60,
+                min_scheduled_shifts_for_tier2=5,
+                legacy_review_acknowledged=True,
+                use_scorecard_ranking_inputs=False,
+                driving_target_minutes=390,
+                min_performance_shifts=3,
+                morning_shift_start_time=time(6, 0),
+                afternoon_shift_start_time=time(14, 30),
+                shift_midpoint_cutoff_time=time(12, 0),
+                short_shift_display_minutes=360,
+                scorecard_drive_weight=Decimal("50.0000"),
+                scorecard_on_time_weight=Decimal("30.0000"),
+                scorecard_speed_weight=Decimal("20.0000"),
+                scorecard_target_weight=Decimal("0.0000"),
+                scorecard_incomplete_weight=Decimal("0.0000"),
+                updated_by=_MGR_EMAIL,
+                updated_at=now_utc,
+            )
+        )
+        batch = SamsaraImportBatchORM(
+            status="committed",
+            window_start_date=monday_start,
+            window_end_date=monday_start + timedelta(days=13),
+            source_basenames_json=["summary.csv", "shifts.csv"],
+            file_sha256_hashes_json={
+                "summary.csv": "sha-40b-wknd-sum",
+                "shifts.csv": "sha-40b-wknd-shf",
+            },
+            content_set_digest=f"digest-40b-wknd-{strict_targets}",
+            preview_digest=f"preview-40b-wknd-{strict_targets}",
+            inserted_shift_count=len(drivers_sat) * 3,
+            updated_shift_count=0,
+            unchanged_shift_count=0,
+            skipped_shift_count=0,
+            actor=_MGR_EMAIL,
+            created_at=now_utc,
+            committed_at=now_utc,
+            version=1,
+        )
+        db.add(batch)
+        await db.flush()
+        # Give Tier 2 CM/CA the highest scorecard drive/speed metrics — D-013a must still govern!
+        for drv in drivers_sat:
+            drv_min = 395 if drv.name.startswith("C") else 360
+            spd_sec = 0 if drv.name.startswith("C") else 250
+            db.add(
+                SamsaraDriverMappingORM(
+                    source_key=f"name:{drv.name.lower()}",
+                    source_label=drv.name,
+                    scheduler_driver_name=drv.name,
+                    actor=_MGR_EMAIL,
+                )
+            )
+            for s_idx in range(3):
+                s_date = monday_start + timedelta(days=s_idx + 1)
+                db.add(
+                    SamsaraShiftRecordORM(
+                        canonical_driver_key=f"scheduler:{drv.name.lower()}",
+                        shift_date=s_date,
+                        driving_seconds=drv_min * 60,
+                        break_seconds=30 * 60,
+                        speeding_seconds=spd_sec,
+                        on_duty_seconds=(drv_min + 60) * 60,
+                        speed_tracked_seconds=20_000,
+                        duty_record_incomplete=False,
+                        quality_codes_json=[],
+                        samsara_shift_id=f"SH-WKND-{drv.name}-{s_idx}",
+                        natural_shift_key=f"nat:wknd:{drv.name.lower()}:{s_date.isoformat()}:1",
+                        source_import_batch_id=batch.id,
+                        last_updated_batch_id=batch.id,
+                        version=1,
+                    )
+                )
+        await db.commit()
+
+    shadow = await compute_scorecard_mode_comparison(
+        drivers_sat, auth_context=_MGR_CTX, session_factory=factory
+    )
+    act = await activate_scorecard_ranking_inputs(
+        drivers_sat,
+        reviewed_fingerprint=shadow.comparison_fingerprint,
+        auth_context=_MGR_CTX,
+        event_id=f"evt-40b-wknd-{strict_targets}",
+        session_factory=factory,
+    )
+    assert act.policy.use_scorecard_ranking_inputs is True
+
+    # Case A: C can work Saturday -> Weekend Rest beats Tier 2 cap so C covers Saturday (spilling to 3/wk)
+    _, _, _, _, _, snaps_sat = await load_rankings_bundle_db(
+        drivers_sat, auth_context=_MGR_CTX, seed_defaults=False, session_factory=factory
+    )
+    assert snaps_sat["CM"].tier == 2 and snaps_sat["CM"].eff_max_wkly == 2
+    assert snaps_sat["CA"].tier == 2 and snaps_sat["CA"].eff_max_wkly == 2
+    assert snaps_sat["AM"].tier == 1 and snaps_sat["AA"].tier == 1
+
+    cfg = SolverConfig(
+        use_rank_priority_mode=True,
+        enforce_exact_weekly_targets=strict_targets,
+        num_search_workers=1,
+        time_limit_seconds=10.0,
+    )
+    res_rest = solve_schedule(
+        fleet=fleet,
+        drivers=drivers_sat,
+        system_params=SystemConstraintParams(
+            total_driver_headcount=6,
+            morning_drivers_headcount=3,
+            afternoon_drivers_headcount=3,
+        ),
+        cycle_dates=cd,
+        config=cfg,
+        ranking_snapshots=snaps_sat,
+    )
+    assert res_rest.status == "OPTIMAL"
+    assert len(res_rest.assignments) == 28
+    assert _count_open_slots(res_rest) == 0
+    for sat_day in (5, 12):
+        assert res_rest.grid_lookup[(sat_day, "101", "Morning")] == "CM"
+        assert res_rest.grid_lookup[(sat_day, "101", "Afternoon")] == "CA"
+
+    # Case B: C unavailable Saturday -> Coverage strictly beats Weekend Rest so A covers Saturday
+    drivers_no_sat = _build_cohort(c_can_work_sat=False)
+    _, _, _, _, _, snaps_no_sat = await load_rankings_bundle_db(
+        drivers_no_sat,
+        auth_context=_MGR_CTX,
+        seed_defaults=False,
+        session_factory=factory,
+    )
+    res_cov = solve_schedule(
+        fleet=fleet,
+        drivers=drivers_no_sat,
+        system_params=SystemConstraintParams(
+            total_driver_headcount=6,
+            morning_drivers_headcount=3,
+            afternoon_drivers_headcount=3,
+        ),
+        cycle_dates=cd,
+        config=cfg,
+        ranking_snapshots=snaps_no_sat,
+    )
+    assert res_cov.status == "OPTIMAL"
+    assert len(res_cov.assignments) == 28
+    assert _count_open_slots(res_cov) == 0
+    for sat_day in (5, 12):
+        assert res_cov.grid_lookup[(sat_day, "101", "Morning")] == "AM"
+        assert res_cov.grid_lookup[(sat_day, "101", "Afternoon")] == "AA"
+
+
+@pytest.mark.asyncio
+async def test_40b_two_person_crew_six_day_streak_and_fill_in_with_scorecard_inputs(
+    isolated_sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    """Proves 2-person crew qualification, cross-block 6-day streak cap, and fill-in rules under enabled scorecard mode."""
+    from src.models import SEAT_2_SUFFIX
+    from src.solver import solve_schedule
+
+    _engine, factory = isolated_sqlite_env
+    primary_start, next_start = _recent_cycle_starts()
+    now_utc = datetime.now(UTC)
+
+    fleet_crew = [
+        VehicleSpec(vehicle_id="201", status="Active", shifts_per_day=2, crew_size=2),
+        VehicleSpec(vehicle_id="202", status="Active", shifts_per_day=2, crew_size=1),
+    ]
+    # 5 Morning primary drivers (4 qualified, 1 unqualified #1 scorecard ace) + 1 #1 scorecard Fill-In
+    # 201 (crew=2) + 202 (crew=1) = 3 Morning seats/day = 21 Morning seats/wk
+    # 5 primary drivers * max_wkly=5 = 25/wk capacity >= 21/wk -> FillInAce must get 0 shifts!
+    drivers_abundant = [
+        DriverProfile(
+            name="UnqualAce",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=5,
+            min_wkly=3,
+            max_wkly=5,
+            hard_min_wkly=2,
+            target_2wk=8,
+            target_w1=4,
+            target_w2=4,
+            preferred_vehicles=["201"],
+            available_weekdays=[1, 2, 3, 5, 6],
+            min_weekend_days_off=0,
+            two_person_qualified=False,
+            is_fill_in=False,
+        ),
+        DriverProfile(
+            name="QualOne",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=5,
+            min_wkly=3,
+            max_wkly=5,
+            hard_min_wkly=2,
+            target_2wk=10,
+            target_w1=5,
+            target_w2=5,
+            preferred_vehicles=["201"],
+            available_weekdays=[0, 1, 2, 3, 4],
+            min_weekend_days_off=0,
+            two_person_qualified=True,
+            is_fill_in=False,
+        ),
+        DriverProfile(
+            name="QualTwo",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=5,
+            min_wkly=3,
+            max_wkly=5,
+            hard_min_wkly=2,
+            target_2wk=10,
+            target_w1=5,
+            target_w2=5,
+            preferred_vehicles=["201"],
+            available_weekdays=[0, 1, 2, 3, 4],
+            min_weekend_days_off=0,
+            two_person_qualified=True,
+            is_fill_in=False,
+        ),
+        DriverProfile(
+            name="QualThree",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=5,
+            min_wkly=3,
+            max_wkly=5,
+            hard_min_wkly=2,
+            target_2wk=8,
+            target_w1=4,
+            target_w2=4,
+            preferred_vehicles=["201"],
+            available_weekdays=[2, 3, 4, 5, 6],
+            min_weekend_days_off=0,
+            two_person_qualified=True,
+            is_fill_in=False,
+        ),
+        DriverProfile(
+            name="QualFour",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=5,
+            min_wkly=3,
+            max_wkly=5,
+            hard_min_wkly=2,
+            target_2wk=8,
+            target_w1=4,
+            target_w2=4,
+            preferred_vehicles=["201"],
+            available_weekdays=[0, 1, 4, 5, 6],
+            min_weekend_days_off=0,
+            two_person_qualified=True,
+            is_fill_in=False,
+        ),
+        DriverProfile(
+            name="FillInAce",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=7,
+            min_wkly=0,
+            max_wkly=5,
+            hard_min_wkly=0,
+            target_2wk=0,
+            target_w1=0,
+            target_w2=0,
+            preferred_vehicles=["201", "202"],
+            available_weekdays=[0, 1, 2, 3, 4, 5, 6],
+            min_weekend_days_off=0,
+            two_person_qualified=True,
+            is_fill_in=True,
+        ),
+        # 5 Afternoon primary drivers (5-day staggered availability -> fast OPTIMAL Pass 1, 0 Afternoon OPEN)
+        DriverProfile(
+            name="PmQual1",
+            shift_type="Afternoon",
+            status="Active",
+            avail_days_per_wk=5,
+            min_wkly=3,
+            max_wkly=5,
+            hard_min_wkly=2,
+            target_2wk=10,
+            target_w1=5,
+            target_w2=5,
+            available_weekdays=[0, 1, 2, 3, 4],
+            min_weekend_days_off=0,
+            two_person_qualified=True,
+            is_fill_in=False,
+        ),
+        DriverProfile(
+            name="PmQual2",
+            shift_type="Afternoon",
+            status="Active",
+            avail_days_per_wk=5,
+            min_wkly=3,
+            max_wkly=5,
+            hard_min_wkly=2,
+            target_2wk=10,
+            target_w1=5,
+            target_w2=5,
+            available_weekdays=[0, 1, 2, 3, 4],
+            min_weekend_days_off=0,
+            two_person_qualified=True,
+            is_fill_in=False,
+        ),
+        DriverProfile(
+            name="PmQual3",
+            shift_type="Afternoon",
+            status="Active",
+            avail_days_per_wk=5,
+            min_wkly=3,
+            max_wkly=5,
+            hard_min_wkly=2,
+            target_2wk=8,
+            target_w1=4,
+            target_w2=4,
+            available_weekdays=[2, 3, 4, 5, 6],
+            min_weekend_days_off=0,
+            two_person_qualified=True,
+            is_fill_in=False,
+        ),
+        DriverProfile(
+            name="PmQual4",
+            shift_type="Afternoon",
+            status="Active",
+            avail_days_per_wk=5,
+            min_wkly=3,
+            max_wkly=5,
+            hard_min_wkly=2,
+            target_2wk=8,
+            target_w1=4,
+            target_w2=4,
+            available_weekdays=[0, 1, 4, 5, 6],
+            min_weekend_days_off=0,
+            two_person_qualified=True,
+            is_fill_in=False,
+        ),
+        DriverProfile(
+            name="PmQual5",
+            shift_type="Afternoon",
+            status="Active",
+            avail_days_per_wk=5,
+            min_wkly=3,
+            max_wkly=5,
+            hard_min_wkly=2,
+            target_2wk=8,
+            target_w1=4,
+            target_w2=4,
+            available_weekdays=[1, 2, 3, 5, 6],
+            min_weekend_days_off=0,
+            two_person_qualified=True,
+            is_fill_in=False,
+        ),
+    ]
+
+    cd_prev = CycleDateConfig(week1_start=primary_start, cycle_length_days=14)
+    cd_next = CycleDateConfig(week1_start=next_start, cycle_length_days=14)
+
+    async with factory() as db:
+        db.add(
+            SystemConstraintParamsORM.from_domain(SystemConstraintParams(), row_id=1)
+        )
+        db.add(CycleDateConfigORM.from_domain(cd_prev, row_id=1))
+        db.add(
+            SolverConfigORM.from_domain(
+                SolverConfig(use_rank_priority_mode=True), row_id=1
+            )
+        )
+        for idx, van in enumerate(fleet_crew):
+            db.add(VehicleSpecORM.from_domain(van, display_order=idx))
+        await db.flush()
+        for idx, drv in enumerate(drivers_abundant):
+            db.add(
+                DriverProfileORM.from_domain(
+                    drv, roster_order=idx, valid_vehicle_ids={"201", "202"}
+                )
+            )
+        db.add(
+            ActiveScheduleMetadataORM(
+                id=PRIMARY_ACTIVE_META_ID,
+                status="OPTIMAL",
+                objective_value=0.0,
+                solve_time_seconds=0.05,
+                grid_lookup_serialized={},
+                driver_lookup_serialized={},
+                saved_at=now_utc,
+            )
+        )
+        db.add(
+            RankingPolicyConfigORM(
+                id=1,
+                enabled=True,
+                tier1_reliability_threshold=95.0,
+                tier2_floor_reliability_pct=70.0,
+                tardy_weight=0.5,
+                lookback_days=60,
+                min_scheduled_shifts_for_tier2=5,
+                legacy_review_acknowledged=True,
+                use_scorecard_ranking_inputs=False,
+                driving_target_minutes=390,
+                min_performance_shifts=3,
+                morning_shift_start_time=time(6, 0),
+                afternoon_shift_start_time=time(14, 30),
+                shift_midpoint_cutoff_time=time(12, 0),
+                short_shift_display_minutes=360,
+                scorecard_drive_weight=Decimal("50.0000"),
+                scorecard_on_time_weight=Decimal("30.0000"),
+                scorecard_speed_weight=Decimal("20.0000"),
+                scorecard_target_weight=Decimal("0.0000"),
+                scorecard_incomplete_weight=Decimal("0.0000"),
+                updated_by=_MGR_EMAIL,
+                updated_at=now_utc,
+            )
+        )
+        batch = SamsaraImportBatchORM(
+            status="committed",
+            window_start_date=primary_start,
+            window_end_date=primary_start + timedelta(days=13),
+            source_basenames_json=["summary.csv", "shifts.csv"],
+            file_sha256_hashes_json={
+                "summary.csv": "sha-40b-crew-sum",
+                "shifts.csv": "sha-40b-crew-shf",
+            },
+            content_set_digest="digest-40b-crew",
+            preview_digest="preview-40b-crew",
+            inserted_shift_count=len(drivers_abundant) * 3,
+            updated_shift_count=0,
+            unchanged_shift_count=0,
+            skipped_shift_count=0,
+            actor=_MGR_EMAIL,
+            created_at=now_utc,
+            committed_at=now_utc,
+            version=1,
+        )
+        db.add(batch)
+        await db.flush()
+        # UnqualAce (#1) and FillInAce (#2) get top scorecard scores; hard rules must STILL exclude them!
+        for drv_name, drv_min, spd_sec in (
+            ("UnqualAce", 395, 0),
+            ("FillInAce", 390, 10),
+            ("QualOne", 385, 40),
+            ("QualTwo", 370, 100),
+            ("QualThree", 350, 200),
+            ("QualFour", 330, 400),
+            ("PmQual1", 385, 40),
+            ("PmQual2", 375, 80),
+            ("PmQual3", 365, 140),
+            ("PmQual4", 355, 220),
+            ("PmQual5", 345, 300),
+        ):
+            db.add(
+                SamsaraDriverMappingORM(
+                    source_key=f"name:{drv_name.lower()}",
+                    source_label=drv_name,
+                    scheduler_driver_name=drv_name,
+                    actor=_MGR_EMAIL,
+                )
+            )
+            for s_idx in range(3):
+                s_date = primary_start + timedelta(days=s_idx + 1)
+                db.add(
+                    SamsaraShiftRecordORM(
+                        canonical_driver_key=f"scheduler:{drv_name.lower()}",
+                        shift_date=s_date,
+                        driving_seconds=drv_min * 60,
+                        break_seconds=30 * 60,
+                        speeding_seconds=spd_sec,
+                        on_duty_seconds=(drv_min + 60) * 60,
+                        speed_tracked_seconds=20_000,
+                        duty_record_incomplete=False,
+                        quality_codes_json=[],
+                        samsara_shift_id=f"SH-CREW-{drv_name.upper()}-{s_idx}",
+                        natural_shift_key=f"nat:crew:{drv_name.lower()}:{s_date.isoformat()}:1",
+                        source_import_batch_id=batch.id,
+                        last_updated_batch_id=batch.id,
+                        version=1,
+                    )
+                )
+        await db.commit()
+
+    shadow = await compute_scorecard_mode_comparison(
+        drivers_abundant, auth_context=_MGR_CTX, session_factory=factory
+    )
+    act = await activate_scorecard_ranking_inputs(
+        drivers_abundant,
+        reviewed_fingerprint=shadow.comparison_fingerprint,
+        auth_context=_MGR_CTX,
+        event_id="evt-40b-crew-activate",
+        session_factory=factory,
+    )
+    assert act.policy.use_scorecard_ranking_inputs is True
+
+    _, _, _, _, _, snaps_abundant = await load_rankings_bundle_db(
+        drivers_abundant,
+        auth_context=_MGR_CTX,
+        seed_defaults=False,
+        session_factory=factory,
+    )
+    assert snaps_abundant["UnqualAce"].final_shift_rank == 1
+
+    # Preceding block: QualOne worked the last 5 consecutive days (days 9..13)
+    prev_driver_lookup: dict[tuple[str, int], tuple[str, str]] = {
+        (d.name, t): ("OFF", "—") for d in drivers_abundant for t in range(14)
+    }
+    prev_grid: dict[tuple[int, str, str], str] = {}
+    for t in range(9, 14):
+        prev_driver_lookup[("QualOne", t)] = ("Morning", "201")
+        prev_grid[(t, "201", "Morning")] = "QualOne"
+    preceding_blk = ScheduleResult(
+        status="OPTIMAL",
+        objective_value=0.0,
+        solve_time_seconds=0.05,
+        fleet=fleet_crew,
+        system_params=SystemConstraintParams(),
+        cycle_dates=cd_prev,
+        driver_profiles=drivers_abundant,
+        assignments=[],
+        grid_lookup=prev_grid,
+        driver_lookup=prev_driver_lookup,
+        config=SolverConfig(use_rank_priority_mode=True),
+    )
+
+    cfg = SolverConfig(
+        use_rank_priority_mode=True,
+        num_search_workers=1,
+        time_limit_seconds=10.0,
+    )
+    res_abundant = solve_schedule(
+        fleet=fleet_crew,
+        drivers=drivers_abundant,
+        system_params=SystemConstraintParams(),
+        cycle_dates=cd_next,
+        config=cfg,
+        preceding_published_block=preceding_blk,
+        ranking_snapshots=snaps_abundant,
+    )
+    assert res_abundant.status.startswith(("OPTIMAL", "FEASIBLE"))
+    _assert_consecutive_streak_cap(
+        res_abundant, preceding_block=preceding_blk, max_streak=6
+    )
+
+    # 1. 2-person crew: UnqualAce (#1 scorecard!) NEVER on 2-crew Van 201; both seats filled by distinct qualified drivers
+    qualified_names = {"QualOne", "QualTwo", "QualThree", "QualFour", "FillInAce"}
+    for t in range(14):
+        s1 = res_abundant.grid_lookup[(t, "201", "Morning")]
+        s2 = res_abundant.grid_lookup[(t, "201", f"Morning{SEAT_2_SUFFIX}")]
+        assert s1 in qualified_names and s2 in qualified_names
+        assert s1 != s2
+        assert s1 != "UnqualAce" and s2 != "UnqualAce"
+
+    # 2. Cross-block 6-day consecutive cap: QualOne had 5 prior days -> cannot work both day 0 AND day 1
+    q1_d0 = is_worked_driver_lookup_entry(
+        res_abundant.driver_lookup.get(("QualOne", 0), ("OFF", "—"))
+    )
+    q1_d1 = is_worked_driver_lookup_entry(
+        res_abundant.driver_lookup.get(("QualOne", 1), ("OFF", "—"))
+    )
+    assert not (q1_d0 and q1_d1)
+
+    # 3. Fill-in driver rule (primary covers demand): FillInAce gets 0 shifts despite #1 scorecard score!
+    assert _weekly_worked_counts(res_abundant, "FillInAce") == (0, 0)
+
+    # 4. Fill-in driver rule under shortage: cap Morning primary drivers at max_wkly=4 (5*4=20/wk < 21/wk demand)
+    drivers_shortage = [
+        (
+            DriverProfile(
+                name=d.name,
+                shift_type=d.shift_type,
+                status=d.status,
+                avail_days_per_wk=d.avail_days_per_wk,
+                min_wkly=d.min_wkly,
+                max_wkly=4,
+                hard_min_wkly=d.hard_min_wkly,
+                target_2wk=8,
+                target_w1=4,
+                target_w2=4,
+                preferred_vehicles=list(d.preferred_vehicles),
+                available_weekdays=list(d.available_weekdays),
+                min_weekend_days_off=d.min_weekend_days_off,
+                two_person_qualified=d.two_person_qualified,
+                is_fill_in=d.is_fill_in,
+            )
+            if (d.shift_type == "Morning" and not d.is_fill_in)
+            else d
+        )
+        for d in drivers_abundant
+    ]
+    _, _, _, _, _, snaps_shortage = await load_rankings_bundle_db(
+        drivers_shortage,
+        auth_context=_MGR_CTX,
+        seed_defaults=False,
+        session_factory=factory,
+    )
+    res_fillin_shortage = solve_schedule(
+        fleet=fleet_crew,
+        drivers=drivers_shortage,
+        system_params=SystemConstraintParams(),
+        cycle_dates=cd_next,
+        config=cfg,
+        preceding_published_block=preceding_blk,
+        ranking_snapshots=snaps_shortage,
+    )
+    assert res_fillin_shortage.status.startswith(("OPTIMAL", "FEASIBLE"))
+    _assert_consecutive_streak_cap(
+        res_fillin_shortage, preceding_block=preceding_blk, max_streak=6
+    )
+    # FillInAce steps in to cover the remaining open Morning slots (zero Morning OPEN!)
+    for t in range(14):
+        for shf_key in ("Morning", f"Morning{SEAT_2_SUFFIX}"):
+            occ = res_fillin_shortage.grid_lookup[(t, "201", shf_key)]
+            assert occ != OPEN_SHIFT_LABEL and occ != "UnqualAce"
+        assert (
+            res_fillin_shortage.grid_lookup[(t, "202", "Morning")] != OPEN_SHIFT_LABEL
+        )
+    fi_w1, fi_w2 = _weekly_worked_counts(res_fillin_shortage, "FillInAce")
+    assert (fi_w1 + fi_w2) >= 2
+
+
+@pytest.mark.asyncio
+async def test_40b_mid_cycle_freeze_preserves_frozen_days_and_applies_scorecard_ranking_to_unfrozen(
+    isolated_sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    """Proves mid-cycle freeze (`freeze_before_day_idx=7`) locks manual edits on Days 0–6 while unfrozen W2 obeys scorecard ranking."""
+    from src.solver import solve_schedule
+
+    _engine, factory = isolated_sqlite_env
+    primary_start, _ = _recent_cycle_starts()
+    fleet, drivers, cd, _ = await _seed_inversion_fixture(
+        factory, primary_start=primary_start
+    )
+
+    shadow = await compute_scorecard_mode_comparison(
+        drivers, auth_context=_MGR_CTX, session_factory=factory
+    )
+    act = await activate_scorecard_ranking_inputs(
+        drivers,
+        reviewed_fingerprint=shadow.comparison_fingerprint,
+        auth_context=_MGR_CTX,
+        event_id="evt-40b-freeze",
+        session_factory=factory,
+    )
+    assert act.policy.use_scorecard_ranking_inputs is True
+    _, _, _, _, _, snaps_on = await load_rankings_bundle_db(
+        drivers, auth_context=_MGR_CTX, seed_defaults=False, session_factory=factory
+    )
+    assert snaps_on["Alex"].final_shift_rank == 1
+    assert snaps_on["Blair"].final_shift_rank == 4
+
+    # Construct a prior published schedule with a deliberate manual override on frozen Week 1:
+    # Blair manually placed on Van 101 Day 2 Morning and Alex on Van 102 Day 2 Morning (opposite of scorecard rank!)
+    prev_grid: dict[tuple[int, str, str], str] = {}
+    prev_drv: dict[tuple[str, int], tuple[str, str]] = {
+        (d.name, t): ("OFF", "—") for d in drivers for t in range(14)
+    }
+    w1_morning_plan = [
+        ("Alex", "Dana"),  # Sun (0)
+        ("Blair", "Dana"),  # Mon (1)
+        (
+            "Blair",
+            "Alex",
+        ),  # Tue (2) — manual override: Blair on Van 101, Alex on Van 102!
+        ("Blair", "Cara"),  # Wed (3)
+        ("Alex", "Cara"),  # Thu (4)
+        ("Cara", "Dana"),  # Fri (5)
+        ("Cara", "Dana"),  # Sat (6)
+    ]
+    w1_afternoon_plan = [
+        ("Evan", "Hana"),
+        ("Fran", "Hana"),
+        ("Fran", "Evan"),
+        ("Fran", "Gabe"),
+        ("Evan", "Gabe"),
+        ("Gabe", "Hana"),
+        ("Gabe", "Hana"),
+    ]
+    for t in range(7):
+        m1, m2 = w1_morning_plan[t]
+        a1, a2 = w1_afternoon_plan[t]
+        prev_grid[(t, "101", "Morning")] = m1
+        prev_grid[(t, "102", "Morning")] = m2
+        prev_grid[(t, "101", "Afternoon")] = a1
+        prev_grid[(t, "102", "Afternoon")] = a2
+        prev_drv[(m1, t)] = ("Morning", "101")
+        prev_drv[(m2, t)] = ("Morning", "102")
+        prev_drv[(a1, t)] = ("Afternoon", "101")
+        prev_drv[(a2, t)] = ("Afternoon", "102")
+
+    previous_res = ScheduleResult(
+        status="OPTIMAL",
+        objective_value=0.0,
+        solve_time_seconds=0.05,
+        fleet=fleet,
+        system_params=SystemConstraintParams(
+            total_driver_headcount=len(drivers),
+            morning_drivers_headcount=4,
+            afternoon_drivers_headcount=4,
+        ),
+        cycle_dates=cd,
+        driver_profiles=drivers,
+        assignments=[],
+        grid_lookup=prev_grid,
+        driver_lookup=prev_drv,
+        config=SolverConfig(use_rank_priority_mode=True),
+    )
+
+    cfg_frozen = SolverConfig(
+        use_rank_priority_mode=True,
+        freeze_before_day_idx=7,
+        num_search_workers=1,
+        time_limit_seconds=10.0,
+    )
+    res_frozen = solve_schedule(
+        fleet=fleet,
+        drivers=drivers,
+        system_params=previous_res.system_params,
+        cycle_dates=cd,
+        config=cfg_frozen,
+        previous_result=previous_res,
+        ranking_snapshots=snaps_on,
+    )
+    assert res_frozen.status.startswith("OPTIMAL")
+    _assert_schedule_invariants(res_frozen)
+    _assert_consecutive_streak_cap(res_frozen)
+    assert _count_open_slots(res_frozen) == 0
+
+    # Frozen Week 1 (days 0..6) including manual override on Day 2 is 100% preserved untouched!
+    for t in range(7):
+        for vid in ("101", "102"):
+            for shf in ("Morning", "Afternoon"):
+                assert res_frozen.grid_lookup[(t, vid, shf)] == prev_grid[(t, vid, shf)]
+    assert res_frozen.grid_lookup[(2, "101", "Morning")] == "Blair"
+    assert res_frozen.grid_lookup[(2, "102", "Morning")] == "Alex"
+
+    # Unfrozen Week 2 (days 7..13) obeys enabled scorecard ranking: Alex (#1) gets 5 shifts & wins Van 101!
+    _, alex_w2 = _weekly_worked_counts(res_frozen, "Alex")
+    _, blair_w2 = _weekly_worked_counts(res_frozen, "Blair")
+    assert alex_w2 == 5
+    assert alex_w2 > blair_w2
+    w2_contested = [
+        t
+        for t in range(7, 14)
+        if is_worked_driver_lookup_entry(
+            res_frozen.driver_lookup.get(("Alex", t), ("OFF", "—"))
+        )
+        and is_worked_driver_lookup_entry(
+            res_frozen.driver_lookup.get(("Blair", t), ("OFF", "—"))
+        )
+    ]
+    assert len(w2_contested) >= 1
+    for t in w2_contested:
+        assert res_frozen.driver_lookup[("Alex", t)][1] == "101"
+
+
+@pytest.mark.asyncio
+async def test_40b_failure_no_write_safety_infeasible_and_timeout_with_scorecard_inputs(
+    isolated_sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Proves genuine CP-SAT `INFEASIBLE` AND `TIMEOUT` (`UNKNOWN`) leave published, draft, and stacked DB state 100% untouched."""
+    from ortools.sat.python import cp_model
+
+    from src.state_persistence import _persist_and_sync_state_async
+
+    engine, factory = isolated_sqlite_env
+    primary_start, next_start = _recent_cycle_starts()
+    fleet, drivers, cd, cfg = await _seed_inversion_fixture(
+        factory, primary_start=primary_start
+    )
+
+    # Activate enabled scorecard mode
+    shadow = await compute_scorecard_mode_comparison(
+        drivers, auth_context=_MGR_CTX, session_factory=factory
+    )
+    act = await activate_scorecard_ranking_inputs(
+        drivers,
+        reviewed_fingerprint=shadow.comparison_fingerprint,
+        auth_context=_MGR_CTX,
+        event_id="evt-40b-nowrite",
+        session_factory=factory,
+    )
+    assert act.policy.use_scorecard_ranking_inputs is True
+
+    # Seed an existing Draft (`id=2`) and an existing Stacked Block (`id=3`) alongside Primary (`id=1`)
+    draft_seed = ScheduleResult(
+        status="DRAFT — OPTIMAL",
+        objective_value=1.0,
+        solve_time_seconds=0.05,
+        fleet=fleet,
+        system_params=SystemConstraintParams(
+            total_driver_headcount=len(drivers),
+            morning_drivers_headcount=4,
+            afternoon_drivers_headcount=4,
+        ),
+        cycle_dates=cd,
+        driver_profiles=drivers,
+        assignments=[],
+        grid_lookup={(0, "101", "Morning"): "Alex"},
+        driver_lookup={("Alex", 0): ("Morning", "101")},
+        config=cfg,
+    )
+    await _save_draft_bundle_to_db(
+        _serialize_schedule_result(draft_seed, block_label="Sentinel Draft"),
+        auth_context=_MGR_CTX,
+    )
+    async with factory() as db:
+        import json
+
+        db.add(
+            ActiveScheduleMetadataORM(
+                id=STACKED_BLOCKS_META_ID,
+                status="STACKED_BLOCKS",
+                grid_lookup_serialized={
+                    db_mod.PAYLOAD_JSON_KEY: json.dumps(
+                        {
+                            "blocks": [
+                                {
+                                    "block_id": next_start.isoformat(),
+                                    "cycle_dates": {
+                                        "week1_start": next_start.isoformat()
+                                    },
+                                }
+                            ]
+                        }
+                    )
+                },
+                driver_lookup_serialized={},
+                saved_at=datetime.now(UTC),
+            )
+        )
+        await db.commit()
+
+    async def _snapshot_all_db_state_fresh() -> tuple[
+        list[tuple[int, str, str, str]],
+        dict[str, str],
+        dict[str, list[str]],
+        ScheduleResult | None,
+        list[dict[str, Any]],
+    ]:
+        fresh_engine = create_async_engine(
+            str(engine.url), poolclass=NullPool, future=True
+        )
+        fresh_factory = async_sessionmaker(
+            fresh_engine, class_=AsyncSession, expire_on_commit=False
+        )
+        try:
+            p_assigns, p_grid, p_drv = await _read_primary_published_state(
+                fresh_factory
+            )
+            d_res = await _read_draft_schedule_from_db(fresh_factory)
+            s_blks = await _read_stacked_blocks_from_db(fresh_factory)
+            return p_assigns, p_grid, p_drv, d_res, s_blks
+        finally:
+            await fresh_engine.dispose()
+
+    baseline = await _snapshot_all_db_state_fresh()
+    assert len(baseline[0]) == 56
+    assert baseline[3] is not None
+    assert len(baseline[4]) == 1
+
+    # --- Non-solution statuses (`INFEASIBLE`, `TIMEOUT`, `MODEL_INVALID`) via real `_persist_and_sync_state_async` ---
+    # Patches ONLY external OR-Tools `cp_model.CpSolver.Solve` (zero local `src/` mocks) so enabled
+    # scorecard snapshot loading, FleetScheduleSolver construction, and DB transaction safety run unmocked.
+    for cp_status, expected_status in (
+        (cp_model.INFEASIBLE, "INFEASIBLE"),
+        (cp_model.UNKNOWN, "TIMEOUT"),
+        (cp_model.MODEL_INVALID, "MODEL_INVALID"),
+    ):
+        monkeypatch.setattr(
+            cp_model.CpSolver,
+            "Solve",
+            lambda _self, _model, _st=cp_status: _st,
+        )
+        failed_out = await _persist_and_sync_state_async(
+            re_solve=True,
+            anchor_ref=False,
+            target_fleet=fleet,
+            target_drivers=drivers,
+            target_sys_params=SystemConstraintParams(
+                total_driver_headcount=len(drivers),
+                morning_drivers_headcount=4,
+                afternoon_drivers_headcount=4,
+            ),
+            target_cycle_dates=cd,
+            target_config=cfg,
+            updated_crew_sizes={"101": 1, "102": 1},
+            updated_driver_qual={d.name: True for d in drivers},
+            auth_context=_MGR_CTX,
+            session_factory=factory,
+        )
+        assert failed_out is not None
+        assert failed_out.status == expected_status
+        assert failed_out.assignments == []
+
+        after_fail = await _snapshot_all_db_state_fresh()
+        assert after_fail[0] == baseline[0]
+        assert after_fail[1] == baseline[1]
+        assert after_fail[2] == baseline[2]
+        assert (
+            after_fail[3] is not None
+            and after_fail[3].grid_lookup == baseline[3].grid_lookup
+        )
+        assert after_fail[4] == baseline[4]
+
+
+@pytest.mark.asyncio
+async def test_40b_standard_7_vehicle_18_driver_benchmark_off_and_scorecard_enabled(
+    isolated_sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    """Benchmarks standard 7-vehicle / 18-driver / 14-day CP-SAT solve in off-mode and scorecard enabled-mode (<= 15.0s)."""
+    from src.default_data import generate_synthetic_drivers, generate_synthetic_fleet
+    from src.solver import solve_schedule
+
+    _engine, factory = isolated_sqlite_env
+    primary_start, _ = _recent_cycle_starts()
+    fleet = generate_synthetic_fleet(7, 5)
+    drivers = generate_synthetic_drivers(18, fleet)
+    cd = CycleDateConfig(week1_start=primary_start, cycle_length_days=14)
+    sys_params = SystemConstraintParams(
+        total_driver_headcount=len(drivers),
+        morning_drivers_headcount=sum(1 for d in drivers if d.shift_type == "Morning"),
+        afternoon_drivers_headcount=sum(
+            1 for d in drivers if d.shift_type == "Afternoon"
+        ),
+    )
+    now_utc = datetime.now(UTC)
+    valid_vids = {v.vehicle_id for v in fleet}
+
+    async with factory() as db:
+        db.add(SystemConstraintParamsORM.from_domain(sys_params, row_id=1))
+        db.add(CycleDateConfigORM.from_domain(cd, row_id=1))
+        db.add(
+            SolverConfigORM.from_domain(
+                SolverConfig(use_rank_priority_mode=True, time_limit_seconds=12.0),
+                row_id=1,
+            )
+        )
+        for idx, van in enumerate(fleet):
+            db.add(VehicleSpecORM.from_domain(van, display_order=idx))
+        await db.flush()
+        for idx, drv in enumerate(drivers):
+            db.add(
+                DriverProfileORM.from_domain(
+                    drv, roster_order=idx, valid_vehicle_ids=valid_vids
+                )
+            )
+        from src.database import HistoricalCycleRecordORM, HistoricalGridCellORM
+
+        db.add(
+            HistoricalCycleRecordORM(
+                record_id="hist-40b-bench-18",
+                cycle_label=f"Cycle: {primary_start.isoformat()} – {(primary_start + timedelta(days=13)).isoformat()}",
+                saved_at=now_utc.isoformat(),
+                driver_shift_counts={d.name: 6 for d in drivers},
+                driver_targets={d.name: 8 for d in drivers},
+                grid_lookup_serialized={},
+                notes="Seeded historical attendance for 18-driver benchmark",
+                grid_cell_rows=[
+                    HistoricalGridCellORM(
+                        record_id="hist-40b-bench-18",
+                        day_idx=d_i,
+                        vehicle_id=f"B{idx + 1}",
+                        shift=drv.shift_type,
+                        assigned_value=drv.name,
+                    )
+                    for idx, drv in enumerate(drivers)
+                    for d_i in range(6)
+                ],
+            )
+        )
+        db.add(
+            ActiveScheduleMetadataORM(
+                id=PRIMARY_ACTIVE_META_ID,
+                status="OPTIMAL",
+                objective_value=0.0,
+                solve_time_seconds=0.05,
+                grid_lookup_serialized={},
+                driver_lookup_serialized={},
+                saved_at=now_utc,
+            )
+        )
+        db.add(
+            RankingPolicyConfigORM(
+                id=1,
+                enabled=True,
+                tier1_reliability_threshold=95.0,
+                tier2_floor_reliability_pct=70.0,
+                tardy_weight=0.5,
+                lookback_days=60,
+                min_scheduled_shifts_for_tier2=5,
+                legacy_review_acknowledged=True,
+                use_scorecard_ranking_inputs=False,
+                driving_target_minutes=390,
+                min_performance_shifts=3,
+                morning_shift_start_time=time(6, 0),
+                afternoon_shift_start_time=time(14, 30),
+                shift_midpoint_cutoff_time=time(12, 0),
+                short_shift_display_minutes=360,
+                scorecard_drive_weight=Decimal("50.0000"),
+                scorecard_on_time_weight=Decimal("30.0000"),
+                scorecard_speed_weight=Decimal("20.0000"),
+                scorecard_target_weight=Decimal("0.0000"),
+                scorecard_incomplete_weight=Decimal("0.0000"),
+                updated_by=_MGR_EMAIL,
+                updated_at=now_utc,
+            )
+        )
+        batch = SamsaraImportBatchORM(
+            status="committed",
+            window_start_date=primary_start,
+            window_end_date=primary_start + timedelta(days=13),
+            source_basenames_json=["summary.csv", "shifts.csv"],
+            file_sha256_hashes_json={
+                "summary.csv": "sha-40b-bench-sum",
+                "shifts.csv": "sha-40b-bench-shf",
+            },
+            content_set_digest="digest-40b-bench-18",
+            preview_digest="preview-40b-bench-18",
+            inserted_shift_count=len(drivers) * 4,
+            updated_shift_count=0,
+            unchanged_shift_count=0,
+            skipped_shift_count=0,
+            actor=_MGR_EMAIL,
+            created_at=now_utc,
+            committed_at=now_utc,
+            version=1,
+        )
+        db.add(batch)
+        await db.flush()
+        for idx, drv in enumerate(drivers):
+            drv_min = 330 + (idx % 7) * 10
+            spd_sec = 40 + (idx % 6) * 60
+            db.add(
+                SamsaraDriverMappingORM(
+                    source_key=f"name:{drv.name.lower()}",
+                    source_label=drv.name,
+                    scheduler_driver_name=drv.name,
+                    actor=_MGR_EMAIL,
+                )
+            )
+            for s_idx in range(4):
+                s_date = primary_start + timedelta(days=s_idx + 1)
+                db.add(
+                    SamsaraShiftRecordORM(
+                        canonical_driver_key=f"scheduler:{drv.name.lower()}",
+                        shift_date=s_date,
+                        driving_seconds=drv_min * 60,
+                        break_seconds=30 * 60,
+                        speeding_seconds=spd_sec,
+                        on_duty_seconds=(drv_min + 60) * 60,
+                        speed_tracked_seconds=20_000,
+                        duty_record_incomplete=False,
+                        quality_codes_json=[],
+                        samsara_shift_id=f"SH-BENCH-{idx}-{s_idx}",
+                        natural_shift_key=f"nat:bench:{idx}:{s_date.isoformat()}:1",
+                        source_import_batch_id=batch.id,
+                        last_updated_batch_id=batch.id,
+                        version=1,
+                    )
+                )
+        await db.commit()
+
+    bench_cfg = SolverConfig(
+        use_rank_priority_mode=True,
+        time_limit_seconds=12.0,
+    )
+
+    # 1. Off-mode benchmark
+    pol_off, _, _, _, _, snaps_off = await load_rankings_bundle_db(
+        drivers, auth_context=_MGR_CTX, seed_defaults=False, session_factory=factory
+    )
+    assert pol_off.use_scorecard_ranking_inputs is False
+    res_off = solve_schedule(
+        fleet=fleet,
+        drivers=drivers,
+        system_params=sys_params,
+        cycle_dates=cd,
+        config=bench_cfg,
+        ranking_snapshots=snaps_off,
+    )
+    assert res_off.status.startswith(("OPTIMAL", "FEASIBLE"))
+    assert res_off.solve_time_seconds <= 15.0
+    assert len(res_off.assignments) == 140
+    _assert_schedule_invariants(res_off)
+    _assert_consecutive_streak_cap(res_off)
+
+    # 2. Reviewed activation -> Scorecard enabled-mode benchmark
+    shadow = await compute_scorecard_mode_comparison(
+        drivers, auth_context=_MGR_CTX, session_factory=factory
+    )
+    act = await activate_scorecard_ranking_inputs(
+        drivers,
+        reviewed_fingerprint=shadow.comparison_fingerprint,
+        auth_context=_MGR_CTX,
+        event_id="evt-40b-bench-activate",
+        session_factory=factory,
+    )
+    assert act.policy.use_scorecard_ranking_inputs is True
+
+    pol_on, _, _, _, _, snaps_on = await load_rankings_bundle_db(
+        drivers, auth_context=_MGR_CTX, seed_defaults=False, session_factory=factory
+    )
+    assert pol_on.use_scorecard_ranking_inputs is True
+    assert all(not snap.is_insufficient_data for snap in snaps_on.values())
+
+    res_on = solve_schedule(
+        fleet=fleet,
+        drivers=drivers,
+        system_params=sys_params,
+        cycle_dates=cd,
+        config=bench_cfg,
+        ranking_snapshots=snaps_on,
+    )
+    assert res_on.status.startswith(("OPTIMAL", "FEASIBLE"))
+    assert res_on.solve_time_seconds <= 15.0
+    assert len(res_on.assignments) == 140
+    _assert_schedule_invariants(res_on)
+    _assert_consecutive_streak_cap(res_on)

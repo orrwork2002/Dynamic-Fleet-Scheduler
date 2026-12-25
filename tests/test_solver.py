@@ -2516,3 +2516,353 @@ def test_solver_d013a_staged_timeout_propagates_feasible_status_and_preserves_hi
     assert status == cp_model.FEASIBLE
     assert solved.Value(unfilled_v) == 0
     assert solved.Value(wknd_v) == 0
+
+
+def test_solver_scorecard_enabled_invariants_strict_crew_fillin_streak_and_no_baseline_on_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Row 40b: Scorecard-enabled `solve_schedule` enforces strict/ordinary targets, 2-crew qualification, fill-in, 6-day cap, and honest failure statuses."""
+    from src.performance_models import (
+        MetricSkipReason,
+        MetricValueWithEligibility,
+        ScorecardMetricInputsDTO,
+        SpeedingProvenance,
+    )
+    from src.ranking_engine import (
+        SCORECARD_METRIC_CREDITED_DRIVE,
+        SCORECARD_METRIC_ON_TIME,
+        SCORECARD_METRIC_POOLED_SPEEDING,
+        SCORECARD_METRIC_SHORT_SHIFT_RATE,
+        SCORECARD_METRIC_TARGET_ATTAINMENT,
+        RankingPolicyConfig,
+    )
+
+    def _sc_dto(name: str, drive: float, speed: float) -> ScorecardMetricInputsDTO:
+        return ScorecardMetricInputsDTO(
+            driver_name=name,
+            credited_drive_score=MetricValueWithEligibility(
+                metric_key=SCORECARD_METRIC_CREDITED_DRIVE,
+                raw_value=drive,
+                adjusted_value=drive,
+                credited_value=drive,
+                eligible_n=6,
+                is_eligible=True,
+            ),
+            on_time_pct=MetricValueWithEligibility(
+                metric_key=SCORECARD_METRIC_ON_TIME,
+                raw_value=100.0,
+                adjusted_value=100.0,
+                eligible_n=6,
+                is_eligible=True,
+            ),
+            pooled_speeding_pct=MetricValueWithEligibility(
+                metric_key=SCORECARD_METRIC_POOLED_SPEEDING,
+                raw_value=speed,
+                adjusted_value=speed,
+                eligible_n=6,
+                is_eligible=True,
+                provenance=SpeedingProvenance.EXACT_SHIFT.value,
+            ),
+            target_attainment_pct=MetricValueWithEligibility(
+                metric_key=SCORECARD_METRIC_TARGET_ATTAINMENT,
+                raw_value=None,
+                adjusted_value=None,
+                eligible_n=0,
+                is_eligible=False,
+                skipped_reason=MetricSkipReason.ZERO_WEIGHT,
+            ),
+            short_shift_rate_pct=MetricValueWithEligibility(
+                metric_key=SCORECARD_METRIC_SHORT_SHIFT_RATE,
+                raw_value=None,
+                adjusted_value=None,
+                eligible_n=0,
+                is_eligible=False,
+                skipped_reason=MetricSkipReason.ZERO_WEIGHT,
+            ),
+        )
+
+    fleet = [
+        VehicleSpec(vehicle_id="201", status="Active", shifts_per_day=2, crew_size=2),
+        VehicleSpec(vehicle_id="202", status="Active", shifts_per_day=2, crew_size=1),
+    ]
+    drivers = [
+        DriverProfile(
+            name="UnqualAce",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=5,
+            min_wkly=3,
+            max_wkly=5,
+            hard_min_wkly=2,
+            target_2wk=8,
+            target_w1=4,
+            target_w2=4,
+            preferred_vehicles=["201"],
+            available_weekdays=[0, 1, 2, 5, 6],
+            min_weekend_days_off=0,
+            two_person_qualified=False,
+            is_fill_in=False,
+        ),
+        DriverProfile(
+            name="QualOne",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=5,
+            min_wkly=3,
+            max_wkly=5,
+            hard_min_wkly=2,
+            target_2wk=10,
+            target_w1=5,
+            target_w2=5,
+            preferred_vehicles=["201"],
+            available_weekdays=[0, 1, 2, 3, 4],
+            min_weekend_days_off=0,
+            two_person_qualified=True,
+            is_fill_in=False,
+        ),
+        DriverProfile(
+            name="QualTwo",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=5,
+            min_wkly=3,
+            max_wkly=5,
+            hard_min_wkly=2,
+            target_2wk=10,
+            target_w1=5,
+            target_w2=5,
+            preferred_vehicles=["201"],
+            available_weekdays=[0, 1, 2, 3, 4],
+            min_weekend_days_off=0,
+            two_person_qualified=True,
+            is_fill_in=False,
+        ),
+        DriverProfile(
+            name="QualThree",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=5,
+            min_wkly=3,
+            max_wkly=5,
+            hard_min_wkly=2,
+            target_2wk=8,
+            target_w1=4,
+            target_w2=4,
+            preferred_vehicles=["201"],
+            available_weekdays=[2, 3, 4, 5, 6],
+            min_weekend_days_off=0,
+            two_person_qualified=True,
+            is_fill_in=False,
+        ),
+        DriverProfile(
+            name="QualFour",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=5,
+            min_wkly=3,
+            max_wkly=5,
+            hard_min_wkly=2,
+            target_2wk=8,
+            target_w1=4,
+            target_w2=4,
+            preferred_vehicles=["201"],
+            available_weekdays=[0, 1, 4, 5, 6],
+            min_weekend_days_off=0,
+            two_person_qualified=True,
+            is_fill_in=False,
+        ),
+        DriverProfile(
+            name="FillInAce",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=7,
+            min_wkly=0,
+            max_wkly=5,
+            hard_min_wkly=0,
+            target_2wk=0,
+            target_w1=0,
+            target_w2=0,
+            available_weekdays=[0, 1, 2, 3, 4, 5, 6],
+            min_weekend_days_off=0,
+            two_person_qualified=True,
+            is_fill_in=True,
+        ),
+        # 5 Afternoon primary drivers so Pass 1 covers all Afternoon seats cleanly in OPTIMAL time
+        DriverProfile(
+            name="PmQual1",
+            shift_type="Afternoon",
+            status="Active",
+            avail_days_per_wk=5,
+            min_wkly=3,
+            max_wkly=5,
+            hard_min_wkly=2,
+            target_2wk=10,
+            target_w1=5,
+            target_w2=5,
+            available_weekdays=[0, 1, 2, 3, 4],
+            min_weekend_days_off=0,
+            two_person_qualified=True,
+            is_fill_in=False,
+        ),
+        DriverProfile(
+            name="PmQual2",
+            shift_type="Afternoon",
+            status="Active",
+            avail_days_per_wk=5,
+            min_wkly=3,
+            max_wkly=5,
+            hard_min_wkly=2,
+            target_2wk=10,
+            target_w1=5,
+            target_w2=5,
+            available_weekdays=[0, 1, 2, 3, 4],
+            min_weekend_days_off=0,
+            two_person_qualified=True,
+            is_fill_in=False,
+        ),
+        DriverProfile(
+            name="PmQual3",
+            shift_type="Afternoon",
+            status="Active",
+            avail_days_per_wk=5,
+            min_wkly=3,
+            max_wkly=5,
+            hard_min_wkly=2,
+            target_2wk=8,
+            target_w1=4,
+            target_w2=4,
+            available_weekdays=[2, 3, 4, 5, 6],
+            min_weekend_days_off=0,
+            two_person_qualified=True,
+            is_fill_in=False,
+        ),
+        DriverProfile(
+            name="PmQual4",
+            shift_type="Afternoon",
+            status="Active",
+            avail_days_per_wk=5,
+            min_wkly=3,
+            max_wkly=5,
+            hard_min_wkly=2,
+            target_2wk=8,
+            target_w1=4,
+            target_w2=4,
+            available_weekdays=[0, 1, 4, 5, 6],
+            min_weekend_days_off=0,
+            two_person_qualified=True,
+            is_fill_in=False,
+        ),
+        DriverProfile(
+            name="PmQual5",
+            shift_type="Afternoon",
+            status="Active",
+            avail_days_per_wk=5,
+            min_wkly=3,
+            max_wkly=5,
+            hard_min_wkly=2,
+            target_2wk=8,
+            target_w1=4,
+            target_w2=4,
+            available_weekdays=[1, 2, 3, 5, 6],
+            min_weekend_days_off=0,
+            two_person_qualified=True,
+            is_fill_in=False,
+        ),
+    ]
+    policy = RankingPolicyConfig(
+        enabled=True, use_scorecard_ranking_inputs=True, min_performance_shifts=3
+    )
+    snaps = evaluate_driver_rankings(
+        drivers,
+        policy=policy,
+        scorecard_inputs={
+            "UnqualAce": _sc_dto("UnqualAce", 100.0, 0.0),
+            "FillInAce": _sc_dto("FillInAce", 99.0, 0.1),
+            "QualOne": _sc_dto("QualOne", 96.0, 0.2),
+            "QualTwo": _sc_dto("QualTwo", 90.0, 0.8),
+            "QualThree": _sc_dto("QualThree", 84.0, 1.5),
+            "QualFour": _sc_dto("QualFour", 76.0, 3.0),
+            "PmQual1": _sc_dto("PmQual1", 96.0, 0.2),
+            "PmQual2": _sc_dto("PmQual2", 90.0, 0.8),
+            "PmQual3": _sc_dto("PmQual3", 84.0, 1.5),
+            "PmQual4": _sc_dto("PmQual4", 78.0, 2.2),
+            "PmQual5": _sc_dto("PmQual5", 72.0, 3.0),
+        },
+    )
+    cd = CycleDateConfig(week1_start=date(2026, 11, 8), cycle_length_days=14)
+    prev_cd = CycleDateConfig(week1_start=date(2026, 10, 25), cycle_length_days=14)
+    prev_lookup = {(d.name, t): ("OFF", "—") for d in drivers for t in range(14)}
+    for t in range(8, 14):
+        prev_lookup[("QualOne", t)] = ("Morning", "201")
+    prev_block = ScheduleResult(
+        status="OPTIMAL",
+        objective_value=0.0,
+        solve_time_seconds=0.01,
+        fleet=fleet,
+        system_params=SystemConstraintParams(),
+        cycle_dates=prev_cd,
+        driver_profiles=drivers,
+        assignments=[],
+        grid_lookup={},
+        driver_lookup=prev_lookup,
+        config=SolverConfig(use_rank_priority_mode=True),
+    )
+
+    # 1. Both strict settings honor 2-crew qualification, cross-block 6-day cap, and fill-in non-steal
+    for strict_flag in (False, True):
+        res = solve_schedule(
+            fleet=fleet,
+            drivers=drivers,
+            system_params=SystemConstraintParams(),
+            cycle_dates=cd,
+            config=SolverConfig(
+                use_rank_priority_mode=True,
+                enforce_exact_weekly_targets=strict_flag,
+                num_search_workers=1,
+                time_limit_seconds=10.0,
+            ),
+            preceding_published_block=prev_block,
+            ranking_snapshots=snaps,
+        )
+        assert res.status.startswith(("OPTIMAL", "FEASIBLE"))
+        # QualOne already worked 6 prior days (8..13) -> Day 0 MUST be OFF!
+        assert not is_worked_driver_lookup_entry(
+            res.driver_lookup.get(("QualOne", 0), ("OFF", "—"))
+        )
+        # UnqualAce (#1 scorecard) NEVER assigned to 2-crew Van 201
+        for t in range(14):
+            s1 = res.grid_lookup[(t, "201", "Morning")]
+            s2 = res.grid_lookup[(t, "201", f"Morning{SEAT_2_SUFFIX}")]
+            assert s1 != "UnqualAce" and s2 != "UnqualAce"
+            assert s1 != s2
+        # FillInAce (#1 scorecard) takes 0 shifts when primary covers demand
+        fi_worked = sum(
+            1
+            for t in range(14)
+            if is_worked_driver_lookup_entry(
+                res.driver_lookup.get(("FillInAce", t), ("OFF", "—"))
+            )
+        )
+        assert fi_worked == 0
+
+    # 2. Honest failure statuses with scorecard snapshots never fabricate baseline assignments
+    for cp_status, expected_lbl in (
+        (cp_model.INFEASIBLE, "INFEASIBLE"),
+        (cp_model.UNKNOWN, "TIMEOUT"),
+    ):
+        monkeypatch.setattr(
+            cp_model.CpSolver,
+            "Solve",
+            lambda _self, _model, _st=cp_status: _st,
+        )
+        failed = solve_schedule(
+            fleet=fleet,
+            drivers=drivers,
+            system_params=SystemConstraintParams(),
+            cycle_dates=cd,
+            config=SolverConfig(use_rank_priority_mode=True, time_limit_seconds=2.0),
+            ranking_snapshots=snaps,
+        )
+        assert failed.status == expected_lbl
+        assert failed.assignments == []
+        assert all(val == ("OFF", "—") for val in failed.driver_lookup.values())
