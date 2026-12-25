@@ -136,6 +136,8 @@ def _install_fake_widgets(
         "markdown": [],
         "text_inputs": [],
         "selectboxes": [],
+        "multiselects": [],
+        "radios": [],
         "buttons": [],
         "forms": [],
         "dataframes": [],
@@ -158,10 +160,46 @@ def _install_fake_widgets(
     monkeypatch.setattr(st, "write", lambda *_a, **_kw: None)
     monkeypatch.setattr(st, "code", lambda *_a, **_kw: None)
     monkeypatch.setattr(st, "number_input", lambda _l, value=587, **_kw: value)
-    monkeypatch.setattr(st, "radio", lambda _l, options, **_kw: options[0])
-    monkeypatch.setattr(
-        st, "multiselect", lambda _l, options, default=None, **_kw: list(default or [])
-    )
+
+    def _fake_radio(label: str, options: list[Any], **kw: Any) -> Any:
+        fmt = kw.get("format_func")
+        formatted = (
+            [fmt(opt) for opt in options]
+            if callable(fmt)
+            else [str(opt) for opt in options]
+        )
+        recorded["radios"].append(
+            {
+                "label": label,
+                "key": kw.get("key"),
+                "options": list(options),
+                "formatted": formatted,
+            }
+        )
+        key = str(kw.get("key") or label)
+        if key in sb_overrides:
+            return sb_overrides[key]
+        return options[int(kw.get("index", 0))]
+
+    def _fake_multiselect(
+        label: str, options: list[Any], default: Any = None, **kw: Any
+    ) -> list[Any]:
+        rec_default = list(default or [])
+        recorded["multiselects"].append(
+            {
+                "label": label,
+                "key": kw.get("key"),
+                "options": list(options),
+                "default": rec_default,
+            }
+        )
+        key = str(kw.get("key") or label)
+        if key in sb_overrides:
+            return list(sb_overrides[key])
+        return rec_default
+
+    monkeypatch.setattr(st, "radio", _fake_radio)
+    monkeypatch.setattr(st, "multiselect", _fake_multiselect)
     monkeypatch.setattr(
         st, "warning", lambda msg, **_kw: recorded["warnings"].append(str(msg))
     )
@@ -836,6 +874,7 @@ def test_open_shift_blast_passes_email_snapshots_and_sanitizes_errors(
     monkeypatch.setattr(
         portal_mod, "_notify_eligible_drivers_of_open_shift", _failing_blast
     )
+    monkeypatch.setattr(portal_mod, "get_hub_today", lambda: date(2026, 6, 7))
     recorded = _install_fake_widgets(
         monkeypatch,
         button_clicks={"btn_send_open_blast_2026-06-07_0_101_Afternoon": True},
@@ -932,7 +971,7 @@ def test_swap_portal_reset_pending_gated_to_approved_and_passes_allow_revert(
             result=sched, is_manager=True, published_blocks=blocks
         )
         pending_btns = [
-            b for b in recorded["buttons"] if b["key"] == "btn_pending_swap_req"
+            b for b in recorded["buttons"] if b["key"] == "btn_pending_swap_req_SWP-001"
         ]
         assert pending_btns and pending_btns[0]["disabled"] is True
 
@@ -966,14 +1005,14 @@ def test_swap_portal_reset_pending_gated_to_approved_and_passes_allow_revert(
 
     recorded_ok = _install_fake_widgets(
         monkeypatch,
-        button_clicks={"btn_pending_swap_req": True},
+        button_clicks={"btn_pending_swap_req_SWP-001": True},
     )
     portal_mod._render_shift_swap_portal_tab(
         result=sched, is_manager=True, published_blocks=blocks
     )
 
     pending_btns_ok = [
-        b for b in recorded_ok["buttons"] if b["key"] == "btn_pending_swap_req"
+        b for b in recorded_ok["buttons"] if b["key"] == "btn_pending_swap_req_SWP-001"
     ]
     assert pending_btns_ok and pending_btns_ok[0]["disabled"] is False
     assert captured_update == {
@@ -1452,3 +1491,828 @@ def test_swap_portal_open_slot_grounded_custom_fleet_falls_back_to_block_fleet_n
         b for b in recorded_empty["buttons"] if b["key"] == "btn_mgr_mark_open"
     )
     assert empty_mark_btn["disabled"] is True
+
+
+# ---------------------------------------------------------------------------
+# Task 14: Swap Portal Integrity, Warnings, Queue Honesty & Broadcast Delivery
+# ---------------------------------------------------------------------------
+
+
+def _make_task14_december_blocks() -> tuple[
+    list[tuple[str, str, ScheduleResult, bool]],
+    ScheduleResult,
+    ScheduleResult,
+]:
+    """Builds Block 2 (Dec 6-19) and Block 3 (Dec 10-23) with D01/D02/Json."""
+    fleet = [
+        VehicleSpec(vehicle_id="101", status="Active", shifts_per_day=2, crew_size=1),
+        VehicleSpec(vehicle_id="102", status="Active", shifts_per_day=2, crew_size=1),
+        VehicleSpec(vehicle_id="731", status="Active", shifts_per_day=2, crew_size=1),
+    ]
+    d01 = DriverProfile(
+        name="D01",
+        shift_type="Morning",
+        status="Active",
+        avail_days_per_wk=7,
+        min_wkly=3,
+        max_wkly=5,
+        target_2wk=8,
+        target_w1=4,
+        target_w2=4,
+        available_weekdays=[0, 1, 2, 3, 4, 5, 6],
+        unavailable_days=[],
+    )
+    d02 = DriverProfile(
+        name="D02",
+        shift_type="Afternoon",
+        status="Active",
+        avail_days_per_wk=5,
+        min_wkly=3,
+        max_wkly=5,
+        target_2wk=8,
+        target_w1=4,
+        target_w2=4,
+        available_weekdays=[1, 2, 3, 4, 5],  # Off Sun(0) and Sat(6)
+        unavailable_days=[7],  # Also PTO on Sun Dec 13 (day_idx=7 in Block 2)
+    )
+    json_drv = DriverProfile(
+        name="Json",
+        shift_type="Morning",
+        status="Active",
+        avail_days_per_wk=7,
+        min_wkly=3,
+        max_wkly=5,
+        target_2wk=8,
+        target_w1=4,
+        target_w2=4,
+        available_weekdays=[0, 1, 2, 3, 4, 5, 6],
+        unavailable_days=[],
+    )
+    drivers = [d01, d02, json_drv]
+
+    # Block 2: Sun Dec 6 .. Sat Dec 19 (Fri Dec 11 = day 5, Sun Dec 13 = day 7, Mon Dec 14 = day 8)
+    b2_grid: dict[tuple[int, str, str], str] = {
+        (d_i, v.vehicle_id, shf): "GROUNDED"
+        for d_i in range(14)
+        for v in fleet
+        for shf in ("Morning", "Afternoon")
+    }
+    b2_grid[(5, "101", "Morning")] = "D01"  # Fri Dec 11 in Block 2
+    b2_grid[(7, "101", "Morning")] = "D01"  # Sun Dec 13 AM in Block 2
+    b2_grid[(8, "102", "Morning")] = "OPEN (Unfilled)"  # Mon Dec 14 AM open in Block 2
+    b2 = ScheduleResult(
+        status="OPTIMAL",
+        objective_value=1.0,
+        solve_time_seconds=0.1,
+        assignments=[],
+        grid_lookup=b2_grid,
+        driver_lookup={
+            ("D01", 5): ("Morning", "101"),
+            ("D01", 7): ("Morning", "101"),
+        },
+        fleet=fleet,
+        driver_profiles=drivers,
+        system_params=SystemConstraintParams(),
+        cycle_dates=CycleDateConfig(
+            week1_start=date(2026, 12, 6), cycle_length_days=14
+        ),
+        config=SolverConfig(),
+    )
+
+    # Block 3: Thu Dec 10 .. Wed Dec 23 (Fri Dec 11 = day 1, Sun Dec 13 = day 3)
+    # D01 has 0 shifts in Block 3; Json works Van 731 in Block 3; Van 102 is OPEN on Fri Dec 11!
+    b3_grid: dict[tuple[int, str, str], str] = {
+        (d_i, v.vehicle_id, shf): "GROUNDED"
+        for d_i in range(14)
+        for v in fleet
+        for shf in ("Morning", "Afternoon")
+    }
+    b3_grid[(1, "102", "Morning")] = "OPEN (Unfilled)"  # Fri Dec 11 in Block 3
+    b3_grid[(1, "731", "Morning")] = "Json"  # Json's Van 731 in Block 3
+    b3_grid[(3, "731", "Morning")] = "Json"
+    b3 = ScheduleResult(
+        status="OPTIMAL",
+        objective_value=1.0,
+        solve_time_seconds=0.1,
+        assignments=[],
+        grid_lookup=b3_grid,
+        driver_lookup={
+            ("Json", 1): ("Morning", "731"),
+            ("Json", 3): ("Morning", "731"),
+        },
+        fleet=fleet,
+        driver_profiles=drivers,
+        system_params=SystemConstraintParams(),
+        cycle_dates=CycleDateConfig(
+            week1_start=date(2026, 12, 10), cycle_length_days=14
+        ),
+        config=SolverConfig(),
+    )
+    blocks = [
+        (b2.cycle_dates.week1_start.isoformat(), "Block 2", b2, True),
+        (b3.cycle_dates.week1_start.isoformat(), "Block 3", b3, False),
+    ]
+    return blocks, b2, b3
+
+
+def test_task14_time_off_any_days_empty_default_and_mode_switch_isolation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """(a) Time-Off Any Day(s) defaults to empty ([]) and isolates widget key by pto_day_filter."""
+    st.session_state[SESSION_PASSCODE_VERIFIED_KEY] = True
+    st.session_state[SESSION_PASSCODE_VERSION_KEY] = 1
+    st.session_state[SESSION_DRIVER_NAME_KEY] = "Alice"
+    st.session_state[SESSION_DRIVER_PIN_VERSION_KEY] = 1
+
+    sched = _make_schedule()
+    st.session_state["schedule_result"] = sched
+    blocks = [(sched.cycle_dates.week1_start.isoformat(), "Cycle", sched, True)]
+
+    async def _empty_swaps(*_a: Any, **_kw: Any) -> list[SwapRequestResponse]:
+        return []
+
+    monkeypatch.setattr(portal_mod, "_execute_list_swaps", _empty_swaps)
+
+    rec_all = _install_fake_widgets(
+        monkeypatch,
+        selectbox_overrides={
+            "swap_portal_driver1_select": "Alice",
+            "swap_portal_driver2_select": portal_mod.TIME_OFF_PARTNER_KEY,
+            "swap_portal_pto_scope_radio": "all_days",
+        },
+    )
+    portal_mod._render_shift_swap_portal_tab(
+        result=sched, is_manager=False, published_blocks=blocks
+    )
+
+    ms_all = [
+        m
+        for m in rec_all["multiselects"]
+        if str(m["key"]).startswith("swap_form_pto_days_")
+    ]
+    assert ms_all
+    assert ms_all[0]["default"] == []
+    assert "all_days" in str(ms_all[0]["key"])
+    assert any("No Days Selected Yet" in md for md in rec_all["markdown"])
+
+    rec_sched = _install_fake_widgets(
+        monkeypatch,
+        selectbox_overrides={
+            "swap_portal_driver1_select": "Alice",
+            "swap_portal_driver2_select": portal_mod.TIME_OFF_PARTNER_KEY,
+            "swap_portal_pto_scope_radio": "scheduled_only",
+        },
+    )
+    portal_mod._render_shift_swap_portal_tab(
+        result=sched, is_manager=False, published_blocks=blocks
+    )
+
+    ms_sched = [
+        m
+        for m in rec_sched["multiselects"]
+        if str(m["key"]).startswith("swap_form_pto_days_")
+    ]
+    assert ms_sched
+    assert ms_sched[0]["default"] == []
+    assert "scheduled_only" in str(ms_sched[0]["key"])
+    assert ms_sched[0]["key"] != ms_all[0]["key"]
+    assert len(ms_sched[0]["options"]) == 1  # Only Alice's scheduled Day 0
+
+
+def test_task14_block3_zero_shifts_shows_empty_notice_no_json_van731_fallback_and_disables_submit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """(b) When D01 has 0 shifts in Block 3, no fallback slots (Json Van 731) appear and submit is disabled."""
+    st.session_state[SESSION_PASSCODE_VERIFIED_KEY] = True
+    st.session_state[SESSION_PASSCODE_VERSION_KEY] = 1
+    st.session_state[SESSION_DRIVER_NAME_KEY] = "D01"
+    st.session_state[SESSION_DRIVER_PIN_VERSION_KEY] = 1
+
+    blocks, b2, _b3 = _make_task14_december_blocks()
+    st.session_state["schedule_result"] = b2
+    st.session_state["drivers"] = b2.driver_profiles
+
+    async def _empty_swaps(*_a: Any, **_kw: Any) -> list[SwapRequestResponse]:
+        return []
+
+    monkeypatch.setattr(portal_mod, "_execute_list_swaps", _empty_swaps)
+
+    rec = _install_fake_widgets(
+        monkeypatch,
+        selectbox_overrides={
+            "swap_portal_target_block_scope": "1",  # Block 3 only
+            "swap_portal_driver1_select": "D01",
+            "swap_portal_driver2_select": portal_mod.GIVE_SHIFT_PARTNER_KEY,
+            "swap_portal_giveaway_recipient_select": "D02",
+        },
+    )
+    portal_mod._render_shift_swap_portal_tab(
+        result=b2, is_manager=False, published_blocks=blocks
+    )
+
+    d1_sbs = [
+        s
+        for s in rec["selectboxes"]
+        if str(s["key"]).startswith("swap_form_d1_slot_idx_")
+    ]
+    assert d1_sbs == []
+    assert not any(
+        "731" in lbl for sb in rec["selectboxes"] for lbl in sb.get("formatted", [])
+    )
+    assert any("no scheduled shifts" in info.lower() for info in rec["infos"])
+    submit_btn = next(
+        b for b in rec["buttons"] if b["key"] == "btn_submit_swap_request"
+    )
+    assert submit_btn["disabled"] is True
+
+
+def test_task14_same_slot_trade_conflict_blocked() -> None:
+    """(c) Same-slot 2-way trade is rejected by _detect_same_day_swap_conflicts."""
+    sched = _make_schedule()
+    same_slot = {
+        "week_of": "2026-06-07",
+        "day_idx": 0,
+        "day_str": "Sun 7th (W1)",
+        "iso_date": "2026-06-07",
+        "shift": "Morning Shift",
+        "shift_key": "Morning",
+        "vehicle": "101",
+    }
+    conflicts = portal_mod._detect_same_day_swap_conflicts(
+        open_mode="swap",
+        selected_d1="Alice",
+        effective_partner="Bob",
+        chosen_d1_slot=same_slot,
+        chosen_d2_slot=dict(same_slot),
+        active_block_res=sched,
+    )
+    assert len(conflicts) == 1
+    assert "same-slot" in conflicts[0].lower()
+
+
+def test_task14_cross_block_dec11_pickup_conflict_single_and_combined_vs_block2_positive_control(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    (d) Fri Dec 11 pickup in Block 3 conflicts with D01's Fri Dec 11 shift in Block 2 in BOTH
+    single-block Block 3 AND All Published Weeks Combined; Block 2 Mon Dec 14 pickup succeeds.
+    """
+    st.session_state[SESSION_PASSCODE_VERIFIED_KEY] = True
+    st.session_state[SESSION_PASSCODE_VERSION_KEY] = 1
+    st.session_state[SESSION_DRIVER_NAME_KEY] = "D01"
+    st.session_state[SESSION_DRIVER_PIN_VERSION_KEY] = 1
+
+    blocks, b2, _b3 = _make_task14_december_blocks()
+    st.session_state["schedule_result"] = b2
+    st.session_state["drivers"] = b2.driver_profiles
+
+    async def _empty_swaps(*_a: Any, **_kw: Any) -> list[SwapRequestResponse]:
+        return []
+
+    monkeypatch.setattr(portal_mod, "_execute_list_swaps", _empty_swaps)
+    monkeypatch.setattr(portal_mod, "get_hub_today", lambda: date(2026, 12, 6))
+
+    # 1. Single-block Block 3: only open slot in Block 3 is Fri Dec 11 -> cross-block conflict!
+    rec_b3 = _install_fake_widgets(
+        monkeypatch,
+        selectbox_overrides={
+            "swap_portal_target_block_scope": "1",
+            "swap_portal_driver1_select": "D01",
+            "swap_portal_driver2_select": portal_mod.OPEN_SHIFTS_KEY,
+            "swap_portal_open_mode_radio": "pickup",
+        },
+    )
+    portal_mod._render_shift_swap_portal_tab(
+        result=b2, is_manager=False, published_blocks=blocks
+    )
+    assert any("2026-12-11" in e or "Fri 11th" in e for e in rec_b3["errors"])
+    btn_b3 = next(b for b in rec_b3["buttons"] if b["key"] == "btn_submit_swap_request")
+    assert btn_b3["disabled"] is True
+
+    # 2. All Published Weeks Combined: selecting index 1 (Block 3 Fri Dec 11) -> cross-block conflict!
+    rec_all = _install_fake_widgets(
+        monkeypatch,
+        selectbox_overrides={
+            "swap_portal_target_block_scope": "ALL",
+            "swap_portal_driver1_select": "D01",
+            "swap_portal_driver2_select": portal_mod.OPEN_SHIFTS_KEY,
+            "swap_portal_open_mode_radio": "pickup",
+            "swap_form_d2_slot_idx_2_2026-12-06_D01_OPEN SHIFTS_pickup": 1,
+        },
+    )
+    portal_mod._render_shift_swap_portal_tab(
+        result=b2, is_manager=False, published_blocks=blocks
+    )
+    assert any("Same-Day Conflict" in e for e in rec_all["errors"])
+    btn_all = next(
+        b for b in rec_all["buttons"] if b["key"] == "btn_submit_swap_request"
+    )
+    assert btn_all["disabled"] is True
+
+    # 3. Block 2 intra-block positive control (Mon Dec 14 AM open slot, D01 off everywhere) -> allowed!
+    rec_b2_ok = _install_fake_widgets(
+        monkeypatch,
+        selectbox_overrides={
+            "swap_portal_target_block_scope": "0",
+            "swap_portal_driver1_select": "D01",
+            "swap_portal_driver2_select": portal_mod.OPEN_SHIFTS_KEY,
+            "swap_portal_open_mode_radio": "pickup",
+        },
+    )
+    portal_mod._render_shift_swap_portal_tab(
+        result=b2, is_manager=False, published_blocks=blocks
+    )
+    assert not any("Same-Day Conflict" in e for e in rec_b2_ok["errors"])
+    btn_b2 = next(
+        b for b in rec_b2_ok["buttons"] if b["key"] == "btn_submit_swap_request"
+    )
+    assert btn_b2["disabled"] is False
+
+
+def test_task14_giveaway_shift_window_and_availability_warnings_respect_d003_privacy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    (e) D01->D02 Sun Dec 13 AM giveaway shows shift-window + availability/PTO warnings in Manager
+    Preview & Queue, while Driver View shows shift-window warning ONLY (zero D02 PTO/avail leak).
+    """
+    blocks, b2, _b3 = _make_task14_december_blocks()
+    st.session_state["schedule_result"] = b2
+    st.session_state["drivers"] = b2.driver_profiles
+    monkeypatch.setattr(portal_mod, "get_hub_today", lambda: date(2026, 12, 6))
+    monkeypatch.setattr(
+        portal_mod,
+        "_get_smtp_configuration",
+        lambda: {
+            "host": "smtp.gmail.com",
+            "port": 587,
+            "user": "",
+            "password": "",
+            "from_email": "",
+        },
+    )
+
+    sample_giveaway = SwapRequestResponse(
+        id="SWP-200",
+        weekOf="2026-12-06",
+        driver1="D01",
+        driver2="D02",
+        driver1DayIdx=7,
+        driver1Day="Sun 13th (W2)",
+        driver1Shift="Morning Shift",
+        driver1Vehicle="101",
+        driver2DayIdx=None,
+        driver2Day="Covers Sun 13th (W2)",
+        driver2Shift="Take Over Morning Shift",
+        driver2Vehicle="101",
+        openShiftRequestMode="giveaway",
+        requestKind="giveaway",
+        notes="",
+        status="Pending",
+        submittedAt="2026-12-06",
+    )
+
+    async def _list_giveaway(*_a: Any, **_kw: Any) -> list[SwapRequestResponse]:
+        return [sample_giveaway]
+
+    monkeypatch.setattr(portal_mod, "_execute_list_swaps", _list_giveaway)
+
+    # 1. Manager Mode: Preview + Queue show BOTH Shift Window and Availability/PTO warnings for D02
+    st.session_state[SESSION_MANAGER_EMAIL_KEY] = "mgr@example.com"
+    rec_mgr = _install_fake_widgets(
+        monkeypatch,
+        selectbox_overrides={
+            "swap_portal_target_block_scope": "0",
+            "swap_portal_driver1_select": "D01",
+            "swap_portal_driver2_select": portal_mod.GIVE_SHIFT_PARTNER_KEY,
+            "swap_portal_giveaway_recipient_select": "D02",
+            "swap_form_d1_slot_idx_2_2026-12-06_D01_D02_giveaway": 1,  # Sun Dec 13 AM
+        },
+    )
+    portal_mod._render_shift_swap_portal_tab(
+        result=b2, is_manager=True, published_blocks=blocks
+    )
+    assert any("shift window" in w.lower() for w in rec_mgr["warnings"])
+    assert any(
+        ("pto" in w.lower() or "unavailable" in w.lower()) and "D02" in w
+        for w in rec_mgr["warnings"]
+    )
+    # Non-blocking: submit button stays enabled!
+    mgr_submit = next(
+        b for b in rec_mgr["buttons"] if b["key"] == "btn_submit_swap_request"
+    )
+    assert mgr_submit["disabled"] is False
+    queue_df = rec_mgr["dataframes"][0].data
+    assert "Shift Window & Availability" in queue_df.columns
+    row_text = str(queue_df.iloc[0]["Shift Window & Availability"])
+    assert "Shift Window" in row_text
+    assert "PTO" in row_text or "Unavailable" in row_text
+
+    # 2. Driver View (D01 PIN-verified): Shift Window warning shown; D02 private PTO/availability NEVER leaked!
+    st.session_state.pop(SESSION_MANAGER_EMAIL_KEY, None)
+    st.session_state[SESSION_PASSCODE_VERIFIED_KEY] = True
+    st.session_state[SESSION_PASSCODE_VERSION_KEY] = 1
+    st.session_state[SESSION_DRIVER_NAME_KEY] = "D01"
+    st.session_state[SESSION_DRIVER_PIN_VERSION_KEY] = 1
+
+    rec_drv = _install_fake_widgets(
+        monkeypatch,
+        selectbox_overrides={
+            "swap_portal_target_block_scope": "0",
+            "swap_portal_driver1_select": "D01",
+            "swap_portal_driver2_select": portal_mod.GIVE_SHIFT_PARTNER_KEY,
+            "swap_portal_giveaway_recipient_select": "D02",
+            "swap_form_d1_slot_idx_2_2026-12-06_D01_D02_giveaway": 1,  # Sun Dec 13 AM
+        },
+    )
+    portal_mod._render_shift_swap_portal_tab(
+        result=b2, is_manager=False, published_blocks=blocks
+    )
+    assert any("shift window" in w.lower() for w in rec_drv["warnings"])
+    assert not any(
+        "pto" in w.lower() or "unavailable" in w.lower() or "availability" in w.lower()
+        for w in rec_drv["warnings"]
+    )
+    drv_queue_df = rec_drv["dataframes"][0].data
+    assert "Shift Window & Availability" not in drv_queue_df.columns
+
+    # 3. Driver View (D02 PIN-verified for self): DOES see OWN PTO / unavailability warning on pickup!
+    st.session_state[SESSION_DRIVER_NAME_KEY] = "D02"
+    b2.driver_profiles[1].unavailable_days = [7, 8]  # D02 PTO on Mon Dec 14 (day 8)
+    rec_self = _install_fake_widgets(
+        monkeypatch,
+        selectbox_overrides={
+            "swap_portal_target_block_scope": "0",
+            "swap_portal_driver1_select": "D02",
+            "swap_portal_driver2_select": portal_mod.OPEN_SHIFTS_KEY,
+            "swap_portal_open_mode_radio": "pickup",
+        },
+    )
+    portal_mod._render_shift_swap_portal_tab(
+        result=b2, is_manager=False, published_blocks=blocks
+    )
+    assert any("shift window" in w.lower() for w in rec_self["warnings"])
+    assert any(
+        ("pto" in w.lower() or "unavailable" in w.lower()) and "D02" in w
+        for w in rec_self["warnings"]
+    )
+
+
+def test_task14_manager_queue_honesty_archived_past_and_duplicate_requests(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    (f) Archived/past-date SWP-116 and duplicate SWP-113/SWP-112 show honest non-live badges,
+    Live Eligibility / Staleness flags, disabled Approve & Apply, and enabled Decline.
+    """
+    st.session_state[SESSION_MANAGER_EMAIL_KEY] = "mgr@example.com"
+    blocks, b2, _b3 = _make_task14_december_blocks()
+    st.session_state["schedule_result"] = b2
+    st.session_state["drivers"] = b2.driver_profiles
+    monkeypatch.setattr(portal_mod, "get_hub_today", lambda: date(2026, 12, 12))
+    monkeypatch.setattr(
+        portal_mod,
+        "_get_smtp_configuration",
+        lambda: {
+            "host": "smtp.gmail.com",
+            "port": 587,
+            "user": "",
+            "password": "",
+            "from_email": "",
+        },
+    )
+
+    swp_116_archived = SwapRequestResponse(
+        id="SWP-116",
+        weekOf="2026-11-08",  # Not in live blocks!
+        driver1="D01",
+        driver2="D02",
+        driver1DayIdx=0,
+        driver1Day="Sun 8th (W1)",
+        driver1Shift="Morning Shift",
+        driver1Vehicle="101",
+        driver2DayIdx=None,
+        driver2Day="Covers Sun 8th (W1)",
+        driver2Shift="Take Over Morning Shift",
+        driver2Vehicle="101",
+        openShiftRequestMode="giveaway",
+        requestKind="giveaway",
+        notes="",
+        status="Pending",
+        submittedAt="2026-11-05",
+    )
+    swp_112_approved = SwapRequestResponse(
+        id="SWP-112",
+        weekOf="2026-12-06",
+        driver1="D01",
+        driver2="OPEN SHIFTS",
+        driver1DayIdx=None,
+        driver1Day="Pick Up Only",
+        driver1Shift="Extra Shift Pickup",
+        driver1Vehicle="",
+        driver2DayIdx=8,
+        driver2Day="Mon 14th (W2)",
+        driver2Shift="Morning Shift",
+        driver2Vehicle="102",
+        openShiftRequestMode="pickup",
+        requestKind="pickup",
+        notes="",
+        status="Approved",
+        submittedAt="2026-12-10",
+    )
+    swp_113_dup = swp_112_approved.model_copy(
+        update={"id": "SWP-113", "status": "Pending", "submittedAt": "2026-12-11"}
+    )
+    swp_past_live = SwapRequestResponse(
+        id="SWP-114",
+        weekOf="2026-12-06",
+        driver1="D01",
+        driver2="D02",
+        driver1DayIdx=5,  # Fri Dec 11 < hub_today (Dec 12)
+        driver1Day="Fri 11th (W1)",
+        driver1Shift="Morning Shift",
+        driver1Vehicle="101",
+        driver2DayIdx=None,
+        driver2Day="Covers Fri 11th (W1)",
+        driver2Shift="Take Over Morning Shift",
+        driver2Vehicle="101",
+        openShiftRequestMode="giveaway",
+        requestKind="giveaway",
+        notes="",
+        status="Pending",
+        submittedAt="2026-12-10",
+    )
+
+    async def _list_queue(*_a: Any, **_kw: Any) -> list[SwapRequestResponse]:
+        return [swp_116_archived, swp_113_dup, swp_112_approved, swp_past_live]
+
+    monkeypatch.setattr(portal_mod, "_execute_list_swaps", _list_queue)
+
+    # Check SWP-116 selected: non-live rows say "— (Archived / Not Live)", Approve disabled, Decline enabled
+    rec_116 = _install_fake_widgets(
+        monkeypatch,
+        selectbox_overrides={"swap_manager_target_id": "SWP-116"},
+    )
+    portal_mod._render_shift_swap_portal_tab(
+        result=b2, is_manager=True, published_blocks=blocks
+    )
+    qdf = rec_116["dataframes"][0].data
+    row_116 = qdf[qdf["ID"] == "SWP-116"].iloc[0]
+    assert row_116["2-Person Qualification Check"] == "— (Archived / Not Live)"
+    assert row_116["Consecutive Days Check"] == "— (Archived / Not Live)"
+    assert "Archived" in str(row_116["Live Eligibility / Staleness"])
+
+    row_113 = qdf[qdf["ID"] == "SWP-113"].iloc[0]
+    assert "Duplicate" in str(row_113["Live Eligibility / Staleness"])
+
+    row_114 = qdf[qdf["ID"] == "SWP-114"].iloc[0]
+    assert "Past Date" in str(row_114["Live Eligibility / Staleness"])
+
+    approve_116 = next(
+        b for b in rec_116["buttons"] if b["key"] == "btn_approve_swap_req_SWP-116"
+    )
+    decline_116 = next(
+        b for b in rec_116["buttons"] if b["key"] == "btn_decline_swap_req_SWP-116"
+    )
+    assert approve_116["disabled"] is True
+    assert decline_116["disabled"] is False
+
+    # Check SWP-113 (duplicate of Approved SWP-112) selected: Approve disabled, Decline enabled
+    rec_113 = _install_fake_widgets(
+        monkeypatch,
+        selectbox_overrides={"swap_manager_target_id": "SWP-113"},
+    )
+    portal_mod._render_shift_swap_portal_tab(
+        result=b2, is_manager=True, published_blocks=blocks
+    )
+    approve_113 = next(
+        b for b in rec_113["buttons"] if b["key"] == "btn_approve_swap_req_SWP-113"
+    )
+    decline_113 = next(
+        b for b in rec_113["buttons"] if b["key"] == "btn_decline_swap_req_SWP-113"
+    )
+    assert approve_113["disabled"] is True
+    assert decline_113["disabled"] is False
+
+
+def test_task14_bidirectional_request_id_scoped_decision_key_rerun_races(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    (g) Bidirectional rerun-race test: stale click on A's decision key while B is selected acts on
+    neither A nor B; fresh click on B's key acts strictly on B (and vice versa for B stale / A fresh).
+    """
+    st.session_state[SESSION_MANAGER_EMAIL_KEY] = "mgr@example.com"
+    blocks, b2, _b3 = _make_task14_december_blocks()
+    st.session_state["schedule_result"] = b2
+    st.session_state["drivers"] = b2.driver_profiles
+    monkeypatch.setattr(portal_mod, "get_hub_today", lambda: date(2026, 12, 6))
+    monkeypatch.setattr(
+        portal_mod,
+        "_get_smtp_configuration",
+        lambda: {
+            "host": "smtp.gmail.com",
+            "port": 587,
+            "user": "",
+            "password": "",
+            "from_email": "",
+        },
+    )
+
+    req_a = SwapRequestResponse(
+        id="SWP-A",
+        weekOf="2026-12-06",
+        driver1="D01",
+        driver2="OPEN SHIFTS",
+        driver1DayIdx=None,
+        driver1Day="Pick Up Only",
+        driver1Shift="Extra Shift Pickup",
+        driver1Vehicle="",
+        driver2DayIdx=8,
+        driver2Day="Mon 14th (W2)",
+        driver2Shift="Morning Shift",
+        driver2Vehicle="102",
+        openShiftRequestMode="pickup",
+        requestKind="pickup",
+        notes="",
+        status="Pending",
+        submittedAt="2026-12-06",
+    )
+    req_b = SwapRequestResponse(
+        id="SWP-B",
+        weekOf="2026-12-06",
+        driver1="D01",
+        driver2="D02",
+        driver1DayIdx=7,
+        driver1Day="Sun 13th (W2)",
+        driver1Shift="Morning Shift",
+        driver1Vehicle="101",
+        driver2DayIdx=None,
+        driver2Day="Covers Sun 13th (W2)",
+        driver2Shift="Take Over Morning Shift",
+        driver2Vehicle="101",
+        openShiftRequestMode="giveaway",
+        requestKind="giveaway",
+        notes="",
+        status="Pending",
+        submittedAt="2026-12-06",
+    )
+
+    async def _list_ab(*_a: Any, **_kw: Any) -> list[SwapRequestResponse]:
+        return [req_a, req_b]
+
+    acted_calls: list[tuple[str, str]] = []
+
+    async def _fake_update(req_id: str, payload: Any, **_kw: Any) -> Any:
+        acted_calls.append((req_id, payload.status))
+        return MagicMock(
+            id=req_id,
+            status=payload.status,
+            scheduleUpdated=True,
+            request=(req_a if req_id == "SWP-A" else req_b).model_copy(
+                update={"status": payload.status}
+            ),
+        )
+
+    monkeypatch.setattr(portal_mod, "_execute_list_swaps", _list_ab)
+    monkeypatch.setattr(portal_mod, "_execute_swap_status_update", _fake_update)
+    monkeypatch.setattr(
+        portal_mod, "_sync_session_schedule_from_db", lambda **_kw: blocks
+    )
+    monkeypatch.setattr(st, "rerun", lambda: None)
+
+    # 1. Stale click on SWP-A while SWP-B is selected -> acts on NEITHER A nor B
+    _install_fake_widgets(
+        monkeypatch,
+        selectbox_overrides={"swap_manager_target_id": "SWP-B"},
+        button_clicks={"btn_approve_swap_req_SWP-A": True},
+    )
+    portal_mod._render_shift_swap_portal_tab(
+        result=b2, is_manager=True, published_blocks=blocks
+    )
+    assert acted_calls == []
+
+    # 2. Fresh click on SWP-B while SWP-B is selected -> acts strictly on SWP-B
+    _install_fake_widgets(
+        monkeypatch,
+        selectbox_overrides={"swap_manager_target_id": "SWP-B"},
+        button_clicks={"btn_approve_swap_req_SWP-B": True},
+    )
+    portal_mod._render_shift_swap_portal_tab(
+        result=b2, is_manager=True, published_blocks=blocks
+    )
+    assert acted_calls == [("SWP-B", "Approved")]
+
+    # 3. Reverse direction: stale click on SWP-B while SWP-A is selected -> acts on NEITHER
+    acted_calls.clear()
+    _install_fake_widgets(
+        monkeypatch,
+        selectbox_overrides={"swap_manager_target_id": "SWP-A"},
+        button_clicks={"btn_decline_swap_req_SWP-B": True},
+    )
+    portal_mod._render_shift_swap_portal_tab(
+        result=b2, is_manager=True, published_blocks=blocks
+    )
+    assert acted_calls == []
+
+    # 4. Fresh click on SWP-A while SWP-A is selected -> acts strictly on SWP-A
+    _install_fake_widgets(
+        monkeypatch,
+        selectbox_overrides={"swap_manager_target_id": "SWP-A"},
+        button_clicks={"btn_decline_swap_req_SWP-A": True},
+    )
+    portal_mod._render_shift_swap_portal_tab(
+        result=b2, is_manager=True, published_blocks=blocks
+    )
+    assert acted_calls == [("SWP-A", "Declined")]
+
+
+def test_task14_email_blast_past_date_guard_and_delivery_status_feedback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    (h) Past-date open-shift broadcast disables button + warns; error/skipped delivery_status
+    renders st.error/st.warning instead of false st.success.
+    """
+    st.session_state[SESSION_MANAGER_EMAIL_KEY] = "mgr@example.com"
+    blocks, b2, _b3 = _make_task14_december_blocks()
+    st.session_state["schedule_result"] = b2
+    st.session_state["drivers"] = b2.driver_profiles
+
+    async def _empty_swaps(*_a: Any, **_kw: Any) -> list[SwapRequestResponse]:
+        return []
+
+    monkeypatch.setattr(portal_mod, "_execute_list_swaps", _empty_swaps)
+    monkeypatch.setattr(
+        portal_mod,
+        "_get_smtp_configuration",
+        lambda: {
+            "host": "smtp.gmail.com",
+            "port": 587,
+            "user": "ops@example.com",
+            "password": "",
+            "from_email": "ops@example.com",
+        },
+    )
+
+    # 1. Past-date open slot (Mon Dec 14 < hub_today Dec 25) -> warning + disabled button
+    monkeypatch.setattr(portal_mod, "get_hub_today", lambda: date(2026, 12, 25))
+    rec_past = _install_fake_widgets(monkeypatch)
+    portal_mod._render_shift_swap_portal_tab(
+        result=b2, is_manager=True, published_blocks=blocks
+    )
+    blast_past_btn = next(
+        b
+        for b in rec_past["buttons"]
+        if str(b["key"]).startswith("btn_send_open_blast_")
+    )
+    assert blast_past_btn["disabled"] is True
+    assert any("past" in w.lower() for w in rec_past["warnings"])
+
+    # 2. Live/future date + delivery_status == "error" -> st.error, zero st.success
+    monkeypatch.setattr(portal_mod, "get_hub_today", lambda: date(2026, 12, 6))
+    monkeypatch.setattr(
+        portal_mod,
+        "_notify_eligible_drivers_of_open_shift",
+        lambda *_a, **_kw: {
+            "sent": False,
+            "delivery_status": "error",
+            "error": "SMTP auth rejected",
+            "recipients": ["d01@example.com"],
+            "eligible_drivers": ["D01"],
+        },
+    )
+    rec_err = _install_fake_widgets(
+        monkeypatch,
+        button_clicks={"btn_send_open_blast_2026-12-06_8_102_Morning": True},
+    )
+    portal_mod._render_shift_swap_portal_tab(
+        result=b2, is_manager=True, published_blocks=blocks
+    )
+    assert any("smtp auth rejected" in e.lower() for e in rec_err["errors"])
+    assert rec_err["successes"] == []
+
+    # 3. Live/future date + delivery_status == "skipped" -> st.warning, zero st.success
+    monkeypatch.setattr(
+        portal_mod,
+        "_notify_eligible_drivers_of_open_shift",
+        lambda *_a, **_kw: {
+            "sent": False,
+            "delivery_status": "skipped",
+            "error": "No recipients with valid email",
+            "recipients": [],
+            "eligible_drivers": [],
+        },
+    )
+    rec_skip = _install_fake_widgets(
+        monkeypatch,
+        button_clicks={"btn_send_open_blast_2026-12-06_8_102_Morning": True},
+    )
+    portal_mod._render_shift_swap_portal_tab(
+        result=b2, is_manager=True, published_blocks=blocks
+    )
+    assert any(
+        "no recipients" in w.lower() or "skipped" in w.lower()
+        for w in rec_skip["warnings"]
+    )
+    assert rec_skip["successes"] == []
