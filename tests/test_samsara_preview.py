@@ -3534,3 +3534,404 @@ async def test_rem04_duplicate_csv1_and_csv3_keys_block_conflict_and_deduplicate
             session_factory=session_factory,
         )
         assert commit_res.committed is True
+
+
+# ==============================================================================
+# REM-02 — PREVIEW vs. POST-COMMIT CSV 1 SUMMARY BRIDGE PARITY (D-014h latest batch)
+# ==============================================================================
+
+
+def _rem02_summary(
+    *,
+    ident: CanonicalDriverIdentity,
+    validation: SummaryValidationResult,
+    source_key: str = "id:D01",
+    window: DateWindow = FIXTURE_WINDOW,
+    batch_id: int | None = None,
+    pooled_pct: str = "0.51",
+) -> Any:
+    from src.performance_models import SamsaraDriverSummaryDTO
+
+    return SamsaraDriverSummaryDTO(
+        source_identity_key=source_key,
+        source_driver_name="Fixture Driver 01",
+        driver_status="Active",
+        reporting_window=window,
+        total_shifts_worked=1,
+        total_drive_seconds=23_400,
+        total_speeding_seconds=120,
+        pooled_speeding_pct=Decimal(pooled_pct),
+        resolved_identity=ident,
+        validation_result=validation,
+        covered_row_fingerprint=(
+            "f" * 64 if validation is SummaryValidationResult.VALIDATED else None
+        ),
+        source_batch_id=batch_id,
+        external_samsara_id="D01" if source_key.startswith("id:") else None,
+    )
+
+
+@pytest.mark.parametrize(
+    ("case", "expected"),
+    [
+        ("unvalidated", "withheld"),
+        ("two_validated_same_driver", "withheld"),
+        ("validated_plus_unvalidated", "withheld"),
+        ("mismatched", "withheld"),
+        ("skipped", "withheld"),
+        ("single_validated", "batch2"),
+        ("no_rows_for_driver", "batch1"),
+        ("other_window_rows_only", "batch1"),
+    ],
+)
+def test_rem02_after_import_bridge_overlay_mirrors_post_commit_latest_batch_rule(
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+    expected: str,
+) -> None:
+    """Batch 2 CSV 1 rows for `c_key` replace or WITHHOLD Batch 1's bridge exactly like
+    `performance_store._resolve_latest_batch_summaries` (single VALIDATED row only)."""
+    from types import SimpleNamespace
+
+    from src import samsara_preview
+    from src.models import DriverProfile
+    from src.performance_models import PerformancePolicyConfig
+
+    ident = CanonicalDriverIdentity.for_scheduler("Fixture Driver 01")
+    c_key = ident.canonical_key
+    other_window = DateWindow(start_date=date(2026, 11, 25), end_date=date(2026, 12, 8))
+    batch1 = _rem02_summary(
+        ident=ident, validation=SummaryValidationResult.VALIDATED, batch_id=1
+    )
+    v = SummaryValidationResult
+    batch2_rows_by_case: dict[str, list[Any]] = {
+        "unvalidated": [_rem02_summary(ident=ident, validation=v.UNVALIDATED)],
+        "two_validated_same_driver": [
+            _rem02_summary(ident=ident, validation=v.VALIDATED),
+            _rem02_summary(
+                ident=ident,
+                validation=v.VALIDATED,
+                source_key="name:fixture driver 01",
+            ),
+        ],
+        "validated_plus_unvalidated": [
+            _rem02_summary(ident=ident, validation=v.VALIDATED),
+            _rem02_summary(
+                ident=ident,
+                validation=v.UNVALIDATED,
+                source_key="name:fixture driver 01",
+            ),
+        ],
+        "mismatched": [_rem02_summary(ident=ident, validation=v.MISMATCHED)],
+        "skipped": [_rem02_summary(ident=ident, validation=v.SKIPPED)],
+        "single_validated": [
+            _rem02_summary(ident=ident, validation=v.VALIDATED, pooled_pct="0.42")
+        ],
+        "no_rows_for_driver": [
+            _rem02_summary(
+                ident=CanonicalDriverIdentity.for_scheduler("Fixture Driver 02"),
+                validation=v.VALIDATED,
+                source_key="id:D02",
+            )
+        ],
+        "other_window_rows_only": [
+            _rem02_summary(ident=ident, validation=v.UNVALIDATED, window=other_window)
+        ],
+    }
+    batch2_rows = batch2_rows_by_case[case]
+
+    captured: dict[str, Any] = {}
+    real_resolve = samsara_preview.resolve_driver_speeding
+
+    def _capture(shifts: Any, *, window: DateWindow, driver_summary: Any) -> Any:
+        captured["summary"] = driver_summary
+        return real_resolve(shifts, window=window, driver_summary=driver_summary)
+
+    monkeypatch.setattr(samsara_preview, "resolve_driver_speeding", _capture)
+
+    driver = DriverProfile(
+        name="Fixture Driver 01",
+        shift_type="Morning",
+        status="Active",
+        avail_days_per_wk=7,
+        min_wkly=3,
+        max_wkly=5,
+        target_2wk=8,
+        target_w1=4,
+        target_w2=4,
+    )
+    reconciled = SimpleNamespace(
+        accepted_shifts_all=(),
+        proposal=SimpleNamespace(has_explicit_reporting_window=True),
+        driver_summaries=tuple(batch2_rows),
+    )
+    perf_bundle = SimpleNamespace(
+        current_exceptions=(),
+        current_driver_summaries={c_key: batch1},
+        scheduled_counts_by_driver={},
+        attendance_events=(),
+        swap_cancellations=(),
+    )
+    result = samsara_preview._build_after_import_scorecard_inputs(
+        drivers=[driver],
+        reconciled=reconciled,  # type: ignore[arg-type]
+        perf_bundle=perf_bundle,  # type: ignore[arg-type]
+        perf_policy=PerformancePolicyConfig(),
+        ranking_window=FIXTURE_WINDOW,
+        tardy_weight=1.0,
+    )
+    assert "Fixture Driver 01" in result
+    assert "summary" in captured
+    if expected == "withheld":
+        assert captured["summary"] is None
+    elif expected == "batch2":
+        assert captured["summary"] is batch2_rows[0]
+    else:
+        assert captured["summary"] is batch1
+
+
+def _rem02_csv1_headers() -> list[str]:
+    return [
+        "Driver name",
+        "Driver status",
+        "Total shifts worked",
+        "Total drive time (HH:MM)",
+        "Avg drive time per shift (HH:MM)",
+        "Avg on-duty time per shift (HH:MM)",
+        "Avg garage departure time",
+        "Avg garage return time",
+        "Avg total break time per shift (HH:MM)",
+        "Avg speeding percentage (pooled)",
+        "Total speeding duration (HH:MM)",
+        "Shifts with >=6:00 driving",
+        "% shifts meeting 6:30 target",
+        "Shifts with <6:00 driving",
+        "Shifts with <4:00 driving",
+        "Data notes",
+        "Samsara driver ID",
+    ]
+
+
+def _rem02_d01_csv1_row(*, driver_id: str = "D01") -> list[str]:
+    return [
+        "Fixture Driver 01",
+        "Active",
+        "1",
+        "06:30",
+        "06:30",
+        "07:34",
+        "06:10",
+        "12:40",
+        "01:04",
+        "0.51%",
+        "00:02",
+        "1",
+        "100.0%",
+        "0",
+        "0",
+        "",
+        driver_id,
+    ]
+
+
+def _rem02_shift_row(
+    *, driver_name: str, driver_id: str, shift_date: str, shift_id: str
+) -> list[str]:
+    return [
+        driver_name,
+        shift_date,
+        f"{shift_date}T06:00:00-08:00",
+        f"{shift_date}T06:10:00-08:00",
+        f"{shift_date}T12:40:00-08:00",
+        f"{shift_date}T13:34:00-08:00",
+        "06:30",
+        "07:34",
+        "01:04",
+        "00:02",
+        "0.51%",
+        "Yes",
+        "123 DROP_ORIGIN_CANARY Way",
+        "456 DROP_DESTINATION_CANARY Ave",
+        "",
+        driver_id,
+        shift_id,
+        "",  # missing speed-tracked -> requires the VALIDATED CSV 1 bridge
+    ]
+
+
+async def _rem02_commit(
+    session_factory: async_sessionmaker[AsyncSession],
+    uploads: list[RawCsvUpload],
+) -> SamsaraImportPreviewBundle:
+    from src.samsara_import_service import (
+        SamsaraImportAcknowledgement,
+        commit_samsara_import,
+    )
+
+    bundle = await build_samsara_import_preview(
+        uploads,
+        auth_context=_MGR,
+        selected_window=FIXTURE_WINDOW,
+        as_of_date=date(2026, 12, 22),
+        session_factory=session_factory,
+    )
+    assert bundle.preview.red_count == 0, bundle.preview.issues
+    ack = SamsaraImportAcknowledgement(
+        reviewed_preview_fingerprint=bundle.preview.preview_fingerprint,
+        explicitly_acknowledged=bundle.preview.yellow_count > 0,
+        acknowledged_yellow_issue_ids=bundle.preview.yellow_issue_ids,
+    )
+    res = await commit_samsara_import(
+        uploads,
+        acknowledgement=ack,
+        selected_window=FIXTURE_WINDOW,
+        as_of_date=date(2026, 12, 22),
+        auth_context=_MGR,
+        session_factory=session_factory,
+    )
+    assert res.committed is True
+    return bundle
+
+
+def _rem02_preview_d01_is_bridged(
+    bundle: SamsaraImportPreviewBundle, *, after: bool = True
+) -> bool:
+    snaps = (
+        bundle.after_scorecard_snapshots if after else bundle.before_scorecard_snapshots
+    )
+    snap = snaps["Fixture Driver 01"]
+    contrib = next(
+        c
+        for c in snap.metric_contributions
+        if c.metric_key == SCORECARD_METRIC_POOLED_SPEEDING
+    )
+    return contrib.provenance == SpeedingProvenance.VALIDATED_CSV1_BRIDGE.value
+
+
+async def _rem02_post_commit_d01_is_bridged(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> bool:
+    from src import performance_service
+
+    card = await performance_service.load_driver_scorecard(
+        CanonicalDriverIdentity.for_scheduler("Fixture Driver 01"),
+        window=FIXTURE_WINDOW,
+        as_of_date=date(2026, 12, 22),
+        auth_context=_MGR,
+        session_factory=session_factory,
+    )
+    return card.safety.provenance is SpeedingProvenance.VALIDATED_CSV1_BRIDGE
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("variant", "expect_bridge"),
+    [
+        ("mismatched_row", False),
+        ("single_validated_row", True),
+        ("no_csv1_rows_for_driver", True),
+    ],
+)
+async def test_rem02_preview_after_scorecard_bridge_matches_post_commit_store(
+    session_factory: async_sessionmaker[AsyncSession],
+    variant: str,
+    expect_bridge: bool,
+) -> None:
+    """End-to-end parity: Batch 2 preview's D01 speeding bridge == post-commit store result."""
+    async with session_factory() as session:
+        await _seed_fixture_roster(session)
+        # min_performance_shifts=1 so D01's single shift yields a scored speeding metric;
+        # lookback_days=14 aligns the live ranking window with FIXTURE_WINDOW (12/09-12/22).
+        session.add(
+            RankingPolicyConfigORM(id=1, min_performance_shifts=1, lookback_days=14)
+        )
+        await session.commit()
+
+    csv1_headers = _rem02_csv1_headers()
+    # Batch 1: VALIDATED CSV 1 for D01 + D01 shift lacking speed-tracked -> bridge active.
+    await _rem02_commit(
+        session_factory,
+        [
+            RawCsvUpload(
+                "drivers_1.csv",
+                _make_csv_bytes(csv1_headers, [_rem02_d01_csv1_row()]),
+            ),
+            RawCsvUpload(
+                "shifts_1.csv",
+                _make_csv_bytes(
+                    _CSV2_HEADERS,
+                    [
+                        _rem02_shift_row(
+                            driver_name="Fixture Driver 01",
+                            driver_id="D01",
+                            shift_date="2026-12-10",
+                            shift_id="SH-REM02-D01",
+                        )
+                    ],
+                ),
+            ),
+        ],
+    )
+    assert await _rem02_post_commit_d01_is_bridged(session_factory) is True
+
+    # Batch 2 never touches D01's shifts (Batch 1's covered fingerprint stays valid);
+    # it only inserts a D02 shift plus the variant's CSV 1 rows.
+    batch2_uploads = [
+        RawCsvUpload(
+            "shifts_2.csv",
+            _make_csv_bytes(
+                _CSV2_HEADERS,
+                [
+                    _rem02_shift_row(
+                        driver_name="Fixture Driver 02",
+                        driver_id="D02",
+                        shift_date="2026-12-11",
+                        shift_id="SH-REM02-D02",
+                    )
+                ],
+            ),
+        )
+    ]
+    if variant == "mismatched_row":
+        # D01 total drive +10 min vs. accepted shifts -> MISMATCHED (Yellow) CSV 1 row.
+        mismatched = _rem02_d01_csv1_row()
+        mismatched[3] = "06:40"
+        batch2_uploads.append(
+            RawCsvUpload(
+                "drivers_2.csv",
+                _make_csv_bytes(csv1_headers, [mismatched]),
+            )
+        )
+    elif variant == "single_validated_row":
+        batch2_uploads.append(
+            RawCsvUpload(
+                "drivers_2.csv",
+                _make_csv_bytes(csv1_headers, [_rem02_d01_csv1_row()]),
+            )
+        )
+
+    batch2_bundle = await _rem02_commit(session_factory, batch2_uploads)
+
+    d01_rows = [
+        s
+        for s in batch2_bundle.reconciled.driver_summaries
+        if s.resolved_identity is not None
+        and s.resolved_identity.canonical_key
+        == CanonicalDriverIdentity.for_scheduler("Fixture Driver 01").canonical_key
+    ]
+    if variant == "mismatched_row":
+        assert len(d01_rows) == 1
+        assert d01_rows[0].validation_result is SummaryValidationResult.MISMATCHED
+    elif variant == "single_validated_row":
+        assert len(d01_rows) == 1
+        assert d01_rows[0].validation_result is SummaryValidationResult.VALIDATED
+    else:
+        assert d01_rows == []
+
+    assert batch2_bundle.ranking_window == FIXTURE_WINDOW
+    # Non-vacuous baseline: Batch 1's bridge is live in the preview's BEFORE state.
+    assert _rem02_preview_d01_is_bridged(batch2_bundle, after=False) is True
+    preview_bridged = _rem02_preview_d01_is_bridged(batch2_bundle)
+    post_commit_bridged = await _rem02_post_commit_d01_is_bridged(session_factory)
+    assert post_commit_bridged is expect_bridge
+    assert preview_bridged is post_commit_bridged

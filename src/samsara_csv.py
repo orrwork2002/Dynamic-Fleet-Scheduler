@@ -488,6 +488,8 @@ class ParsedCsvFileResult:
     row_count: int = 0
     extra_columns: tuple[str, ...] = ()
     was_reordered: bool = False
+    # Exact 1-based CSV physical row for each entry in `hub_summaries` (index-aligned).
+    hub_summary_physical_rows: tuple[int, ...] = ()
 
     @property
     def has_red_issues(self) -> bool:
@@ -1316,8 +1318,13 @@ def _parse_csv3_rows(
     col_map: Mapping[str, int],
     expected_col_count: int,
     limits: CsvImportLimits,
-) -> tuple[tuple[SamsaraHubSummaryDTO, ...], list[PreviewIssue]]:
-    summaries: list[SamsaraHubSummaryDTO] = []
+) -> tuple[tuple[SamsaraHubSummaryDTO, ...], list[PreviewIssue], tuple[int, ...]]:
+    """Parses CSV 3 rows, returning `(deduped_hubs, issues, deduped_physical_rows)`.
+
+    `deduped_physical_rows[i]` is the exact 1-based CSV physical row of `deduped_hubs[i]`.
+    """
+    # Only successfully parsed rows are recorded, paired with their real physical row.
+    parsed_pairs: list[tuple[int, SamsaraHubSummaryDTO]] = []
     issues: list[PreviewIssue] = []
 
     for phys_row, row in records:
@@ -1525,23 +1532,18 @@ def _parse_csv3_rows(
             duration_seconds=duration_seconds,
             validation_result=SummaryValidationResult.UNVALIDATED,
         )
-        summaries.append(hub_dto)
+        parsed_pairs.append((phys_row, hub_dto))
 
     # Enforce per-file uniqueness on CSV 3 `metric_name` with exact physical rows.
     seen_hub: dict[str, tuple[SamsaraHubSummaryDTO, int]] = {}
     deduped_hubs: list[SamsaraHubSummaryDTO] = []
-    # Map each parsed summary back to its physical row in the file.
-    hub_phys_rows = [
-        phys_row
-        for phys_row, row in records
-        if any(cell.strip() for cell in row) and len(row) == expected_col_count
-    ]
-    for idx, hub_dto in enumerate(summaries):
-        row_num = hub_phys_rows[idx] if idx < len(hub_phys_rows) else idx + 2
+    deduped_phys_rows: list[int] = []
+    for row_num, hub_dto in parsed_pairs:
         prior_entry = seen_hub.get(hub_dto.metric_name)
         if prior_entry is None:
             seen_hub[hub_dto.metric_name] = (hub_dto, row_num)
             deduped_hubs.append(hub_dto)
+            deduped_phys_rows.append(row_num)
             continue
         prior_hub, prior_row_num = prior_entry
         if _hub_summary_value_signature(prior_hub) == _hub_summary_value_signature(
@@ -1593,7 +1595,7 @@ def _parse_csv3_rows(
                 )
             )
 
-    return tuple(deduped_hubs), issues
+    return tuple(deduped_hubs), issues, tuple(deduped_phys_rows)
 
 
 def _parse_csv2_rows(
@@ -2483,7 +2485,7 @@ def parse_samsara_csv_file(
         )
 
     if file_kind is CsvFileKind.HUB_SUMMARY:
-        hub_sums, row_issues = _parse_csv3_rows(
+        hub_sums, row_issues, hub_phys_rows = _parse_csv3_rows(
             filename=filename,
             records=data_records,
             col_map=col_map,
@@ -2500,6 +2502,7 @@ def parse_samsara_csv_file(
             row_count=non_blank_data_rows,
             extra_columns=extra_cols,
             was_reordered=was_reordered,
+            hub_summary_physical_rows=hub_phys_rows,
         )
 
     shift_rows, row_issues = _parse_csv2_rows(
@@ -2592,7 +2595,7 @@ def parse_samsara_uploads(
     all_hub: list[SamsaraHubSummaryDTO] = []
     kinds_present: list[CsvFileKind] = []
     seen_batch_c1: dict[str, ParsedDriverSummaryRow] = {}
-    seen_batch_hub: dict[str, tuple[SamsaraHubSummaryDTO, str]] = {}
+    seen_batch_hub: dict[str, tuple[SamsaraHubSummaryDTO, str, int]] = {}
 
     for upload in uploads:
         res = parse_samsara_csv_file(
@@ -2659,12 +2662,22 @@ def parse_samsara_uploads(
                 )
         all_shifts.extend(res.shift_rows)
         for h_idx, hub_dto in enumerate(res.hub_summaries):
+            # Exact 1-based CSV physical row carried from `_parse_csv3_rows`.
+            h_phys_row = (
+                res.hub_summary_physical_rows[h_idx]
+                if h_idx < len(res.hub_summary_physical_rows)
+                else h_idx + 2
+            )
             prior_hub_entry = seen_batch_hub.get(hub_dto.metric_name)
             if prior_hub_entry is None:
-                seen_batch_hub[hub_dto.metric_name] = (hub_dto, res.filename)
+                seen_batch_hub[hub_dto.metric_name] = (
+                    hub_dto,
+                    res.filename,
+                    h_phys_row,
+                )
                 all_hub.append(hub_dto)
             else:
-                prior_hub, prior_fname = prior_hub_entry
+                prior_hub, prior_fname, prior_phys_row = prior_hub_entry
                 if _hub_summary_value_signature(
                     prior_hub
                 ) == _hub_summary_value_signature(hub_dto):
@@ -2674,17 +2687,18 @@ def parse_samsara_uploads(
                                 PreviewSeverity.GREEN_BLUE,
                                 "DUPLICATE_HUB_METRIC_DEDUPLICATED",
                                 res.filename,
-                                h_idx + 2,
+                                h_phys_row,
                                 hub_dto.metric_name,
                             ),
                             severity=PreviewSeverity.GREEN_BLUE,
                             code="DUPLICATE_HUB_METRIC_DEDUPLICATED",
                             filename=res.filename,
-                            physical_row=h_idx + 2,
+                            physical_row=h_phys_row,
                             driver_or_shift_alias=hub_dto.metric_name,
                             reason=(
                                 f"Identical duplicate hub metric '{hub_dto.metric_name}' across "
-                                f"uploads deduplicated automatically (matches {prior_fname})."
+                                f"uploads deduplicated automatically (matches {prior_fname} "
+                                f"row {prior_phys_row})."
                             ),
                             source=CsvFileKind.HUB_SUMMARY,
                         )
@@ -2696,18 +2710,18 @@ def parse_samsara_uploads(
                                 PreviewSeverity.RED,
                                 "DUPLICATE_HUB_METRIC_IN_BATCH",
                                 res.filename,
-                                h_idx + 2,
+                                h_phys_row,
                                 hub_dto.metric_name,
                             ),
                             severity=PreviewSeverity.RED,
                             code="DUPLICATE_HUB_METRIC_IN_BATCH",
                             filename=res.filename,
-                            physical_row=h_idx + 2,
+                            physical_row=h_phys_row,
                             field_name="Metric",
                             driver_or_shift_alias=hub_dto.metric_name,
                             reason=(
                                 f"Conflicting duplicate hub metric '{hub_dto.metric_name}' across "
-                                f"uploads (conflicts with {prior_fname})."
+                                f"uploads (conflicts with {prior_fname} row {prior_phys_row})."
                             ),
                             remedy="Remove conflicting duplicate CSV 3 files/rows so each metric appears once.",
                             source=CsvFileKind.HUB_SUMMARY,
@@ -4072,7 +4086,6 @@ def match_and_diff_shifts(
                     )
                 )
                 continue
-            seen_incoming_sids[incoming.samsara_shift_id] = row_key
 
         # 3. Duplicate target existing shift claimed by multiple incoming rows.
         if matched_existing is not None:
@@ -4132,6 +4145,10 @@ def match_and_diff_shifts(
                     )
                 )
                 continue
+            # Record the incoming shift ID ONLY after every uniqueness/target check passed,
+            # so a rejected row never triggers a spurious later SHIFT_ID_COLLISION.
+            if incoming.samsara_shift_id:
+                seen_incoming_sids[incoming.samsara_shift_id] = row_key
             insert_count += 1
             diffs.append(
                 ShiftDiffRecord(
@@ -4145,6 +4162,9 @@ def match_and_diff_shifts(
             )
             continue
 
+        # Record the incoming shift ID ONLY after every uniqueness/target check passed.
+        if incoming.samsara_shift_id:
+            seen_incoming_sids[incoming.samsara_shift_id] = row_key
         changed_fields = _diff_shift_fields(matched_existing, incoming)
         if not changed_fields:
             unchanged_count += 1

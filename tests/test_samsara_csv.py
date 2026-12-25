@@ -12,16 +12,23 @@ from pathlib import Path
 import pytest
 
 from src.performance_models import (
+    CanonicalDriverIdentity,
     CsvFileKind,
     DateWindow,
     PreviewSeverity,
+    SamsaraShiftRecordDTO,
+    ShiftDiffOperation,
     ShiftQualityCode,
 )
 from src.samsara_csv import (
     CsvImportLimits,
+    ParsedShiftRow,
     RawCsvUpload,
+    ShiftMatchDecision,
+    compute_natural_shift_key,
     export_safe_csv,
     filter_shifts_by_window,
+    match_and_diff_shifts,
     parse_duration_to_seconds,
     parse_percentage_decimal,
     parse_samsara_csv_file,
@@ -673,3 +680,318 @@ def test_exact_parsing_of_104_shift_scorecard_fixture_and_boundary_dates() -> No
     assert sum(s.break_seconds for s in in_win) == 399_360
     assert sum(s.speeding_seconds for s in in_win) == 8_880
     assert sum(s.speed_tracked_seconds or 0 for s in in_win) == 2_205_660
+
+
+# ==============================================================================
+# REM-04 — CSV 3 EXACT PHYSICAL ROWS FOR INTRA-FILE & CROSS-FILE DUPLICATES
+# ==============================================================================
+
+
+def test_rem04_csv3_intra_file_conflict_reports_exact_physical_row_after_invalid_row() -> (
+    None
+):
+    """Invalid row 2 must NOT shift the duplicate/conflict physical row off by one."""
+    raw = _make_csv_bytes(
+        CSV3_HEADERS,
+        [
+            ["Total drive time (HH:MM)", "10:99", "invalid minutes"],  # row 2 (invalid)
+            ["Total Shifts", "104", "n=104"],  # row 3
+            ["Total Shifts", "105", "n=105"],  # row 4 (conflict)
+        ],
+    )
+    res = parse_samsara_csv_file(RawCsvUpload("hub.csv", raw))
+
+    invalid = [i for i in res.issues if i.code == "INVALID_FIELD_VALUE"]
+    assert [i.physical_row for i in invalid] == [2]
+
+    conflicts = [i for i in res.issues if i.code == "DUPLICATE_HUB_METRIC_IN_BATCH"]
+    assert len(conflicts) == 1
+    assert conflicts[0].severity is PreviewSeverity.RED
+    assert conflicts[0].physical_row == 4
+    assert "conflicts with hub.csv row 3" in conflicts[0].reason
+
+    # Only the first parsed row survives, aligned with its exact physical row.
+    assert [h.metric_name for h in res.hub_summaries] == ["Total Shifts"]
+    assert res.hub_summary_physical_rows == (3,)
+
+    # Identical duplicate after an invalid row also reports the exact rows.
+    raw_dedup = _make_csv_bytes(
+        CSV3_HEADERS,
+        [
+            ["Total drive time (HH:MM)", "10:99", "invalid minutes"],  # row 2
+            ["Total Shifts", "104", "n=104"],  # row 3
+            ["Total Shifts", "104", "n=104"],  # row 4 (identical)
+        ],
+    )
+    res_dedup = parse_samsara_csv_file(RawCsvUpload("hub.csv", raw_dedup))
+    dedups = [
+        i for i in res_dedup.issues if i.code == "DUPLICATE_HUB_METRIC_DEDUPLICATED"
+    ]
+    assert len(dedups) == 1
+    assert dedups[0].physical_row == 4
+    assert "matches row 3" in dedups[0].reason
+
+
+def test_rem04_csv3_cross_file_conflict_reports_exact_physical_rows_in_both_files() -> (
+    None
+):
+    """Cross-file CSV 3 duplicates carry the real physical rows of BOTH files (no `h_idx + 2`)."""
+    hub_1 = _make_csv_bytes(
+        CSV3_HEADERS,
+        [
+            ["Total drive time (HH:MM)", "10:99", "invalid minutes"],  # row 2 (invalid)
+            ["Total Shifts", "104", "n=104"],  # row 3
+        ],
+    )
+    hub_2 = _make_csv_bytes(
+        CSV3_HEADERS,
+        [
+            ["Total drive time (HH:MM)", "10:99", "invalid minutes"],  # row 2 (invalid)
+            [
+                "Avg speeding percentage (pooled)",
+                "NaN%",
+                "nonfinite",
+            ],  # row 3 (invalid)
+            ["Total Shifts", "105", "n=105"],  # row 4 (conflict)
+        ],
+    )
+    hub_3 = _make_csv_bytes(
+        CSV3_HEADERS,
+        [
+            [
+                "Avg speeding percentage (pooled)",
+                "NaN%",
+                "nonfinite",
+            ],  # row 2 (invalid)
+            ["Total Shifts", "104", "n=104"],  # row 3 (identical to hub_1 row 3)
+        ],
+    )
+    bundle = parse_samsara_uploads(
+        [
+            RawCsvUpload("hub_1.csv", hub_1),
+            RawCsvUpload("hub_2.csv", hub_2),
+            RawCsvUpload("hub_3.csv", hub_3),
+        ]
+    )
+
+    per_file = {f.filename: f for f in bundle.files}
+    assert per_file["hub_1.csv"].hub_summary_physical_rows == (3,)
+    assert per_file["hub_2.csv"].hub_summary_physical_rows == (4,)
+    assert per_file["hub_3.csv"].hub_summary_physical_rows == (3,)
+
+    conflicts = [i for i in bundle.issues if i.code == "DUPLICATE_HUB_METRIC_IN_BATCH"]
+    assert len(conflicts) == 1
+    assert conflicts[0].severity is PreviewSeverity.RED
+    assert conflicts[0].filename == "hub_2.csv"
+    assert conflicts[0].physical_row == 4
+    assert "conflicts with hub_1.csv row 3" in conflicts[0].reason
+
+    dedups = [i for i in bundle.issues if i.code == "DUPLICATE_HUB_METRIC_DEDUPLICATED"]
+    assert len(dedups) == 1
+    assert dedups[0].severity is PreviewSeverity.GREEN_BLUE
+    assert dedups[0].filename == "hub_3.csv"
+    assert dedups[0].physical_row == 3
+    assert "matches hub_1.csv row 3" in dedups[0].reason
+
+    # Exactly one authoritative `Total Shifts` survives batch-level dedup.
+    assert [h.metric_name for h in bundle.hub_summaries] == ["Total Shifts"]
+
+
+# ==============================================================================
+# REM-05 NIT — REJECTED CHECK #3 ROW MUST NOT POISON `seen_incoming_sids`
+# ==============================================================================
+
+
+def _rem05_shift_row(
+    *,
+    physical_row: int,
+    driver_name: str,
+    shift_id: str | None,
+    shift_date: date = date(2026, 12, 10),
+    driving_seconds: int = 22_500,
+) -> ParsedShiftRow:
+    return ParsedShiftRow(
+        physical_row=physical_row,
+        source_filename="shifts.csv",
+        source_driver_name=driver_name,
+        shift_date=shift_date,
+        driving_seconds=driving_seconds,
+        break_seconds=3_840,
+        speeding_seconds=60,
+        on_duty_seconds=26_340,
+        speed_tracked_seconds=21_900,
+        on_duty_start_utc=datetime(
+            shift_date.year, shift_date.month, shift_date.day, 14, 0, tzinfo=UTC
+        ),
+        first_drive_departure_utc=datetime(
+            shift_date.year, shift_date.month, shift_date.day, 14, 5, tzinfo=UTC
+        ),
+        last_drive_return_utc=datetime(
+            shift_date.year, shift_date.month, shift_date.day, 21, 0, tzinfo=UTC
+        ),
+        off_duty_utc=datetime(
+            shift_date.year, shift_date.month, shift_date.day, 21, 10, tzinfo=UTC
+        ),
+        samsara_shift_id=shift_id,
+        displayed_speeding_pct=Decimal("0.27"),
+        displayed_speeding_precision=2,
+    )
+
+
+def _rem05_existing_from_parsed(
+    sh: ParsedShiftRow, ident: CanonicalDriverIdentity, *, record_id: int
+) -> SamsaraShiftRecordDTO:
+    nat_key = compute_natural_shift_key(
+        driver_identity=ident,
+        shift_date=sh.shift_date,
+        on_duty_start_utc=sh.on_duty_start_utc,
+        first_drive_departure_utc=sh.first_drive_departure_utc,
+        last_drive_return_utc=sh.last_drive_return_utc,
+        off_duty_utc=sh.off_duty_utc,
+        samsara_shift_id=sh.samsara_shift_id,
+    )
+    return SamsaraShiftRecordDTO(
+        driver_identity=ident,
+        shift_date=sh.shift_date,
+        driving_seconds=sh.driving_seconds,
+        break_seconds=sh.break_seconds,
+        speeding_seconds=sh.speeding_seconds,
+        natural_shift_key=nat_key,
+        on_duty_seconds=sh.on_duty_seconds,
+        speed_tracked_seconds=sh.speed_tracked_seconds,
+        on_duty_start_utc=sh.on_duty_start_utc,
+        first_drive_departure_utc=sh.first_drive_departure_utc,
+        last_drive_return_utc=sh.last_drive_return_utc,
+        off_duty_utc=sh.off_duty_utc,
+        duty_record_incomplete=sh.duty_record_incomplete,
+        quality_codes=sh.quality_codes,
+        samsara_shift_id=sh.samsara_shift_id,
+        shift_record_id=record_id,
+        source_import_batch_id=1,
+        last_updated_batch_id=1,
+        version=1,
+        displayed_speeding_pct=sh.displayed_speeding_pct,
+        data_notes_sanitized=sh.data_notes_sanitized,
+    )
+
+
+def test_rem05_rejected_duplicate_target_row_does_not_emit_spurious_shift_id_collision() -> (
+    None
+):
+    """A row rejected by check #3 (`DUPLICATE_SHIFT_MATCH_TARGET`) must not reserve its Shift ID."""
+    avery = CanonicalDriverIdentity.for_scheduler("Avery")
+    dana = CanonicalDriverIdentity.for_scheduler("Dana")
+    resolved = {"name:avery": avery, "name:dana": dana}
+
+    ex_sh100 = _rem05_existing_from_parsed(
+        _rem05_shift_row(physical_row=2, driver_name="Avery", shift_id="SH-100"),
+        avery,
+        record_id=10,
+    )
+
+    # Row 2 claims SH-100's existing shift (sid match + update).
+    row_2 = _rem05_shift_row(
+        physical_row=2, driver_name="Avery", shift_id="SH-100", driving_seconds=22_000
+    )
+    # Row 3 explicitly targets the SAME existing shift carrying a brand-new SH-NEW
+    # -> passes checks #1/#2 but is rejected by check #3 DUPLICATE_SHIFT_MATCH_TARGET.
+    row_3 = _rem05_shift_row(
+        physical_row=3, driver_name="Avery", shift_id="SH-NEW", driving_seconds=23_000
+    )
+    # Row 4 legitimately inserts a distinct Dana shift carrying SH-NEW.
+    row_4 = _rem05_shift_row(
+        physical_row=4,
+        driver_name="Dana",
+        shift_id="SH-NEW",
+        shift_date=date(2026, 12, 11),
+    )
+
+    res = match_and_diff_shifts(
+        shift_rows=[row_2, row_3, row_4],
+        resolved_identities=resolved,
+        existing_shifts=[ex_sh100],
+        match_decisions=[
+            ShiftMatchDecision(
+                incoming_row_key="shifts.csv:3",
+                action="match_existing",
+                target_logical_shift_key=ex_sh100.natural_shift_key,
+            )
+        ],
+    )
+
+    dup_target = [i for i in res.issues if i.code == "DUPLICATE_SHIFT_MATCH_TARGET"]
+    assert [i.physical_row for i in dup_target] == [3]
+    assert all(i.severity is PreviewSeverity.RED for i in dup_target)
+
+    # Zero false SHIFT_ID_COLLISION on row 4 (or anywhere else).
+    collisions = [i for i in res.issues if i.code == "SHIFT_ID_COLLISION"]
+    assert collisions == [], collisions
+
+    # Row 2 -> UPDATE of SH-100, row 4 -> INSERT of Dana's SH-NEW shift.
+    assert res.update_count == 1
+    assert res.insert_count == 1
+    inserted = [d for d in res.diffs if d.operation is ShiftDiffOperation.INSERT]
+    assert len(inserted) == 1
+    assert inserted[0].after is not None
+    assert inserted[0].after.samsara_shift_id == "SH-NEW"
+    assert inserted[0].driver_identity == dana
+
+    # Negative control: a genuine in-batch duplicate SH-NEW on two distinct ACCEPTED-path
+    # rows (Dana row 4 inserted first, Avery row 5) still collides on the later row.
+    row_5 = _rem05_shift_row(
+        physical_row=5,
+        driver_name="Avery",
+        shift_id="SH-NEW",
+        shift_date=date(2026, 12, 12),
+    )
+    res_dup = match_and_diff_shifts(
+        shift_rows=[row_4, row_5],
+        resolved_identities=resolved,
+        existing_shifts=[ex_sh100],
+    )
+    dup_collisions = [i for i in res_dup.issues if i.code == "SHIFT_ID_COLLISION"]
+    assert [i.physical_row for i in dup_collisions] == [5]
+    assert "conflicts with shifts.csv:4" in dup_collisions[0].reason
+
+
+def test_rem05_rejected_natural_key_collision_row_does_not_poison_seen_incoming_sids() -> (
+    None
+):
+    """A row rejected by check #4 (`NATURAL_SHIFT_KEY_COLLISION`) must not reserve its Shift ID."""
+    from dataclasses import replace
+
+    avery = CanonicalDriverIdentity.for_scheduler("Avery")
+    dana = CanonicalDriverIdentity.for_scheduler("Dana")
+    resolved = {"name:avery": avery, "name:dana": dana}
+
+    row_2 = _rem05_shift_row(physical_row=2, driver_name="Avery", shift_id="SH-888")
+    # Stored shift previously had SH-888 cleared (samsara_shift_id=None), while its
+    # natural_shift_key still carries `...|sid:SH-888`.
+    existing_cleared = replace(
+        _rem05_existing_from_parsed(row_2, avery, record_id=20),
+        samsara_shift_id=None,
+    )
+    row_3 = _rem05_shift_row(
+        physical_row=3,
+        driver_name="Dana",
+        shift_id="SH-888",
+        shift_date=date(2026, 12, 11),
+    )
+
+    res = match_and_diff_shifts(
+        shift_rows=[row_2, row_3],
+        resolved_identities=resolved,
+        existing_shifts=[existing_cleared],
+        match_decisions=[
+            ShiftMatchDecision(
+                incoming_row_key="shifts.csv:2",
+                action="insert_new",
+                target_logical_shift_key=None,
+            )
+        ],
+    )
+
+    nat_collisions = [i for i in res.issues if i.code == "NATURAL_SHIFT_KEY_COLLISION"]
+    assert [i.physical_row for i in nat_collisions] == [2]
+    assert [i for i in res.issues if i.code == "SHIFT_ID_COLLISION"] == []
+    assert res.insert_count == 1

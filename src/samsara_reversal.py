@@ -416,11 +416,11 @@ async def _load_committed_revisions_for_keys(
 async def _load_revisions_for_batches(
     session: AsyncSession,
     batch_ids: Sequence[int],
-) -> list[tuple[int, str, int]]:
-    """Loads `(batch_id, logical_shift_key, resulting_version)` for a set of batch IDs."""
+) -> list[tuple[int, str, int, str, object, object]]:
+    """Loads `(batch_id, logical_shift_key, resulting_version, operation, before_json, after_json)`."""
     if not batch_ids:
         return []
-    rows: list[tuple[int, str, int]] = []
+    rows: list[tuple[int, str, int, str, object, object]] = []
     for chunk in _chunked(list(dict.fromkeys(batch_ids))):
         result = (
             await session.execute(
@@ -428,12 +428,121 @@ async def _load_revisions_for_batches(
                     SamsaraShiftRevisionORM.batch_id,
                     SamsaraShiftRevisionORM.logical_shift_key,
                     SamsaraShiftRevisionORM.resulting_version,
-                ).where(SamsaraShiftRevisionORM.batch_id.in_(chunk))
+                    SamsaraShiftRevisionORM.operation,
+                    SamsaraShiftRevisionORM.before_json,
+                    SamsaraShiftRevisionORM.after_json,
+                )
+                .where(SamsaraShiftRevisionORM.batch_id.in_(chunk))
+                .order_by(
+                    SamsaraShiftRevisionORM.batch_id.asc(),
+                    SamsaraShiftRevisionORM.logical_shift_key.asc(),
+                    SamsaraShiftRevisionORM.sequence_no.asc(),
+                    SamsaraShiftRevisionORM.id.asc(),
+                )
             )
         ).all()
-        for b_id, l_key, res_ver in result:
-            rows.append((int(b_id), str(l_key), int(res_ver)))
+        for b_id, l_key, res_ver, op, before_json, after_json in result:
+            rows.append(
+                (int(b_id), str(l_key), int(res_ver), str(op), before_json, after_json)
+            )
     return rows
+
+
+def _normalize_optional_sid(raw: object) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    return cleaned or None
+
+
+async def _load_committed_revision_chains_for_keys(
+    session: AsyncSession,
+    logical_keys: Sequence[str],
+) -> dict[str, list[tuple[int, datetime | None, int, str, object]]]:
+    """Loads committed revisions per key, newest-first by `resulting_version`.
+
+    Returns `{logical_shift_key: [(batch_id, committed_at, resulting_version, operation,
+    before_json), ...]}` ordered by `(resulting_version DESC, revision id DESC)`.
+    """
+    chains: dict[str, list[tuple[int, datetime | None, int, str, object]]] = (
+        defaultdict(list)
+    )
+    if not logical_keys:
+        return chains
+    for chunk in _chunked(list(dict.fromkeys(logical_keys))):
+        result = (
+            await session.execute(
+                select(
+                    SamsaraShiftRevisionORM.logical_shift_key,
+                    SamsaraShiftRevisionORM.batch_id,
+                    SamsaraImportBatchORM.committed_at,
+                    SamsaraShiftRevisionORM.resulting_version,
+                    SamsaraShiftRevisionORM.operation,
+                    SamsaraShiftRevisionORM.before_json,
+                )
+                .join(
+                    SamsaraImportBatchORM,
+                    SamsaraImportBatchORM.id == SamsaraShiftRevisionORM.batch_id,
+                )
+                .where(
+                    SamsaraImportBatchORM.status == ImportBatchStatus.COMMITTED.value,
+                    SamsaraShiftRevisionORM.logical_shift_key.in_(chunk),
+                )
+                .order_by(
+                    SamsaraShiftRevisionORM.logical_shift_key.asc(),
+                    SamsaraShiftRevisionORM.resulting_version.desc(),
+                    SamsaraShiftRevisionORM.id.desc(),
+                )
+            )
+        ).all()
+        for l_key, b_id, committed_at, res_ver, op, before_json in result:
+            chains[str(l_key)].append(
+                (
+                    int(b_id),
+                    coerce_db_utc_datetime(committed_at),
+                    int(res_ver),
+                    str(op),
+                    before_json,
+                )
+            )
+    return chains
+
+
+def _sid_holder_introduction_chain(
+    revisions_newest_first: Sequence[tuple[int, datetime | None, int, str, object]],
+    *,
+    holder_sid: str,
+    holder_version: int,
+    target_batch_id: int,
+) -> list[tuple[int, datetime | None]]:
+    """Walks committed holder revisions back to the batch that FIRST introduced `holder_sid`.
+
+    Starting at the holder row's live version, collects every committed batch (newest
+    first) in the contiguous suffix that kept `holder_sid` on the row, stopping at (and
+    including) the revision whose `operation == "insert"` or whose `before_json`
+    `samsara_shift_id` differs from `holder_sid` (missing/None/non-mapping -> differs).
+    Older batches before the introducing revision are NEVER included.
+    """
+    chain: list[tuple[int, datetime | None]] = []
+    seen: set[int] = set()
+    for b_id, committed_at, res_ver, op, before_json in revisions_newest_first:
+        if res_ver > holder_version:
+            continue
+        if b_id == target_batch_id:
+            break
+        if b_id not in seen:
+            seen.add(b_id)
+            chain.append((b_id, committed_at))
+        if op != "update":
+            break
+        before_sid = (
+            _normalize_optional_sid(before_json.get("samsara_shift_id"))
+            if isinstance(before_json, Mapping)
+            else None
+        )
+        if before_sid != holder_sid:
+            break
+    return chain
 
 
 def _topological_safe_order(
@@ -722,6 +831,29 @@ async def evaluate_batch_reversal_safety_in_session(
                     has_invalid_before_json=has_invalid_before,
                 )
             )
+            # If this batch ALSO cleared/changed a `samsara_shift_id` that another live
+            # shift now holds, include that holder chain even when a later batch also
+            # edited this shift (e.g. E updated drive time while C->D reused SH-100).
+            if (
+                not has_invalid_before
+                and first_rev.operation == "update"
+                and isinstance(first_rev.before_json, Mapping)
+            ):
+                before_sid = _normalize_optional_sid(
+                    first_rev.before_json.get("samsara_shift_id")
+                )
+                after_sid = _normalize_optional_sid(
+                    last_rev.after_json.get("samsara_shift_id")
+                )
+                if before_sid is not None and before_sid != after_sid:
+                    restore_sid_checks[before_sid] = (
+                        logical_key,
+                        cur_id,
+                        cur_ver,
+                        expected_version,
+                        cur_batch_id,
+                        operation,
+                    )
             continue
 
         live_snapshot = serialize_shift_record_snapshot(current_row)
@@ -777,6 +909,8 @@ async def evaluate_batch_reversal_safety_in_session(
     # 5b. Guard against `uq_samsara_shift_records_samsara_id` collisions when restoring
     # a previously cleared/changed `samsara_shift_id` that another live shift now owns.
     sid_blocking_batches: dict[int, datetime | None] = {}
+    # Ordered dependency edges `newer -> older` across a reused-SID holder's revision chain.
+    sid_chain_edges: list[tuple[int, int]] = []
     if restore_sid_checks:
         sid_holders: list[tuple[str, SamsaraShiftRecordORM]] = []
         for sid_chunk in _chunked(list(restore_sid_checks.keys())):
@@ -817,6 +951,11 @@ async def evaluate_batch_reversal_safety_in_session(
                 for b_row in b_rows:
                     holder_batches_by_id[int(b_row.id)] = b_row
 
+            holder_chains = await _load_committed_revision_chains_for_keys(
+                session,
+                sorted({str(h_row.natural_shift_key) for _, h_row in sid_holders}),
+            )
+
             for h_sid, h_row in sid_holders:
                 (
                     logical_key,
@@ -837,6 +976,21 @@ async def evaluate_batch_reversal_safety_in_session(
                     sid_blocking_batches[h_batch_id] = coerce_db_utc_datetime(
                         h_batch.committed_at
                     )
+                    # Walk back through EVERY committed batch that kept `h_sid` on the
+                    # holder row down to the batch that first introduced it, so the safe
+                    # order reverses the whole chain (e.g. D then C) before this batch.
+                    chain = _sid_holder_introduction_chain(
+                        holder_chains.get(str(h_row.natural_shift_key), ()),
+                        holder_sid=h_sid,
+                        holder_version=int(h_row.version),
+                        target_batch_id=valid_batch_id,
+                    )
+                    prev_chain_id = h_batch_id
+                    for chain_b_id, chain_committed_at in chain:
+                        sid_blocking_batches.setdefault(chain_b_id, chain_committed_at)
+                        if chain_b_id != prev_chain_id:
+                            sid_chain_edges.append((prev_chain_id, chain_b_id))
+                        prev_chain_id = chain_b_id
                     blocker_id: int | None = h_batch_id
                 else:
                     blocker_id = None
@@ -900,8 +1054,12 @@ async def evaluate_batch_reversal_safety_in_session(
         committed_at_by_batch[sid_b_id] = sid_b_committed_at
         edges[sid_b_id].add(valid_batch_id)
         dependent_batches.add(sid_b_id)
+    for newer_b_id, older_b_id in sid_chain_edges:
+        edges[newer_b_id].add(older_b_id)
 
-    # Bounded wave BFS for transitive committed batch dependencies (e.g. A->S1<-B and B->S2<-C).
+    # Bounded wave BFS for transitive committed batch dependencies (e.g. A->S1<-B and B->S2<-C),
+    # including transitive `samsara_shift_id` restore collisions when reversing an intermediate batch.
+    has_unresolvable_conflict = False
     expanded_batches: set[int] = {valid_batch_id}
     frontier: set[int] = set(dependent_batches)
     while frontier:
@@ -913,12 +1071,18 @@ async def evaluate_batch_reversal_safety_in_session(
 
         wave_revs = await _load_revisions_for_batches(session, wave)
         wave_max_ver: dict[tuple[int, str], int] = {}
+        wave_first_op_before: dict[tuple[int, str], tuple[str, object]] = {}
+        wave_last_after: dict[tuple[int, str], object] = {}
         wave_keys_by_batch: dict[int, set[str]] = defaultdict(set)
         all_wave_keys: set[str] = set()
-        for b_id, l_key, res_ver in wave_revs:
-            prev = wave_max_ver.get((b_id, l_key), 0)
+        for b_id, l_key, res_ver, op, before_json, after_json in wave_revs:
+            pair = (b_id, l_key)
+            prev = wave_max_ver.get(pair, 0)
             if res_ver > prev:
-                wave_max_ver[(b_id, l_key)] = res_ver
+                wave_max_ver[pair] = res_ver
+            if pair not in wave_first_op_before:
+                wave_first_op_before[pair] = (op, before_json)
+            wave_last_after[pair] = after_json
             wave_keys_by_batch[b_id].add(l_key)
             all_wave_keys.add(l_key)
 
@@ -933,6 +1097,7 @@ async def evaluate_batch_reversal_safety_in_session(
             committed_at_by_batch[other_b_id] = other_committed_at
             related_by_key[l_key].append((other_b_id, other_ver))
 
+        wave_sid_checks: dict[str, list[tuple[int, str]]] = defaultdict(list)
         for b_id in wave:
             for l_key in wave_keys_by_batch[b_id]:
                 b_ver = wave_max_ver[(b_id, l_key)]
@@ -945,10 +1110,116 @@ async def evaluate_batch_reversal_safety_in_session(
                             dependent_batches.add(other_b_id)
                             if other_b_id not in expanded_batches:
                                 frontier.add(other_b_id)
+                first_op, first_before = wave_first_op_before[(b_id, l_key)]
+                if first_op == "update" and isinstance(first_before, Mapping):
+                    before_sid = _normalize_optional_sid(
+                        first_before.get("samsara_shift_id")
+                    )
+                    last_after = wave_last_after.get((b_id, l_key))
+                    after_sid = (
+                        _normalize_optional_sid(last_after.get("samsara_shift_id"))
+                        if isinstance(last_after, Mapping)
+                        else None
+                    )
+                    if before_sid is not None and before_sid != after_sid:
+                        wave_sid_checks[before_sid].append((b_id, l_key))
+
+        if wave_sid_checks:
+            wave_sid_holders: list[tuple[int, str, SamsaraShiftRecordORM]] = []
+            for sid_chunk in _chunked(list(wave_sid_checks.keys())):
+                holder_rows = (
+                    (
+                        await session.execute(
+                            select(SamsaraShiftRecordORM).where(
+                                SamsaraShiftRecordORM.samsara_shift_id.in_(sid_chunk)
+                            )
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                for h_row in holder_rows:
+                    h_sid = str(h_row.samsara_shift_id or "")
+                    h_lkey = str(h_row.natural_shift_key)
+                    for waiting_b_id, waiting_lkey in wave_sid_checks.get(h_sid, ()):
+                        if h_lkey != waiting_lkey:
+                            wave_sid_holders.append((waiting_b_id, h_sid, h_row))
+
+            if wave_sid_holders:
+                w_holder_batch_ids = sorted(
+                    {
+                        int(h_row.last_updated_batch_id)
+                        for _, _, h_row in wave_sid_holders
+                    }
+                )
+                w_holder_batches: dict[int, SamsaraImportBatchORM] = {}
+                for b_chunk in _chunked(w_holder_batch_ids):
+                    b_rows = (
+                        (
+                            await session.execute(
+                                select(SamsaraImportBatchORM).where(
+                                    SamsaraImportBatchORM.id.in_(b_chunk)
+                                )
+                            )
+                        )
+                        .scalars()
+                        .all()
+                    )
+                    for b_row in b_rows:
+                        w_holder_batches[int(b_row.id)] = b_row
+
+                w_holder_chains = await _load_committed_revision_chains_for_keys(
+                    session,
+                    sorted(
+                        {
+                            str(h_row.natural_shift_key)
+                            for _, _, h_row in wave_sid_holders
+                        }
+                    ),
+                )
+
+                for waiting_b_id, h_sid, h_row in wave_sid_holders:
+                    h_batch_id = int(h_row.last_updated_batch_id)
+                    if h_batch_id == waiting_b_id:
+                        continue
+                    h_batch = w_holder_batches.get(h_batch_id)
+                    if (
+                        h_batch is not None
+                        and h_batch_id != valid_batch_id
+                        and str(h_batch.status) == ImportBatchStatus.COMMITTED.value
+                    ):
+                        committed_at_by_batch.setdefault(
+                            h_batch_id, coerce_db_utc_datetime(h_batch.committed_at)
+                        )
+                        edges[h_batch_id].add(waiting_b_id)
+                        dependent_batches.add(h_batch_id)
+                        if h_batch_id not in expanded_batches:
+                            frontier.add(h_batch_id)
+                        chain = _sid_holder_introduction_chain(
+                            w_holder_chains.get(str(h_row.natural_shift_key), ()),
+                            holder_sid=h_sid,
+                            holder_version=int(h_row.version),
+                            target_batch_id=waiting_b_id,
+                        )
+                        prev_chain_id = h_batch_id
+                        for chain_b_id, chain_committed_at in chain:
+                            if chain_b_id == valid_batch_id:
+                                break
+                            committed_at_by_batch.setdefault(
+                                chain_b_id, chain_committed_at
+                            )
+                            edges[chain_b_id].add(waiting_b_id)
+                            if chain_b_id != prev_chain_id:
+                                edges[prev_chain_id].add(chain_b_id)
+                            dependent_batches.add(chain_b_id)
+                            if chain_b_id not in expanded_batches:
+                                frontier.add(chain_b_id)
+                            prev_chain_id = chain_b_id
+                    else:
+                        has_unresolvable_conflict = True
 
     # 7. Assemble exact ReversalConflictItem list and safe reversal order.
     conflict_items: list[ReversalConflictItem] = []
-    has_unresolvable_conflict = False
 
     for spec in pending_conflicts:
         if spec.has_invalid_before_json:

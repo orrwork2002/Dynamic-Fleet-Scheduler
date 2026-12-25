@@ -1614,17 +1614,20 @@ def _build_after_import_scorecard_inputs(
             if summary.resolved_identity is not None:
                 grouped_c1[summary.resolved_identity.canonical_key].append(summary)
         for c_key, s_rows in grouped_c1.items():
+            # Mirror post-commit `_resolve_latest_batch_summaries` (D-014h): once this batch
+            # supplies ANY CSV 1 row for `c_key` in `ranking_window`, it becomes the latest
+            # batch and attaches ONLY an unambiguous single VALIDATED summary; otherwise
+            # (MISMATCHED, UNVALIDATED, SKIPPED, or >1 rows) any prior-batch bridge is withheld.
+            window_rows = [s for s in s_rows if s.reporting_window == ranking_window]
+            if not window_rows:
+                continue
             if (
-                len(s_rows) == 1
-                and s_rows[0].validation_result is SummaryValidationResult.VALIDATED
-                and s_rows[0].reporting_window == ranking_window
+                len(window_rows) == 1
+                and window_rows[0].validation_result
+                is SummaryValidationResult.VALIDATED
             ):
-                summaries_by_key[c_key] = s_rows[0]
-            elif any(
-                s.reporting_window == ranking_window
-                and s.validation_result is SummaryValidationResult.MISMATCHED
-                for s in s_rows
-            ):
+                summaries_by_key[c_key] = window_rows[0]
+            else:
                 existing_sum = summaries_by_key.get(c_key)
                 if (
                     existing_sum is not None

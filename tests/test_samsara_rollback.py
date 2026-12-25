@@ -2650,3 +2650,679 @@ async def test_rem05_reversal_guards_cleared_samsara_shift_id_reused_by_later_ba
         ).scalar_one()
         assert restored.samsara_shift_id == "SH-100"
         assert restored.last_updated_batch_id == batch_a
+
+
+# ==============================================================================
+# REM-05 (High #4) — FULL REUSED-SID HOLDER CHAIN IN `recommended_safe_order`
+# ==============================================================================
+
+
+async def _commit_shifts_with_decisions(
+    session_factory: async_sessionmaker[AsyncSession],
+    rows: list[list[str]],
+    *,
+    filename: str,
+    decisions: tuple[Any, ...] = (),
+) -> int:
+    """Pre-reviews and commits a CSV 2 upload with explicit `ShiftMatchDecision`s."""
+    upload = RawCsvUpload(filename, _make_csv_bytes(_CSV2_HEADERS, rows))
+    async with session_factory() as session:
+        prev = await build_samsara_import_preview_in_session(
+            session,
+            [upload],
+            shift_match_decisions=decisions,
+            selected_window=_WINDOW,
+            as_of_date=_AS_OF,
+            auth_context=_MGR_A,
+        )
+    assert prev.preview.red_count == 0, f"Unexpected RED: {prev.preview.issues}"
+    ack = SamsaraImportAcknowledgement(
+        reviewed_preview_fingerprint=prev.preview.preview_fingerprint,
+        explicitly_acknowledged=prev.preview.yellow_count > 0,
+        acknowledged_yellow_issue_ids=prev.preview.yellow_issue_ids,
+    )
+    res = await commit_samsara_import(
+        [upload],
+        acknowledgement=ack,
+        shift_match_decisions=decisions,
+        selected_window=_WINDOW,
+        as_of_date=_AS_OF,
+        auth_context=_MGR_A,
+        session_factory=session_factory,
+    )
+    assert res.committed is True and res.batch_id is not None
+    return res.batch_id
+
+
+async def _load_shift_by_sid(
+    session_factory: async_sessionmaker[AsyncSession], sid: str
+) -> SamsaraShiftRecordORM:
+    async with session_factory() as session:
+        return (
+            await session.execute(
+                select(SamsaraShiftRecordORM).where(
+                    SamsaraShiftRecordORM.samsara_shift_id == sid
+                )
+            )
+        ).scalar_one()
+
+
+async def _commit_rem05_a_and_b(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> tuple[int, int, str]:
+    """Batch A inserts Avery with SH-100; Batch B clears Avery's SH-100 (match_existing)."""
+    from src.samsara_csv import ShiftMatchDecision
+
+    batch_a = await _commit_shifts_with_decisions(
+        session_factory,
+        [_make_shift_row(driver_name="Avery", shift_id="SH-100")],
+        filename="shifts_a.csv",
+    )
+    avery_lkey = str(
+        (await _load_shift_by_sid(session_factory, "SH-100")).natural_shift_key
+    )
+    batch_b = await _commit_shifts_with_decisions(
+        session_factory,
+        [_make_shift_row(driver_name="Avery", shift_id="")],
+        filename="shifts_b.csv",
+        decisions=(
+            ShiftMatchDecision(
+                incoming_row_key="shifts_b.csv:2",
+                action="match_existing",
+                target_logical_shift_key=avery_lkey,
+            ),
+        ),
+    )
+    return batch_a, batch_b, avery_lkey
+
+
+async def _execute_safe_order_and_assert_avery_restored(
+    session_factory: async_sessionmaker[AsyncSession],
+    *,
+    safe_order: tuple[int, ...],
+    batch_a: int,
+    avery_lkey: str,
+) -> None:
+    """Executes `reverse_samsara_import_batch` in `safe_order`; every step MUST succeed."""
+    for b_id in safe_order:
+        rev = await reverse_samsara_import_batch(
+            b_id,
+            auth_context=_MGR_A,
+            as_of_date=_AS_OF,
+            session_factory=session_factory,
+        )
+        assert rev.reversed is True, f"Reversal of batch {b_id} did not succeed"
+        assert rev.committed is True
+
+    async with session_factory() as session:
+        restored = (
+            await session.execute(
+                select(SamsaraShiftRecordORM).where(
+                    SamsaraShiftRecordORM.natural_shift_key == avery_lkey
+                )
+            )
+        ).scalar_one()
+        assert restored.samsara_shift_id == "SH-100"
+        assert restored.last_updated_batch_id == batch_a
+        holders = (
+            (
+                await session.execute(
+                    select(SamsaraShiftRecordORM).where(
+                        SamsaraShiftRecordORM.samsara_shift_id == "SH-100"
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert [str(h.natural_shift_key) for h in holders] == [avery_lkey]
+        statuses = {
+            int(row.id): str(row.status)
+            for row in (
+                (
+                    await session.execute(
+                        select(SamsaraImportBatchORM).where(
+                            SamsaraImportBatchORM.id.in_(safe_order)
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+        }
+    assert statuses == dict.fromkeys(safe_order, ImportBatchStatus.ROLLED_BACK.value)
+
+
+@pytest.mark.asyncio
+async def test_rem05_safe_order_includes_batch_that_introduced_reused_sid_before_later_update(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """A(insert SH-100) -> B(clear) -> C(insert Jordan SH-100) -> D(update Jordan keeping SH-100).
+
+    Reversing B requires reversing BOTH D and C first: safe order `(D, C, B)`.
+    """
+    await _seed_base_db(session_factory)
+    batch_a, batch_b, avery_lkey = await _commit_rem05_a_and_b(session_factory)
+
+    batch_c = await _commit_shifts_with_decisions(
+        session_factory,
+        [_make_shift_row(driver_name="Jordan", driver_id="DRV-J1", shift_id="SH-100")],
+        filename="shifts_c.csv",
+    )
+    batch_d = await _commit_shifts_with_decisions(
+        session_factory,
+        [
+            _make_shift_row(
+                driver_name="Jordan",
+                driver_id="DRV-J1",
+                shift_id="SH-100",
+                drive_hm="05:45",
+                tracked_hm="05:45",
+                speed_pct="0.58%",
+                target_met="No",
+            )
+        ],
+        filename="shifts_d.csv",
+    )
+    jordan_row = await _load_shift_by_sid(session_factory, "SH-100")
+    assert int(jordan_row.last_updated_batch_id) == batch_d
+    assert int(jordan_row.source_import_batch_id) == batch_c
+
+    plan_b = await evaluate_batch_reversal_safety(
+        batch_b, auth_context=_MGR_A, session_factory=session_factory
+    )
+    assert plan_b.can_reverse is False
+    assert batch_a not in plan_b.blocking_batch_ids
+    assert plan_b.blocking_batch_ids == (batch_d, batch_c)
+    assert plan_b.recommended_safe_order == (batch_d, batch_c, batch_b)
+    assert len(plan_b.conflicts) == 1
+    assert plan_b.conflicts[0].blocking_batch_id == batch_d
+
+    # Intermediate batch C alone is NOT reversible until D is reversed.
+    plan_c = await evaluate_batch_reversal_safety(
+        batch_c, auth_context=_MGR_A, session_factory=session_factory
+    )
+    assert plan_c.can_reverse is False
+    assert plan_c.recommended_safe_order == (batch_d, batch_c)
+
+    await _execute_safe_order_and_assert_avery_restored(
+        session_factory,
+        safe_order=plan_b.recommended_safe_order,
+        batch_a=batch_a,
+        avery_lkey=avery_lkey,
+    )
+
+
+@pytest.mark.asyncio
+async def test_rem05_safe_order_five_batch_chain_with_downstream_update_on_other_shift(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """D also inserts Avery's SH-200 shift that E later updates -> safe order `(E, D, C, B)`."""
+    await _seed_base_db(session_factory)
+    batch_a, batch_b, avery_lkey = await _commit_rem05_a_and_b(session_factory)
+
+    batch_c = await _commit_shifts_with_decisions(
+        session_factory,
+        [_make_shift_row(driver_name="Jordan", driver_id="DRV-J1", shift_id="SH-100")],
+        filename="shifts_c.csv",
+    )
+    avery_sh200_kwargs: dict[str, str] = {
+        "driver_name": "Avery",
+        "shift_id": "SH-200",
+        "shift_date": "2026-12-11",
+        "on_duty_start": "2026-12-11T06:00:00-08:00",
+        "departure": "2026-12-11T06:10:00-08:00",
+        "ret": "2026-12-11T12:40:00-08:00",
+        "off_duty": "2026-12-11T13:34:00-08:00",
+    }
+    batch_d = await _commit_shifts_with_decisions(
+        session_factory,
+        [
+            _make_shift_row(
+                driver_name="Jordan",
+                driver_id="DRV-J1",
+                shift_id="SH-100",
+                drive_hm="05:45",
+                tracked_hm="05:45",
+                speed_pct="0.58%",
+                target_met="No",
+            ),
+            _make_shift_row(**avery_sh200_kwargs),
+        ],
+        filename="shifts_d.csv",
+    )
+    batch_e = await _commit_shifts_with_decisions(
+        session_factory,
+        [
+            _make_shift_row(
+                **avery_sh200_kwargs,
+                drive_hm="05:45",
+                tracked_hm="05:45",
+                speed_pct="0.58%",
+                target_met="No",
+            )
+        ],
+        filename="shifts_e.csv",
+    )
+    sh200_row = await _load_shift_by_sid(session_factory, "SH-200")
+    assert int(sh200_row.source_import_batch_id) == batch_d
+    assert int(sh200_row.last_updated_batch_id) == batch_e
+
+    plan_b = await evaluate_batch_reversal_safety(
+        batch_b, auth_context=_MGR_A, session_factory=session_factory
+    )
+    assert plan_b.can_reverse is False
+    assert batch_a not in plan_b.recommended_safe_order
+    assert plan_b.blocking_batch_ids == (batch_e, batch_d, batch_c)
+    assert plan_b.recommended_safe_order == (batch_e, batch_d, batch_c, batch_b)
+
+    await _execute_safe_order_and_assert_avery_restored(
+        session_factory,
+        safe_order=plan_b.recommended_safe_order,
+        batch_a=batch_a,
+        avery_lkey=avery_lkey,
+    )
+    async with session_factory() as session:
+        remaining_sh200 = (
+            (
+                await session.execute(
+                    select(SamsaraShiftRecordORM).where(
+                        SamsaraShiftRecordORM.samsara_shift_id == "SH-200"
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+    assert remaining_sh200 == []
+
+
+@pytest.mark.asyncio
+async def test_rem05_safe_order_stops_at_update_that_attached_sid_to_older_shift(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """C attaches SH-100 via `update` onto Jordan's ID-less shift created by A0.
+
+    The chain walk MUST stop at C (`before_json["samsara_shift_id"] != "SH-100"`), so
+    A0 is NEVER dragged into the blocker chain: safe order `(D, C, B)`.
+    """
+    from src.samsara_csv import ShiftMatchDecision
+
+    await _seed_base_db(session_factory)
+    jordan_dec12_kwargs: dict[str, str] = {
+        "driver_name": "Jordan",
+        "driver_id": "DRV-J1",
+        "shift_date": "2026-12-12",
+        "on_duty_start": "2026-12-12T06:00:00-08:00",
+        "departure": "2026-12-12T06:10:00-08:00",
+        "ret": "2026-12-12T12:40:00-08:00",
+        "off_duty": "2026-12-12T13:34:00-08:00",
+    }
+    batch_a0 = await _commit_shifts_with_decisions(
+        session_factory,
+        [_make_shift_row(**jordan_dec12_kwargs, shift_id="")],
+        filename="shifts_a0.csv",
+    )
+    async with session_factory() as session:
+        jordan_a0_row = (
+            await session.execute(
+                select(SamsaraShiftRecordORM).where(
+                    SamsaraShiftRecordORM.source_import_batch_id == batch_a0
+                )
+            )
+        ).scalar_one()
+        jordan_lkey = str(jordan_a0_row.natural_shift_key)
+        assert jordan_a0_row.samsara_shift_id is None
+
+    batch_a, batch_b, avery_lkey = await _commit_rem05_a_and_b(session_factory)
+
+    batch_c = await _commit_shifts_with_decisions(
+        session_factory,
+        [_make_shift_row(**jordan_dec12_kwargs, shift_id="SH-100")],
+        filename="shifts_c.csv",
+        decisions=(
+            ShiftMatchDecision(
+                incoming_row_key="shifts_c.csv:2",
+                action="match_existing",
+                target_logical_shift_key=jordan_lkey,
+            ),
+        ),
+    )
+    batch_d = await _commit_shifts_with_decisions(
+        session_factory,
+        [
+            _make_shift_row(
+                **jordan_dec12_kwargs,
+                shift_id="SH-100",
+                drive_hm="05:45",
+                tracked_hm="05:45",
+                speed_pct="0.58%",
+                target_met="No",
+            )
+        ],
+        filename="shifts_d.csv",
+    )
+    jordan_row = await _load_shift_by_sid(session_factory, "SH-100")
+    assert str(jordan_row.natural_shift_key) == jordan_lkey
+    assert int(jordan_row.source_import_batch_id) == batch_a0
+    assert int(jordan_row.last_updated_batch_id) == batch_d
+
+    plan_b = await evaluate_batch_reversal_safety(
+        batch_b, auth_context=_MGR_A, session_factory=session_factory
+    )
+    assert plan_b.can_reverse is False
+    assert batch_a0 not in plan_b.blocking_batch_ids
+    assert batch_a0 not in plan_b.recommended_safe_order
+    assert plan_b.blocking_batch_ids == (batch_d, batch_c)
+    assert plan_b.recommended_safe_order == (batch_d, batch_c, batch_b)
+
+    await _execute_safe_order_and_assert_avery_restored(
+        session_factory,
+        safe_order=plan_b.recommended_safe_order,
+        batch_a=batch_a,
+        avery_lkey=avery_lkey,
+    )
+    # Jordan's A0 shift survives intact (ID-less, owned by A0) after reversing D & C.
+    async with session_factory() as session:
+        jordan_after = (
+            await session.execute(
+                select(SamsaraShiftRecordORM).where(
+                    SamsaraShiftRecordORM.natural_shift_key == jordan_lkey
+                )
+            )
+        ).scalar_one()
+        a0_status = (
+            await session.execute(
+                select(SamsaraImportBatchORM.status).where(
+                    SamsaraImportBatchORM.id == batch_a0
+                )
+            )
+        ).scalar_one()
+    assert jordan_after.samsara_shift_id is None
+    assert int(jordan_after.last_updated_batch_id) == batch_a0
+    assert str(a0_status) == ImportBatchStatus.COMMITTED.value
+
+
+def test_rem05_sid_holder_introduction_chain_handles_missing_before_json_safely() -> (
+    None
+):
+    """Pure chain-walk unit: insert/None/non-mapping/blank before-images stop safely."""
+    chain_fn = samsara_reversal._sid_holder_introduction_chain
+    ts = datetime(2026, 12, 20, tzinfo=UTC)
+
+    # D(update keeps SH-100) -> C(update, before_json=None) -> A0(insert) => stops at C.
+    revs: list[tuple[int, datetime | None, int, str, object]] = [
+        (40, ts, 3, "update", {"samsara_shift_id": "SH-100"}),
+        (30, ts, 2, "update", None),
+        (10, ts, 1, "insert", None),
+    ]
+    assert chain_fn(
+        revs, holder_sid="SH-100", holder_version=3, target_batch_id=20
+    ) == [
+        (40, ts),
+        (30, ts),
+    ]
+
+    # Non-mapping / blank / whitespace before-image SIDs are treated as "different".
+    bad_befores: tuple[object, ...] = ("SH-100", [], {"samsara_shift_id": "  "}, {})
+    for bad_before in bad_befores:
+        revs_bad: list[tuple[int, datetime | None, int, str, object]] = [
+            (40, ts, 2, "update", bad_before),
+            (10, ts, 1, "insert", None),
+        ]
+        assert chain_fn(
+            revs_bad, holder_sid="SH-100", holder_version=2, target_batch_id=20
+        ) == [(40, ts)]
+
+    # Whitespace-padded matching SID continues to the introducing insert.
+    revs_pad: list[tuple[int, datetime | None, int, str, object]] = [
+        (40, ts, 2, "update", {"samsara_shift_id": " SH-100 "}),
+        (30, ts, 1, "insert", None),
+    ]
+    assert chain_fn(
+        revs_pad, holder_sid="SH-100", holder_version=2, target_batch_id=20
+    ) == [(40, ts), (30, ts)]
+
+    # Revisions above the live holder version are ignored; the target batch halts the walk.
+    revs_target: list[tuple[int, datetime | None, int, str, object]] = [
+        (50, ts, 4, "update", {"samsara_shift_id": "SH-100"}),
+        (40, ts, 3, "update", {"samsara_shift_id": "SH-100"}),
+        (20, ts, 2, "update", {"samsara_shift_id": "SH-100"}),
+        (10, ts, 1, "insert", None),
+    ]
+    assert chain_fn(
+        revs_target, holder_sid="SH-100", holder_version=3, target_batch_id=20
+    ) == [(40, ts)]
+    assert chain_fn((), holder_sid="SH-100", holder_version=1, target_batch_id=20) == []
+
+
+@pytest.mark.asyncio
+async def test_rem05_bfs_expands_from_intermediate_holder_batch_c_and_transitive_sid_chain(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Proves two multi-hop dependency invariants:
+    1. Forward BFS expands from EVERY batch in the reused-SID holder chain (including C,
+       not just `last_updated_batch_id` D), so a batch E modifying another shift touched
+       by C is included before C.
+    2. When an intermediate batch C in the BFS wave ALSO cleared another `samsara_shift_id`
+       (SH-200) later reused by D, BFS resolves D's holder chain before C so executing
+       `recommended_safe_order` succeeds end-to-end.
+    """
+    from src.samsara_csv import ShiftMatchDecision
+
+    await _seed_base_db(session_factory)
+    async with session_factory() as session:
+        session.add_all(
+            [
+                DriverProfileORM(
+                    name="Blake", shift_type="Morning", status="Active", roster_order=2
+                ),
+                DriverProfileORM(
+                    name="Casey",
+                    shift_type="Afternoon",
+                    status="Active",
+                    roster_order=3,
+                ),
+            ]
+        )
+        await session.commit()
+
+    def _drow(
+        driver_name: str,
+        driver_id: str,
+        shift_id: str,
+        shift_date: str,
+        *,
+        drive_hm: str = "06:30",
+        tracked_hm: str = "06:30",
+        speed_pct: str = "0.51%",
+        target_met: str = "Yes",
+    ) -> list[str]:
+        return _make_shift_row(
+            driver_name=driver_name,
+            driver_id=driver_id,
+            shift_id=shift_id,
+            shift_date=shift_date,
+            on_duty_start=f"{shift_date}T06:00:00-08:00",
+            departure=f"{shift_date}T06:10:00-08:00",
+            ret=f"{shift_date}T12:40:00-08:00",
+            off_duty=f"{shift_date}T13:34:00-08:00",
+            drive_hm=drive_hm,
+            tracked_hm=tracked_hm,
+            speed_pct=speed_pct,
+            target_met=target_met,
+        )
+
+    # A inserts Avery(SH-100) and Blake(SH-200).
+    batch_a = await _commit_shifts_with_decisions(
+        session_factory,
+        [
+            _drow("Avery", "DRV-A1", "SH-100", "2026-12-10"),
+            _drow("Blake", "DRV-B1", "SH-200", "2026-12-11"),
+        ],
+        filename="shifts_a.csv",
+    )
+    avery_lkey = str(
+        (await _load_shift_by_sid(session_factory, "SH-100")).natural_shift_key
+    )
+    blake_lkey = str(
+        (await _load_shift_by_sid(session_factory, "SH-200")).natural_shift_key
+    )
+    # B clears Avery's SH-100.
+    batch_b = await _commit_shifts_with_decisions(
+        session_factory,
+        [_drow("Avery", "DRV-A1", "", "2026-12-10")],
+        filename="shifts_b.csv",
+        decisions=(ShiftMatchDecision("shifts_b.csv:2", "match_existing", avery_lkey),),
+    )
+    # C inserts Jordan(SH-100) AND clears Blake's SH-200.
+    batch_c = await _commit_shifts_with_decisions(
+        session_factory,
+        [
+            _drow("Jordan", "DRV-J1", "SH-100", "2026-12-12"),
+            _drow("Blake", "DRV-B1", "", "2026-12-11"),
+        ],
+        filename="shifts_c.csv",
+        decisions=(ShiftMatchDecision("shifts_c.csv:3", "match_existing", blake_lkey),),
+    )
+    # D updates Jordan(SH-100) drive time; E inserts Casey(SH-200); F updates Casey(SH-200).
+    batch_d = await _commit_shifts_with_decisions(
+        session_factory,
+        [
+            _drow(
+                "Jordan",
+                "DRV-J1",
+                "SH-100",
+                "2026-12-12",
+                drive_hm="05:45",
+                tracked_hm="05:45",
+                speed_pct="0.58%",
+                target_met="No",
+            )
+        ],
+        filename="shifts_d.csv",
+    )
+    batch_e = await _commit_shifts_with_decisions(
+        session_factory,
+        [_drow("Casey", "DRV-C1", "SH-200", "2026-12-13")],
+        filename="shifts_e.csv",
+    )
+    batch_f = await _commit_shifts_with_decisions(
+        session_factory,
+        [
+            _drow(
+                "Casey",
+                "DRV-C1",
+                "SH-200",
+                "2026-12-13",
+                drive_hm="05:40",
+                tracked_hm="05:40",
+                speed_pct="0.59%",
+                target_met="No",
+            )
+        ],
+        filename="shifts_f.csv",
+    )
+
+    plan_b = await evaluate_batch_reversal_safety(
+        batch_b, auth_context=_MGR_A, session_factory=session_factory
+    )
+    assert plan_b.can_reverse is False
+    assert set(plan_b.blocking_batch_ids) == {batch_f, batch_e, batch_d, batch_c}
+    order = plan_b.recommended_safe_order
+    assert order[-2:] == (batch_c, batch_b)
+    assert order.index(batch_f) < order.index(batch_e) < order.index(batch_c)
+    assert order.index(batch_d) < order.index(batch_c)
+
+    await _execute_safe_order_and_assert_avery_restored(
+        session_factory,
+        safe_order=order,
+        batch_a=batch_a,
+        avery_lkey=avery_lkey,
+    )
+    blake_restored = await _load_shift_by_sid(session_factory, "SH-200")
+    assert str(blake_restored.natural_shift_key) == blake_lkey
+    assert int(blake_restored.last_updated_batch_id) == batch_a
+
+
+@pytest.mark.asyncio
+async def test_rem05_same_shift_version_mismatch_and_reused_sid_includes_full_chain(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """When batch B clears Avery's SH-100, C->D reuse SH-100 on Jordan, AND E later updates
+    Avery's drive time (keeping SID=None), `evaluate_batch_reversal_safety(B)` must include
+    ALL of E, D, and C so executing `recommended_safe_order` succeeds cleanly."""
+    from src.samsara_csv import ShiftMatchDecision
+
+    await _seed_base_db(session_factory)
+    batch_a, batch_b, avery_lkey = await _commit_rem05_a_and_b(session_factory)
+
+    batch_c = await _commit_shifts_with_decisions(
+        session_factory,
+        [
+            _make_shift_row(
+                driver_name="Jordan",
+                driver_id="DRV-J1",
+                shift_date="2026-12-12",
+                on_duty_start="2026-12-12T06:00:00-08:00",
+                departure="2026-12-12T06:10:00-08:00",
+                ret="2026-12-12T12:40:00-08:00",
+                off_duty="2026-12-12T13:34:00-08:00",
+                shift_id="SH-100",
+            )
+        ],
+        filename="shifts_c.csv",
+    )
+    batch_d = await _commit_shifts_with_decisions(
+        session_factory,
+        [
+            _make_shift_row(
+                driver_name="Jordan",
+                driver_id="DRV-J1",
+                shift_date="2026-12-12",
+                on_duty_start="2026-12-12T06:00:00-08:00",
+                departure="2026-12-12T06:10:00-08:00",
+                ret="2026-12-12T12:40:00-08:00",
+                off_duty="2026-12-12T13:34:00-08:00",
+                shift_id="SH-100",
+                drive_hm="05:45",
+                tracked_hm="05:45",
+                speed_pct="0.58%",
+                target_met="No",
+            )
+        ],
+        filename="shifts_d.csv",
+    )
+    batch_e = await _commit_shifts_with_decisions(
+        session_factory,
+        [
+            _make_shift_row(
+                driver_name="Avery",
+                driver_id="DRV-A1",
+                shift_date="2026-12-10",
+                shift_id="",
+                drive_hm="05:40",
+                tracked_hm="05:40",
+                speed_pct="0.59%",
+                target_met="No",
+            )
+        ],
+        filename="shifts_e.csv",
+        decisions=(ShiftMatchDecision("shifts_e.csv:2", "match_existing", avery_lkey),),
+    )
+
+    plan_b = await evaluate_batch_reversal_safety(
+        batch_b, auth_context=_MGR_A, session_factory=session_factory
+    )
+    assert plan_b.can_reverse is False
+    assert set(plan_b.blocking_batch_ids) == {batch_e, batch_d, batch_c}
+    order = plan_b.recommended_safe_order
+    assert order[-1] == batch_b
+    assert order.index(batch_d) < order.index(batch_c)
+
+    await _execute_safe_order_and_assert_avery_restored(
+        session_factory,
+        safe_order=order,
+        batch_a=batch_a,
+        avery_lkey=avery_lkey,
+    )
