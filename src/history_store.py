@@ -143,31 +143,44 @@ async def save_persistent_app_state(
     session: AsyncSession | None = None,
     *,
     auth_context: AuthContext | None = None,
+    caller_holds_d008_locks: bool = False,
 ) -> None:
     """
     Asynchronously persists all live settings, system constraint parameters,
     cycle dates, solver config, fleet specs, driver profiles, and active schedule
     assignments directly to Neon PostgreSQL. Requires Dispatch Manager authorization.
+    When `caller_holds_d008_locks=True` (requires a caller-managed `session`), skips
+    re-issuing `FOR UPDATE` on `SystemConstraintParamsORM(1)` and `Meta(1)` so callers
+    that already locked `SysParams(1) -> Meta(1) -> Meta(3)` preserve monotonic lock order.
     """
     require_manager(auth_context)
+    if caller_holds_d008_locks and session is None:
+        raise ValueError(
+            "caller_holds_d008_locks=True requires a caller-managed session."
+        )
     if session is None:
         await init_db()
 
     async def _execute_save(db: AsyncSession) -> None:
         now_utc = datetime.now(UTC)
 
-        # Canonical lock order (D-008): SystemConstraintParamsORM(1) BEFORE ActiveScheduleMetadataORM(1)
-        await db.execute(
-            select(SystemConstraintParamsORM)
-            .where(SystemConstraintParamsORM.id == 1)
-            .with_for_update()
-        )
-        primary_meta_stmt = (
-            select(ActiveScheduleMetadataORM)
-            .where(ActiveScheduleMetadataORM.id == PRIMARY_ACTIVE_META_ID)
-            .with_for_update()
-        )
-        existing_meta = (await db.execute(primary_meta_stmt)).scalars().first()
+        if caller_holds_d008_locks:
+            existing_meta = await db.get(
+                ActiveScheduleMetadataORM, PRIMARY_ACTIVE_META_ID
+            )
+        else:
+            # Canonical lock order (D-008): SystemConstraintParamsORM(1) BEFORE ActiveScheduleMetadataORM(1)
+            await db.execute(
+                select(SystemConstraintParamsORM)
+                .where(SystemConstraintParamsORM.id == 1)
+                .with_for_update()
+            )
+            primary_meta_stmt = (
+                select(ActiveScheduleMetadataORM)
+                .where(ActiveScheduleMetadataORM.id == PRIMARY_ACTIVE_META_ID)
+                .with_for_update()
+            )
+            existing_meta = (await db.execute(primary_meta_stmt)).scalars().first()
 
         # 1. Upsert singleton configuration tables
         sp_orm = SystemConstraintParamsORM.from_domain(system_params, row_id=1)

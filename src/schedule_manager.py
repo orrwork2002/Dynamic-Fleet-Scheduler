@@ -1092,6 +1092,7 @@ def _activate_schedule_result_as_primary(
                 schedule_result=target_res,
                 session=session,
                 auth_context=ctx,
+                caller_holds_d008_locks=True,
             )
 
             # 2. Optionally prune activated block from stacked blocks under held row lock (`id=3`)

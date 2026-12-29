@@ -1942,6 +1942,15 @@ async def test_neon_canonical_lock_order_and_concurrent_roster_writes(
     finally:
         event.remove(schema_engine.sync_engine, "before_cursor_execute", _record_locks)
 
+    # Clear the synthetic Primary Mirror inserted in step 3b while keeping the Meta(3) row
+    # present so step 5 still locks real id=3 without tripping the Primary-vs-Stacked overlap guard.
+    async with factory() as session:
+        stk_meta = await session.get(ActiveScheduleMetadataORM, STACKED_BLOCKS_META_ID)
+        assert stk_meta is not None
+        stk_meta.status = "STACKED_BLOCKS (0)"
+        stk_meta.grid_lookup_serialized = {PAYLOAD_JSON_KEY: json.dumps({"blocks": []})}
+        await session.commit()
+
     # 4. Concurrent PostgreSQL transactions adding distinct drivers serialize with zero deadlock
     barrier = asyncio.Barrier(2)
 
@@ -3441,7 +3450,7 @@ async def test_neon_db_first_activation_and_stacked_publish_fill_in_sync(
 
         # 3. Atomic stacked-block publish with `driver_fill_in` (`H4`):
         #    - Overlapping window raises ValueError before touching id=3 or id=5
-        #    - Valid future block locks `meta:3 -> meta:5` and updates both atomically
+        #    - Valid future block locks `meta:1 -> meta:3 -> meta:5` (D-008) and updates atomically
         stale_session.schedule_result = past_target
         stale_session.stacked_blocks_raw = []
 
@@ -3474,7 +3483,7 @@ async def test_neon_db_first_activation_and_stacked_publish_fill_in_sync(
         stack_meta_locks = [
             int(ev.split(":")[-1]) for ev in sql_trace if ev.startswith("lock:meta:")
         ]
-        assert stack_meta_locks == [3, 5]
+        assert stack_meta_locks == [1, 3, 5]
 
         async with factory() as session:
             _, stacked_final, _, meta_final = await _load_extended_state_from_db(

@@ -2482,3 +2482,69 @@ async def test_attendance_time_canonical_utc_helpers_and_consumer_deduplication(
         assert co_resp.cancelledAt == datetime(2026, 11, 2, 13, 0, tzinfo=UTC)
         assert co_resp.noticeMinutes == 60
         await db.commit()
+
+
+@pytest.mark.asyncio
+async def test_save_persistent_app_state_caller_holds_d008_locks_guard_and_behavior(
+    async_db_session: AsyncSession,
+) -> None:
+    """`caller_holds_d008_locks=True` requires an explicit session and updates metadata cleanly."""
+    from datetime import date
+
+    from src.default_data import generate_synthetic_drivers, generate_synthetic_fleet
+    from src.models import ScheduleResult
+
+    fleet = generate_synthetic_fleet(1, 1)
+    drivers = generate_synthetic_drivers(2, fleet)
+    sys_params = SystemConstraintParams(
+        total_driver_headcount=2,
+        morning_drivers_headcount=1,
+        afternoon_drivers_headcount=1,
+    )
+    cycle_dates = CycleDateConfig(week1_start=date(2026, 11, 1))
+    config = SolverConfig()
+    res = ScheduleResult(
+        status="OPTIMAL",
+        objective_value=1.0,
+        solve_time_seconds=0.1,
+        fleet=fleet,
+        driver_profiles=drivers,
+        system_params=sys_params,
+        cycle_dates=cycle_dates,
+        config=config,
+        assignments=[],
+        grid_lookup={},
+        driver_lookup={},
+    )
+
+    with pytest.raises(ValueError, match="caller-managed session"):
+        await save_persistent_app_state(
+            fleet=fleet,
+            drivers=drivers,
+            system_params=sys_params,
+            cycle_dates=cycle_dates,
+            config=config,
+            schedule_result=res,
+            session=None,
+            auth_context=_MGR_CTX,
+            caller_holds_d008_locks=True,
+        )
+
+    await save_persistent_app_state(
+        fleet=fleet,
+        drivers=drivers,
+        system_params=sys_params,
+        cycle_dates=cycle_dates,
+        config=config,
+        schedule_result=res,
+        session=async_db_session,
+        auth_context=_MGR_CTX,
+        caller_holds_d008_locks=True,
+    )
+    await async_db_session.commit()
+
+    loaded = await load_persistent_app_state(
+        session=async_db_session, auth_context=_MGR_CTX
+    )
+    assert loaded is not None
+    assert loaded[5].status == "OPTIMAL"
