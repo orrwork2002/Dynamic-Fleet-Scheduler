@@ -35,6 +35,7 @@ from src.schedule_manager import (
 )
 from src.state_persistence import _persist_and_sync_state
 from src.ui.components import _render_driver_roster_add_remove_email_manager
+from src.ui.performance_tab import render_manager_scorecard_shortcut_button
 from src.ui.rankings_tab import (
     _clamp_hard_min_wkly,
     _format_rank_preview,
@@ -265,6 +266,14 @@ def _render_availability_rules_tab(
         staged_pto_map[sel_pto_driver] = sorted(
             {day_options[lbl] for lbl in selected_pto_labels if lbl in day_options}
         )
+        if sel_pto_driver:
+            render_manager_scorecard_shortcut_button(
+                str(sel_pto_driver),
+                source="Availability & Rules",
+                button_key="perf_rules_open_scorecard",
+                auth_context=auth_ctx,
+                db_degraded=db_degraded,
+            )
 
     with col_flt:
         fleet_edit_df = st.data_editor(

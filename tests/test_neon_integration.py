@@ -9,6 +9,8 @@ shared `public` dev data is never modified or polluted.
 from __future__ import annotations
 
 import asyncio
+import csv
+import io
 import json
 import os
 import re
@@ -16,7 +18,8 @@ import uuid
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
 from copy import deepcopy
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
+from decimal import Decimal
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -26,7 +29,16 @@ import streamlit as st
 from alembic.config import Config
 from dotenv import dotenv_values
 from ortools.sat.python import cp_model
-from sqlalchemy import delete, event, select, text
+from sqlalchemy import (
+    CheckConstraint,
+    UniqueConstraint,
+    delete,
+    event,
+    func,
+    inspect,
+    select,
+    text,
+)
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import (
@@ -37,6 +49,7 @@ from sqlalchemy.ext.asyncio import (
 )
 from sqlalchemy.pool import NullPool
 
+import src.performance_service as performance_service_mod
 import src.schedule_manager as schedule_manager_mod
 import src.state_persistence as state_persistence_mod
 import src.swap_routes as swap_routes_mod
@@ -58,6 +71,7 @@ from src.auth_store import (
     DriverPinAlreadySetError,
     get_driver_pin_status,
 )
+from src.board_actions import BoardSlotRef, submit_open_shift_pickup_db
 from src.database import (
     ARCHIVE_SNAPSHOTS_META_ID,
     DRAFT_SANDBOX_META_ID,
@@ -68,7 +82,9 @@ from src.database import (
     ActiveScheduleMetadataORM,
     AppSecuritySettingsORM,
     AssignmentRecordORM,
+    Base,
     CallOutRecordORM,
+    DriverCoachingRecordORM,
     DriverPinORM,
     DriverProfileORM,
     DriverRankingValueORM,
@@ -76,8 +92,19 @@ from src.database import (
     EmailDispatchLogORM,
     HistoricalCycleRecordORM,
     HistoricalGridCellORM,
+    PerformanceArchivedDriverORM,
+    PerformanceExceptionAuditLogORM,
+    PerformanceExceptionORM,
+    PerformanceReviewSnapshotORM,
     RankingMetricDefinitionORM,
     RankingPolicyConfigORM,
+    RankingSnapshotORM,
+    SamsaraDriverMappingORM,
+    SamsaraDriverSummaryORM,
+    SamsaraHubSummaryORM,
+    SamsaraImportBatchORM,
+    SamsaraShiftRecordORM,
+    SamsaraShiftRevisionORM,
     SolverConfigORM,
     SwapRequest,
     SystemConstraintParamsORM,
@@ -99,6 +126,7 @@ from src.history_store import (
     save_persistent_app_state,
 )
 from src.models import (
+    OPEN_SHIFT_LABEL,
     SEAT_2_SUFFIX,
     AssignmentRecord,
     CycleDateConfig,
@@ -109,6 +137,30 @@ from src.models import (
     VehicleSpec,
     _get_vehicle_crew_size,
 )
+from src.performance_models import (
+    CanonicalDriverIdentity,
+    DateWindow,
+    IdentityDecision,
+    IdentityResolutionAction,
+    PerformanceExceptionCategory,
+    ShiftDiffOperation,
+)
+from src.ranking_engine import RankingPolicyConfig
+from src.ranking_history_store import (
+    CAUSE_POLICY_UPDATE,
+    CAUSE_SAMSARA_IMPORT,
+    list_ranking_snapshots,
+)
+from src.ranking_store import _execute_update_ranking_policy
+from src.samsara_csv import RawCsvUpload
+from src.samsara_import_service import (
+    SamsaraImportAcknowledgement,
+    SamsaraImportCommitResult,
+    SamsaraImportStalePreviewError,
+    commit_samsara_import,
+    get_samsara_import_cache_epoch,
+)
+from src.samsara_preview import build_samsara_import_preview_in_session
 from src.schedule_manager import (
     _activate_schedule_result_as_primary,
     _add_or_update_stacked_schedule_block,
@@ -134,9 +186,36 @@ from src.swap_routes import (
 )
 from tests.conftest import REPO_ROOT, AttrDict, install_thread_isolated_session_state
 
-_SCHEMA_NAME_RE = re.compile(r"^neon_it_[0-9a-f]{12}$")
+_SCHEMA_NAME_RE = re.compile(r"^neon_it_[0-9a-f]{12}(?:_restore)?$")
 _MGR_CTX = AuthContext.manager("fleet.manager@example.com")
 _UNAUTH_CTX = AuthContext.unauthenticated()
+_PERFORMANCE_TABLES: frozenset[str] = frozenset(
+    {
+        "samsara_import_batches",
+        "performance_archived_drivers",
+        "samsara_driver_mappings",
+        "samsara_shift_records",
+        "samsara_shift_revisions",
+        "samsara_driver_summaries",
+        "samsara_hub_summaries",
+        "performance_exceptions",
+        "performance_exception_audit_logs",
+        "driver_coaching_records",
+        "performance_review_snapshots",
+        "ranking_snapshots",
+    }
+)
+
+
+async def _assert_current_schema(engine: AsyncEngine, expected_schema: str) -> None:
+    """Asserts `SELECT current_schema()` equals the isolated non-public ephemeral schema."""
+    assert expected_schema != "public"
+    assert _SCHEMA_NAME_RE.fullmatch(expected_schema)
+    async with engine.connect() as conn:
+        active = (await conn.execute(text("SELECT current_schema()"))).scalar_one()
+        assert active == expected_schema, (
+            f"Expected ephemeral schema {expected_schema!r}, got {active!r}"
+        )
 
 
 def _resolve_direct_neon_dev_url() -> str:
@@ -494,21 +573,24 @@ async def test_neon_alembic_upgrade_downgrade_upgrade_and_constraints(
             ).all()
         return [(str(r[0]), str(r[1]), str(r[2]), bool(r[3])) for r in rows]
 
-    # 1. Upgrade to head (0001 -> 0002 -> 0003 -> 0004)
+    # 1. Upgrade to head (0001 -> 0002 -> 0003 -> 0004 -> 0005)
     await _run_alembic_on_engine(
         schema_engine, normalized_url, lambda cfg: command.upgrade(cfg, "head")
     )
     tables, cols = await _inspect_pg_schema()
-    assert {
-        "app_security_settings",
-        "driver_pins",
-        "email_dispatch_logs",
-        "ranking_policy_configs",
-        "ranking_metric_definitions",
-        "driver_ranking_values",
-        "driver_rank_overrides",
-        "alembic_version",
-    }.issubset(tables)
+    assert (
+        {
+            "app_security_settings",
+            "driver_pins",
+            "email_dispatch_logs",
+            "ranking_policy_configs",
+            "ranking_metric_definitions",
+            "driver_ranking_values",
+            "driver_rank_overrides",
+            "alembic_version",
+        }
+        | _PERFORMANCE_TABLES
+    ).issubset(tables)
     assert cols[("assignment_records", "shift")][1] == 32
     assert cols[("historical_grid_cells", "shift")][1] == 32
     assert cols[("historical_grid_cells", "assigned_value")][1] == 128
@@ -535,7 +617,7 @@ async def test_neon_alembic_upgrade_downgrade_upgrade_and_constraints(
         rev_head = (
             await conn.execute(text("SELECT version_num FROM alembic_version"))
         ).scalar_one()
-        assert rev_head == "0004_driver_rankings_and_excused"
+        assert rev_head == "0005_driver_scorecards"
         convalidated = (
             await conn.execute(
                 text(
@@ -577,7 +659,20 @@ async def test_neon_alembic_upgrade_downgrade_upgrade_and_constraints(
                 )
             )
 
-    # 2. Downgrade -1 cleanly reverses 0004 (drops 4 ranking tables & additive columns)
+    # 2a. Downgrade -1 cleanly reverses 0005 (drops 12 performance tables & additive columns)
+    await _run_alembic_on_engine(
+        schema_engine, normalized_url, lambda cfg: command.downgrade(cfg, "-1")
+    )
+    async with schema_engine.connect() as conn:
+        rev_0004 = (
+            await conn.execute(text("SELECT version_num FROM alembic_version"))
+        ).scalar_one()
+        assert rev_0004 == "0004_driver_rankings_and_excused"
+    tables_0004, cols_0004 = await _inspect_pg_schema()
+    assert _PERFORMANCE_TABLES.isdisjoint(tables_0004)
+    assert ("ranking_policy_configs", "use_scorecard_ranking_inputs") not in cols_0004
+
+    # 2b. Downgrade -1 cleanly reverses 0004 (drops 4 ranking tables & additive columns)
     await _run_alembic_on_engine(
         schema_engine, normalized_url, lambda cfg: command.downgrade(cfg, "-1")
     )
@@ -705,7 +800,7 @@ async def test_neon_alembic_upgrade_downgrade_upgrade_and_constraints(
         rev_final = (
             await conn.execute(text("SELECT version_num FROM alembic_version"))
         ).scalar_one()
-        assert rev_final == "0004_driver_rankings_and_excused"
+        assert rev_final == "0005_driver_scorecards"
         idx_rebuilt = (
             await conn.execute(
                 text(
@@ -1142,6 +1237,7 @@ async def test_neon_concurrent_swap_row_locking_and_structured_pto(
             ),
             session=session,
             auth_context=alex_ctx,
+            today=cycle_dates.week1_start,
         )
         await session.commit()
         assert created.status == "Pending"
@@ -1162,6 +1258,7 @@ async def test_neon_concurrent_swap_row_locking_and_structured_pto(
                     session=tx_session,
                     auth_context=_MGR_CTX,
                     dispatch_email=False,
+                    today=cycle_dates.week1_start,
                 )
                 await tx_session.commit()
                 return f"approved:{res_mut.status}"
@@ -1204,6 +1301,7 @@ async def test_neon_concurrent_swap_row_locking_and_structured_pto(
             ),
             session=session,
             auth_context=alex_ctx,
+            today=cycle_dates.week1_start,
         )
         assert pto_created.request.ptoDayIndices == [2, 3]
         assert pto_created.request.vacatedSlots == [
@@ -1216,6 +1314,7 @@ async def test_neon_concurrent_swap_row_locking_and_structured_pto(
             session=session,
             auth_context=_MGR_CTX,
             dispatch_email=False,
+            today=cycle_dates.week1_start,
         )
         await session.commit()
         assert pto_approved.status == "Approved"
@@ -1533,7 +1632,10 @@ async def test_neon_role_enforcement_matrix_and_email_log_isolation(
 
         # Own PIN-verified Driver allowed to submit
         submitted = await submit_swap_request_db(
-            alex_payload, session=session, auth_context=alex_pin_ctx
+            alex_payload,
+            session=session,
+            auth_context=alex_pin_ctx,
+            today=cycle_dates.week1_start,
         )
         await session.commit()
         assert submitted.status == "Pending"
@@ -1705,7 +1807,7 @@ async def test_neon_canonical_lock_order_and_concurrent_roster_writes(
             "driver_pins",
         ]
 
-        # 3. `_persist_and_sync_state_async(re_solve=False)`: sys_params:1 -> meta:1 -> meta:5
+        # 3. `_persist_and_sync_state_async(re_solve=False)`: sys_params:1 -> meta:1 -> meta:3 -> meta:5
         lock_events.clear()
         await _persist_and_sync_state_async(
             re_solve=False,
@@ -1719,7 +1821,7 @@ async def test_neon_canonical_lock_order_and_concurrent_roster_writes(
             updated_driver_qual={"Alex": True, "Jordan": True},
             auth_context=_MGR_CTX,
         )
-        assert lock_events == ["sys_params:1", "meta:1", "meta:5"]
+        assert lock_events == ["sys_params:1", "meta:1", "meta:3", "meta:5"]
 
         # 3b. `_execute_swap_status_update()` Case 2 (primary cycle with stacked mirror):
         # MUST acquire PostgreSQL `FOR UPDATE` on `meta:1` strictly BEFORE `meta:3` (D-008).
@@ -1762,6 +1864,7 @@ async def test_neon_canonical_lock_order_and_concurrent_roster_writes(
                 ),
                 session=session,
                 auth_context=_MGR_CTX,
+                today=cycle_dates.week1_start,
             )
             await session.commit()
 
@@ -1770,6 +1873,7 @@ async def test_neon_canonical_lock_order_and_concurrent_roster_writes(
             "neon-lock-order-swap-1",
             SwapStatusUpdatePayload(status="Approved"),
             auth_context=_MGR_CTX,
+            today=cycle_dates.week1_start,
         )
         assert approved_swap.status == "Approved"
         assert approved_swap.scheduleUpdated is True
@@ -1782,6 +1886,7 @@ async def test_neon_canonical_lock_order_and_concurrent_roster_writes(
             SwapStatusUpdatePayload(status="Pending"),
             auth_context=_MGR_CTX,
             allow_revert=True,
+            today=cycle_dates.week1_start,
         )
         assert reverted_swap.status == "Pending"
         assert reverted_swap.scheduleUpdated is True
@@ -1807,6 +1912,7 @@ async def test_neon_canonical_lock_order_and_concurrent_roster_writes(
                 SwapStatusUpdatePayload(status="Approved"),
                 session=tx_session,
                 auth_context=_MGR_CTX,
+                today=cycle_dates.week1_start,
             )
             assert mut_res.status == "Approved"
             assert mut_res.emailSent is False
@@ -1835,6 +1941,15 @@ async def test_neon_canonical_lock_order_and_concurrent_roster_writes(
             await tx_session.rollback()
     finally:
         event.remove(schema_engine.sync_engine, "before_cursor_execute", _record_locks)
+
+    # Clear the synthetic Primary Mirror inserted in step 3b while keeping the Meta(3) row
+    # present so step 5 still locks real id=3 without tripping the Primary-vs-Stacked overlap guard.
+    async with factory() as session:
+        stk_meta = await session.get(ActiveScheduleMetadataORM, STACKED_BLOCKS_META_ID)
+        assert stk_meta is not None
+        stk_meta.status = "STACKED_BLOCKS (0)"
+        stk_meta.grid_lookup_serialized = {PAYLOAD_JSON_KEY: json.dumps({"blocks": []})}
+        await session.commit()
 
     # 4. Concurrent PostgreSQL transactions adding distinct drivers serialize with zero deadlock
     barrier = asyncio.Barrier(2)
@@ -2286,6 +2401,7 @@ async def test_neon_stale_versions_swap_revert_and_wrong_cycle_guard(
             ),
             session=session,
             auth_context=fresh_alex_ctx,
+            today=cycle_dates.week1_start,
         )
         await update_swap_status_db(
             "neon-revert-swap-1",
@@ -2293,6 +2409,7 @@ async def test_neon_stale_versions_swap_revert_and_wrong_cycle_guard(
             session=session,
             auth_context=_MGR_CTX,
             dispatch_email=False,
+            today=cycle_dates.week1_start,
         )
         await session.commit()
 
@@ -2306,6 +2423,7 @@ async def test_neon_stale_versions_swap_revert_and_wrong_cycle_guard(
                 auth_context=_MGR_CTX,
                 allow_revert=False,
                 dispatch_email=False,
+                today=cycle_dates.week1_start,
             )
 
         # Approved -> Pending with allow_revert=True restores original {1: Alex, 2: Jordan}
@@ -2316,6 +2434,7 @@ async def test_neon_stale_versions_swap_revert_and_wrong_cycle_guard(
             auth_context=_MGR_CTX,
             allow_revert=True,
             dispatch_email=False,
+            today=cycle_dates.week1_start,
         )
         await session.commit()
         assert reverted.status == "Pending"
@@ -2342,6 +2461,7 @@ async def test_neon_stale_versions_swap_revert_and_wrong_cycle_guard(
             session=session,
             auth_context=_MGR_CTX,
             dispatch_email=False,
+            today=cycle_dates.week1_start,
         )
         day1_row = (
             await session.execute(
@@ -2364,33 +2484,52 @@ async def test_neon_stale_versions_swap_revert_and_wrong_cycle_guard(
                 auth_context=_MGR_CTX,
                 allow_revert=True,
                 dispatch_email=False,
+                today=cycle_dates.week1_start,
             )
         await session.rollback()
 
-        # Wrong-cycle weekOf approval raises LookupError without mutating primary assignments
-        await submit_swap_request_db(
-            SwapRequestCreatePayload(
+        # Wrong-cycle weekOf submit fails closed with LookupError (0 rows inserted)
+        with pytest.raises(LookupError, match="2026-11-08"):
+            await submit_swap_request_db(
+                SwapRequestCreatePayload(
+                    id="neon-wrong-cycle-1",
+                    weekOf="2026-11-08",
+                    driver1="Alex",
+                    driver2="TIME OFF",
+                    requestKind="time_off",
+                    ptoDayIndices=[2],
+                    vacatedSlots=[{"day_idx": 2, "shift": "Morning", "vehicle": "102"}],
+                    notes="Different cycle",
+                ),
+                session=session,
+                auth_context=fresh_alex_ctx,
+                today=cycle_dates.week1_start,
+            )
+        # Pre-existing orphaned wrong-cycle approval also raises LookupError without mutating primary assignments
+        session.add(
+            SwapRequest(
                 id="neon-wrong-cycle-1",
+                submittedAt="2026-10-25",
                 weekOf="2026-11-08",
                 driver1="Alex",
                 driver2="TIME OFF",
-                requestKind="time_off",
-                ptoDayIndices=[2],
-                vacatedSlots=[{"day_idx": 2, "shift": "Morning", "vehicle": "102"}],
+                request_kind="time_off",
+                pto_day_indices=[2],
+                vacated_slots=[{"day_idx": 2, "shift": "Morning", "vehicle": "102"}],
                 notes="Different cycle",
-            ),
-            session=session,
-            auth_context=fresh_alex_ctx,
+                status="Pending",
+            )
         )
         await session.flush()
 
-        with pytest.raises(LookupError, match="does not match"):
+        with pytest.raises(LookupError, match="2026-11-08"):
             await update_swap_status_db(
                 "neon-wrong-cycle-1",
                 SwapStatusUpdatePayload(status="Approved"),
                 session=session,
                 auth_context=_MGR_CTX,
                 dispatch_email=False,
+                today=cycle_dates.week1_start,
             )
         await session.rollback()
 
@@ -3311,7 +3450,7 @@ async def test_neon_db_first_activation_and_stacked_publish_fill_in_sync(
 
         # 3. Atomic stacked-block publish with `driver_fill_in` (`H4`):
         #    - Overlapping window raises ValueError before touching id=3 or id=5
-        #    - Valid future block locks `meta:3 -> meta:5` and updates both atomically
+        #    - Valid future block locks `meta:1 -> meta:3 -> meta:5` (D-008) and updates atomically
         stale_session.schedule_result = past_target
         stale_session.stacked_blocks_raw = []
 
@@ -3344,7 +3483,7 @@ async def test_neon_db_first_activation_and_stacked_publish_fill_in_sync(
         stack_meta_locks = [
             int(ev.split(":")[-1]) for ev in sql_trace if ev.startswith("lock:meta:")
         ]
-        assert stack_meta_locks == [3, 5]
+        assert stack_meta_locks == [1, 3, 5]
 
         async with factory() as session:
             _, stacked_final, _, meta_final = await _load_extended_state_from_db(
@@ -3429,9 +3568,11 @@ async def test_neon_alembic_0004_round_trip_backfill_and_constraints(
             )
         )
 
-    # 2. Upgrade 0003 -> 0004 (head)
+    # 2. Upgrade 0003 -> 0004 (pinned historical revision)
     await _run_alembic_on_engine(
-        schema_engine, normalized_url, lambda cfg: command.upgrade(cfg, "head")
+        schema_engine,
+        normalized_url,
+        lambda cfg: command.upgrade(cfg, "0004_driver_rankings_and_excused"),
     )
 
     expected_validated_checks = (
@@ -3482,20 +3623,20 @@ async def test_neon_alembic_0004_round_trip_backfill_and_constraints(
         assert "UNIQUE INDEX" in idx_def.upper()
         assert "lower((driver_name)::text)" in idx_def.lower()
 
-    # 3. Verify ORM CRUD, constraint rejection, and survival across delete(DriverProfileORM)
+    # 3. Verify 0004 CRUD, constraint rejection, and survival across delete(DriverProfileORM)
     factory = async_sessionmaker(
         bind=schema_engine, class_=AsyncSession, expire_on_commit=False
     )
     async with factory() as session:
-        session.add_all(
-            [
-                RankingPolicyConfigORM(id=1),
-                RankingMetricDefinitionORM(
-                    metric_key="safety_score",
-                    display_name="Safety Score",
-                    weight=25.0,
-                ),
-            ]
+        await session.execute(
+            text("INSERT INTO ranking_policy_configs (id) VALUES (1)")
+        )
+        session.add(
+            RankingMetricDefinitionORM(
+                metric_key="safety_score",
+                display_name="Safety Score",
+                weight=25.0,
+            )
         )
         await session.flush()
         session.add_all(
@@ -3520,36 +3661,32 @@ async def test_neon_alembic_0004_round_trip_backfill_and_constraints(
             await session.commit()
         await session.rollback()
 
-        # Invalid parity / floor / config rejected by PostgreSQL CheckConstraints
-        for invalid_obj in (
-            CallOutRecordORM(
-                week_of="2026-10-25",
-                day_idx=2,
-                day_label="Tue 10/27",
-                calendar_date="2026-10-27",
-                vehicle="102",
-                shift="Morning",
-                driver="Alex",
-                is_excused=True,
-                incident_category="unexcused_callout",
+        # Invalid parity / floor / config rejected by PostgreSQL CheckConstraints at 0004
+        for bad_sql in (
+            (
+                "INSERT INTO call_out_records "
+                "(week_of, day_idx, day_label, calendar_date, vehicle, shift, driver, "
+                "vacated_to_open, is_excused, incident_category, notes) VALUES "
+                "('2026-10-25', 2, 'Tue 10/27', '2026-10-27', '102', 'Morning', 'Alex', "
+                "false, true, 'unexcused_callout', '')"
             ),
-            TardinessRecordORM(
-                week_of="2026-10-25",
-                day_idx=2,
-                day_label="Tue 10/27",
-                calendar_date="2026-10-27",
-                vehicle="102",
-                shift="Morning",
-                driver="Alex",
-                is_excused=False,
-                incident_category="excused_tardy",
+            (
+                "INSERT INTO tardiness_records "
+                "(week_of, day_idx, day_label, calendar_date, vehicle, shift, driver, "
+                "is_excused, incident_category, notes) VALUES "
+                "('2026-10-25', 2, 'Tue 10/27', '2026-10-27', '102', 'Morning', 'Alex', "
+                "false, 'excused_tardy', '')"
             ),
-            SolverConfigORM(id=2, weight_rank_priority_bonus=-10),
         ):
-            session.add(invalid_obj)
             with pytest.raises(IntegrityError):
+                await session.execute(text(bad_sql))
                 await session.commit()
             await session.rollback()
+
+        session.add(SolverConfigORM(id=2, weight_rank_priority_bonus=-10))
+        with pytest.raises(IntegrityError):
+            await session.commit()
+        await session.rollback()
 
         # Roster wipe must preserve driver_ranking_values and driver_rank_overrides
         await session.execute(delete(DriverProfileORM))
@@ -3571,7 +3708,7 @@ async def test_neon_alembic_0004_round_trip_backfill_and_constraints(
         )
         await session.commit()
 
-    # 4. Downgrade -1 (0004 -> 0003) and re-upgrade to head (0004)
+    # 4. Downgrade -1 (0004 -> 0003) and re-upgrade to 0004 (pinned historical revision)
     await _run_alembic_on_engine(
         schema_engine, normalized_url, lambda cfg: command.downgrade(cfg, "-1")
     )
@@ -3581,7 +3718,9 @@ async def test_neon_alembic_0004_round_trip_backfill_and_constraints(
         ).scalar_one() == "0003_drop_assignment_driver_fk"
 
     await _run_alembic_on_engine(
-        schema_engine, normalized_url, lambda cfg: command.upgrade(cfg, "head")
+        schema_engine,
+        normalized_url,
+        lambda cfg: command.upgrade(cfg, "0004_driver_rankings_and_excused"),
     )
     async with schema_engine.connect() as conn:
         assert (
@@ -3595,3 +3734,2148 @@ async def test_neon_alembic_0004_round_trip_backfill_and_constraints(
             )
         ).scalar_one()
         assert fill_in_hard == 0
+
+
+# ==============================================================================
+# 14. ALEMBIC 0005 DRIVER PERFORMANCE SCORECARDS ON LIVE POSTGRESQL (EPHEMERAL)
+# ==============================================================================
+
+
+def test_neon_alembic_0005_url_resolution_guardrails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verifies migration URL resolution prevents `-pooler`/placeholders and respects ALEMBIC_DATABASE_URL / LOCAL_DEV_DATABASE_URL priority."""
+    _resolve_direct_neon_dev_url()
+
+    for key in (
+        "ALEMBIC_DATABASE_URL",
+        "LOCAL_DEV_DATABASE_URL",
+        "DATABASE_URL",
+        "NEON_DATABASE_URL",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+    # Load resolve_migration_url without relying on implicit production fallback
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "_test_alembic_env_guard", REPO_ROOT / "alembic" / "env.py"
+    )
+    assert spec is not None and spec.loader is not None
+    # Verify via alembic CLI config directly (rejects -pooler and placeholders)
+    for bad_url, match in (
+        (
+            "postgresql://u:p@ep-dev-pooler.us-west-2.aws.neon.tech/neondb?sslmode=verify-full",
+            "-pooler",
+        ),
+        (
+            "postgresql://u:p@ep-your-dev-branch.us-west-2.aws.neon.tech/neondb?sslmode=verify-full",
+            "placeholder",
+        ),
+    ):
+        with pytest.raises(RuntimeError, match=match):
+            command.upgrade(_make_alembic_config(bad_url), "head", sql=True)
+
+    # Confirm explicit ALEMBIC_DATABASE_URL takes precedence over LOCAL_DEV_DATABASE_URL
+    monkeypatch.setenv(
+        "ALEMBIC_DATABASE_URL",
+        "postgresql://u:p@ep-alembic-pooler.us-west-2.aws.neon.tech/neondb?sslmode=verify-full",
+    )
+    monkeypatch.setenv(
+        "LOCAL_DEV_DATABASE_URL",
+        "postgresql://u:p@ep-direct-dev.us-west-2.aws.neon.tech/neondb?sslmode=verify-full",
+    )
+    with pytest.raises(RuntimeError, match="-pooler"):
+        command.upgrade(_make_alembic_config(""), "head", sql=True)
+
+
+async def _assert_full_orm_metadata_parity_pg(
+    schema_engine: AsyncEngine,
+    schema_name: str,
+) -> None:
+    """Asserts 100% 36-table Base.metadata parity on a live PostgreSQL ephemeral schema."""
+    await _assert_current_schema(schema_engine, schema_name)
+
+    def _inspect_sync(sync_conn: Connection) -> None:
+        insp = inspect(sync_conn)
+        migrated_tables = set(insp.get_table_names(schema=schema_name)) - {
+            "alembic_version"
+        }
+        expected_tables = set(Base.metadata.tables.keys())
+        assert len(expected_tables) == 36
+        assert migrated_tables == expected_tables
+
+        for tbl_name, orm_table in Base.metadata.tables.items():
+            reflected_cols = {
+                c["name"]: c for c in insp.get_columns(tbl_name, schema=schema_name)
+            }
+            orm_col_names = {c.name for c in orm_table.columns}
+            assert set(reflected_cols.keys()) == orm_col_names, (
+                f"PG column mismatch on {tbl_name!r}: "
+                f"migrated={sorted(reflected_cols)} vs orm={sorted(orm_col_names)}"
+            )
+            for col in orm_table.columns:
+                assert bool(reflected_cols[col.name]["nullable"]) is bool(
+                    col.nullable
+                ), f"PG nullability mismatch on {tbl_name}.{col.name}"
+
+            pk_info = insp.get_pk_constraint(tbl_name, schema=schema_name)
+            assert pk_info["constrained_columns"] == [
+                c.name for c in orm_table.primary_key.columns
+            ]
+            if tbl_name in _PERFORMANCE_TABLES:
+                assert pk_info["name"] == f"pk_{tbl_name}"
+
+            reflected_uqs = {
+                uq["name"]: uq["column_names"]
+                for uq in insp.get_unique_constraints(tbl_name, schema=schema_name)
+                if uq.get("name")
+            }
+            for con in orm_table.constraints:
+                if isinstance(con, UniqueConstraint) and con.name:
+                    assert reflected_uqs.get(con.name) == [c.name for c in con.columns]
+
+            reflected_fks = insp.get_foreign_keys(tbl_name, schema=schema_name)
+            if tbl_name in _PERFORMANCE_TABLES:
+                assert not any(
+                    fk["referred_table"] == "driver_profiles" for fk in reflected_fks
+                )
+                assert not any(
+                    str((fk.get("options") or {}).get("ondelete") or "").upper()
+                    == "CASCADE"
+                    for fk in reflected_fks
+                )
+
+            if tbl_name in _PERFORMANCE_TABLES | {
+                "ranking_policy_configs",
+                "call_out_records",
+                "tardiness_records",
+            }:
+                expected_cks = {
+                    con.name
+                    for con in orm_table.constraints
+                    if isinstance(con, CheckConstraint) and con.name
+                }
+                reflected_cks = {
+                    ck["name"]
+                    for ck in insp.get_check_constraints(tbl_name, schema=schema_name)
+                    if ck.get("name")
+                }
+                assert expected_cks.issubset(reflected_cks), (
+                    f"PG missing CheckConstraints on {tbl_name!r}: "
+                    f"{sorted(expected_cks - reflected_cks)}"
+                )
+
+            reflected_idxs = {
+                idx["name"]: idx
+                for idx in insp.get_indexes(tbl_name, schema=schema_name)
+                if idx.get("name")
+            }
+            for orm_idx in orm_table.indexes:
+                assert orm_idx.name in reflected_idxs, (
+                    f"PG missing index {orm_idx.name!r} on {tbl_name!r}"
+                )
+                assert bool(reflected_idxs[orm_idx.name]["unique"]) is bool(
+                    orm_idx.unique
+                )
+
+        assert not any(
+            fk["referred_table"] == "samsara_shift_records"
+            for fk in insp.get_foreign_keys(
+                "samsara_shift_revisions", schema=schema_name
+            )
+        )
+
+    async with schema_engine.connect() as conn:
+        await conn.run_sync(_inspect_sync)
+
+
+@pytest.mark.asyncio
+async def test_neon_alembic_0005_round_trip_metadata_constraints_jsonb_partial_indexes_and_roster_survival(
+    neon_raw_schema: tuple[AsyncEngine, str, str],
+) -> None:
+    """
+    Verifies Alembic `0005_driver_scorecards` on live PostgreSQL inside an ephemeral `neon_it_<hex>` schema:
+    1. Populated `0004 -> 0005` preserves legacy rows and applies exact 0005 defaults.
+    2. `lock_timeout='5s'` and `statement_timeout='30s'` are set and all 11 additive CKs are `convalidated=True`.
+    3. Full 36-table ORM metadata parity at `0005`, `JSONB`/`TIME`/`NUMERIC`/`TIMESTAMPTZ` round-trips,
+       CheckConstraint enforcement, and all 3 partial unique indexes (`WHERE` predicates) work on real PG.
+    4. All 12 new tables survive roster reload (`delete(DriverProfileORM)`).
+    5. Clean `0005 -> 0004 -> 0005` reversibility preserving 0004 legacy rows, checks, and indexes.
+    """
+    schema_engine, schema_name, normalized_url = neon_raw_schema
+    await _assert_current_schema(schema_engine, schema_name)
+
+    # 1. Upgrade to 0004 and seed populated legacy rows
+    await _run_alembic_on_engine(
+        schema_engine,
+        normalized_url,
+        lambda cfg: command.upgrade(cfg, "0004_driver_rankings_and_excused"),
+    )
+    await _assert_current_schema(schema_engine, schema_name)
+
+    async with schema_engine.begin() as conn:
+        await conn.execute(
+            text(
+                "INSERT INTO driver_profiles "
+                "(name, shift_type, status, avail_days_per_wk, min_wkly, max_wkly, target_2wk, "
+                "target_w1, target_w2, require_consecutive_days, min_weekend_days_off, "
+                "max_consecutive_days, priority_boost, previous_cycle_shifts, last_30_days_shifts, "
+                "custom_notes, roster_order, hard_min_wkly) VALUES "
+                "('Alex', 'Morning', 'Active', 7, 3, 5, 8, 4, 4, false, 0, 5, false, 8, 16, '', 0, 2)"
+            )
+        )
+        await conn.execute(
+            text(
+                "INSERT INTO ranking_policy_configs "
+                "(id, enabled, tier1_reliability_threshold, tier2_floor_reliability_pct, "
+                "tardy_weight, lookback_days, min_scheduled_shifts_for_tier2, "
+                "legacy_review_acknowledged, updated_by) VALUES "
+                "(1, true, 96.0, 72.0, 0.5, 90, 6, true, 'lead@example.com')"
+            )
+        )
+        await conn.execute(
+            text(
+                "INSERT INTO call_out_records "
+                "(week_of, day_idx, day_label, calendar_date, vehicle, shift, driver, "
+                "vacated_to_open, is_excused, incident_category, notes) VALUES "
+                "('2026-12-06', 0, 'Sun 12/06', '2026-12-06', '102', 'Morning', 'Alex', "
+                "false, false, 'unexcused_callout', 'pg legacy callout')"
+            )
+        )
+        await conn.execute(
+            text(
+                "INSERT INTO tardiness_records "
+                "(week_of, day_idx, day_label, calendar_date, vehicle, shift, driver, "
+                "is_excused, incident_category, notes) VALUES "
+                "('2026-12-06', 1, 'Mon 12/07', '2026-12-07', '102', 'Morning', 'Alex', "
+                "false, 'unexcused_tardy', 'pg legacy tardy')"
+            )
+        )
+
+    # 2. Upgrade 0004 -> 0005 and verify session timeouts were applied by 0005 DDL
+    cfg = _make_alembic_config(normalized_url)
+    async with schema_engine.connect() as conn:
+        active_schema = (
+            await conn.execute(text("SELECT current_schema()"))
+        ).scalar_one()
+        assert active_schema == schema_name
+
+        def _sync_upgrade_0005(sync_conn: Connection) -> None:
+            cfg.attributes["connection"] = sync_conn
+            command.upgrade(cfg, "head")
+
+        await conn.run_sync(_sync_upgrade_0005)
+        if conn.in_transaction():
+            await conn.commit()
+        lock_to = (await conn.execute(text("SHOW lock_timeout"))).scalar_one()
+        stmt_to = (await conn.execute(text("SHOW statement_timeout"))).scalar_one()
+        assert lock_to == "5s"
+        assert stmt_to == "30s"
+
+    await _assert_full_orm_metadata_parity_pg(schema_engine, schema_name)
+
+    expected_validated_checks = (
+        "ck_ranking_policy_driving_target_pos",
+        "ck_ranking_policy_min_perf_shifts_pos",
+        "ck_ranking_policy_short_shift_display_pos",
+        "ck_ranking_policy_shift_clock_order",
+        "ck_ranking_policy_sc_drive_w_non_neg",
+        "ck_ranking_policy_sc_on_time_w_non_neg",
+        "ck_ranking_policy_sc_speed_w_non_neg",
+        "ck_ranking_policy_sc_target_w_non_neg",
+        "ck_ranking_policy_sc_incomp_w_non_neg",
+        "ck_call_out_records_notice_minutes_non_neg",
+        "ck_tardiness_records_minutes_late_non_neg",
+    )
+    async with schema_engine.connect() as conn:
+        assert (
+            await conn.execute(text("SELECT version_num FROM alembic_version"))
+        ).scalar_one() == "0005_driver_scorecards"
+        for ck_name in expected_validated_checks:
+            validated = (
+                await conn.execute(
+                    text(
+                        "SELECT c.convalidated FROM pg_constraint c "
+                        "JOIN pg_namespace n ON n.oid = c.connamespace "
+                        "WHERE n.nspname = :schema AND c.conname = :ck_name"
+                    ),
+                    {"schema": schema_name, "ck_name": ck_name},
+                )
+            ).scalar_one()
+            assert validated is True, f"PG constraint {ck_name!r} was not validated"
+
+        # Verify partial unique index definitions in pg_indexes
+        for idx_name, expected_where in (
+            ("uq_samsara_import_batches_active_committed", "committed"),
+            ("uq_perf_archived_drivers_samsara_id", "is not null"),
+            ("uq_samsara_shift_records_samsara_id", "is not null"),
+        ):
+            idx_def = (
+                await conn.execute(
+                    text(
+                        "SELECT indexdef FROM pg_indexes "
+                        "WHERE schemaname = :schema AND indexname = :idx_name"
+                    ),
+                    {"schema": schema_name, "idx_name": idx_name},
+                )
+            ).scalar_one()
+            assert "UNIQUE INDEX" in idx_def.upper()
+            assert "WHERE" in idx_def.upper()
+            assert expected_where in idx_def.lower()
+
+        # Verify JSONB column data types in PG information_schema
+        jsonb_cols = (
+            await conn.execute(
+                text(
+                    "SELECT table_name, column_name, data_type "
+                    "FROM information_schema.columns "
+                    "WHERE table_schema = :schema "
+                    "AND (table_name, column_name) IN ("
+                    "('samsara_import_batches', 'source_basenames_json'), "
+                    "('samsara_import_batches', 'reconciliation_json'), "
+                    "('samsara_shift_revisions', 'after_json'), "
+                    "('performance_review_snapshots', 'snapshot_payload_json'), "
+                    "('ranking_snapshots', 'driver_entries_json'))"
+                ),
+                {"schema": schema_name},
+            )
+        ).all()
+        assert len(jsonb_cols) == 5
+        assert all(str(r[2]) == "jsonb" for r in jsonb_cols)
+
+    # 3. Exercise ORM CRUD, JSONB round-trip, CheckConstraints, partial unique indexes & roster reload
+    factory = async_sessionmaker(
+        bind=schema_engine, class_=AsyncSession, expire_on_commit=False
+    )
+    async with factory() as session:
+        pol = await session.get(RankingPolicyConfigORM, 1)
+        assert pol is not None
+        assert pol.use_scorecard_ranking_inputs is False
+        assert pol.driving_target_minutes == 390
+        assert pol.min_performance_shifts == 5
+        assert pol.morning_shift_start_time == time(6, 0)
+        assert pol.shift_midpoint_cutoff_time == time(12, 0)
+        assert pol.afternoon_shift_start_time == time(14, 30)
+        assert pol.short_shift_display_minutes == 360
+        assert pol.scorecard_drive_weight == Decimal("50.0000")
+        assert pol.scorecard_on_time_weight == Decimal("30.0000")
+        assert pol.scorecard_speed_weight == Decimal("20.0000")
+
+        # Partial unique index on samsara_import_batches: preview duplicates OK, committed duplicate rejected
+        b_prev_1 = SamsaraImportBatchORM(
+            status="preview",
+            window_start_date=date(2026, 12, 9),
+            window_end_date=date(2026, 12, 22),
+            source_basenames_json=["shifts.csv", "drivers.csv"],
+            file_sha256_hashes_json={"shifts.csv": "h1"},
+            content_set_digest="sha256:pg-partial-1",
+            reconciliation_json={"delta_s": 0, "ok": True},
+            preview_digest="sha256:p1",
+            yellow_acknowledgements_json={"issues": ["Y-1"]},
+            actor="lead@example.com",
+        )
+        b_prev_2 = SamsaraImportBatchORM(
+            status="preview",
+            window_start_date=date(2026, 12, 9),
+            window_end_date=date(2026, 12, 22),
+            content_set_digest="sha256:pg-partial-1",
+            preview_digest="sha256:p2",
+            actor="lead@example.com",
+        )
+        b_comm = SamsaraImportBatchORM(
+            status="committed",
+            window_start_date=date(2026, 12, 9),
+            window_end_date=date(2026, 12, 22),
+            source_basenames_json=["shifts.csv", "drivers.csv", "hub.csv"],
+            file_sha256_hashes_json={"shifts.csv": "h1", "hub.csv": "h3"},
+            content_set_digest="sha256:pg-partial-1",
+            reconciliation_json={"matched": 104, "nested": {"rate": 0.4}},
+            inserted_shift_count=104,
+            preview_digest="sha256:p3",
+            yellow_acknowledgements_json={"ack_by": "lead@example.com"},
+            actor="lead@example.com",
+            committed_at=datetime(2026, 12, 23, 18, 0, tzinfo=UTC),
+        )
+        session.add_all([b_prev_1, b_prev_2, b_comm])
+        await session.commit()
+        b_comm_id = b_comm.id
+
+        # Verify JSONB round-trip fidelity
+        reloaded_batch = await session.get(SamsaraImportBatchORM, b_comm_id)
+        assert reloaded_batch is not None
+        assert reloaded_batch.source_basenames_json == [
+            "shifts.csv",
+            "drivers.csv",
+            "hub.csv",
+        ]
+        assert reloaded_batch.reconciliation_json == {
+            "matched": 104,
+            "nested": {"rate": 0.4},
+        }
+
+        # Duplicate committed batch with same digest + window -> IntegrityError
+        session.add(
+            SamsaraImportBatchORM(
+                status="committed",
+                window_start_date=date(2026, 12, 9),
+                window_end_date=date(2026, 12, 22),
+                content_set_digest="sha256:pg-partial-1",
+                preview_digest="sha256:dup",
+                actor="lead@example.com",
+            )
+        )
+        with pytest.raises(IntegrityError):
+            await session.commit()
+        await session.rollback()
+
+        # Partial unique index on performance_archived_drivers: multiple NULLs OK, dup non-null rejected
+        arch_null_1 = PerformanceArchivedDriverORM(
+            display_label="No ID One",
+            normalized_label="no id one",
+            samsara_driver_id=None,
+            created_by="lead@example.com",
+        )
+        arch_null_2 = PerformanceArchivedDriverORM(
+            display_label="No ID Two",
+            normalized_label="no id two",
+            samsara_driver_id=None,
+            created_by="lead@example.com",
+        )
+        arch_id = PerformanceArchivedDriverORM(
+            display_label="Sam Archived",
+            normalized_label="sam archived",
+            samsara_driver_id="sam-pg-018",
+            created_by="lead@example.com",
+        )
+        session.add_all([arch_null_1, arch_null_2, arch_id])
+        await session.commit()
+
+        session.add(
+            PerformanceArchivedDriverORM(
+                display_label="Sam Dup",
+                normalized_label="sam dup",
+                samsara_driver_id="sam-pg-018",
+                created_by="lead@example.com",
+            )
+        )
+        with pytest.raises(IntegrityError):
+            await session.commit()
+        await session.rollback()
+
+        # Partial unique index on samsara_shift_records: multiple NULLs OK, dup non-null rejected
+        sh_null_1 = SamsaraShiftRecordORM(
+            canonical_driver_key="scheduler:alex",
+            shift_date=date(2026, 12, 9),
+            driving_seconds=22500,
+            speeding_seconds=60,
+            speed_tracked_seconds=22000,
+            samsara_shift_id=None,
+            natural_shift_key="scheduler:alex|2026-12-09|null-1",
+            source_import_batch_id=b_comm_id,
+            last_updated_batch_id=b_comm_id,
+        )
+        sh_null_2 = SamsaraShiftRecordORM(
+            canonical_driver_key="scheduler:alex",
+            shift_date=date(2026, 12, 10),
+            driving_seconds=21600,
+            samsara_shift_id=None,
+            natural_shift_key="scheduler:alex|2026-12-10|null-2",
+            source_import_batch_id=b_comm_id,
+            last_updated_batch_id=b_comm_id,
+        )
+        sh_ext = SamsaraShiftRecordORM(
+            canonical_driver_key="scheduler:alex",
+            shift_date=date(2026, 12, 11),
+            driving_seconds=23400,
+            samsara_shift_id="shift-pg-101",
+            natural_shift_key="scheduler:alex|2026-12-11|ext-1",
+            source_import_batch_id=b_comm_id,
+            last_updated_batch_id=b_comm_id,
+        )
+        session.add_all([sh_null_1, sh_null_2, sh_ext])
+        await session.commit()
+        sh_null_1_id = sh_null_1.id
+        sh_null_1_key = sh_null_1.natural_shift_key
+
+        session.add(
+            SamsaraShiftRecordORM(
+                canonical_driver_key="scheduler:alex",
+                shift_date=date(2026, 12, 12),
+                driving_seconds=20000,
+                samsara_shift_id="shift-pg-101",
+                natural_shift_key="scheduler:alex|2026-12-12|ext-dup",
+                source_import_batch_id=b_comm_id,
+                last_updated_batch_id=b_comm_id,
+            )
+        )
+        with pytest.raises(IntegrityError):
+            await session.commit()
+        await session.rollback()
+
+        # Seed remaining 0005 tables and verify PG CheckConstraint enforcement
+        mapping = SamsaraDriverMappingORM(
+            source_key="id:sam-pg-001",
+            source_label="Alex S.",
+            samsara_driver_id="sam-pg-001",
+            scheduler_driver_name="Alex",
+            actor="lead@example.com",
+        )
+        coaching = DriverCoachingRecordORM(
+            canonical_driver_key="scheduler:alex",
+            coaching_date=date(2026, 12, 20),
+            agreed_objectives="Maintain target",
+            manager_notes="Private",
+            follow_up_date=date(2027, 1, 3),
+            completion_status="Open",
+            created_by="lead@example.com",
+            updated_by="lead@example.com",
+        )
+        session.add_all([mapping, coaching])
+        await session.flush()
+
+        exc = PerformanceExceptionORM(
+            canonical_driver_key="scheduler:alex",
+            shift_date=date(2026, 12, 9),
+            samsara_shift_record_id=sh_null_1_id,
+            logical_shift_key=sh_null_1_key,
+            duration_minutes=15,
+            category="vehicle_failure",
+            is_excused=True,
+            exclude_from_drive_time=True,
+            created_by="lead@example.com",
+            updated_by="lead@example.com",
+        )
+        session.add(exc)
+        await session.flush()
+
+        session.add_all(
+            [
+                SamsaraShiftRevisionORM(
+                    batch_id=b_comm_id,
+                    logical_shift_key=sh_null_1_key,
+                    sequence_no=1,
+                    operation="insert",
+                    before_json=None,
+                    after_json={"driving_seconds": 22500},
+                    resulting_version=1,
+                ),
+                SamsaraDriverSummaryORM(
+                    batch_id=b_comm_id,
+                    source_identity_key="id:sam-pg-001",
+                    source_driver_name="Alex S.",
+                    resolved_driver_key="scheduler:alex",
+                    driver_status="active",
+                    window_start_date=date(2026, 12, 9),
+                    window_end_date=date(2026, 12, 22),
+                    total_shifts_worked=3,
+                    total_drive_seconds=67500,
+                    validation_result="validated",
+                ),
+                SamsaraHubSummaryORM(
+                    batch_id=b_comm_id,
+                    metric_name="total_driving_time",
+                    value_text="18:45",
+                    numeric_value=Decimal("67500.0000"),
+                    unit="seconds",
+                ),
+                PerformanceExceptionAuditLogORM(
+                    exception_id=exc.id,
+                    actor="lead@example.com",
+                    action="create",
+                    before_json=None,
+                    after_json={"category": "vehicle_failure"},
+                ),
+                PerformanceReviewSnapshotORM(
+                    canonical_driver_key="scheduler:alex",
+                    as_of_date=date(2026, 12, 22),
+                    window_start_date=date(2026, 12, 9),
+                    window_end_date=date(2026, 12, 22),
+                    actor="lead@example.com",
+                    snapshot_payload_json={"kpi": {"drive": 22500}},
+                    coaching_record_id=coaching.id,
+                ),
+                RankingSnapshotORM(
+                    event_id="evt-pg-0005-1",
+                    cause="samsara_import_commit",
+                    import_batch_id=b_comm_id,
+                    actor="lead@example.com",
+                    window_start_date=date(2026, 12, 9),
+                    window_end_date=date(2026, 12, 22),
+                    ranking_mode="scorecard",
+                    policy_json={"use_scorecard_ranking_inputs": True},
+                    weights_json={"drive": 50, "on_time": 30, "speed": 20},
+                    input_summary_json={"eligible": 1},
+                    driver_entries_json=[{"driver": "Alex", "rank": 1, "score": 90.38}],
+                ),
+            ]
+        )
+        await session.commit()
+
+        # Invalid CheckConstraint values rejected by PostgreSQL
+        for invalid_obj in (
+            CallOutRecordORM(
+                week_of="2026-12-06",
+                day_idx=2,
+                day_label="Tue 12/08",
+                calendar_date="2026-12-08",
+                vehicle="102",
+                shift="Morning",
+                driver="Alex",
+                notice_minutes=-5,
+            ),
+            TardinessRecordORM(
+                week_of="2026-12-06",
+                day_idx=2,
+                day_label="Tue 12/08",
+                calendar_date="2026-12-08",
+                vehicle="102",
+                shift="Morning",
+                driver="Alex",
+                minutes_late=-1,
+            ),
+            SamsaraShiftRecordORM(
+                canonical_driver_key="scheduler:alex",
+                shift_date=date(2026, 12, 13),
+                driving_seconds=100,
+                speeding_seconds=100,
+                speed_tracked_seconds=50,
+                natural_shift_key="scheduler:alex|2026-12-13|bad-spd",
+                source_import_batch_id=b_comm_id,
+                last_updated_batch_id=b_comm_id,
+            ),
+            PerformanceExceptionORM(
+                canonical_driver_key="scheduler:alex",
+                shift_date=date(2026, 12, 13),
+                category="other",
+                custom_reason="   ",
+                created_by="lead@example.com",
+                updated_by="lead@example.com",
+            ),
+        ):
+            session.add(invalid_obj)
+            with pytest.raises(IntegrityError):
+                await session.commit()
+            await session.rollback()
+
+        # Roster reload (`delete(DriverProfileORM)`) preserves all 0005 rows
+        await session.execute(delete(DriverProfileORM))
+        await session.commit()
+        assert (
+            await session.execute(select(SamsaraDriverMappingORM))
+        ).scalar_one().scheduler_driver_name == "Alex"
+        assert (
+            len((await session.execute(select(SamsaraShiftRecordORM))).scalars().all())
+            == 3
+        )
+        assert (
+            await session.execute(select(RankingSnapshotORM))
+        ).scalar_one().event_id == "evt-pg-0005-1"
+
+    # 4. Downgrade -1 (0005 -> 0004) and verify 0004 rows/checks/indexes survive intact
+    await _assert_current_schema(schema_engine, schema_name)
+    await _run_alembic_on_engine(
+        schema_engine, normalized_url, lambda cfg: command.downgrade(cfg, "-1")
+    )
+    async with schema_engine.connect() as conn:
+        assert (
+            await conn.execute(text("SELECT version_num FROM alembic_version"))
+        ).scalar_one() == "0004_driver_rankings_and_excused"
+        pg_tables = set(
+            (
+                await conn.execute(
+                    text(
+                        "SELECT table_name FROM information_schema.tables "
+                        "WHERE table_schema = :schema"
+                    ),
+                    {"schema": schema_name},
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert _PERFORMANCE_TABLES.isdisjoint(pg_tables)
+        assert (
+            await conn.execute(
+                text("SELECT lookback_days FROM ranking_policy_configs WHERE id = 1")
+            )
+        ).scalar_one() == 90
+        assert (
+            await conn.execute(
+                text("SELECT notes FROM call_out_records WHERE driver = 'Alex'")
+            )
+        ).scalar_one() == "pg legacy callout"
+        assert (
+            await conn.execute(
+                text("SELECT notes FROM tardiness_records WHERE driver = 'Alex'")
+            )
+        ).scalar_one() == "pg legacy tardy"
+
+    # 5. Re-upgrade 0004 -> 0005 restores full 36-table parity cleanly
+    await _run_alembic_on_engine(
+        schema_engine, normalized_url, lambda cfg: command.upgrade(cfg, "head")
+    )
+    await _assert_full_orm_metadata_parity_pg(schema_engine, schema_name)
+
+
+@pytest.mark.asyncio
+async def test_neon_alembic_0005_precreated_create_all_and_lookalike_rejection(
+    neon_raw_schema: tuple[AsyncEngine, str, str],
+) -> None:
+    """Verifies matching `create_all` precreation succeeds and incompatible lookalike fails fast on live PG."""
+    schema_engine, schema_name, normalized_url = neon_raw_schema
+    await _assert_current_schema(schema_engine, schema_name)
+
+    # 1. Start at 0004, run Base.metadata.create_all (creating the 12 new tables), then upgrade head
+    await _run_alembic_on_engine(
+        schema_engine,
+        normalized_url,
+        lambda cfg: command.upgrade(cfg, "0004_driver_rankings_and_excused"),
+    )
+    async with schema_engine.begin() as conn:
+        await conn.execute(text("INSERT INTO ranking_policy_configs (id) VALUES (1)"))
+        await conn.run_sync(Base.metadata.create_all)
+
+    await _run_alembic_on_engine(
+        schema_engine, normalized_url, lambda cfg: command.upgrade(cfg, "head")
+    )
+    await _assert_full_orm_metadata_parity_pg(schema_engine, schema_name)
+
+    # 2. Incompatible lookalike in a fresh ephemeral schema raises RuntimeError
+    bad_schema = f"neon_it_{uuid.uuid4().hex[:12]}"
+    assert _SCHEMA_NAME_RE.fullmatch(bad_schema)
+    admin_engine = _build_schema_engine(normalized_url)
+    bad_engine = _build_schema_engine(normalized_url, schema_name=bad_schema)
+    try:
+        async with admin_engine.begin() as conn:
+            await conn.execute(text(f'CREATE SCHEMA "{bad_schema}"'))
+        await _assert_current_schema(bad_engine, bad_schema)
+        await _run_alembic_on_engine(
+            bad_engine,
+            normalized_url,
+            lambda cfg: command.upgrade(cfg, "0004_driver_rankings_and_excused"),
+        )
+        async with bad_engine.begin() as conn:
+            await conn.execute(
+                text(
+                    "CREATE TABLE samsara_import_batches ("
+                    "id INTEGER NOT NULL PRIMARY KEY, "
+                    "status VARCHAR(24) NOT NULL DEFAULT 'preview')"
+                )
+            )
+        with pytest.raises(RuntimeError, match="samsara_import_batches"):
+            await _run_alembic_on_engine(
+                bad_engine, normalized_url, lambda cfg: command.upgrade(cfg, "head")
+            )
+    finally:
+        await bad_engine.dispose()
+        try:
+            async with admin_engine.begin() as conn:
+                await conn.execute(
+                    text(f'DROP SCHEMA IF EXISTS "{bad_schema}" CASCADE')
+                )
+        finally:
+            await admin_engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_neon_alembic_0005_logical_backup_and_restore_in_isolated_pg_schemas(
+    neon_raw_schema: tuple[AsyncEngine, str, str],
+) -> None:
+    """
+    Actual PostgreSQL logical backup-and-restore proof across two ephemeral non-public schemas:
+    1. Populate 0004 + 0005 tables in `neon_it_<hex>`.
+    2. Extract full logical row backup across populated tables.
+    3. Destructively downgrade primary schema `0005 -> 0004`.
+    4. Create `neon_it_<hex>_restore`, assert `SELECT current_schema()` == restore schema,
+       restore schema + data + sequences, verify row counts, values (JSONB/Numeric/Time/Timestamptz),
+       and live CheckConstraint / partial unique index enforcement, then drop both schemas cleanly.
+    """
+    primary_engine, primary_schema, normalized_url = neon_raw_schema
+    restore_schema = f"{primary_schema}_restore"
+    assert _SCHEMA_NAME_RE.fullmatch(restore_schema)
+
+    await _assert_current_schema(primary_engine, primary_schema)
+    await _run_alembic_on_engine(
+        primary_engine, normalized_url, lambda cfg: command.upgrade(cfg, "head")
+    )
+
+    # 1. Populate 0004 + 0005 rows in primary ephemeral schema
+    primary_factory = async_sessionmaker(
+        bind=primary_engine, class_=AsyncSession, expire_on_commit=False
+    )
+    async with primary_factory() as session:
+        session.add_all(
+            [
+                DriverProfileORM(name="Alex", shift_type="Morning", status="Active"),
+                RankingPolicyConfigORM(
+                    id=1,
+                    use_scorecard_ranking_inputs=True,
+                    driving_target_minutes=405,
+                    morning_shift_start_time=time(5, 30),
+                    shift_midpoint_cutoff_time=time(11, 45),
+                    afternoon_shift_start_time=time(14, 0),
+                    scorecard_drive_weight=Decimal("45.2500"),
+                    scorecard_on_time_weight=Decimal("34.7500"),
+                    scorecard_speed_weight=Decimal("20.0000"),
+                ),
+                CallOutRecordORM(
+                    week_of="2026-12-06",
+                    day_idx=0,
+                    day_label="Sun 12/06",
+                    calendar_date="2026-12-06",
+                    vehicle="102",
+                    shift="Morning",
+                    driver="Alex",
+                    scheduled_start_time=datetime(2026, 12, 6, 14, 0, tzinfo=UTC),
+                    cancelled_at=datetime(2026, 12, 6, 13, 15, tzinfo=UTC),
+                    notice_minutes=45,
+                    notes="PG backup callout",
+                ),
+            ]
+        )
+        batch = SamsaraImportBatchORM(
+            status="committed",
+            window_start_date=date(2026, 12, 9),
+            window_end_date=date(2026, 12, 22),
+            source_basenames_json=["shifts.csv", "drivers.csv"],
+            file_sha256_hashes_json={"shifts.csv": "sha-pg-1"},
+            content_set_digest="sha256:pg-backup-1",
+            reconciliation_json={"matched": 104, "pooled_pct": "0.40"},
+            inserted_shift_count=1,
+            preview_digest="sha256:pg-prev-1",
+            yellow_acknowledgements_json={"ack": True},
+            actor="lead@example.com",
+            committed_at=datetime(2026, 12, 23, 18, 0, tzinfo=UTC),
+        )
+        arch = PerformanceArchivedDriverORM(
+            display_label="Sam Archived",
+            normalized_label="sam archived",
+            samsara_driver_id="sam-bkp-18",
+            created_by="lead@example.com",
+        )
+        session.add_all([batch, arch])
+        await session.flush()
+
+        shift = SamsaraShiftRecordORM(
+            canonical_driver_key="scheduler:alex",
+            shift_date=date(2026, 12, 9),
+            driving_seconds=23400,
+            speeding_seconds=45,
+            speed_tracked_seconds=23000,
+            displayed_speeding_pct=Decimal("0.196"),
+            samsara_shift_id="shift-bkp-1",
+            natural_shift_key="scheduler:alex|2026-12-09|bkp",
+            source_import_batch_id=batch.id,
+            last_updated_batch_id=batch.id,
+        )
+        session.add(shift)
+        await session.flush()
+
+        session.add(
+            RankingSnapshotORM(
+                event_id="evt-pg-bkp-1",
+                cause="samsara_import_commit",
+                import_batch_id=batch.id,
+                actor="lead@example.com",
+                window_start_date=date(2026, 12, 9),
+                window_end_date=date(2026, 12, 22),
+                ranking_mode="scorecard",
+                policy_json={"driving_target_minutes": 405},
+                weights_json={"drive": "45.2500"},
+                input_summary_json={"shifts": 1},
+                driver_entries_json=[{"driver": "Alex", "rank": 1}],
+            )
+        )
+        await session.commit()
+
+    # 2. Extract logical backup in dependency order from primary ephemeral schema
+    backup_tables = (
+        "driver_profiles",
+        "ranking_policy_configs",
+        "call_out_records",
+        "samsara_import_batches",
+        "performance_archived_drivers",
+        "samsara_shift_records",
+        "ranking_snapshots",
+    )
+    backup_rows: dict[str, list[dict[str, Any]]] = {}
+    async with primary_engine.connect() as conn:
+        assert (
+            await conn.execute(text("SELECT current_schema()"))
+        ).scalar_one() == primary_schema
+        for tbl_name in backup_tables:
+            tbl = Base.metadata.tables[tbl_name]
+            rows = (await conn.execute(select(tbl))).mappings().all()
+            backup_rows[tbl_name] = [dict(r) for r in rows]
+
+    assert all(len(backup_rows[t]) == 1 for t in backup_tables)
+
+    # 3. Destructively downgrade primary schema 0005 -> 0004 (proving 0005 data loss on downgrade)
+    await _run_alembic_on_engine(
+        primary_engine, normalized_url, lambda cfg: command.downgrade(cfg, "-1")
+    )
+    async with primary_engine.connect() as conn:
+        dropped_check = (
+            await conn.execute(
+                text(
+                    "SELECT COUNT(*) FROM information_schema.tables "
+                    "WHERE table_schema = :schema AND table_name = 'samsara_shift_records'"
+                ),
+                {"schema": primary_schema},
+            )
+        ).scalar_one()
+        assert dropped_check == 0
+
+    # 4. Restore into a second isolated non-public ephemeral schema `neon_it_<hex>_restore`
+    admin_engine = _build_schema_engine(normalized_url)
+    restore_engine = _build_schema_engine(normalized_url, schema_name=restore_schema)
+    try:
+        async with admin_engine.begin() as conn:
+            await conn.execute(text(f'CREATE SCHEMA "{restore_schema}"'))
+        await _assert_current_schema(restore_engine, restore_schema)
+
+        await _run_alembic_on_engine(
+            restore_engine, normalized_url, lambda cfg: command.upgrade(cfg, "head")
+        )
+        await _assert_full_orm_metadata_parity_pg(restore_engine, restore_schema)
+
+        async with restore_engine.begin() as conn:
+            assert (
+                await conn.execute(text("SELECT current_schema()"))
+            ).scalar_one() == restore_schema
+            for tbl_name in backup_tables:
+                tbl = Base.metadata.tables[tbl_name]
+                if backup_rows[tbl_name]:
+                    await conn.execute(tbl.insert(), backup_rows[tbl_name])
+            # Synchronize identity sequences after explicit-ID restore
+            for seq_tbl in (
+                "call_out_records",
+                "samsara_import_batches",
+                "performance_archived_drivers",
+                "samsara_shift_records",
+                "ranking_snapshots",
+            ):
+                await conn.execute(
+                    text(
+                        f"SELECT setval(pg_get_serial_sequence('{seq_tbl}', 'id'), "
+                        f"COALESCE((SELECT MAX(id) FROM {seq_tbl}), 1), true)"
+                    )
+                )
+
+        # Verify restored row counts, exact values, and active PG constraints/partial unique indexes
+        restore_factory = async_sessionmaker(
+            bind=restore_engine, class_=AsyncSession, expire_on_commit=False
+        )
+        async with restore_factory() as session:
+            pol = await session.get(RankingPolicyConfigORM, 1)
+            assert pol is not None
+            assert pol.use_scorecard_ranking_inputs is True
+            assert pol.driving_target_minutes == 405
+            assert pol.morning_shift_start_time == time(5, 30)
+            assert pol.scorecard_drive_weight == Decimal("45.2500")
+
+            co = (await session.execute(select(CallOutRecordORM))).scalar_one()
+            assert co.notice_minutes == 45
+            assert co.notes == "PG backup callout"
+
+            restored_batch = (
+                await session.execute(select(SamsaraImportBatchORM))
+            ).scalar_one()
+            assert restored_batch.reconciliation_json == {
+                "matched": 104,
+                "pooled_pct": "0.40",
+            }
+
+            restored_shift = (
+                await session.execute(select(SamsaraShiftRecordORM))
+            ).scalar_one()
+            assert restored_shift.driving_seconds == 23400
+            assert restored_shift.displayed_speeding_pct == Decimal("0.196")
+            assert restored_shift.samsara_shift_id == "shift-bkp-1"
+
+            restored_snap = (
+                await session.execute(select(RankingSnapshotORM))
+            ).scalar_one()
+            assert restored_snap.event_id == "evt-pg-bkp-1"
+            assert restored_snap.driver_entries_json == [{"driver": "Alex", "rank": 1}]
+
+            # Constraints & partial unique indexes remain enforced after restore
+            session.add(
+                SamsaraImportBatchORM(
+                    status="committed",
+                    window_start_date=date(2026, 12, 9),
+                    window_end_date=date(2026, 12, 22),
+                    content_set_digest="sha256:pg-backup-1",
+                    preview_digest="sha256:dup-after-restore",
+                    actor="lead@example.com",
+                )
+            )
+            with pytest.raises(IntegrityError):
+                await session.commit()
+            await session.rollback()
+    finally:
+        await restore_engine.dispose()
+        try:
+            async with admin_engine.begin() as conn:
+                await conn.execute(
+                    text(f'DROP SCHEMA IF EXISTS "{restore_schema}" CASCADE')
+                )
+        finally:
+            await admin_engine.dispose()
+
+
+# ==============================================================================
+# 15. ROW 26e — CONCURRENT SAMSARA IMPORT RACES ON LIVE POSTGRESQL (EPHEMERAL)
+# ==============================================================================
+
+_PG_SAMSARA_WINDOW = DateWindow(
+    start_date=date(2026, 12, 9), end_date=date(2026, 12, 22)
+)
+_PG_SAMSARA_AS_OF = date(2026, 12, 22)
+
+_PG_CSV1_HEADERS: list[str] = [
+    "Driver name",
+    "Driver status",
+    "Total shifts worked",
+    "Total drive time (HH:MM)",
+    "Avg drive time per shift (HH:MM)",
+    "Avg on-duty time per shift (HH:MM)",
+    "Avg garage departure time",
+    "Avg garage return time",
+    "Avg total break time per shift (HH:MM)",
+    "Avg speeding percentage (pooled)",
+    "Total speeding duration (HH:MM)",
+    "Shifts with >=6:00 driving",
+    "% shifts meeting 6:30 target",
+    "Shifts with <6:00 driving",
+    "Shifts with <4:00 driving",
+    "Data notes",
+    "Samsara driver ID",
+]
+
+_PG_CSV2_HEADERS: list[str] = [
+    "Driver name",
+    "Shift date (PT, date shift began)",
+    "On-duty start time",
+    "Garage departure time (first drive segment start)",
+    "Garage return time (last drive segment end)",
+    "Off-duty time",
+    "Total driving duration (HH:MM)",
+    "Total on-duty duration (HH:MM)",
+    "Total break duration (HH:MM)",
+    "Total speeding duration (HH:MM)",
+    "Speeding percentage",
+    "6h30m driving target achieved",
+    "First trip departed from (address)",
+    "Last trip arrived at (address)",
+    "Data notes",
+    "Samsara driver ID",
+    "Shift ID",
+    "Speed-tracked driving duration (HH:MM)",
+]
+
+
+def _make_pg_csv_bytes(headers: list[str], rows: list[list[str]]) -> bytes:
+    buf = io.StringIO(newline="")
+    writer = csv.writer(buf, lineterminator="\n")
+    writer.writerow(headers)
+    for row in rows:
+        writer.writerow(row)
+    return buf.getvalue().encode("utf-8")
+
+
+async def _seed_pg_samsara_roster(
+    factory: async_sessionmaker[AsyncSession],
+) -> None:
+    async with factory() as session:
+        session.add(SystemConstraintParamsORM(id=1))
+        session.add(RankingPolicyConfigORM(id=1))
+        session.add_all(
+            [
+                DriverProfileORM(
+                    name="Avery",
+                    shift_type="Morning",
+                    status="Active",
+                    roster_order=0,
+                ),
+                DriverProfileORM(
+                    name="Jordan",
+                    shift_type="Afternoon",
+                    status="Active",
+                    roster_order=1,
+                ),
+            ]
+        )
+        await session.commit()
+
+
+def _build_pg_samsara_uploads() -> tuple[
+    list[RawCsvUpload], tuple[IdentityDecision, ...]
+]:
+    csv2 = RawCsvUpload(
+        "pg_shifts.csv",
+        _make_pg_csv_bytes(
+            _PG_CSV2_HEADERS,
+            [
+                [
+                    "Avery",
+                    "2026-12-10",
+                    "2026-12-10T06:00:00-08:00",
+                    "2026-12-10T06:10:00-08:00",
+                    "2026-12-10T12:40:00-08:00",
+                    "2026-12-10T13:34:00-08:00",
+                    "06:30",
+                    "07:34",
+                    "01:04",
+                    "00:02",
+                    "0.51%",
+                    "Yes",
+                    "100 DROP_ORIGIN_CANARY Way",
+                    "200 DROP_DESTINATION_CANARY Ave",
+                    "",
+                    "DRV-PG-A1",
+                    "SH-PG-1001",
+                    "06:30",
+                ],
+                [
+                    "Jordan",
+                    "2026-12-11",
+                    "2026-12-11T14:30:00-08:00",
+                    "2026-12-11T14:40:00-08:00",
+                    "2026-12-11T21:10:00-08:00",
+                    "2026-12-11T22:04:00-08:00",
+                    "06:30",
+                    "07:34",
+                    "01:04",
+                    "00:01",
+                    "0.26%",
+                    "Yes",
+                    "100 DROP_ORIGIN_CANARY Way",
+                    "200 DROP_DESTINATION_CANARY Ave",
+                    "",
+                    "DRV-PG-J1",
+                    "SH-PG-1002",
+                    "06:30",
+                ],
+                [
+                    "Retired PG Driver",
+                    "2026-12-12",
+                    "2026-12-12T06:00:00-08:00",
+                    "2026-12-12T06:10:00-08:00",
+                    "2026-12-12T12:40:00-08:00",
+                    "2026-12-12T13:34:00-08:00",
+                    "06:30",
+                    "07:34",
+                    "01:04",
+                    "00:00",
+                    "0.00%",
+                    "Yes",
+                    "100 DROP_ORIGIN_CANARY Way",
+                    "200 DROP_DESTINATION_CANARY Ave",
+                    "",
+                    "DRV-PG-ARCH",
+                    "SH-PG-1003",
+                    "06:30",
+                ],
+            ],
+        ),
+    )
+    csv1 = RawCsvUpload(
+        "pg_drivers.csv",
+        _make_pg_csv_bytes(
+            _PG_CSV1_HEADERS,
+            [
+                [
+                    "Avery",
+                    "Active",
+                    "1",
+                    "06:30",
+                    "06:30",
+                    "07:34",
+                    "06:10",
+                    "12:40",
+                    "01:04",
+                    "0.51%",
+                    "00:02",
+                    "1",
+                    "100.00%",
+                    "0",
+                    "0",
+                    "",
+                    "DRV-PG-A1",
+                ],
+                [
+                    "Jordan",
+                    "Active",
+                    "1",
+                    "06:30",
+                    "06:30",
+                    "07:34",
+                    "14:40",
+                    "21:10",
+                    "01:04",
+                    "0.26%",
+                    "00:01",
+                    "1",
+                    "100.00%",
+                    "0",
+                    "0",
+                    "",
+                    "DRV-PG-J1",
+                ],
+            ],
+        ),
+    )
+    decisions = (
+        IdentityDecision(
+            source_identity_key="id:DRV-PG-ARCH",
+            action=IdentityResolutionAction.ARCHIVE,
+            archived_display_label="Retired PG Driver",
+            external_samsara_id="DRV-PG-ARCH",
+        ),
+    )
+    return [csv1, csv2], decisions
+
+
+@pytest.mark.asyncio
+async def test_neon_samsara_concurrent_identical_commits_single_durable_winner(
+    neon_migrated_factory: tuple[async_sessionmaker[AsyncSession], AsyncEngine, str],
+) -> None:
+    """Race 1 (live PG): two concurrent identical commits produce 1 durable winner & clean stale loser."""
+    factory, schema_engine, schema_name = neon_migrated_factory
+    await _assert_current_schema(schema_engine, schema_name)
+    await _seed_pg_samsara_roster(factory)
+
+    uploads, decisions = _build_pg_samsara_uploads()
+
+    # Build valid previews on two independent PostgreSQL sessions
+    async with factory() as s1:
+        p1 = await build_samsara_import_preview_in_session(
+            s1,
+            uploads,
+            auth_context=_MGR_CTX,
+            selected_window=_PG_SAMSARA_WINDOW,
+            identity_decisions=decisions,
+            as_of_date=_PG_SAMSARA_AS_OF,
+        )
+    async with factory() as s2:
+        p2 = await build_samsara_import_preview_in_session(
+            s2,
+            uploads,
+            auth_context=_MGR_CTX,
+            selected_window=_PG_SAMSARA_WINDOW,
+            identity_decisions=decisions,
+            as_of_date=_PG_SAMSARA_AS_OF,
+        )
+    assert p1.preview.red_count == 0
+    assert p1.preview.preview_fingerprint == p2.preview.preview_fingerprint
+
+    ack1 = SamsaraImportAcknowledgement(
+        reviewed_preview_fingerprint=p1.preview.preview_fingerprint,
+        explicitly_acknowledged=p1.preview.yellow_count > 0,
+        acknowledged_yellow_issue_ids=(
+            p1.preview.yellow_issue_ids if p1.preview.yellow_count > 0 else ()
+        ),
+    )
+    ack2 = SamsaraImportAcknowledgement(
+        reviewed_preview_fingerprint=p2.preview.preview_fingerprint,
+        explicitly_acknowledged=p2.preview.yellow_count > 0,
+        acknowledged_yellow_issue_ids=(
+            p2.preview.yellow_issue_ids if p2.preview.yellow_count > 0 else ()
+        ),
+    )
+
+    epoch_before = get_samsara_import_cache_epoch()
+
+    async def _run_commit(
+        ack: SamsaraImportAcknowledgement,
+    ) -> SamsaraImportCommitResult:
+        return await commit_samsara_import(
+            uploads,
+            acknowledgement=ack,
+            auth_context=_MGR_CTX,
+            selected_window=_PG_SAMSARA_WINDOW,
+            identity_decisions=decisions,
+            as_of_date=_PG_SAMSARA_AS_OF,
+            session_factory=factory,
+        )
+
+    outcomes = await asyncio.gather(
+        _run_commit(ack1),
+        _run_commit(ack2),
+        return_exceptions=True,
+    )
+
+    winners = [
+        o
+        for o in outcomes
+        if isinstance(o, SamsaraImportCommitResult) and o.committed is True
+    ]
+    stale_errors = [
+        o for o in outcomes if isinstance(o, SamsaraImportStalePreviewError)
+    ]
+    noop_results = [
+        o
+        for o in outcomes
+        if isinstance(o, SamsaraImportCommitResult) and o.is_noop_duplicate is True
+    ]
+    unexpected = [
+        o
+        for o in outcomes
+        if o not in winners and o not in stale_errors and o not in noop_results
+    ]
+    assert unexpected == [], f"Unexpected PG race outcome(s): {unexpected!r}"
+    assert len(winners) == 1
+    assert len(stale_errors) + len(noop_results) == 1
+    assert get_samsara_import_cache_epoch() == epoch_before + 1
+
+    winner = winners[0]
+    assert winner.batch_id is not None
+    assert winner.batch_status == "committed"
+    assert winner.inserted_shift_count == 3
+    assert len(winner.revision_ids) == 3
+    assert len(winner.driver_summary_ids) == 2
+    assert len(winner.created_archived_driver_ids) == 1
+    assert winner.ranking_snapshot is not None
+    assert winner.ranking_snapshot.cause == CAUSE_SAMSARA_IMPORT
+    assert winner.ranking_snapshot.source_import_batch_id == winner.batch_id
+
+    # If loser got SamsaraImportStalePreviewError, verify fresh_preview and clean idempotent no-op retry
+    if stale_errors:
+        fresh = stale_errors[0].fresh_preview
+        assert fresh.red_count == 0
+        assert not any(
+            d.operation in (ShiftDiffOperation.INSERT, ShiftDiffOperation.UPDATE)
+            for d in fresh.shift_diffs
+        )
+        retry_noop = await commit_samsara_import(
+            uploads,
+            acknowledgement=SamsaraImportAcknowledgement(
+                reviewed_preview_fingerprint=fresh.preview_fingerprint,
+                explicitly_acknowledged=fresh.yellow_count > 0,
+                acknowledged_yellow_issue_ids=(
+                    fresh.yellow_issue_ids if fresh.yellow_count > 0 else ()
+                ),
+            ),
+            auth_context=_MGR_CTX,
+            selected_window=_PG_SAMSARA_WINDOW,
+            identity_decisions=decisions,
+            as_of_date=_PG_SAMSARA_AS_OF,
+            session_factory=factory,
+        )
+        assert retry_noop.committed is False
+        assert retry_noop.is_noop_duplicate is True
+        assert retry_noop.existing_committed_batch_id == winner.batch_id
+        assert retry_noop.ranking_snapshot is None
+        assert get_samsara_import_cache_epoch() == epoch_before + 1
+
+    # Verify durable PG JSONB, TIMESTAMPTZ, Numeric, and partial unique index on a brand-new PG session
+    async with factory() as v_sess:
+        assert (
+            int(
+                (
+                    await v_sess.scalar(
+                        select(func.count()).select_from(SamsaraImportBatchORM)
+                    )
+                )
+                or 0
+            )
+            == 1
+        )
+        assert (
+            int(
+                (
+                    await v_sess.scalar(
+                        select(func.count()).select_from(PerformanceArchivedDriverORM)
+                    )
+                )
+                or 0
+            )
+            == 1
+        )
+        assert (
+            int(
+                (
+                    await v_sess.scalar(
+                        select(func.count()).select_from(SamsaraDriverMappingORM)
+                    )
+                )
+                or 0
+            )
+            == 1
+        )
+        assert (
+            int(
+                (
+                    await v_sess.scalar(
+                        select(func.count()).select_from(SamsaraShiftRecordORM)
+                    )
+                )
+                or 0
+            )
+            == 3
+        )
+        assert (
+            int(
+                (
+                    await v_sess.scalar(
+                        select(func.count()).select_from(SamsaraShiftRevisionORM)
+                    )
+                )
+                or 0
+            )
+            == 3
+        )
+        assert (
+            int(
+                (
+                    await v_sess.scalar(
+                        select(func.count()).select_from(SamsaraDriverSummaryORM)
+                    )
+                )
+                or 0
+            )
+            == 2
+        )
+        assert (
+            int(
+                (
+                    await v_sess.scalar(
+                        select(func.count()).select_from(RankingSnapshotORM)
+                    )
+                )
+                or 0
+            )
+            == 1
+        )
+
+        batch_row = await v_sess.get(SamsaraImportBatchORM, winner.batch_id)
+        assert batch_row is not None
+        assert batch_row.status == "committed"
+        assert batch_row.committed_at is not None
+        assert batch_row.committed_at.tzinfo is not None
+        assert isinstance(batch_row.reconciliation_json, dict)
+        assert isinstance(batch_row.yellow_acknowledgements_json, dict)
+        assert batch_row.source_basenames_json == ["pg_drivers.csv", "pg_shifts.csv"]
+
+        avery_shift = (
+            await v_sess.execute(
+                select(SamsaraShiftRecordORM).where(
+                    SamsaraShiftRecordORM.samsara_shift_id == "SH-PG-1001"
+                )
+            )
+        ).scalar_one()
+        assert avery_shift.on_duty_start_at is not None
+        assert avery_shift.on_duty_start_at.tzinfo is not None
+        assert avery_shift.displayed_speeding_pct == Decimal("0.51")
+
+        avery_sum = (
+            await v_sess.execute(
+                select(SamsaraDriverSummaryORM).where(
+                    SamsaraDriverSummaryORM.source_identity_key == "id:DRV-PG-A1"
+                )
+            )
+        ).scalar_one()
+        assert avery_sum.pooled_speeding_pct == Decimal("0.51")
+        assert avery_sum.validation_result == "validated"
+
+        # Verify PG uq_samsara_import_batches_active_committed rejects duplicate committed digest+window
+        v_sess.add(
+            SamsaraImportBatchORM(
+                status="committed",
+                window_start_date=_PG_SAMSARA_WINDOW.start_date,
+                window_end_date=_PG_SAMSARA_WINDOW.end_date,
+                content_set_digest=batch_row.content_set_digest,
+                preview_digest="e" * 64,
+                actor="fleet.manager@example.com",
+            )
+        )
+        with pytest.raises(IntegrityError):
+            await v_sess.commit()
+        await v_sess.rollback()
+
+
+@pytest.mark.asyncio
+async def test_neon_samsara_concurrent_input_mutation_deterministic_stale_and_retry(
+    neon_migrated_factory: tuple[async_sessionmaker[AsyncSession], AsyncEngine, str],
+) -> None:
+    """Race 2A (live PG): D-008 lock barrier forces policy edit first -> blocked import fails stale, retry commits."""
+    factory, schema_engine, schema_name = neon_migrated_factory
+    await _assert_current_schema(schema_engine, schema_name)
+    await _seed_pg_samsara_roster(factory)
+
+    uploads, decisions = _build_pg_samsara_uploads()
+    async with factory() as s0:
+        p0 = await build_samsara_import_preview_in_session(
+            s0,
+            uploads,
+            auth_context=_MGR_CTX,
+            selected_window=_PG_SAMSARA_WINDOW,
+            identity_decisions=decisions,
+            as_of_date=_PG_SAMSARA_AS_OF,
+        )
+    assert p0.preview.red_count == 0
+    ack0 = SamsaraImportAcknowledgement(
+        reviewed_preview_fingerprint=p0.preview.preview_fingerprint,
+        explicitly_acknowledged=p0.preview.yellow_count > 0,
+        acknowledged_yellow_issue_ids=(
+            p0.preview.yellow_issue_ids if p0.preview.yellow_count > 0 else ()
+        ),
+    )
+
+    lock_acquired = asyncio.Event()
+    epoch_before = get_samsara_import_cache_epoch()
+
+    async def _policy_mutator_holds_d008_lock() -> None:
+        async with factory() as mut_sess:
+            await mut_sess.execute(
+                select(SystemConstraintParamsORM)
+                .where(SystemConstraintParamsORM.id == 1)
+                .with_for_update()
+            )
+            lock_acquired.set()
+            # Hold D-008 lock briefly so the racing import truly blocks on PG FOR UPDATE
+            await asyncio.sleep(0.15)
+            await _execute_update_ranking_policy(
+                mut_sess,
+                RankingPolicyConfig(driving_target_minutes=405),
+                auth_context=_MGR_CTX,
+                as_of_date=_PG_SAMSARA_AS_OF,
+            )
+            await mut_sess.commit()
+
+    async def _import_racer() -> SamsaraImportCommitResult:
+        await lock_acquired.wait()
+        return await commit_samsara_import(
+            uploads,
+            acknowledgement=ack0,
+            auth_context=_MGR_CTX,
+            selected_window=_PG_SAMSARA_WINDOW,
+            identity_decisions=decisions,
+            as_of_date=_PG_SAMSARA_AS_OF,
+            session_factory=factory,
+        )
+
+    mut_outcome, import_outcome = await asyncio.gather(
+        _policy_mutator_holds_d008_lock(),
+        _import_racer(),
+        return_exceptions=True,
+    )
+    assert mut_outcome is None
+    assert isinstance(import_outcome, SamsaraImportStalePreviewError), (
+        f"Expected SamsaraImportStalePreviewError after policy edit, got: {import_outcome!r}"
+    )
+    assert get_samsara_import_cache_epoch() == epoch_before
+
+    # Verify 0 import rows/import snapshots exist on PG while policy update + its snapshot are durable
+    async with factory() as v_sess:
+        pol = await v_sess.get(RankingPolicyConfigORM, 1)
+        assert pol is not None
+        assert pol.driving_target_minutes == 405
+        assert (
+            int(
+                (
+                    await v_sess.scalar(
+                        select(func.count()).select_from(SamsaraImportBatchORM)
+                    )
+                )
+                or 0
+            )
+            == 0
+        )
+        assert (
+            int(
+                (
+                    await v_sess.scalar(
+                        select(func.count()).select_from(SamsaraShiftRecordORM)
+                    )
+                )
+                or 0
+            )
+            == 0
+        )
+        snaps_before_retry = await list_ranking_snapshots(
+            auth_context=_MGR_CTX, session_factory=factory
+        )
+        assert [s.cause for s in snaps_before_retry] == [CAUSE_POLICY_UPDATE]
+
+    # Retry with refreshed preview fingerprint -> succeeds durably
+    fresh = import_outcome.fresh_preview
+    retry_res = await commit_samsara_import(
+        uploads,
+        acknowledgement=SamsaraImportAcknowledgement(
+            reviewed_preview_fingerprint=fresh.preview_fingerprint,
+            explicitly_acknowledged=fresh.yellow_count > 0,
+            acknowledged_yellow_issue_ids=(
+                fresh.yellow_issue_ids if fresh.yellow_count > 0 else ()
+            ),
+        ),
+        auth_context=_MGR_CTX,
+        selected_window=_PG_SAMSARA_WINDOW,
+        identity_decisions=decisions,
+        as_of_date=_PG_SAMSARA_AS_OF,
+        session_factory=factory,
+    )
+    assert retry_res.committed is True
+    assert retry_res.batch_id is not None
+    assert retry_res.inserted_shift_count == 3
+    assert get_samsara_import_cache_epoch() == epoch_before + 1
+
+    snaps_after_retry = await list_ranking_snapshots(
+        auth_context=_MGR_CTX, session_factory=factory
+    )
+    assert {s.cause for s in snaps_after_retry} == {
+        CAUSE_POLICY_UPDATE,
+        CAUSE_SAMSARA_IMPORT,
+    }
+
+
+@pytest.mark.asyncio
+async def test_neon_samsara_free_race_import_vs_exception_mutation_no_deadlock(
+    neon_migrated_factory: tuple[async_sessionmaker[AsyncSession], AsyncEngine, str],
+) -> None:
+    """Race 2B (live PG): free asyncio.gather race of import commit vs exception write never deadlocks or loses updates."""
+    factory, schema_engine, schema_name = neon_migrated_factory
+    await _assert_current_schema(schema_engine, schema_name)
+    await _seed_pg_samsara_roster(factory)
+
+    uploads, decisions = _build_pg_samsara_uploads()
+    async with factory() as s0:
+        p0 = await build_samsara_import_preview_in_session(
+            s0,
+            uploads,
+            auth_context=_MGR_CTX,
+            selected_window=_PG_SAMSARA_WINDOW,
+            identity_decisions=decisions,
+            as_of_date=_PG_SAMSARA_AS_OF,
+        )
+    ack0 = SamsaraImportAcknowledgement(
+        reviewed_preview_fingerprint=p0.preview.preview_fingerprint,
+        explicitly_acknowledged=p0.preview.yellow_count > 0,
+        acknowledged_yellow_issue_ids=(
+            p0.preview.yellow_issue_ids if p0.preview.yellow_count > 0 else ()
+        ),
+    )
+
+    import_outcome, exc_outcome = await asyncio.gather(
+        commit_samsara_import(
+            uploads,
+            acknowledgement=ack0,
+            auth_context=_MGR_CTX,
+            selected_window=_PG_SAMSARA_WINDOW,
+            identity_decisions=decisions,
+            as_of_date=_PG_SAMSARA_AS_OF,
+            session_factory=factory,
+        ),
+        performance_service_mod.create_performance_exception(
+            driver_identity=CanonicalDriverIdentity.for_scheduler("Avery"),
+            shift_date=date(2026, 12, 10),
+            category=PerformanceExceptionCategory.VEHICLE_FAILURE,
+            auth_context=_MGR_CTX,
+            session_factory=factory,
+        ),
+        return_exceptions=True,
+    )
+
+    # Exception write MUST always succeed without deadlock or lost update
+    assert not isinstance(exc_outcome, BaseException), (
+        f"Exception write failed during PG race: {exc_outcome!r}"
+    )
+
+    if isinstance(import_outcome, SamsaraImportStalePreviewError):
+        # Exception won first -> import wrote 0 rows; re-preview/retry commits cleanly
+        async with factory() as check_sess:
+            assert (
+                int(
+                    (
+                        await check_sess.scalar(
+                            select(func.count()).select_from(SamsaraImportBatchORM)
+                        )
+                    )
+                    or 0
+                )
+                == 0
+            )
+        fresh = import_outcome.fresh_preview
+        final_import = await commit_samsara_import(
+            uploads,
+            acknowledgement=SamsaraImportAcknowledgement(
+                reviewed_preview_fingerprint=fresh.preview_fingerprint,
+                explicitly_acknowledged=fresh.yellow_count > 0,
+                acknowledged_yellow_issue_ids=(
+                    fresh.yellow_issue_ids if fresh.yellow_count > 0 else ()
+                ),
+            ),
+            auth_context=_MGR_CTX,
+            selected_window=_PG_SAMSARA_WINDOW,
+            identity_decisions=decisions,
+            as_of_date=_PG_SAMSARA_AS_OF,
+            session_factory=factory,
+        )
+        assert final_import.committed is True
+    else:
+        assert isinstance(import_outcome, SamsaraImportCommitResult), (
+            f"Unexpected PG race import outcome: {import_outcome!r}"
+        )
+        assert import_outcome.committed is True
+
+    # Final durable PG state in BOTH race orders: 1 batch, 3 shifts, 1 snapshot, 1 exception + 1 audit row
+    async with factory() as v_sess:
+        assert (
+            int(
+                (
+                    await v_sess.scalar(
+                        select(func.count()).select_from(SamsaraImportBatchORM)
+                    )
+                )
+                or 0
+            )
+            == 1
+        )
+        assert (
+            int(
+                (
+                    await v_sess.scalar(
+                        select(func.count()).select_from(SamsaraShiftRecordORM)
+                    )
+                )
+                or 0
+            )
+            == 3
+        )
+        assert (
+            int(
+                (
+                    await v_sess.scalar(
+                        select(func.count()).select_from(RankingSnapshotORM)
+                    )
+                )
+                or 0
+            )
+            == 1
+        )
+        assert (
+            int(
+                (
+                    await v_sess.scalar(
+                        select(func.count()).select_from(PerformanceExceptionORM)
+                    )
+                )
+                or 0
+            )
+            == 1
+        )
+        assert (
+            int(
+                (
+                    await v_sess.scalar(
+                        select(func.count()).select_from(
+                            PerformanceExceptionAuditLogORM
+                        )
+                    )
+                )
+                or 0
+            )
+            == 1
+        )
+
+
+# ==============================================================================
+# TASK 5: POSTGRESQL TWO-SESSION SWAP CONCURRENCY RACES (`swap_concurrency`)
+# ==============================================================================
+
+
+@pytest.mark.asyncio
+async def test_neon_swap_concurrency_duplicate_pending_submits(
+    neon_migrated_factory: tuple[async_sessionmaker[AsyncSession], AsyncEngine, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two PG sessions racing to submit identical Pending swaps serialize on Meta(1)->Meta(3): 1 succeeds, 1 raises SwapConflictError."""
+    factory, schema_engine, schema_name = neon_migrated_factory
+    await _assert_current_schema(schema_engine, schema_name)
+    monkeypatch.setenv("APP_ACCESS_PASSCODE", "neon-conc-dup-2026")
+    fleet, drivers, sys_params, cycle_dates, config, res = _make_two_person_bundle()
+    week_of = cycle_dates.week1_start.isoformat()
+    alex_state = AttrDict()
+
+    async with factory() as session:
+        await save_persistent_app_state(
+            fleet,
+            drivers,
+            sys_params,
+            cycle_dates,
+            config,
+            res,
+            session=session,
+            auth_context=_MGR_CTX,
+        )
+        ok_gate, _ = await authenticate_app_passcode(
+            "neon-conc-dup-2026", session=session, session_state=alex_state
+        )
+        assert ok_gate is True
+        await register_driver_pin(
+            "Alex", "4829", session=session, session_state=alex_state
+        )
+        await session.commit()
+
+    alex_ctx = AuthContext.driver(
+        passcode_version=int(alex_state["app_passcode_version"]),
+        driver_name="Alex",
+        driver_pin_verified=True,
+        driver_pin_version=int(alex_state["verified_driver_pin_version"]),
+    )
+    payload = SwapRequestCreatePayload(
+        weekOf=week_of,
+        driver1="Alex",
+        driver2="Jordan",
+        driver1DayIdx=1,
+        driver1Shift="Morning",
+        driver1Vehicle="102",
+        driver2DayIdx=2,
+        driver2Shift="Morning",
+        driver2Vehicle="102",
+        openShiftRequestMode="swap",
+        notes="Concurrent duplicate submit race",
+    )
+
+    barrier = asyncio.Barrier(2)
+
+    async def _submit_race() -> str:
+        async with factory() as tx_sess:
+            await barrier.wait()
+            try:
+                out = await submit_swap_request_db(
+                    payload,
+                    tx_sess,
+                    auth_context=alex_ctx,
+                    today=cycle_dates.week1_start,
+                )
+                await tx_sess.commit()
+                return f"ok:{out.id}"
+            except SwapConflictError:
+                await tx_sess.rollback()
+                return "conflict"
+
+    outcomes = await asyncio.gather(_submit_race(), _submit_race())
+    ok_outcomes = [o for o in outcomes if o.startswith("ok:")]
+    conflict_outcomes = [o for o in outcomes if o == "conflict"]
+    assert len(ok_outcomes) == 1
+    assert len(conflict_outcomes) == 1
+
+    async with factory() as v_sess:
+        rows = (await v_sess.execute(select(SwapRequest))).scalars().all()
+        assert len(rows) == 1
+        assert rows[0].status == "Pending"
+
+
+@pytest.mark.asyncio
+async def test_neon_swap_concurrency_conflicting_pickups_and_swaps_approve_vs_approve(
+    neon_migrated_factory: tuple[async_sessionmaker[AsyncSession], AsyncEngine, str],
+) -> None:
+    """Two PG sessions racing to approve competing Pending pickups for the same OPEN slot: strictly 1 succeeds, 1 raises SwapConflictError."""
+    factory, schema_engine, schema_name = neon_migrated_factory
+    await _assert_current_schema(schema_engine, schema_name)
+    fleet, drivers, sys_params, cycle_dates, config, res = _make_two_person_bundle()
+    week_of = cycle_dates.week1_start.isoformat()
+    # Add an OPEN slot on Day 5 Van 101 Morning
+    res.grid_lookup[(5, "101", "Morning")] = "OPEN SHIFT"
+
+    async with factory() as session:
+        await save_persistent_app_state(
+            fleet,
+            drivers,
+            sys_params,
+            cycle_dates,
+            config,
+            res,
+            session=session,
+            auth_context=_MGR_CTX,
+        )
+        p_alex = await submit_swap_request_db(
+            SwapRequestCreatePayload(
+                id="neon-race-pick-alex",
+                weekOf=week_of,
+                driver1="Alex",
+                driver2="OPEN SHIFTS",
+                driver2DayIdx=5,
+                driver2Shift="Morning",
+                driver2Vehicle="101",
+            ),
+            session,
+            auth_context=_MGR_CTX,
+            today=cycle_dates.week1_start,
+        )
+        p_jordan = await submit_swap_request_db(
+            SwapRequestCreatePayload(
+                id="neon-race-pick-jordan",
+                weekOf=week_of,
+                driver1="Jordan",
+                driver2="OPEN SHIFTS",
+                driver2DayIdx=5,
+                driver2Shift="Morning",
+                driver2Vehicle="101",
+            ),
+            session,
+            auth_context=_MGR_CTX,
+            today=cycle_dates.week1_start,
+        )
+        await session.commit()
+
+    barrier = asyncio.Barrier(2)
+
+    async def _approve_race(swap_id: str) -> str:
+        async with factory() as tx_sess:
+            await barrier.wait()
+            try:
+                out = await update_swap_status_db(
+                    swap_id,
+                    SwapStatusUpdatePayload(status="Approved"),
+                    tx_sess,
+                    auth_context=_MGR_CTX,
+                    dispatch_email=False,
+                    today=cycle_dates.week1_start,
+                )
+                await tx_sess.commit()
+                return f"approved:{out.id}"
+            except SwapConflictError:
+                await tx_sess.rollback()
+                return f"conflict:{swap_id}"
+
+    outcomes = await asyncio.gather(
+        _approve_race(p_alex.id),
+        _approve_race(p_jordan.id),
+    )
+    approved = [o for o in outcomes if o.startswith("approved:")]
+    conflicts = [o for o in outcomes if o.startswith("conflict:")]
+    assert len(approved) == 1
+    assert len(conflicts) == 1
+
+    async with factory() as v_sess:
+        winner_assign = (
+            await v_sess.execute(
+                select(AssignmentRecordORM).where(
+                    AssignmentRecordORM.day_idx == 5,
+                    AssignmentRecordORM.vehicle == "101",
+                    AssignmentRecordORM.shift == "Morning",
+                )
+            )
+        ).scalar_one()
+        expected_winner = "Alex" if approved[0].endswith(p_alex.id) else "Jordan"
+        assert winner_assign.driver == expected_winner
+        swaps = {
+            r.id: r.status
+            for r in (await v_sess.execute(select(SwapRequest))).scalars().all()
+        }
+        assert sorted(swaps.values()) == ["Approved", "Pending"]
+
+
+@pytest.mark.asyncio
+async def test_neon_swap_concurrency_approve_vs_submit_revalidation_no_deadlock(
+    neon_migrated_factory: tuple[async_sessionmaker[AsyncSession], AsyncEngine, str],
+) -> None:
+    """Two PG sessions racing Approve(SWP-112 moving Alex Day 1 -> Jordan) vs Submit(new giveaway of Alex Day 1) never deadlock."""
+    factory, schema_engine, schema_name = neon_migrated_factory
+    await _assert_current_schema(schema_engine, schema_name)
+    fleet, drivers, sys_params, cycle_dates, config, res = _make_two_person_bundle()
+    week_of = cycle_dates.week1_start.isoformat()
+
+    async with factory() as session:
+        await save_persistent_app_state(
+            fleet,
+            drivers,
+            sys_params,
+            cycle_dates,
+            config,
+            res,
+            session=session,
+            auth_context=_MGR_CTX,
+        )
+        swp112 = await submit_swap_request_db(
+            SwapRequestCreatePayload(
+                id="SWP-112",
+                weekOf=week_of,
+                driver1="Alex",
+                driver2="Jordan",
+                driver1DayIdx=1,
+                driver1Shift="Morning",
+                driver1Vehicle="102",
+                openShiftRequestMode="giveaway",
+            ),
+            session,
+            auth_context=_MGR_CTX,
+            today=cycle_dates.week1_start,
+        )
+        await session.commit()
+
+    barrier = asyncio.Barrier(2)
+
+    async def _approve_112() -> str:
+        async with factory() as tx_sess:
+            await barrier.wait()
+            out = await update_swap_status_db(
+                swp112.id,
+                SwapStatusUpdatePayload(status="Approved"),
+                tx_sess,
+                auth_context=_MGR_CTX,
+                dispatch_email=False,
+                today=cycle_dates.week1_start,
+            )
+            await tx_sess.commit()
+            return f"approved:{out.id}"
+
+    async def _submit_competing() -> str:
+        async with factory() as tx_sess:
+            await barrier.wait()
+            try:
+                out = await submit_swap_request_db(
+                    SwapRequestCreatePayload(
+                        id="SWP-113",
+                        weekOf=week_of,
+                        driver1="Alex",
+                        driver2="D" * 64,
+                        driver1DayIdx=1,
+                        driver1Shift="Morning",
+                        driver1Vehicle="102",
+                        openShiftRequestMode="giveaway",
+                    ),
+                    tx_sess,
+                    auth_context=_MGR_CTX,
+                    today=cycle_dates.week1_start,
+                )
+                await tx_sess.commit()
+                return f"submitted:{out.id}"
+            except SwapConflictError:
+                await tx_sess.rollback()
+                return "submit_conflict"
+
+    approve_out, submit_out = await asyncio.gather(_approve_112(), _submit_competing())
+    assert approve_out == "approved:SWP-112"
+    assert submit_out in ("submit_conflict", "submitted:SWP-113")
+
+    async with factory() as v_sess:
+        slot = (
+            await v_sess.execute(
+                select(AssignmentRecordORM).where(
+                    AssignmentRecordORM.day_idx == 1,
+                    AssignmentRecordORM.vehicle == "102",
+                    AssignmentRecordORM.shift == "Morning",
+                )
+            )
+        ).scalar_one()
+        assert slot.driver == "Jordan"
+
+        if submit_out == "submitted:SWP-113":
+            # If Submit won the lock first, approving SWP-113 now MUST fail closed with SwapConflictError
+            with pytest.raises(SwapConflictError, match="occupied by 'Jordan'"):
+                await update_swap_status_db(
+                    "SWP-113",
+                    SwapStatusUpdatePayload(status="Approved"),
+                    v_sess,
+                    auth_context=_MGR_CTX,
+                    dispatch_email=False,
+                    today=cycle_dates.week1_start,
+                )
+            await v_sess.rollback()
+        else:
+            assert await v_sess.get(SwapRequest, "SWP-113") is None
+
+
+@pytest.mark.asyncio
+async def test_neon_open_shift_pickup_vs_swap_status_update_no_deadlock(
+    neon_migrated_factory: tuple[async_sessionmaker[AsyncSession], AsyncEngine, str],
+) -> None:
+    """Two PG sessions racing update_swap_status_db(Approve SWP-P1) vs submit_open_shift_pickup_db(same slot) never deadlock."""
+    factory, schema_engine, schema_name = neon_migrated_factory
+    await _assert_current_schema(schema_engine, schema_name)
+    fleet, drivers, sys_params, cycle_dates, config, res = _make_two_person_bundle()
+    week_of = cycle_dates.week1_start.isoformat()
+    res.grid_lookup[(3, "102", "Morning")] = OPEN_SHIFT_LABEL
+
+    async with factory() as session:
+        await save_persistent_app_state(
+            fleet,
+            drivers,
+            sys_params,
+            cycle_dates,
+            config,
+            res,
+            session=session,
+            auth_context=_MGR_CTX,
+        )
+        swp_p1 = await submit_swap_request_db(
+            SwapRequestCreatePayload(
+                id="SWP-P1",
+                weekOf=week_of,
+                driver1="Alex",
+                driver2="OPEN SHIFTS",
+                driver2DayIdx=3,
+                driver2Shift="Morning",
+                driver2Vehicle="102",
+                openShiftRequestMode="pickup",
+                requestKind="pickup",
+            ),
+            session,
+            auth_context=_MGR_CTX,
+            today=cycle_dates.week1_start,
+        )
+        await session.commit()
+
+    barrier = asyncio.Barrier(2)
+    target_slot = BoardSlotRef(day_idx=3, vehicle_id="102", shift_key="Morning")
+
+    async def _approve_pickup() -> str:
+        async with factory() as tx_sess:
+            await barrier.wait()
+            out = await update_swap_status_db(
+                swp_p1.id,
+                SwapStatusUpdatePayload(status="Approved"),
+                tx_sess,
+                auth_context=_MGR_CTX,
+                dispatch_email=False,
+                today=cycle_dates.week1_start,
+            )
+            await tx_sess.commit()
+            return f"approved:{out.id}"
+
+    async def _submit_competing_pickup() -> str:
+        async with factory() as tx_sess:
+            await barrier.wait()
+            try:
+                out = await submit_open_shift_pickup_db(
+                    res,
+                    target_slot,
+                    driver_name="Alex",
+                    notes="Competing tap during approval",
+                    auth_context=_MGR_CTX,
+                    today=cycle_dates.week1_start,
+                    session=tx_sess,
+                )
+                await tx_sess.commit()
+                return f"submitted:{out.id}"
+            except SwapConflictError:
+                await tx_sess.rollback()
+                return "pickup_conflict"
+
+    approve_out, pickup_out = await asyncio.gather(
+        _approve_pickup(), _submit_competing_pickup()
+    )
+    assert approve_out == "approved:SWP-P1"
+    assert pickup_out == "pickup_conflict"
+
+    async with factory() as v_sess:
+        slot_row = (
+            await v_sess.execute(
+                select(AssignmentRecordORM).where(
+                    AssignmentRecordORM.day_idx == 3,
+                    AssignmentRecordORM.vehicle == "102",
+                    AssignmentRecordORM.shift == "Morning",
+                )
+            )
+        ).scalar_one()
+        assert slot_row.driver == "Alex"
+
+        all_swaps = (await v_sess.execute(select(SwapRequest))).scalars().all()
+        assert len(all_swaps) == 1
+        assert all_swaps[0].id == "SWP-P1"
+        assert all_swaps[0].status == "Approved"

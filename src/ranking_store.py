@@ -8,46 +8,45 @@ via an explicit `auth_context` parameter.
 
 from __future__ import annotations
 
-import json
 import logging
 import math
-from collections.abc import Awaitable, Callable, Mapping, Sequence
-from contextlib import AbstractAsyncContextManager
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
-from typing import Any, TypeVar
+from decimal import Decimal
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.auth import AuthContext, AuthorizationError, require_manager
+from src.auth import (
+    AuthContext,
+    AuthorizationError,
+    format_manager_actor,
+    require_explicit_manager,
+    require_manager,
+)
 from src.database import (
-    ARCHIVE_SNAPSHOTS_META_ID,
-    PAYLOAD_JSON_KEY,
-    PRIMARY_ACTIVE_META_ID,
-    STACKED_BLOCKS_META_ID,
-    ActiveScheduleMetadataORM,
-    AssignmentRecordORM,
-    CallOutRecordORM,
-    CycleDateConfigORM,
     DriverRankingValueORM,
     DriverRankOverrideORM,
-    HistoricalCycleRecordORM,
+    PerformanceExceptionORM,
     RankingMetricDefinitionORM,
     RankingPolicyConfigORM,
-    TardinessRecordORM,
+    SamsaraDriverSummaryORM,
+    SamsaraImportBatchORM,
+    SamsaraShiftRecordORM,
     get_db_session,
     init_db,
 )
 from src.models import (
     DriverProfile,
-    _extract_called_out_driver,
-    _is_called_out_cell,
     get_hub_today,
-    is_synthetic_slot_status,
     normalize_driver_name,
-    normalize_raw_shift,
 )
+from src.performance_models import DateWindow, ScorecardMetricInputsDTO
+from src.performance_store import load_scorecard_ranking_inputs_in_session
 from src.ranking_engine import (
     BUILTIN_METRIC_ATTENDANCE_RELIABILITY,
     BUILTIN_METRIC_AVAIL_DAYS,
@@ -65,7 +64,14 @@ from src.ranking_engine import (
     get_default_builtin_metrics,
     get_default_ranking_metrics,
 )
-from src.serialization import _parse_start_date_from_cycle_label
+from src.schedule_ledger_store import (
+    acquire_d008_system_lock,
+    load_schedule_and_attendance_in_session,
+)
+
+if TYPE_CHECKING:
+    from src.performance_models import RankingSnapshotDTO
+    from src.scorecard_comparison import ScorecardModeComparisonResult
 
 logger = logging.getLogger(__name__)
 
@@ -75,10 +81,17 @@ SessionFactory = Callable[[], AbstractAsyncContextManager[AsyncSession]]
 MAX_DRIVER_NAME_LEN: int = 64
 MAX_METRIC_KEY_LEN: int = 64
 MAX_METRIC_DISPLAY_NAME_LEN: int = 128
+_POLICY_WEIGHT_QUANT: Decimal = Decimal("0.0001")
 
 __all__ = [
+    "RankingEvaluationInputs",
+    "ScorecardDataStateSnapshot",
+    "ScorecardModeSwitchResult",
     "SessionFactory",
+    "_execute_acknowledge_legacy_review",
+    "_execute_activate_scorecard_ranking_inputs",
     "_execute_bulk_upsert_driver_ranking_values",
+    "_execute_deactivate_scorecard_ranking_inputs",
     "_execute_delete_driver_rank_override",
     "_execute_delete_driver_ranking_value",
     "_execute_delete_ranking_metric",
@@ -91,10 +104,13 @@ __all__ = [
     "_execute_upsert_driver_rank_override",
     "_execute_upsert_driver_ranking_value",
     "_execute_upsert_ranking_metric",
+    "acknowledge_legacy_review",
+    "activate_scorecard_ranking_inputs",
     "apply_driver_ranking_value_changes",
     "bulk_upsert_driver_ranking_values",
     "bulk_upsert_ranking_metrics",
     "compute_live_ranking_snapshots_db",
+    "deactivate_scorecard_ranking_inputs",
     "delete_driver_rank_override",
     "delete_driver_ranking_value",
     "delete_ranking_metric",
@@ -103,8 +119,13 @@ __all__ = [
     "list_driver_ranking_values",
     "list_ranking_metrics",
     "load_db_attendance_summaries",
+    "load_ranking_inputs_in_session",
     "load_rankings_bundle_db",
+    "needs_default_ranking_metrics_seed",
+    "run_read_session",
     "seed_default_ranking_metrics",
+    "serialize_ranking_policy",
+    "shift_sort_key",
     "update_ranking_policy",
     "upsert_driver_rank_override",
     "upsert_driver_ranking_value",
@@ -124,11 +145,6 @@ def _require_explicit_manager(auth_context: AuthContext | None) -> AuthContext:
             "Explicit Dispatch Manager auth_context is required for ranking operations."
         )
     return require_manager(auth_context)
-
-
-def _actor_from_ctx(ctx: AuthContext) -> str:
-    actor = (ctx.manager_email or "manager").strip()
-    return actor[:128] if actor else "manager"
 
 
 def _validate_driver_name(driver_name: str) -> str:
@@ -183,6 +199,59 @@ async def _run_read(
         return await fn(db)
 
 
+async def run_read_session(
+    fn: Callable[[AsyncSession], Awaitable[_T]],
+    *,
+    session: AsyncSession | None = None,
+    session_factory: SessionFactory | None = None,
+) -> _T:
+    """Executes an async read-only callback using an existing session, factory, or DB session."""
+    return await _run_read(fn, session=session, session_factory=session_factory)
+
+
+# Canonical D-008 outer lock re-exported for sibling callers (`samsara_import_service`, `samsara_reversal`).
+_acquire_d008_system_lock = acquire_d008_system_lock
+
+
+@asynccontextmanager
+async def _insert_savepoint(session: AsyncSession) -> AsyncIterator[None]:
+    """Uses `begin_nested()` on dialects that emit `BEGIN` before `SAVEPOINT` (e.g. PostgreSQL).
+
+    On SQLite (`aiosqlite` default `isolation_level=""`), emitting `SAVEPOINT` before any DML
+    causes `RELEASE SAVEPOINT` to prematurely commit the outer transaction before later writes
+    (such as `ranking_snapshots`) execute.
+    """
+    bind = session.get_bind()
+    dialect_name = getattr(getattr(bind, "dialect", None), "name", "")
+    if dialect_name == "sqlite":
+        yield
+        return
+    async with session.begin_nested():
+        yield
+
+
+async def _append_config_snapshot_in_session(
+    session: AsyncSession,
+    *,
+    cause: str,
+    auth_context: AuthContext,
+    drivers: Sequence[DriverProfile] | None = None,
+    as_of_date: date | None = None,
+    event_id: str | None = None,
+) -> None:
+    """Delegates immutable snapshot creation to `src.ranking_history_store` inside `session`."""
+    from src.ranking_history_store import append_ranking_snapshot_in_session
+
+    await append_ranking_snapshot_in_session(
+        session,
+        cause=cause,
+        auth_context=auth_context,
+        drivers=drivers,
+        as_of_date=as_of_date,
+        event_id=event_id,
+    )
+
+
 async def _run_write(
     fn: Callable[[AsyncSession], Awaitable[_T]],
     *,
@@ -195,19 +264,78 @@ async def _run_write(
         return result
     if session_factory is not None:
         async with session_factory() as db:
+            try:
+                result = await fn(db)
+                await db.commit()
+                return result
+            except BaseException:
+                await db.rollback()
+                raise
+    await init_db()
+    async with get_db_session() as db:
+        try:
             result = await fn(db)
             await db.commit()
             return result
-    await init_db()
-    async with get_db_session() as db:
-        result = await fn(db)
-        await db.commit()
-        return result
+        except BaseException:
+            await db.rollback()
+            raise
 
 
 # ==============================================================================
-# 2. ORM <-> DOMAIN CONVERTERS
+# 2. ORM <-> DOMAIN CONVERTERS & CANONICAL SERIALIZATION HELPERS
 # ==============================================================================
+
+
+def shift_sort_key(shift_type: str) -> tuple[int, str]:
+    """Deterministic shift ordering placing Morning before Afternoon."""
+    lower = shift_type.strip().lower()
+    if lower == "morning":
+        return (0, lower)
+    if lower == "afternoon":
+        return (1, lower)
+    return (2, lower)
+
+
+def serialize_ranking_policy(policy: RankingPolicyConfig) -> dict[str, Any]:
+    """Serializes all 19 `RankingPolicyConfig` fields into canonical JSON-safe primitives."""
+    return {
+        "enabled": policy.enabled,
+        "tier1_reliability_threshold": policy.tier1_reliability_threshold,
+        "tier2_floor_reliability_pct": policy.tier2_floor_reliability_pct,
+        "tardy_weight": policy.tardy_weight,
+        "lookback_days": policy.lookback_days,
+        "min_scheduled_shifts_for_tier2": policy.min_scheduled_shifts_for_tier2,
+        "legacy_review_acknowledged": policy.legacy_review_acknowledged,
+        "use_scorecard_ranking_inputs": policy.use_scorecard_ranking_inputs,
+        "driving_target_minutes": policy.driving_target_minutes,
+        "min_performance_shifts": policy.min_performance_shifts,
+        "morning_shift_start_time": policy.morning_shift_start_time.isoformat(
+            timespec="seconds"
+        ),
+        "afternoon_shift_start_time": policy.afternoon_shift_start_time.isoformat(
+            timespec="seconds"
+        ),
+        "shift_midpoint_cutoff_time": policy.shift_midpoint_cutoff_time.isoformat(
+            timespec="seconds"
+        ),
+        "short_shift_display_minutes": policy.short_shift_display_minutes,
+        "scorecard_drive_weight": str(
+            policy.scorecard_drive_weight.quantize(_POLICY_WEIGHT_QUANT)
+        ),
+        "scorecard_on_time_weight": str(
+            policy.scorecard_on_time_weight.quantize(_POLICY_WEIGHT_QUANT)
+        ),
+        "scorecard_speed_weight": str(
+            policy.scorecard_speed_weight.quantize(_POLICY_WEIGHT_QUANT)
+        ),
+        "scorecard_target_weight": str(
+            policy.scorecard_target_weight.quantize(_POLICY_WEIGHT_QUANT)
+        ),
+        "scorecard_incomplete_weight": str(
+            policy.scorecard_incomplete_weight.quantize(_POLICY_WEIGHT_QUANT)
+        ),
+    }
 
 
 def _policy_from_orm(row: RankingPolicyConfigORM) -> RankingPolicyConfig:
@@ -219,7 +347,61 @@ def _policy_from_orm(row: RankingPolicyConfigORM) -> RankingPolicyConfig:
         lookback_days=int(row.lookback_days),
         min_scheduled_shifts_for_tier2=int(row.min_scheduled_shifts_for_tier2),
         legacy_review_acknowledged=bool(row.legacy_review_acknowledged),
+        use_scorecard_ranking_inputs=bool(row.use_scorecard_ranking_inputs),
+        driving_target_minutes=int(row.driving_target_minutes),
+        min_performance_shifts=int(row.min_performance_shifts),
+        morning_shift_start_time=row.morning_shift_start_time,
+        afternoon_shift_start_time=row.afternoon_shift_start_time,
+        shift_midpoint_cutoff_time=row.shift_midpoint_cutoff_time,
+        short_shift_display_minutes=int(row.short_shift_display_minutes),
+        scorecard_drive_weight=Decimal(str(row.scorecard_drive_weight)),
+        scorecard_on_time_weight=Decimal(str(row.scorecard_on_time_weight)),
+        scorecard_speed_weight=Decimal(str(row.scorecard_speed_weight)),
+        scorecard_target_weight=Decimal(str(row.scorecard_target_weight)),
+        scorecard_incomplete_weight=Decimal(str(row.scorecard_incomplete_weight)),
     )
+
+
+def _apply_policy_to_orm(
+    row: RankingPolicyConfigORM,
+    policy: RankingPolicyConfig,
+    *,
+    actor: str,
+    now_utc: datetime,
+) -> None:
+    """Applies all 19 validated policy fields and audit metadata onto `row`."""
+    row.enabled = policy.enabled
+    row.tier1_reliability_threshold = policy.tier1_reliability_threshold
+    row.tier2_floor_reliability_pct = policy.tier2_floor_reliability_pct
+    row.tardy_weight = policy.tardy_weight
+    row.lookback_days = policy.lookback_days
+    row.min_scheduled_shifts_for_tier2 = policy.min_scheduled_shifts_for_tier2
+    row.legacy_review_acknowledged = policy.legacy_review_acknowledged
+    row.use_scorecard_ranking_inputs = policy.use_scorecard_ranking_inputs
+    row.driving_target_minutes = policy.driving_target_minutes
+    row.min_performance_shifts = policy.min_performance_shifts
+    row.morning_shift_start_time = policy.morning_shift_start_time
+    row.afternoon_shift_start_time = policy.afternoon_shift_start_time
+    row.shift_midpoint_cutoff_time = policy.shift_midpoint_cutoff_time
+    row.short_shift_display_minutes = policy.short_shift_display_minutes
+    row.scorecard_drive_weight = policy.scorecard_drive_weight
+    row.scorecard_on_time_weight = policy.scorecard_on_time_weight
+    row.scorecard_speed_weight = policy.scorecard_speed_weight
+    row.scorecard_target_weight = policy.scorecard_target_weight
+    row.scorecard_incomplete_weight = policy.scorecard_incomplete_weight
+    row.updated_by = actor
+    row.updated_at = now_utc
+
+
+def _build_policy_orm(
+    policy: RankingPolicyConfig,
+    *,
+    actor: str,
+    now_utc: datetime,
+) -> RankingPolicyConfigORM:
+    row = RankingPolicyConfigORM(id=1)
+    _apply_policy_to_orm(row, policy, actor=actor, now_utc=now_utc)
+    return row
 
 
 def _metric_from_orm(row: RankingMetricDefinitionORM) -> RankingMetricSpec:
@@ -265,20 +447,13 @@ async def _execute_get_ranking_policy(
 
     default_policy = RankingPolicyConfig()
     now_utc = datetime.now(UTC)
-    new_row = RankingPolicyConfigORM(
-        id=1,
-        enabled=default_policy.enabled,
-        tier1_reliability_threshold=default_policy.tier1_reliability_threshold,
-        tier2_floor_reliability_pct=default_policy.tier2_floor_reliability_pct,
-        tardy_weight=default_policy.tardy_weight,
-        lookback_days=default_policy.lookback_days,
-        min_scheduled_shifts_for_tier2=default_policy.min_scheduled_shifts_for_tier2,
-        legacy_review_acknowledged=default_policy.legacy_review_acknowledged,
-        updated_by=_actor_from_ctx(ctx),
-        updated_at=now_utc,
+    new_row = _build_policy_orm(
+        default_policy,
+        actor=format_manager_actor(ctx),
+        now_utc=now_utc,
     )
     try:
-        async with session.begin_nested():
+        async with _insert_savepoint(session):
             session.add(new_row)
             await session.flush()
     except IntegrityError:
@@ -314,8 +489,17 @@ async def _execute_update_ranking_policy(
     policy: RankingPolicyConfig,
     *,
     auth_context: AuthContext | None = None,
+    drivers: Sequence[DriverProfile] | None = None,
+    as_of_date: date | None = None,
+    event_id: str | None = None,
 ) -> RankingPolicyConfig:
-    """Row-locks and upserts singleton `ranking_policy_configs(id=1)`."""
+    """Row-locks and upserts singleton `ranking_policy_configs(id=1)` with immutable history.
+
+    Acquires the `D-008` outer lock on `SystemConstraintParamsORM(1)` first, fences direct
+    off->on activation (`use_scorecard_ranking_inputs: False -> True`), skips snapshot
+    emission on no-op saves, and appends one immutable `ranking_snapshots` row inside the
+    same transaction on every effective change.
+    """
     ctx = _require_explicit_manager(auth_context)
     validated = RankingPolicyConfig(
         enabled=policy.enabled,
@@ -325,9 +509,139 @@ async def _execute_update_ranking_policy(
         lookback_days=policy.lookback_days,
         min_scheduled_shifts_for_tier2=policy.min_scheduled_shifts_for_tier2,
         legacy_review_acknowledged=policy.legacy_review_acknowledged,
+        use_scorecard_ranking_inputs=policy.use_scorecard_ranking_inputs,
+        driving_target_minutes=policy.driving_target_minutes,
+        min_performance_shifts=policy.min_performance_shifts,
+        morning_shift_start_time=policy.morning_shift_start_time,
+        afternoon_shift_start_time=policy.afternoon_shift_start_time,
+        shift_midpoint_cutoff_time=policy.shift_midpoint_cutoff_time,
+        short_shift_display_minutes=policy.short_shift_display_minutes,
+        scorecard_drive_weight=policy.scorecard_drive_weight,
+        scorecard_on_time_weight=policy.scorecard_on_time_weight,
+        scorecard_speed_weight=policy.scorecard_speed_weight,
+        scorecard_target_weight=policy.scorecard_target_weight,
+        scorecard_incomplete_weight=policy.scorecard_incomplete_weight,
     )
-    actor = _actor_from_ctx(ctx)
+    actor = format_manager_actor(ctx)
     now_utc = datetime.now(UTC)
+
+    await _acquire_d008_system_lock(session)
+
+    stmt = (
+        select(RankingPolicyConfigORM)
+        .where(RankingPolicyConfigORM.id == 1)
+        .with_for_update()
+    )
+    existing = (await session.execute(stmt)).scalars().first()
+    before_policy = (
+        _policy_from_orm(existing) if existing is not None else RankingPolicyConfig()
+    )
+    if (
+        not before_policy.use_scorecard_ranking_inputs
+        and validated.use_scorecard_ranking_inputs
+    ):
+        raise ValueError(
+            "Cannot enable use_scorecard_ranking_inputs via generic policy update; "
+            "use the reviewed activation workflow."
+        )
+
+    if existing is not None and before_policy == validated:
+        return before_policy
+
+    if existing is not None:
+        _apply_policy_to_orm(existing, validated, actor=actor, now_utc=now_utc)
+        row = existing
+    else:
+        row = _build_policy_orm(validated, actor=actor, now_utc=now_utc)
+        try:
+            async with _insert_savepoint(session):
+                session.add(row)
+                await session.flush()
+        except IntegrityError:
+            raced = (await session.execute(stmt)).scalars().first()
+            if raced is None:
+                raise
+            before_policy = _policy_from_orm(raced)
+            if (
+                not before_policy.use_scorecard_ranking_inputs
+                and validated.use_scorecard_ranking_inputs
+            ):
+                raise ValueError(
+                    "Cannot enable use_scorecard_ranking_inputs via generic policy update; "
+                    "use the reviewed activation workflow."
+                ) from None
+            if before_policy == validated:
+                return before_policy
+            _apply_policy_to_orm(raced, validated, actor=actor, now_utc=now_utc)
+            row = raced
+
+    await session.flush()
+    saved_policy = _policy_from_orm(row)
+    if before_policy != saved_policy:
+        from src.ranking_history_store import (
+            CAUSE_MODE_DEACTIVATION,
+            CAUSE_POLICY_UPDATE,
+        )
+
+        snapshot_cause = (
+            CAUSE_MODE_DEACTIVATION
+            if (
+                before_policy.use_scorecard_ranking_inputs
+                and not saved_policy.use_scorecard_ranking_inputs
+            )
+            else CAUSE_POLICY_UPDATE
+        )
+        await _append_config_snapshot_in_session(
+            session,
+            cause=snapshot_cause,
+            auth_context=ctx,
+            drivers=drivers,
+            as_of_date=as_of_date,
+            event_id=event_id,
+        )
+    return saved_policy
+
+
+async def update_ranking_policy(
+    policy: RankingPolicyConfig,
+    *,
+    auth_context: AuthContext | None = None,
+    drivers: Sequence[DriverProfile] | None = None,
+    as_of_date: date | None = None,
+    event_id: str | None = None,
+    session: AsyncSession | None = None,
+    session_factory: SessionFactory | None = None,
+) -> RankingPolicyConfig:
+    """Persists an updated Manager-only ranking policy configuration with atomic snapshot history."""
+    ctx = _require_explicit_manager(auth_context)
+
+    async def _op(db: AsyncSession) -> RankingPolicyConfig:
+        return await _execute_update_ranking_policy(
+            db,
+            policy,
+            auth_context=ctx,
+            drivers=drivers,
+            as_of_date=as_of_date,
+            event_id=event_id,
+        )
+
+    return await _run_write(_op, session=session, session_factory=session_factory)
+
+
+async def _execute_acknowledge_legacy_review(
+    session: AsyncSession,
+    *,
+    auth_context: AuthContext | None = None,
+    drivers: Sequence[DriverProfile] | None = None,
+    as_of_date: date | None = None,
+    event_id: str | None = None,
+) -> RankingPolicyConfig:
+    """Sets `legacy_review_acknowledged=True` in-place and appends one immutable snapshot if changed."""
+    ctx = _require_explicit_manager(auth_context)
+    actor = format_manager_actor(ctx)
+    now_utc = datetime.now(UTC)
+
+    await _acquire_d008_system_lock(session)
 
     stmt = (
         select(RankingPolicyConfigORM)
@@ -336,68 +650,302 @@ async def _execute_update_ranking_policy(
     )
     existing = (await session.execute(stmt)).scalars().first()
     if existing is not None:
-        existing.enabled = validated.enabled
-        existing.tier1_reliability_threshold = validated.tier1_reliability_threshold
-        existing.tier2_floor_reliability_pct = validated.tier2_floor_reliability_pct
-        existing.tardy_weight = validated.tardy_weight
-        existing.lookback_days = validated.lookback_days
-        existing.min_scheduled_shifts_for_tier2 = (
-            validated.min_scheduled_shifts_for_tier2
-        )
-        existing.legacy_review_acknowledged = validated.legacy_review_acknowledged
+        if bool(existing.legacy_review_acknowledged):
+            return _policy_from_orm(existing)
+        existing.legacy_review_acknowledged = True
         existing.updated_by = actor
         existing.updated_at = now_utc
         row = existing
     else:
-        row = RankingPolicyConfigORM(
-            id=1,
-            enabled=validated.enabled,
-            tier1_reliability_threshold=validated.tier1_reliability_threshold,
-            tier2_floor_reliability_pct=validated.tier2_floor_reliability_pct,
-            tardy_weight=validated.tardy_weight,
-            lookback_days=validated.lookback_days,
-            min_scheduled_shifts_for_tier2=validated.min_scheduled_shifts_for_tier2,
-            legacy_review_acknowledged=validated.legacy_review_acknowledged,
-            updated_by=actor,
-            updated_at=now_utc,
+        row = _build_policy_orm(
+            RankingPolicyConfig(legacy_review_acknowledged=True),
+            actor=actor,
+            now_utc=now_utc,
         )
         try:
-            async with session.begin_nested():
+            async with _insert_savepoint(session):
                 session.add(row)
                 await session.flush()
         except IntegrityError:
             raced = (await session.execute(stmt)).scalars().first()
             if raced is None:
                 raise
-            raced.enabled = validated.enabled
-            raced.tier1_reliability_threshold = validated.tier1_reliability_threshold
-            raced.tier2_floor_reliability_pct = validated.tier2_floor_reliability_pct
-            raced.tardy_weight = validated.tardy_weight
-            raced.lookback_days = validated.lookback_days
-            raced.min_scheduled_shifts_for_tier2 = (
-                validated.min_scheduled_shifts_for_tier2
-            )
-            raced.legacy_review_acknowledged = validated.legacy_review_acknowledged
+            if bool(raced.legacy_review_acknowledged):
+                return _policy_from_orm(raced)
+            raced.legacy_review_acknowledged = True
             raced.updated_by = actor
             raced.updated_at = now_utc
             row = raced
 
     await session.flush()
-    return _policy_from_orm(row)
+    saved_policy = _policy_from_orm(row)
+    from src.ranking_history_store import CAUSE_LEGACY_REVIEW_ACK
+
+    await _append_config_snapshot_in_session(
+        session,
+        cause=CAUSE_LEGACY_REVIEW_ACK,
+        auth_context=ctx,
+        drivers=drivers,
+        as_of_date=as_of_date,
+        event_id=event_id,
+    )
+    return saved_policy
 
 
-async def update_ranking_policy(
-    policy: RankingPolicyConfig,
+async def acknowledge_legacy_review(
     *,
     auth_context: AuthContext | None = None,
+    drivers: Sequence[DriverProfile] | None = None,
+    as_of_date: date | None = None,
+    event_id: str | None = None,
     session: AsyncSession | None = None,
     session_factory: SessionFactory | None = None,
 ) -> RankingPolicyConfig:
-    """Persists an updated Manager-only ranking policy configuration."""
+    """Marks legacy attendance review acknowledged while preserving all stored policy settings."""
     ctx = _require_explicit_manager(auth_context)
 
     async def _op(db: AsyncSession) -> RankingPolicyConfig:
-        return await _execute_update_ranking_policy(db, policy, auth_context=ctx)
+        return await _execute_acknowledge_legacy_review(
+            db,
+            auth_context=ctx,
+            drivers=drivers,
+            as_of_date=as_of_date,
+            event_id=event_id,
+        )
+
+    return await _run_write(_op, session=session, session_factory=session_factory)
+
+
+@dataclass(frozen=True)
+class ScorecardModeSwitchResult:
+    """Typed result of a reviewed scorecard mode activation or return-to-legacy switch."""
+
+    policy: RankingPolicyConfig
+    snapshot: RankingSnapshotDTO | None
+    changed: bool
+    comparison: ScorecardModeComparisonResult | None = None
+
+
+async def _execute_activate_scorecard_ranking_inputs(
+    session: AsyncSession,
+    drivers: Sequence[DriverProfile],
+    *,
+    reviewed_fingerprint: str,
+    auth_context: AuthContext | None,
+    as_of_date: date | None = None,
+    policy_override: RankingPolicyConfig | None = None,
+    event_id: str | None = None,
+) -> ScorecardModeSwitchResult:
+    """Verifies actor-bound consent under D-008 lock, enables scorecard inputs, and appends history."""
+    ctx = require_explicit_manager(auth_context)
+    from src.scorecard_comparison import (
+        _validate_reviewed_fingerprint,
+        verify_activation_comparison_in_session,
+    )
+
+    clean_fp = _validate_reviewed_fingerprint(reviewed_fingerprint)
+    driver_list = list(drivers)
+
+    await _acquire_d008_system_lock(session)
+
+    stmt = (
+        select(RankingPolicyConfigORM)
+        .where(RankingPolicyConfigORM.id == 1)
+        .with_for_update()
+    )
+    existing = (await session.execute(stmt)).scalars().first()
+
+    verified = await verify_activation_comparison_in_session(
+        session,
+        driver_list,
+        reviewed_fingerprint=clean_fp,
+        auth_context=ctx,
+        as_of_date=as_of_date,
+        policy_override=policy_override,
+    )
+
+    target_policy = verified.proposed_policy
+    if existing is not None:
+        current_policy = _policy_from_orm(existing)
+        if (
+            current_policy.use_scorecard_ranking_inputs
+            and current_policy == target_policy
+        ):
+            return ScorecardModeSwitchResult(
+                policy=current_policy,
+                snapshot=None,
+                changed=False,
+                comparison=verified,
+            )
+
+    actor = format_manager_actor(ctx)
+    now_utc = datetime.now(UTC)
+
+    if existing is not None:
+        _apply_policy_to_orm(existing, target_policy, actor=actor, now_utc=now_utc)
+        row = existing
+    else:
+        row = _build_policy_orm(target_policy, actor=actor, now_utc=now_utc)
+        try:
+            async with _insert_savepoint(session):
+                session.add(row)
+                await session.flush()
+        except IntegrityError:
+            raced = (await session.execute(stmt)).scalars().first()
+            if raced is None:
+                raise
+            raced_policy = _policy_from_orm(raced)
+            if (
+                raced_policy.use_scorecard_ranking_inputs
+                and raced_policy == target_policy
+            ):
+                return ScorecardModeSwitchResult(
+                    policy=raced_policy,
+                    snapshot=None,
+                    changed=False,
+                    comparison=verified,
+                )
+            _apply_policy_to_orm(raced, target_policy, actor=actor, now_utc=now_utc)
+            row = raced
+
+    await session.flush()
+    from src.ranking_history_store import (
+        CAUSE_MODE_ACTIVATION,
+        append_ranking_snapshot_in_session,
+    )
+
+    snapshot = await append_ranking_snapshot_in_session(
+        session,
+        cause=CAUSE_MODE_ACTIVATION,
+        auth_context=ctx,
+        drivers=driver_list,
+        as_of_date=verified.as_of_date,
+        event_id=event_id,
+        input_summary_extra={
+            "comparison_fingerprint": verified.comparison_fingerprint,
+            "comparison_rule_version": verified.rule_version,
+            "moved_driver_count": verified.moved_driver_count,
+        },
+    )
+    return ScorecardModeSwitchResult(
+        policy=_policy_from_orm(row),
+        snapshot=snapshot,
+        changed=True,
+        comparison=verified,
+    )
+
+
+async def activate_scorecard_ranking_inputs(
+    drivers: Sequence[DriverProfile],
+    *,
+    reviewed_fingerprint: str,
+    auth_context: AuthContext | None,
+    as_of_date: date | None = None,
+    policy_override: RankingPolicyConfig | None = None,
+    event_id: str | None = None,
+    session: AsyncSession | None = None,
+    session_factory: SessionFactory | None = None,
+) -> ScorecardModeSwitchResult:
+    """Atomically activates `use_scorecard_ranking_inputs=True` after verifying reviewed consent."""
+    ctx = require_explicit_manager(auth_context)
+    from src.scorecard_comparison import _validate_reviewed_fingerprint
+
+    clean_fp = _validate_reviewed_fingerprint(reviewed_fingerprint)
+    driver_list = list(drivers)
+
+    async def _op(db: AsyncSession) -> ScorecardModeSwitchResult:
+        return await _execute_activate_scorecard_ranking_inputs(
+            db,
+            driver_list,
+            reviewed_fingerprint=clean_fp,
+            auth_context=ctx,
+            as_of_date=as_of_date,
+            policy_override=policy_override,
+            event_id=event_id,
+        )
+
+    return await _run_write(_op, session=session, session_factory=session_factory)
+
+
+async def _execute_deactivate_scorecard_ranking_inputs(
+    session: AsyncSession,
+    *,
+    auth_context: AuthContext | None,
+    drivers: Sequence[DriverProfile] | None = None,
+    as_of_date: date | None = None,
+    event_id: str | None = None,
+) -> ScorecardModeSwitchResult:
+    """Atomically returns ranking mode to legacy (`False`) under D-008 lock with snapshot history."""
+    ctx = require_explicit_manager(auth_context)
+    await _acquire_d008_system_lock(session)
+
+    stmt = (
+        select(RankingPolicyConfigORM)
+        .where(RankingPolicyConfigORM.id == 1)
+        .with_for_update()
+    )
+    existing = (await session.execute(stmt)).scalars().first()
+    if existing is None:
+        return ScorecardModeSwitchResult(
+            policy=RankingPolicyConfig(),
+            snapshot=None,
+            changed=False,
+            comparison=None,
+        )
+    if not bool(existing.use_scorecard_ranking_inputs):
+        return ScorecardModeSwitchResult(
+            policy=_policy_from_orm(existing),
+            snapshot=None,
+            changed=False,
+            comparison=None,
+        )
+
+    existing.use_scorecard_ranking_inputs = False
+    existing.updated_by = format_manager_actor(ctx)
+    existing.updated_at = datetime.now(UTC)
+    await session.flush()
+
+    from src.ranking_history_store import (
+        CAUSE_MODE_DEACTIVATION,
+        append_ranking_snapshot_in_session,
+    )
+
+    snapshot = await append_ranking_snapshot_in_session(
+        session,
+        cause=CAUSE_MODE_DEACTIVATION,
+        auth_context=ctx,
+        drivers=drivers,
+        as_of_date=as_of_date,
+        event_id=event_id,
+    )
+    return ScorecardModeSwitchResult(
+        policy=_policy_from_orm(existing),
+        snapshot=snapshot,
+        changed=True,
+        comparison=None,
+    )
+
+
+async def deactivate_scorecard_ranking_inputs(
+    *,
+    auth_context: AuthContext | None,
+    drivers: Sequence[DriverProfile] | None = None,
+    as_of_date: date | None = None,
+    event_id: str | None = None,
+    session: AsyncSession | None = None,
+    session_factory: SessionFactory | None = None,
+) -> ScorecardModeSwitchResult:
+    """Explicitly returns ranking mode to legacy (`use_scorecard_ranking_inputs=False`) atomically."""
+    ctx = require_explicit_manager(auth_context)
+
+    async def _op(db: AsyncSession) -> ScorecardModeSwitchResult:
+        return await _execute_deactivate_scorecard_ranking_inputs(
+            db,
+            auth_context=ctx,
+            drivers=drivers,
+            as_of_date=as_of_date,
+            event_id=event_id,
+        )
 
     return await _run_write(_op, session=session, session_factory=session_factory)
 
@@ -432,13 +980,20 @@ def _is_untouched_legacy_default_metrics(
     )
 
 
+def needs_default_ranking_metrics_seed(
+    metrics: Sequence[RankingMetricSpec],
+) -> bool:
+    """Returns True iff stored metrics are empty or untouched legacy 50/25/25 defaults."""
+    return not metrics or _is_untouched_legacy_default_metrics(
+        {m.metric_key: m for m in metrics}
+    )
+
+
 def _resolve_read_only_metrics(
     metrics: list[RankingMetricSpec],
 ) -> list[RankingMetricSpec]:
     """Substitutes default 50/30/20 metrics in memory for unseeded or untouched legacy 50/25/25 DBs."""
-    if not metrics or _is_untouched_legacy_default_metrics(
-        {m.metric_key: m for m in metrics}
-    ):
+    if needs_default_ranking_metrics_seed(metrics):
         return get_default_ranking_metrics()
     return metrics
 
@@ -498,7 +1053,7 @@ async def _execute_seed_default_ranking_metrics(
                     updated_at=now_utc,
                 )
                 try:
-                    async with session.begin_nested():
+                    async with _insert_savepoint(session):
                         session.add(new_row)
                         await session.flush()
                 except IntegrityError:
@@ -526,7 +1081,7 @@ async def _execute_seed_default_ranking_metrics(
                 updated_at=now_utc,
             )
             try:
-                async with session.begin_nested():
+                async with _insert_savepoint(session):
                     session.add(row)
                     await session.flush()
             except IntegrityError:
@@ -603,14 +1158,7 @@ async def list_ranking_metrics(
     return await _run_read(_op, session=session, session_factory=session_factory)
 
 
-async def _execute_upsert_ranking_metric(
-    session: AsyncSession,
-    spec: RankingMetricSpec,
-    *,
-    auth_context: AuthContext | None = None,
-) -> RankingMetricSpec:
-    """Creates or updates a ranking metric definition, protecting `is_builtin` integrity."""
-    _require_explicit_manager(auth_context)
+def _validate_metric_spec(spec: RankingMetricSpec) -> RankingMetricSpec:
     validated = RankingMetricSpec(
         metric_key=_validate_metric_key(spec.metric_key),
         display_name=spec.display_name,
@@ -625,6 +1173,18 @@ async def _execute_upsert_ranking_metric(
         raise ValueError(
             f"display_name must be at most {MAX_METRIC_DISPLAY_NAME_LEN} characters."
         )
+    return validated
+
+
+async def _apply_upsert_ranking_metric_in_session(
+    session: AsyncSession,
+    spec: RankingMetricSpec,
+    *,
+    auth_context: AuthContext,
+) -> tuple[RankingMetricSpec, bool]:
+    """Upserts one ranking metric inside an already-locked transaction; returns `(spec, changed)`."""
+    _require_explicit_manager(auth_context)
+    validated = _validate_metric_spec(spec)
 
     stmt = (
         select(RankingMetricDefinitionORM)
@@ -639,40 +1199,86 @@ async def _execute_upsert_ranking_metric(
         if validated.metric_key in BUILTIN_METRIC_KEYS
         else (bool(existing.is_builtin) if existing is not None else False)
     )
+    target = RankingMetricSpec(
+        metric_key=validated.metric_key,
+        display_name=validated.display_name,
+        weight=validated.weight,
+        direction=validated.direction,
+        normalization_mode=validated.normalization_mode,
+        is_builtin=effective_is_builtin,
+        is_active=validated.is_active,
+        display_order=validated.display_order,
+    )
 
     if existing is not None:
-        existing.display_name = validated.display_name
-        existing.is_builtin = effective_is_builtin
-        existing.is_active = validated.is_active
-        existing.weight = validated.weight
-        existing.direction = validated.direction
-        existing.normalization_mode = validated.normalization_mode
-        existing.display_order = validated.display_order
+        before = _metric_from_orm(existing)
+        if before == target:
+            return (before, False)
+        existing.display_name = target.display_name
+        existing.is_builtin = target.is_builtin
+        existing.is_active = target.is_active
+        existing.weight = target.weight
+        existing.direction = target.direction
+        existing.normalization_mode = target.normalization_mode
+        existing.display_order = target.display_order
         existing.updated_at = now_utc
         row = existing
     else:
         row = RankingMetricDefinitionORM(
-            metric_key=validated.metric_key,
-            display_name=validated.display_name,
-            is_builtin=effective_is_builtin,
-            is_active=validated.is_active,
-            weight=validated.weight,
-            direction=validated.direction,
-            normalization_mode=validated.normalization_mode,
-            display_order=validated.display_order,
+            metric_key=target.metric_key,
+            display_name=target.display_name,
+            is_builtin=target.is_builtin,
+            is_active=target.is_active,
+            weight=target.weight,
+            direction=target.direction,
+            normalization_mode=target.normalization_mode,
+            display_order=target.display_order,
             created_at=now_utc,
             updated_at=now_utc,
         )
         session.add(row)
 
     await session.flush()
-    return _metric_from_orm(row)
+    return (_metric_from_orm(row), True)
+
+
+async def _execute_upsert_ranking_metric(
+    session: AsyncSession,
+    spec: RankingMetricSpec,
+    *,
+    auth_context: AuthContext | None = None,
+    drivers: Sequence[DriverProfile] | None = None,
+    as_of_date: date | None = None,
+    event_id: str | None = None,
+) -> RankingMetricSpec:
+    """Creates or updates a ranking metric definition with D-008 locking and immutable history."""
+    ctx = _require_explicit_manager(auth_context)
+    validated = _validate_metric_spec(spec)
+    await _acquire_d008_system_lock(session)
+    saved, changed = await _apply_upsert_ranking_metric_in_session(
+        session, validated, auth_context=ctx
+    )
+    if changed:
+        from src.ranking_history_store import CAUSE_METRIC_CHANGE
+
+        await _append_config_snapshot_in_session(
+            session,
+            cause=CAUSE_METRIC_CHANGE,
+            auth_context=ctx,
+            drivers=drivers,
+            as_of_date=as_of_date,
+            event_id=event_id,
+        )
+    return saved
 
 
 async def upsert_ranking_metric(
     spec: RankingMetricSpec,
     *,
     auth_context: AuthContext | None = None,
+    drivers: Sequence[DriverProfile] | None = None,
+    as_of_date: date | None = None,
+    event_id: str | None = None,
     session: AsyncSession | None = None,
     session_factory: SessionFactory | None = None,
 ) -> RankingMetricSpec:
@@ -680,7 +1286,14 @@ async def upsert_ranking_metric(
     ctx = _require_explicit_manager(auth_context)
 
     async def _op(db: AsyncSession) -> RankingMetricSpec:
-        return await _execute_upsert_ranking_metric(db, spec, auth_context=ctx)
+        return await _execute_upsert_ranking_metric(
+            db,
+            spec,
+            auth_context=ctx,
+            drivers=drivers,
+            as_of_date=as_of_date,
+            event_id=event_id,
+        )
 
     return await _run_write(_op, session=session, session_factory=session_factory)
 
@@ -689,17 +1302,51 @@ async def bulk_upsert_ranking_metrics(
     specs: Sequence[RankingMetricSpec],
     *,
     auth_context: AuthContext | None = None,
+    seed_defaults_if_needed: bool = False,
+    drivers: Sequence[DriverProfile] | None = None,
+    as_of_date: date | None = None,
+    event_id: str | None = None,
     session: AsyncSession | None = None,
     session_factory: SessionFactory | None = None,
 ) -> list[RankingMetricSpec]:
-    """Atomically upserts multiple ranking metric definitions inside one transaction."""
+    """Atomically upserts multiple ranking metric definitions with at most one snapshot."""
     ctx = _require_explicit_manager(auth_context)
 
     async def _op(db: AsyncSession) -> list[RankingMetricSpec]:
+        if not specs and not seed_defaults_if_needed:
+            return []
+        validated_specs = [_validate_metric_spec(spec) for spec in specs]
+        await _acquire_d008_system_lock(db)
+        before_raw = await _execute_list_ranking_metrics(
+            db, auth_context=ctx, seed_defaults=False
+        )
+        before_effective = {
+            m.metric_key: m for m in _resolve_read_only_metrics(before_raw)
+        }
+        if seed_defaults_if_needed and needs_default_ranking_metrics_seed(before_raw):
+            await _execute_seed_default_ranking_metrics(db, auth_context=ctx)
         saved: list[RankingMetricSpec] = []
-        for spec in specs:
-            saved.append(
-                await _execute_upsert_ranking_metric(db, spec, auth_context=ctx)
+        for spec in validated_specs:
+            saved_spec, _ = await _apply_upsert_ranking_metric_in_session(
+                db, spec, auth_context=ctx
+            )
+            saved.append(saved_spec)
+        after_raw = await _execute_list_ranking_metrics(
+            db, auth_context=ctx, seed_defaults=False
+        )
+        after_effective = {
+            m.metric_key: m for m in _resolve_read_only_metrics(after_raw)
+        }
+        if before_effective != after_effective:
+            from src.ranking_history_store import CAUSE_METRIC_CHANGE
+
+            await _append_config_snapshot_in_session(
+                db,
+                cause=CAUSE_METRIC_CHANGE,
+                auth_context=ctx,
+                drivers=drivers,
+                as_of_date=as_of_date,
+                event_id=event_id,
             )
         return saved
 
@@ -711,12 +1358,17 @@ async def _execute_delete_ranking_metric(
     metric_key: str,
     *,
     auth_context: AuthContext | None = None,
+    drivers: Sequence[DriverProfile] | None = None,
+    as_of_date: date | None = None,
+    event_id: str | None = None,
 ) -> bool:
     """Deletes a custom metric definition (cascading `driver_ranking_values`); rejects built-ins."""
-    _require_explicit_manager(auth_context)
+    ctx = _require_explicit_manager(auth_context)
     clean_key = _validate_metric_key(metric_key)
     if clean_key in BUILTIN_METRIC_KEYS:
         raise ValueError(f"Built-in ranking metric {clean_key!r} cannot be deleted.")
+
+    await _acquire_d008_system_lock(session)
 
     stmt = (
         select(RankingMetricDefinitionORM)
@@ -735,6 +1387,16 @@ async def _execute_delete_ranking_metric(
         )
     )
     await session.flush()
+    from src.ranking_history_store import CAUSE_METRIC_CHANGE
+
+    await _append_config_snapshot_in_session(
+        session,
+        cause=CAUSE_METRIC_CHANGE,
+        auth_context=ctx,
+        drivers=drivers,
+        as_of_date=as_of_date,
+        event_id=event_id,
+    )
     return True
 
 
@@ -742,6 +1404,9 @@ async def delete_ranking_metric(
     metric_key: str,
     *,
     auth_context: AuthContext | None = None,
+    drivers: Sequence[DriverProfile] | None = None,
+    as_of_date: date | None = None,
+    event_id: str | None = None,
     session: AsyncSession | None = None,
     session_factory: SessionFactory | None = None,
 ) -> bool:
@@ -749,7 +1414,14 @@ async def delete_ranking_metric(
     ctx = _require_explicit_manager(auth_context)
 
     async def _op(db: AsyncSession) -> bool:
-        return await _execute_delete_ranking_metric(db, metric_key, auth_context=ctx)
+        return await _execute_delete_ranking_metric(
+            db,
+            metric_key,
+            auth_context=ctx,
+            drivers=drivers,
+            as_of_date=as_of_date,
+            event_id=event_id,
+        )
 
     return await _run_write(_op, session=session, session_factory=session_factory)
 
@@ -807,15 +1479,15 @@ async def list_driver_ranking_values(
     return await _run_read(_op, session=session, session_factory=session_factory)
 
 
-async def _execute_upsert_driver_ranking_value(
+async def _apply_upsert_driver_ranking_value_in_session(
     session: AsyncSession,
     driver_name: str,
     metric_key: str,
     numeric_value: float,
     *,
-    auth_context: AuthContext | None = None,
-) -> float:
-    """Upserts one custom driver metric value, rejecting NaN/Inf and unknown metric keys."""
+    auth_context: AuthContext,
+) -> tuple[float, bool]:
+    """Upserts one custom driver metric value inside an already-locked tx; returns `(val, changed)`."""
     ctx = _require_explicit_manager(auth_context)
     clean_drv = _validate_driver_name(driver_name)
     clean_key = _validate_metric_key(metric_key)
@@ -825,7 +1497,7 @@ async def _execute_upsert_driver_ranking_value(
     if metric_row is None:
         raise ValueError(f"Unknown ranking metric_key: {clean_key!r}")
 
-    actor = _actor_from_ctx(ctx)
+    actor = format_manager_actor(ctx)
     now_utc = datetime.now(UTC)
 
     stmt = (
@@ -838,6 +1510,8 @@ async def _execute_upsert_driver_ranking_value(
     )
     existing = (await session.execute(stmt)).scalars().first()
     if existing is not None:
+        if float(existing.numeric_value) == clean_val:
+            return (clean_val, False)
         existing.numeric_value = clean_val
         existing.updated_by = actor
         existing.updated_at = now_utc
@@ -853,7 +1527,41 @@ async def _execute_upsert_driver_ranking_value(
         )
 
     await session.flush()
-    return clean_val
+    return (clean_val, True)
+
+
+async def _execute_upsert_driver_ranking_value(
+    session: AsyncSession,
+    driver_name: str,
+    metric_key: str,
+    numeric_value: float,
+    *,
+    auth_context: AuthContext | None = None,
+    drivers: Sequence[DriverProfile] | None = None,
+    as_of_date: date | None = None,
+    event_id: str | None = None,
+) -> float:
+    """Upserts one custom driver metric value with D-008 locking and immutable history."""
+    ctx = _require_explicit_manager(auth_context)
+    clean_drv = _validate_driver_name(driver_name)
+    clean_key = _validate_metric_key(metric_key)
+    clean_val = _validate_finite_numeric(numeric_value, f"{clean_key}[{clean_drv}]")
+    await _acquire_d008_system_lock(session)
+    val, changed = await _apply_upsert_driver_ranking_value_in_session(
+        session, clean_drv, clean_key, clean_val, auth_context=ctx
+    )
+    if changed:
+        from src.ranking_history_store import CAUSE_VALUE_CHANGE
+
+        await _append_config_snapshot_in_session(
+            session,
+            cause=CAUSE_VALUE_CHANGE,
+            auth_context=ctx,
+            drivers=drivers,
+            as_of_date=as_of_date,
+            event_id=event_id,
+        )
+    return val
 
 
 async def upsert_driver_ranking_value(
@@ -862,6 +1570,9 @@ async def upsert_driver_ranking_value(
     numeric_value: float,
     *,
     auth_context: AuthContext | None = None,
+    drivers: Sequence[DriverProfile] | None = None,
+    as_of_date: date | None = None,
+    event_id: str | None = None,
     session: AsyncSession | None = None,
     session_factory: SessionFactory | None = None,
 ) -> float:
@@ -875,21 +1586,24 @@ async def upsert_driver_ranking_value(
             metric_key,
             numeric_value,
             auth_context=ctx,
+            drivers=drivers,
+            as_of_date=as_of_date,
+            event_id=event_id,
         )
 
     return await _run_write(_op, session=session, session_factory=session_factory)
 
 
-async def _execute_bulk_upsert_driver_ranking_values(
+async def _apply_bulk_upsert_driver_ranking_values_in_session(
     session: AsyncSession,
     values: Mapping[tuple[str, str], float],
     *,
-    auth_context: AuthContext | None = None,
-) -> dict[tuple[str, str], float]:
-    """Atomically validates and bulk-upserts `(driver_name, metric_key) -> float` values."""
+    auth_context: AuthContext,
+) -> tuple[dict[tuple[str, str], float], bool]:
+    """Validates and bulk-upserts values inside an already-locked tx; returns `(persisted, changed)`."""
     ctx = _require_explicit_manager(auth_context)
     if not values:
-        return {}
+        return ({}, False)
 
     # Validate every entry BEFORE writing any row so invalid batches fail atomically
     deduped: dict[tuple[str, str], tuple[str, str, float]] = {}
@@ -916,7 +1630,7 @@ async def _execute_bulk_upsert_driver_ranking_values(
     if unknown_keys:
         raise ValueError(f"Unknown ranking metric_key(s): {', '.join(unknown_keys)}")
 
-    actor = _actor_from_ctx(ctx)
+    actor = format_manager_actor(ctx)
     now_utc = datetime.now(UTC)
 
     existing_rows = (
@@ -935,12 +1649,15 @@ async def _execute_bulk_upsert_driver_ranking_values(
     }
 
     persisted: dict[tuple[str, str], float] = {}
+    any_changed = False
     for (drv_lower, clean_key), (clean_drv, _, clean_val) in deduped.items():
         existing = existing_by_lower.get((drv_lower, clean_key))
         if existing is not None:
-            existing.numeric_value = clean_val
-            existing.updated_by = actor
-            existing.updated_at = now_utc
+            if float(existing.numeric_value) != clean_val:
+                existing.numeric_value = clean_val
+                existing.updated_by = actor
+                existing.updated_at = now_utc
+                any_changed = True
             persisted[(existing.driver_name, clean_key)] = clean_val
         else:
             new_row = DriverRankingValueORM(
@@ -953,8 +1670,41 @@ async def _execute_bulk_upsert_driver_ranking_values(
             session.add(new_row)
             existing_by_lower[(drv_lower, clean_key)] = new_row
             persisted[(clean_drv, clean_key)] = clean_val
+            any_changed = True
 
-    await session.flush()
+    if any_changed:
+        await session.flush()
+    return (persisted, any_changed)
+
+
+async def _execute_bulk_upsert_driver_ranking_values(
+    session: AsyncSession,
+    values: Mapping[tuple[str, str], float],
+    *,
+    auth_context: AuthContext | None = None,
+    drivers: Sequence[DriverProfile] | None = None,
+    as_of_date: date | None = None,
+    event_id: str | None = None,
+) -> dict[tuple[str, str], float]:
+    """Atomically validates and bulk-upserts values with D-008 locking and one snapshot."""
+    ctx = _require_explicit_manager(auth_context)
+    if not values:
+        return {}
+    await _acquire_d008_system_lock(session)
+    persisted, changed = await _apply_bulk_upsert_driver_ranking_values_in_session(
+        session, values, auth_context=ctx
+    )
+    if changed:
+        from src.ranking_history_store import CAUSE_VALUE_CHANGE
+
+        await _append_config_snapshot_in_session(
+            session,
+            cause=CAUSE_VALUE_CHANGE,
+            auth_context=ctx,
+            drivers=drivers,
+            as_of_date=as_of_date,
+            event_id=event_id,
+        )
     return persisted
 
 
@@ -962,6 +1712,9 @@ async def bulk_upsert_driver_ranking_values(
     values: Mapping[tuple[str, str], float],
     *,
     auth_context: AuthContext | None = None,
+    drivers: Sequence[DriverProfile] | None = None,
+    as_of_date: date | None = None,
+    event_id: str | None = None,
     session: AsyncSession | None = None,
     session_factory: SessionFactory | None = None,
 ) -> dict[tuple[str, str], float]:
@@ -970,20 +1723,25 @@ async def bulk_upsert_driver_ranking_values(
 
     async def _op(db: AsyncSession) -> dict[tuple[str, str], float]:
         return await _execute_bulk_upsert_driver_ranking_values(
-            db, values, auth_context=ctx
+            db,
+            values,
+            auth_context=ctx,
+            drivers=drivers,
+            as_of_date=as_of_date,
+            event_id=event_id,
         )
 
     return await _run_write(_op, session=session, session_factory=session_factory)
 
 
-async def _execute_delete_driver_ranking_value(
+async def _apply_delete_driver_ranking_value_in_session(
     session: AsyncSession,
     driver_name: str,
     metric_key: str,
     *,
-    auth_context: AuthContext | None = None,
+    auth_context: AuthContext,
 ) -> bool:
-    """Deletes a single driver's custom metric value (reverting that driver to median imputation)."""
+    """Deletes one custom driver metric value inside an already-locked transaction."""
     _require_explicit_manager(auth_context)
     clean_drv = _validate_driver_name(driver_name)
     clean_key = _validate_metric_key(metric_key)
@@ -1004,11 +1762,46 @@ async def _execute_delete_driver_ranking_value(
     return True
 
 
+async def _execute_delete_driver_ranking_value(
+    session: AsyncSession,
+    driver_name: str,
+    metric_key: str,
+    *,
+    auth_context: AuthContext | None = None,
+    drivers: Sequence[DriverProfile] | None = None,
+    as_of_date: date | None = None,
+    event_id: str | None = None,
+) -> bool:
+    """Deletes a single driver's custom metric value with D-008 locking and immutable history."""
+    ctx = _require_explicit_manager(auth_context)
+    clean_drv = _validate_driver_name(driver_name)
+    clean_key = _validate_metric_key(metric_key)
+    await _acquire_d008_system_lock(session)
+    deleted = await _apply_delete_driver_ranking_value_in_session(
+        session, clean_drv, clean_key, auth_context=ctx
+    )
+    if deleted:
+        from src.ranking_history_store import CAUSE_VALUE_CHANGE
+
+        await _append_config_snapshot_in_session(
+            session,
+            cause=CAUSE_VALUE_CHANGE,
+            auth_context=ctx,
+            drivers=drivers,
+            as_of_date=as_of_date,
+            event_id=event_id,
+        )
+    return deleted
+
+
 async def delete_driver_ranking_value(
     driver_name: str,
     metric_key: str,
     *,
     auth_context: AuthContext | None = None,
+    drivers: Sequence[DriverProfile] | None = None,
+    as_of_date: date | None = None,
+    event_id: str | None = None,
     session: AsyncSession | None = None,
     session_factory: SessionFactory | None = None,
 ) -> bool:
@@ -1017,7 +1810,13 @@ async def delete_driver_ranking_value(
 
     async def _op(db: AsyncSession) -> bool:
         return await _execute_delete_driver_ranking_value(
-            db, driver_name, metric_key, auth_context=ctx
+            db,
+            driver_name,
+            metric_key,
+            auth_context=ctx,
+            drivers=drivers,
+            as_of_date=as_of_date,
+            event_id=event_id,
         )
 
     return await _run_write(_op, session=session, session_factory=session_factory)
@@ -1065,13 +1864,16 @@ async def _execute_upsert_driver_rank_override(
     override_reason: str,
     *,
     auth_context: AuthContext | None = None,
+    drivers: Sequence[DriverProfile] | None = None,
+    as_of_date: date | None = None,
+    event_id: str | None = None,
 ) -> DriverRankOverride:
-    """Case-insensitively upserts a manual rank pin (`manual_rank >= 1`, non-empty reason)."""
+    """Case-insensitively upserts a manual rank pin with D-008 locking and immutable history."""
     ctx = _require_explicit_manager(auth_context)
     if isinstance(manual_rank, bool):
         raise TypeError(f"manual_rank must be an integer >= 1, got {manual_rank!r}")
     clean_drv = _validate_driver_name(driver_name)
-    actor = _actor_from_ctx(ctx)
+    actor = format_manager_actor(ctx)
     validated = DriverRankOverride(
         driver_name=clean_drv,
         manual_rank=manual_rank,
@@ -1079,6 +1881,8 @@ async def _execute_upsert_driver_rank_override(
         updated_by=actor,
     )
     now_utc = datetime.now(UTC)
+
+    await _acquire_d008_system_lock(session)
 
     stmt = (
         select(DriverRankOverrideORM)
@@ -1090,6 +1894,11 @@ async def _execute_upsert_driver_rank_override(
     )
     existing = (await session.execute(stmt)).scalars().first()
     if existing is not None:
+        if (
+            int(existing.manual_rank) == validated.manual_rank
+            and existing.override_reason == validated.override_reason
+        ):
+            return _override_from_orm(existing)
         existing.manual_rank = validated.manual_rank
         existing.override_reason = validated.override_reason
         existing.updated_by = actor
@@ -1104,7 +1913,7 @@ async def _execute_upsert_driver_rank_override(
             updated_at=now_utc,
         )
         try:
-            async with session.begin_nested():
+            async with _insert_savepoint(session):
                 session.add(row)
                 await session.flush()
         except IntegrityError:
@@ -1112,6 +1921,11 @@ async def _execute_upsert_driver_rank_override(
             raced = (await session.execute(stmt)).scalars().first()
             if raced is None:
                 raise
+            if (
+                int(raced.manual_rank) == validated.manual_rank
+                and raced.override_reason == validated.override_reason
+            ):
+                return _override_from_orm(raced)
             raced.manual_rank = validated.manual_rank
             raced.override_reason = validated.override_reason
             raced.updated_by = actor
@@ -1119,7 +1933,18 @@ async def _execute_upsert_driver_rank_override(
             row = raced
 
     await session.flush()
-    return _override_from_orm(row)
+    saved = _override_from_orm(row)
+    from src.ranking_history_store import CAUSE_OVERRIDE_CHANGE
+
+    await _append_config_snapshot_in_session(
+        session,
+        cause=CAUSE_OVERRIDE_CHANGE,
+        auth_context=ctx,
+        drivers=drivers,
+        as_of_date=as_of_date,
+        event_id=event_id,
+    )
+    return saved
 
 
 async def upsert_driver_rank_override(
@@ -1128,6 +1953,9 @@ async def upsert_driver_rank_override(
     override_reason: str,
     *,
     auth_context: AuthContext | None = None,
+    drivers: Sequence[DriverProfile] | None = None,
+    as_of_date: date | None = None,
+    event_id: str | None = None,
     session: AsyncSession | None = None,
     session_factory: SessionFactory | None = None,
 ) -> DriverRankOverride:
@@ -1141,6 +1969,9 @@ async def upsert_driver_rank_override(
             manual_rank,
             override_reason,
             auth_context=ctx,
+            drivers=drivers,
+            as_of_date=as_of_date,
+            event_id=event_id,
         )
 
     return await _run_write(_op, session=session, session_factory=session_factory)
@@ -1151,10 +1982,15 @@ async def _execute_delete_driver_rank_override(
     driver_name: str,
     *,
     auth_context: AuthContext | None = None,
+    drivers: Sequence[DriverProfile] | None = None,
+    as_of_date: date | None = None,
+    event_id: str | None = None,
 ) -> bool:
-    """Case-insensitively deletes a driver's manual rank override if present."""
-    _require_explicit_manager(auth_context)
+    """Case-insensitively deletes a driver's manual rank override with D-008 locking and history."""
+    ctx = _require_explicit_manager(auth_context)
     clean_drv = _validate_driver_name(driver_name)
+
+    await _acquire_d008_system_lock(session)
 
     stmt = (
         select(DriverRankOverrideORM)
@@ -1166,6 +2002,16 @@ async def _execute_delete_driver_rank_override(
         return False
     await session.delete(existing)
     await session.flush()
+    from src.ranking_history_store import CAUSE_OVERRIDE_CHANGE
+
+    await _append_config_snapshot_in_session(
+        session,
+        cause=CAUSE_OVERRIDE_CHANGE,
+        auth_context=ctx,
+        drivers=drivers,
+        as_of_date=as_of_date,
+        event_id=event_id,
+    )
     return True
 
 
@@ -1173,6 +2019,9 @@ async def delete_driver_rank_override(
     driver_name: str,
     *,
     auth_context: AuthContext | None = None,
+    drivers: Sequence[DriverProfile] | None = None,
+    as_of_date: date | None = None,
+    event_id: str | None = None,
     session: AsyncSession | None = None,
     session_factory: SessionFactory | None = None,
 ) -> bool:
@@ -1181,7 +2030,12 @@ async def delete_driver_rank_override(
 
     async def _op(db: AsyncSession) -> bool:
         return await _execute_delete_driver_rank_override(
-            db, driver_name, auth_context=ctx
+            db,
+            driver_name,
+            auth_context=ctx,
+            drivers=drivers,
+            as_of_date=as_of_date,
+            event_id=event_id,
         )
 
     return await _run_write(_op, session=session, session_factory=session_factory)
@@ -1192,316 +2046,32 @@ async def delete_driver_rank_override(
 # ==============================================================================
 
 
-def _decode_meta_json_payload(
-    meta_row: ActiveScheduleMetadataORM | None,
-) -> dict[str, Any] | None:
-    if meta_row is None or not meta_row.grid_lookup_serialized:
-        return None
-    raw_dict = dict(meta_row.grid_lookup_serialized)
-    if PAYLOAD_JSON_KEY in raw_dict:
-        try:
-            decoded = json.loads(raw_dict[PAYLOAD_JSON_KEY])
-            return decoded if isinstance(decoded, dict) else None
-        except (TypeError, ValueError) as exc:
-            logger.warning(
-                "Skipping corrupt JSON payload in active_schedule_metadata id=%s: %s",
-                meta_row.id,
-                exc,
-            )
-            return None
-    return raw_dict
-
-
-def _ingest_serialized_grid_slots(
-    grid_serialized: Mapping[str, Any],
-    week1_start: date,
-    *,
-    start_dt: date,
-    end_dt: date,
-    scheduled_slots: dict[tuple[str, str, str], str],
-    callout_slots: dict[tuple[str, str, str], bool],
-) -> None:
-    """Collects scheduled and grid-only called-out shift slots within `[start_dt, end_dt]`."""
-    for raw_key, raw_occ in grid_serialized.items():
-        parts = str(raw_key).split("|")
-        if len(parts) != 3 or not parts[0].strip().lstrip("-").isdigit():
-            continue
-        day_idx = int(parts[0].strip())
-        if day_idx < 0:
-            continue
-        cal_dt = week1_start + timedelta(days=day_idx)
-        if not (start_dt <= cal_dt <= end_dt):
-            continue
-
-        occ_str = str(raw_occ or "").strip()
-        if not occ_str or (
-            is_synthetic_slot_status(occ_str) and not _is_called_out_cell(occ_str)
-        ):
-            continue
-
-        cal_iso = cal_dt.isoformat()
-        base_shift = normalize_raw_shift(parts[2])
-        if _is_called_out_cell(occ_str):
-            co_drv = normalize_driver_name(_extract_called_out_driver(occ_str)).strip()
-            if not co_drv:
-                continue
-            slot_key = (cal_iso, co_drv.lower(), base_shift)
-            scheduled_slots.setdefault(slot_key, co_drv)
-            callout_slots.setdefault(slot_key, False)
-        else:
-            norm_drv = normalize_driver_name(occ_str).strip()
-            if not norm_drv:
-                continue
-            slot_key = (cal_iso, norm_drv.lower(), base_shift)
-            scheduled_slots.setdefault(slot_key, norm_drv)
-
-
-def _ingest_serialized_block_dict(
-    block: Mapping[str, Any],
-    *,
-    start_dt: date,
-    end_dt: date,
-    scheduled_slots: dict[tuple[str, str, str], str],
-    callout_slots: dict[tuple[str, str, str], bool],
-) -> None:
-    cycle_raw = block.get("cycle_dates")
-    if not isinstance(cycle_raw, Mapping):
-        return
-    wk_start_raw = cycle_raw.get("week1_start")
-    if not isinstance(wk_start_raw, str) or len(wk_start_raw.strip()) < 10:
-        return
-    try:
-        wk_start = date.fromisoformat(wk_start_raw.strip()[:10])
-    except ValueError:
-        return
-
-    grid_raw = block.get("grid_lookup_serialized")
-    if isinstance(grid_raw, Mapping):
-        _ingest_serialized_grid_slots(
-            grid_raw,
-            wk_start,
-            start_dt=start_dt,
-            end_dt=end_dt,
-            scheduled_slots=scheduled_slots,
-            callout_slots=callout_slots,
-        )
-
-
 async def _load_db_attendance_summaries(
     session: AsyncSession,
     *,
     lookback_days: int = 60,
     as_of_date: date | None = None,
+    auth_context: AuthContext | None = None,
 ) -> dict[str, DriverAttendanceSummary]:
     """
     Aggregates per-driver attendance counts directly from DB tables (`D-013d`).
 
     Evaluates completed/current shifts strictly within `[end_dt - (lookback_days - 1), end_dt]`
     where `end_dt = as_of_date or get_hub_today()` (`include_future_cycle_days=False`).
+    Enforces fail-closed explicit manager authorization BEFORE any SQL query.
     Zero `st.session_state` access and zero nested `run_async()` calls.
     """
+    ctx = _require_explicit_manager(auth_context)
     end_dt = as_of_date if as_of_date is not None else get_hub_today()
     start_dt = end_dt - timedelta(days=max(1, int(lookback_days)) - 1)
-    start_iso = start_dt.isoformat()
-    end_iso = end_dt.isoformat()
 
-    # Keyed by (calendar_date_iso, driver_lower, base_shift) so same-day double shifts
-    # never clobber each other and vacated call-outs remain attributed to the original driver.
-    scheduled_slots: dict[tuple[str, str, str], str] = {}
-    callout_slots: dict[tuple[str, str, str], bool] = {}
-    tardy_slots: dict[tuple[str, str, str], bool] = {}
-
-    # 1. Primary active schedule assignments
-    assign_rows = (
-        (
-            await session.execute(
-                select(AssignmentRecordORM).where(
-                    AssignmentRecordORM.calendar_date >= start_iso,
-                    AssignmentRecordORM.calendar_date <= end_iso,
-                )
-            )
-        )
-        .scalars()
-        .all()
+    # 1-4. Canonical schedule slots + authoritative call-out & tardiness ledgers
+    ledger = await load_schedule_and_attendance_in_session(
+        session,
+        start_date=start_dt,
+        end_date=end_dt,
+        auth_context=ctx,
     )
-    for rec in assign_rows:
-        cal_iso = str(rec.calendar_date or "")[:10]
-        try:
-            cal_dt = date.fromisoformat(cal_iso)
-        except ValueError:
-            continue
-        if not (start_dt <= cal_dt <= end_dt):
-            continue
-        raw_drv = str(rec.driver or "").strip()
-        if not raw_drv or is_synthetic_slot_status(raw_drv):
-            continue
-        norm_drv = normalize_driver_name(raw_drv).strip()
-        if not norm_drv:
-            continue
-        slot_key = (cal_iso, norm_drv.lower(), normalize_raw_shift(rec.shift))
-        scheduled_slots.setdefault(slot_key, norm_drv)
-
-    # 2. Primary grid metadata (captures grid-only Called Out cells & non-table grid entries),
-    #    stacked published blocks, and archived cycle snapshots
-    cycle_cfg = await session.get(CycleDateConfigORM, 1)
-    meta_rows = (
-        (
-            await session.execute(
-                select(ActiveScheduleMetadataORM).where(
-                    ActiveScheduleMetadataORM.id.in_(
-                        (
-                            PRIMARY_ACTIVE_META_ID,
-                            STACKED_BLOCKS_META_ID,
-                            ARCHIVE_SNAPSHOTS_META_ID,
-                        )
-                    )
-                )
-            )
-        )
-        .scalars()
-        .all()
-    )
-    meta_by_id = {int(r.id): r for r in meta_rows}
-
-    primary_meta = meta_by_id.get(PRIMARY_ACTIVE_META_ID)
-    if (
-        primary_meta is not None
-        and cycle_cfg is not None
-        and isinstance(primary_meta.grid_lookup_serialized, Mapping)
-    ):
-        _ingest_serialized_grid_slots(
-            primary_meta.grid_lookup_serialized,
-            cycle_cfg.week1_start,
-            start_dt=start_dt,
-            end_dt=end_dt,
-            scheduled_slots=scheduled_slots,
-            callout_slots=callout_slots,
-        )
-
-    stacked_wrapper = _decode_meta_json_payload(meta_by_id.get(STACKED_BLOCKS_META_ID))
-    if isinstance(stacked_wrapper, Mapping) and isinstance(
-        stacked_wrapper.get("blocks"), list
-    ):
-        for blk in stacked_wrapper["blocks"]:
-            if isinstance(blk, Mapping):
-                _ingest_serialized_block_dict(
-                    blk,
-                    start_dt=start_dt,
-                    end_dt=end_dt,
-                    scheduled_slots=scheduled_slots,
-                    callout_slots=callout_slots,
-                )
-
-    ingested_archive_record_ids: set[str] = set()
-    archive_map = _decode_meta_json_payload(meta_by_id.get(ARCHIVE_SNAPSHOTS_META_ID))
-    if isinstance(archive_map, Mapping):
-        nested_snapshots = archive_map.get("snapshots")
-        snapshot_entries: Mapping[str, Any] = (
-            nested_snapshots if isinstance(nested_snapshots, Mapping) else archive_map
-        )
-        for rec_id, snap in snapshot_entries.items():
-            if isinstance(snap, Mapping):
-                ingested_archive_record_ids.add(str(rec_id))
-                _ingest_serialized_block_dict(
-                    snap,
-                    start_dt=start_dt,
-                    end_dt=end_dt,
-                    scheduled_slots=scheduled_slots,
-                    callout_slots=callout_slots,
-                )
-
-    # 2b. HistoricalCycleRecordORM fallback for archived cycles without an `id=4` snapshot
-    hist_rows = (
-        (await session.execute(select(HistoricalCycleRecordORM))).scalars().all()
-    )
-    for hist in hist_rows:
-        if hist.record_id in ingested_archive_record_ids:
-            continue
-        hist_grid: dict[str, str] = (
-            {
-                f"{c.day_idx}|{c.vehicle_id}|{c.shift}": c.assigned_value
-                for c in hist.grid_cell_rows
-            }
-            if hist.grid_cell_rows
-            else dict(hist.grid_lookup_serialized or {})
-        )
-        if not hist_grid:
-            continue
-        hist_start = _parse_start_date_from_cycle_label(hist.cycle_label, hist.saved_at)
-        _ingest_serialized_grid_slots(
-            hist_grid,
-            hist_start,
-            start_dt=start_dt,
-            end_dt=end_dt,
-            scheduled_slots=scheduled_slots,
-            callout_slots=callout_slots,
-        )
-
-    # 3. Authoritative DB call-out ledger (oldest -> newest so latest decision wins deterministically)
-    co_rows = (
-        (
-            await session.execute(
-                select(CallOutRecordORM)
-                .where(
-                    CallOutRecordORM.calendar_date >= start_iso,
-                    CallOutRecordORM.calendar_date <= end_iso,
-                )
-                .order_by(
-                    CallOutRecordORM.created_at.asc(),
-                    CallOutRecordORM.id.asc(),
-                )
-            )
-        )
-        .scalars()
-        .all()
-    )
-    for co in co_rows:
-        cal_iso = str(co.calendar_date or "")[:10]
-        try:
-            cal_dt = date.fromisoformat(cal_iso)
-        except ValueError:
-            continue
-        if not (start_dt <= cal_dt <= end_dt):
-            continue
-        norm_drv = normalize_driver_name(co.driver).strip()
-        if not norm_drv:
-            continue
-        slot_key = (cal_iso, norm_drv.lower(), normalize_raw_shift(co.shift))
-        scheduled_slots[slot_key] = norm_drv
-        callout_slots[slot_key] = bool(co.is_excused)
-
-    # 4. Authoritative DB tardiness ledger (oldest -> newest so latest decision wins deterministically)
-    td_rows = (
-        (
-            await session.execute(
-                select(TardinessRecordORM)
-                .where(
-                    TardinessRecordORM.calendar_date >= start_iso,
-                    TardinessRecordORM.calendar_date <= end_iso,
-                )
-                .order_by(
-                    TardinessRecordORM.created_at.asc(),
-                    TardinessRecordORM.id.asc(),
-                )
-            )
-        )
-        .scalars()
-        .all()
-    )
-    for td in td_rows:
-        cal_iso = str(td.calendar_date or "")[:10]
-        try:
-            cal_dt = date.fromisoformat(cal_iso)
-        except ValueError:
-            continue
-        if not (start_dt <= cal_dt <= end_dt):
-            continue
-        norm_drv = normalize_driver_name(td.driver).strip()
-        if not norm_drv:
-            continue
-        slot_key = (cal_iso, norm_drv.lower(), normalize_raw_shift(td.shift))
-        scheduled_slots.setdefault(slot_key, norm_drv)
-        tardy_slots[slot_key] = bool(td.is_excused)
 
     # 5. Aggregate per driver
     display_by_lower: dict[str, str] = {}
@@ -1511,18 +2081,18 @@ async def _load_db_attendance_summaries(
     unexcused_td_counts: dict[str, int] = {}
     excused_td_counts: dict[str, int] = {}
 
-    for (_cal_iso, drv_lower, _shf), drv_display in scheduled_slots.items():
+    for (_cal_iso, drv_lower, _shf), drv_display in ledger.scheduled_slots.items():
         display_by_lower.setdefault(drv_lower, drv_display)
         sched_counts[drv_lower] = sched_counts.get(drv_lower, 0) + 1
 
-    for (_cal_iso, drv_lower, _shf), is_excused in callout_slots.items():
-        if is_excused:
+    for (_cal_iso, drv_lower, _shf), co_ev in ledger.callout_events_by_slot.items():
+        if co_ev.is_excused:
             excused_co_counts[drv_lower] = excused_co_counts.get(drv_lower, 0) + 1
         else:
             unexcused_co_counts[drv_lower] = unexcused_co_counts.get(drv_lower, 0) + 1
 
-    for (_cal_iso, drv_lower, _shf), is_excused in tardy_slots.items():
-        if is_excused:
+    for (_cal_iso, drv_lower, _shf), td_ev in ledger.tardiness_events_by_slot.items():
+        if td_ev.is_excused:
             excused_td_counts[drv_lower] = excused_td_counts.get(drv_lower, 0) + 1
         else:
             unexcused_td_counts[drv_lower] = unexcused_td_counts.get(drv_lower, 0) + 1
@@ -1549,14 +2119,349 @@ async def load_db_attendance_summaries(
     session_factory: SessionFactory | None = None,
 ) -> dict[str, DriverAttendanceSummary]:
     """Manager-only `_bg_loop`-safe loader for lookback DB attendance summaries (`D-013d`)."""
-    _require_explicit_manager(auth_context)
+    ctx = _require_explicit_manager(auth_context)
 
     async def _op(db: AsyncSession) -> dict[str, DriverAttendanceSummary]:
         return await _load_db_attendance_summaries(
-            db, lookback_days=lookback_days, as_of_date=as_of_date
+            db,
+            lookback_days=lookback_days,
+            as_of_date=as_of_date,
+            auth_context=ctx,
         )
 
     return await _run_read(_op, session=session, session_factory=session_factory)
+
+
+@dataclass(frozen=True)
+class ScorecardDataStateSnapshot:
+    """Read-only scalar row-version snapshot of scorecard tables in `window` for consent binding."""
+
+    shift_rows: tuple[tuple[object, ...], ...] = ()
+    exception_rows: tuple[tuple[object, ...], ...] = ()
+    driver_summary_rows: tuple[tuple[object, ...], ...] = ()
+
+
+@dataclass(frozen=True)
+class RankingEvaluationInputs:
+    """Single-session inputs loaded for evaluating legacy and/or scorecard rankings."""
+
+    as_of_date: date
+    window: DateWindow
+    policy: RankingPolicyConfig
+    metrics: list[RankingMetricSpec]
+    custom_values: dict[tuple[str, str], float]
+    overrides: list[DriverRankOverride]
+    attendance_by_driver: dict[str, DriverAttendanceSummary]
+    scorecard_inputs: dict[str, ScorecardMetricInputsDTO] | None = None
+    scorecard_data_state: ScorecardDataStateSnapshot | None = None
+
+
+async def _load_scorecard_data_state_in_session(
+    db: AsyncSession,
+    *,
+    window: DateWindow,
+) -> ScorecardDataStateSnapshot:
+    """Loads O(1)-query scalar row/version state for shifts, exceptions, and CSV 1 summaries.
+
+    Strictly read-only (`SELECT` only), zero per-driver fan-out, and excludes all free-text
+    notes/reasons/addresses so consent fingerprints bind exact row versions without PII.
+    """
+    shift_result = (
+        await db.execute(
+            select(
+                SamsaraShiftRecordORM.id,
+                SamsaraShiftRecordORM.canonical_driver_key,
+                SamsaraShiftRecordORM.shift_date,
+                SamsaraShiftRecordORM.natural_shift_key,
+                SamsaraShiftRecordORM.driving_seconds,
+                SamsaraShiftRecordORM.break_seconds,
+                SamsaraShiftRecordORM.speeding_seconds,
+                SamsaraShiftRecordORM.on_duty_seconds,
+                SamsaraShiftRecordORM.speed_tracked_seconds,
+                SamsaraShiftRecordORM.duty_record_incomplete,
+                SamsaraShiftRecordORM.source_import_batch_id,
+                SamsaraShiftRecordORM.last_updated_batch_id,
+                SamsaraShiftRecordORM.version,
+            )
+            .where(
+                SamsaraShiftRecordORM.shift_date >= window.start_date,
+                SamsaraShiftRecordORM.shift_date <= window.end_date,
+            )
+            .order_by(SamsaraShiftRecordORM.id.asc())
+        )
+    ).all()
+    shift_rows = tuple(
+        (
+            int(r[0]),
+            str(r[1]),
+            r[2].isoformat(),
+            str(r[3]),
+            int(r[4]),
+            int(r[5]),
+            int(r[6]),
+            int(r[7]) if r[7] is not None else None,
+            int(r[8]) if r[8] is not None else None,
+            bool(r[9]),
+            int(r[10]),
+            int(r[11]),
+            int(r[12]),
+        )
+        for r in shift_result
+    )
+
+    exc_result = (
+        await db.execute(
+            select(
+                PerformanceExceptionORM.id,
+                PerformanceExceptionORM.canonical_driver_key,
+                PerformanceExceptionORM.shift_date,
+                PerformanceExceptionORM.samsara_shift_record_id,
+                PerformanceExceptionORM.logical_shift_key,
+                PerformanceExceptionORM.category,
+                PerformanceExceptionORM.is_excused,
+                PerformanceExceptionORM.exclude_from_attendance,
+                PerformanceExceptionORM.exclude_from_punctuality,
+                PerformanceExceptionORM.exclude_from_drive_time,
+                PerformanceExceptionORM.exclude_from_target_rate,
+                PerformanceExceptionORM.exclude_from_incomplete_rate,
+                PerformanceExceptionORM.is_active,
+                PerformanceExceptionORM.version,
+            )
+            .where(
+                PerformanceExceptionORM.shift_date >= window.start_date,
+                PerformanceExceptionORM.shift_date <= window.end_date,
+            )
+            .order_by(PerformanceExceptionORM.id.asc())
+        )
+    ).all()
+    exception_rows = tuple(
+        (
+            int(r[0]),
+            str(r[1]),
+            r[2].isoformat(),
+            int(r[3]) if r[3] is not None else None,
+            str(r[4]) if r[4] is not None else None,
+            str(r[5]),
+            bool(r[6]),
+            bool(r[7]),
+            bool(r[8]),
+            bool(r[9]),
+            bool(r[10]),
+            bool(r[11]),
+            bool(r[12]),
+            int(r[13]),
+        )
+        for r in exc_result
+    )
+
+    summary_result = (
+        await db.execute(
+            select(
+                SamsaraDriverSummaryORM.id,
+                SamsaraDriverSummaryORM.batch_id,
+                SamsaraImportBatchORM.version,
+                SamsaraDriverSummaryORM.source_identity_key,
+                SamsaraDriverSummaryORM.resolved_driver_key,
+                SamsaraDriverSummaryORM.total_shifts_worked,
+                SamsaraDriverSummaryORM.total_drive_seconds,
+                SamsaraDriverSummaryORM.pooled_speeding_pct,
+                SamsaraDriverSummaryORM.speeding_pct_precision,
+                SamsaraDriverSummaryORM.validation_result,
+                SamsaraDriverSummaryORM.covered_row_fingerprint,
+            )
+            .join(
+                SamsaraImportBatchORM,
+                SamsaraDriverSummaryORM.batch_id == SamsaraImportBatchORM.id,
+            )
+            .where(
+                SamsaraImportBatchORM.status == "committed",
+                SamsaraDriverSummaryORM.window_start_date == window.start_date,
+                SamsaraDriverSummaryORM.window_end_date == window.end_date,
+            )
+            .order_by(SamsaraDriverSummaryORM.id.asc())
+        )
+    ).all()
+    quant = Decimal("0.0001")
+    driver_summary_rows = tuple(
+        (
+            int(r[0]),
+            int(r[1]),
+            int(r[2]),
+            str(r[3]),
+            str(r[4]) if r[4] is not None else None,
+            int(r[5]),
+            int(r[6]),
+            str(Decimal(str(r[7])).quantize(quant)) if r[7] is not None else None,
+            int(r[8]),
+            str(r[9]),
+            str(r[10]) if r[10] is not None else None,
+        )
+        for r in summary_result
+    )
+
+    return ScorecardDataStateSnapshot(
+        shift_rows=shift_rows,
+        exception_rows=exception_rows,
+        driver_summary_rows=driver_summary_rows,
+    )
+
+
+async def load_ranking_inputs_in_session(
+    db: AsyncSession,
+    drivers: Sequence[DriverProfile],
+    *,
+    auth_context: AuthContext | None,
+    as_of_date: date | None = None,
+    seed_defaults: bool = False,
+    attendance_by_driver: Mapping[str, DriverAttendanceSummary] | None = None,
+    policy_override: RankingPolicyConfig | None = None,
+    include_scorecard_inputs: bool | None = None,
+    include_scorecard_state: bool = False,
+) -> RankingEvaluationInputs:
+    """Loads all persisted ranking inputs over ONE DB session and single cutoff date.
+
+    - Enforces explicit Dispatch Manager authorization BEFORE any SQL.
+    - Resolves `effective_as_of` once so Stage 1 attendance and Stage 2 scorecard
+      inputs share the exact same cutoff window.
+    - Queries Samsara scorecard tables ONLY when `include_scorecard_inputs` is True
+      (or when `include_scorecard_inputs is None` and `policy.use_scorecard_ranking_inputs`
+      is True).
+    - Optionally loads O(1) scalar row-version state (`scorecard_data_state`) when
+      `include_scorecard_state=True` for consent fingerprint binding.
+    """
+    ctx = _require_explicit_manager(auth_context)
+    if as_of_date is not None and (
+        not isinstance(as_of_date, date) or isinstance(as_of_date, datetime)
+    ):
+        raise TypeError(
+            f"as_of_date must be datetime.date or None, got {type(as_of_date).__name__}"
+        )
+    if policy_override is not None and not isinstance(
+        policy_override, RankingPolicyConfig
+    ):
+        raise TypeError(
+            "policy_override must be RankingPolicyConfig or None, "
+            f"got {type(policy_override).__name__}"
+        )
+
+    driver_list = list(drivers)
+    effective_as_of = as_of_date if as_of_date is not None else get_hub_today()
+
+    policy = (
+        policy_override
+        if policy_override is not None
+        else await _execute_get_ranking_policy(
+            db, auth_context=ctx, seed_if_missing=seed_defaults
+        )
+    )
+    window = DateWindow(
+        start_date=effective_as_of
+        - timedelta(days=max(1, int(policy.lookback_days)) - 1),
+        end_date=effective_as_of,
+    )
+    metrics = _resolve_read_only_metrics(
+        await _execute_list_ranking_metrics(
+            db, auth_context=ctx, seed_defaults=seed_defaults
+        )
+    )
+    custom_values = await _execute_list_driver_ranking_values(db, auth_context=ctx)
+    overrides = await _execute_list_driver_rank_overrides(db, auth_context=ctx)
+    attendance: dict[str, DriverAttendanceSummary] = (
+        dict(attendance_by_driver)
+        if attendance_by_driver is not None
+        else await _load_db_attendance_summaries(
+            db,
+            lookback_days=policy.lookback_days,
+            as_of_date=effective_as_of,
+            auth_context=ctx,
+        )
+    )
+    should_load_scorecard = (
+        policy.use_scorecard_ranking_inputs
+        if include_scorecard_inputs is None
+        else bool(include_scorecard_inputs)
+    )
+    scorecard_inputs: dict[str, ScorecardMetricInputsDTO] | None = None
+    if should_load_scorecard:
+        _, scorecard_inputs = await load_scorecard_ranking_inputs_in_session(
+            db,
+            drivers=driver_list,
+            auth_context=ctx,
+            as_of_date=effective_as_of,
+            lookback_days=policy.lookback_days,
+            policy_override=policy.to_performance_policy(),
+            tardy_weight_override=policy.tardy_weight,
+        )
+    scorecard_data_state: ScorecardDataStateSnapshot | None = None
+    if include_scorecard_state:
+        scorecard_data_state = await _load_scorecard_data_state_in_session(
+            db, window=window
+        )
+    return RankingEvaluationInputs(
+        as_of_date=effective_as_of,
+        window=window,
+        policy=policy,
+        metrics=metrics,
+        custom_values=custom_values,
+        overrides=overrides,
+        attendance_by_driver=attendance,
+        scorecard_inputs=scorecard_inputs,
+        scorecard_data_state=scorecard_data_state,
+    )
+
+
+async def _load_and_evaluate_rankings_in_session(
+    db: AsyncSession,
+    drivers: Sequence[DriverProfile],
+    *,
+    auth_context: AuthContext,
+    as_of_date: date | None = None,
+    seed_defaults: bool = False,
+    attendance_by_driver: Mapping[str, DriverAttendanceSummary] | None = None,
+    policy_override: RankingPolicyConfig | None = None,
+) -> tuple[
+    RankingPolicyConfig,
+    list[RankingMetricSpec],
+    dict[tuple[str, str], float],
+    list[DriverRankOverride],
+    dict[str, DriverAttendanceSummary],
+    dict[str, DriverRankingSnapshot],
+]:
+    """Loads persisted ranking inputs and evaluates snapshots in one DB session.
+
+    Resolves `effective_as_of` once per session so Stage 1 attendance and Stage 2
+    scorecard inputs share the exact same cutoff date. Queries Samsara scorecard
+    tables via `load_scorecard_ranking_inputs_in_session` ONLY when
+    `policy.use_scorecard_ranking_inputs` is True.
+    """
+    driver_list = list(drivers)
+    inputs = await load_ranking_inputs_in_session(
+        db,
+        driver_list,
+        auth_context=auth_context,
+        as_of_date=as_of_date,
+        seed_defaults=seed_defaults,
+        attendance_by_driver=attendance_by_driver,
+        policy_override=policy_override,
+        include_scorecard_inputs=None,
+    )
+    snapshots = evaluate_driver_rankings(
+        driver_list,
+        policy=inputs.policy,
+        metrics=inputs.metrics,
+        attendance_by_driver=inputs.attendance_by_driver,
+        custom_values=inputs.custom_values,
+        overrides=inputs.overrides,
+        scorecard_inputs=inputs.scorecard_inputs,
+    )
+    return (
+        inputs.policy,
+        inputs.metrics,
+        inputs.custom_values,
+        inputs.overrides,
+        inputs.attendance_by_driver,
+        snapshots,
+    )
 
 
 async def compute_live_ranking_snapshots_db(
@@ -1576,8 +2481,8 @@ async def compute_live_ranking_snapshots_db(
     - Performs read-only DB queries (no uncommitted seed writes, zero `st.session_state`,
       zero nested `run_async()`), falling back to in-memory default policy/built-in metrics
       if ranking tables have not been seeded yet.
-    - Accepts an optional `attendance_by_driver` hook so callers or Wave 3 Track A Task 6
-      can supply pre-aggregated attendance summaries without altering the store contract.
+    - Routes through the same unified same-session evaluation path as
+      `load_rankings_bundle_db` so live solves and rankings views evaluate identical inputs.
     """
     ctx = _require_explicit_manager(auth_context)
     driver_list = list(drivers)
@@ -1585,37 +2490,16 @@ async def compute_live_ranking_snapshots_db(
         return {}
 
     async def _op(db: AsyncSession) -> dict[str, DriverRankingSnapshot]:
-        policy = (
-            policy_override
-            if policy_override is not None
-            else await _execute_get_ranking_policy(
-                db, auth_context=ctx, seed_if_missing=False
-            )
-        )
-        metrics = _resolve_read_only_metrics(
-            await _execute_list_ranking_metrics(
-                db, auth_context=ctx, seed_defaults=False
-            )
-        )
-        custom_values = await _execute_list_driver_ranking_values(db, auth_context=ctx)
-        overrides = await _execute_list_driver_rank_overrides(db, auth_context=ctx)
-        attendance = (
-            attendance_by_driver
-            if attendance_by_driver is not None
-            else await _load_db_attendance_summaries(
-                db,
-                lookback_days=policy.lookback_days,
-                as_of_date=as_of_date,
-            )
-        )
-        return evaluate_driver_rankings(
+        _, _, _, _, _, snapshots = await _load_and_evaluate_rankings_in_session(
+            db,
             driver_list,
-            policy=policy,
-            metrics=metrics,
-            attendance_by_driver=attendance,
-            custom_values=custom_values,
-            overrides=overrides,
+            auth_context=ctx,
+            as_of_date=as_of_date,
+            seed_defaults=False,
+            attendance_by_driver=attendance_by_driver,
+            policy_override=policy_override,
         )
+        return snapshots
 
     return await _run_read(_op, session=session, session_factory=session_factory)
 
@@ -1625,23 +2509,42 @@ async def apply_driver_ranking_value_changes(
     deletes: Sequence[tuple[str, str]],
     *,
     auth_context: AuthContext | None = None,
+    drivers: Sequence[DriverProfile] | None = None,
+    as_of_date: date | None = None,
+    event_id: str | None = None,
     session: AsyncSession | None = None,
     session_factory: SessionFactory | None = None,
 ) -> dict[tuple[str, str], float]:
-    """Atomically applies custom ranking value upserts and deletes in one transaction."""
+    """Atomically applies custom ranking value upserts and deletes with at most one snapshot."""
     ctx = _require_explicit_manager(auth_context)
 
     async def _op(db: AsyncSession) -> dict[tuple[str, str], float]:
-        persisted = (
-            await _execute_bulk_upsert_driver_ranking_values(
+        if not upserts and not deletes:
+            return {}
+        await _acquire_d008_system_lock(db)
+        persisted, upserts_changed = (
+            await _apply_bulk_upsert_driver_ranking_values_in_session(
                 db, upserts, auth_context=ctx
             )
             if upserts
-            else {}
+            else ({}, False)
         )
+        deletes_changed = False
         for drv_name, metric_key in deletes:
-            await _execute_delete_driver_ranking_value(
+            deleted = await _apply_delete_driver_ranking_value_in_session(
                 db, drv_name, metric_key, auth_context=ctx
+            )
+            deletes_changed = deletes_changed or deleted
+        if upserts_changed or deletes_changed:
+            from src.ranking_history_store import CAUSE_VALUE_CHANGE
+
+            await _append_config_snapshot_in_session(
+                db,
+                cause=CAUSE_VALUE_CHANGE,
+                auth_context=ctx,
+                drivers=drivers,
+                as_of_date=as_of_date,
+                event_id=event_id,
             )
         return persisted
 
@@ -1678,28 +2581,13 @@ async def load_rankings_bundle_db(
         dict[str, DriverAttendanceSummary],
         dict[str, DriverRankingSnapshot],
     ]:
-        policy = await _execute_get_ranking_policy(
-            db, auth_context=ctx, seed_if_missing=seed_defaults
-        )
-        metrics = _resolve_read_only_metrics(
-            await _execute_list_ranking_metrics(
-                db, auth_context=ctx, seed_defaults=seed_defaults
-            )
-        )
-        custom_values = await _execute_list_driver_ranking_values(db, auth_context=ctx)
-        overrides = await _execute_list_driver_rank_overrides(db, auth_context=ctx)
-        attendance = await _load_db_attendance_summaries(
-            db, lookback_days=policy.lookback_days, as_of_date=as_of_date
-        )
-        snapshots = evaluate_driver_rankings(
+        return await _load_and_evaluate_rankings_in_session(
+            db,
             driver_list,
-            policy=policy,
-            metrics=metrics,
-            attendance_by_driver=attendance,
-            custom_values=custom_values,
-            overrides=overrides,
+            auth_context=ctx,
+            as_of_date=as_of_date,
+            seed_defaults=seed_defaults,
         )
-        return policy, metrics, custom_values, overrides, attendance, snapshots
 
     if seed_defaults:
         return await _run_write(_op, session=session, session_factory=session_factory)

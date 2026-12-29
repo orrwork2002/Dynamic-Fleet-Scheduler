@@ -505,6 +505,7 @@ def _render_top_hub_banner() -> None:
     import html
 
     from src.auth import _is_manager_authenticated
+    from src.schedule_block_windows import analyze_published_block_coverage
     from src.schedule_manager import _get_published_schedule_blocks
 
     is_mgr = _is_manager_authenticated()
@@ -519,11 +520,19 @@ def _render_top_hub_banner() -> None:
     total_vans = len(res.fleet) if res else 7
     total_drivers = len(res.driver_profiles) if res else 18
 
-    badges_html = f'<span class="hub-pill hub-pill-cycle">📅 Active Cycle: {cyc_str}</span>'
+    badges_html = (
+        f'<span class="hub-pill hub-pill-cycle">📅 Active Cycle: {cyc_str}</span>'
+    )
     if num_blocks > 1:
-        badges_html += f'<span class="hub-pill hub-pill-multiblock">📚 {num_blocks} Published Blocks ({num_blocks * 2} Weeks Live)</span>'
+        cov_summary = analyze_published_block_coverage(published_blocks)
+        badges_html += (
+            f'<span class="hub-pill hub-pill-multiblock">📚 {num_blocks} Published Blocks '
+            f"({html.escape(cov_summary.coverage_label)} Live{html.escape(cov_summary.short_status_suffix)})</span>"
+        )
     if is_mgr and has_draft:
-        badges_html += '<span class="hub-pill hub-pill-draft">🧪 Draft Sandbox Active</span>'
+        badges_html += (
+            '<span class="hub-pill hub-pill-draft">🧪 Draft Sandbox Active</span>'
+        )
     if is_mgr:
         badges_html += '<span class="hub-pill hub-pill-manager">🔓 Manager Mode (Full Control)</span>'
     else:

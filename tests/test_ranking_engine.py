@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import ast
+from datetime import UTC, time
+from decimal import Decimal
 from pathlib import Path
+from typing import Any, cast
 
 import pytest
 
 from src.models import DriverProfile
+from src.performance_models import PerformancePolicyConfig
 from src.ranking_engine import (
     BUILTIN_METRIC_ATTENDANCE_RELIABILITY,
     BUILTIN_METRIC_AVAIL_DAYS,
@@ -969,3 +973,301 @@ def test_alias_driver_names_resolve_attendance_custom_stats_overrides_and_csv_ex
         custom_values={("Avery", "shifts_finished_early"): 80.0},
     )
     assert "Avry,80," in csv_out
+
+
+def test_legacy_9f24a9c_golden_characterization_oracle() -> None:
+    """Task 1 golden oracle freezing legacy `9f24a9c` 50/30/20 defaults, imputation, zero-spread, tiers, pins, and active-only membership."""
+    # 1. Default 50/30/20 metrics, available_days_per_wk=0.0 inactive, attendance_reliability_pct excluded
+    default_metrics = get_default_ranking_metrics()
+    assert [
+        (
+            m.metric_key,
+            m.weight,
+            m.direction,
+            m.normalization_mode,
+            m.is_builtin,
+            m.is_active,
+        )
+        for m in default_metrics
+    ] == [
+        (
+            "shifts_finished_early",
+            50.0,
+            DIRECTION_LOWER_IS_BETTER,
+            NORM_MODE_PERCENT_0_100,
+            False,
+            True,
+        ),
+        (
+            BUILTIN_METRIC_ON_TIME,
+            30.0,
+            DIRECTION_HIGHER_IS_BETTER,
+            NORM_MODE_PERCENT_0_100,
+            True,
+            True,
+        ),
+        (
+            "speed_percentage",
+            20.0,
+            DIRECTION_LOWER_IS_BETTER,
+            NORM_MODE_FLEET_MINMAX,
+            False,
+            True,
+        ),
+        (
+            BUILTIN_METRIC_AVAIL_DAYS,
+            0.0,
+            DIRECTION_HIGHER_IS_BETTER,
+            NORM_MODE_FLEET_MINMAX,
+            True,
+            False,
+        ),
+        (
+            BUILTIN_METRIC_ATTENDANCE_RELIABILITY,
+            0.0,
+            DIRECTION_HIGHER_IS_BETTER,
+            NORM_MODE_PERCENT_0_100,
+            True,
+            False,
+        ),
+    ]
+
+    # 2. Multi-driver golden fixture: active AM/PM + inactive outlier + Tier 1 / Grace / Tier 2 + median imputation + pin
+    drivers = [
+        _make_driver(
+            "Alice", shift_type="Morning", min_wkly=3, max_wkly=5, hard_min_wkly=2
+        ),
+        _make_driver(
+            "Bob", shift_type="Morning", min_wkly=3, max_wkly=5, hard_min_wkly=2
+        ),
+        _make_driver(
+            "Cara", shift_type="Morning", min_wkly=3, max_wkly=5, hard_min_wkly=2
+        ),
+        _make_driver(
+            "Dana", shift_type="Morning", min_wkly=3, max_wkly=5, hard_min_wkly=1
+        ),
+        _make_driver(
+            "Evan", shift_type="Afternoon", min_wkly=3, max_wkly=5, hard_min_wkly=2
+        ),
+        DriverProfile(
+            name="GhostInactive",
+            shift_type="Morning",
+            status="Inactive",
+            avail_days_per_wk=7,
+            min_wkly=3,
+            max_wkly=5,
+            target_2wk=8,
+            target_w1=4,
+            target_w2=4,
+            available_weekdays=[0, 1, 2, 3, 4, 5, 6],
+            hard_min_wkly=2,
+        ),
+    ]
+    attendance = {
+        "Alice": DriverAttendanceSummary(
+            "Alice",
+            total_scheduled_shifts=20,
+            unexcused_callouts=0,
+            unexcused_tardies=0,
+        ),  # 100% rel, 100% on-time -> Tier 1
+        "Bob": DriverAttendanceSummary(
+            "Bob", total_scheduled_shifts=20, unexcused_callouts=1, unexcused_tardies=0
+        ),  # 95% rel, 100% on-time -> Tier 1
+        "Cara": DriverAttendanceSummary(
+            "Cara", total_scheduled_shifts=4, unexcused_callouts=2, unexcused_tardies=0
+        ),  # 50% rel, <5 eff shifts -> Tier 1 Grace
+        "Dana": DriverAttendanceSummary(
+            "Dana", total_scheduled_shifts=20, unexcused_callouts=3, unexcused_tardies=2
+        ),  # (3 + 1)/20 = 20% penalty -> 80% rel -> Tier 2; worked=17, 2 tardies -> 88.24% on-time
+        "Evan": DriverAttendanceSummary(
+            "Evan", total_scheduled_shifts=10, unexcused_callouts=0, unexcused_tardies=1
+        ),  # 95% rel, 90% on-time -> Tier 1
+    }
+    # Bob & Cara missing custom values -> imputed to active fleet medians (early median=10.0, speed median=2.0)
+    custom_values = {
+        ("Alice", "shifts_finished_early"): 10.0,
+        ("Dana", "shifts_finished_early"): 0.0,
+        ("Evan", "shifts_finished_early"): 20.0,
+        ("Alice", "speed_percentage"): 2.0,
+        ("Dana", "speed_percentage"): 0.0,
+        ("Evan", "speed_percentage"): 4.0,
+        ("GhostInactive", "shifts_finished_early"): 99.0,
+        ("GhostInactive", "speed_percentage"): 99.0,
+    }
+    # Pin Tier 2 Dana to #1 on Morning: must pin final_shift_rank ONLY without altering tier or Tier 2 bounds
+    overrides = [
+        DriverRankOverride("Dana", manual_rank=1, override_reason="Golden pin check")
+    ]
+
+    snaps = evaluate_driver_rankings(
+        drivers,
+        metrics=default_metrics,
+        attendance_by_driver=attendance,
+        custom_values=custom_values,
+        overrides=overrides,
+    )
+
+    assert set(snaps.keys()) == {"Alice", "Bob", "Cara", "Dana", "Evan"}
+    assert "GhostInactive" not in snaps
+
+    # Golden oracle: (tier, in_grace, eff_min, eff_max, rel_pct, on_time_pct, score, computed_rank, final_rank)
+    golden_oracle: dict[
+        str, tuple[int, bool, int, int, float, float, float, int, int]
+    ] = {
+        "Alice": (1, False, 3, 5, 100.0, 100.0, 85.0, 1, 2),
+        "Bob": (1, False, 3, 5, 95.0, 100.0, 85.0, 2, 3),
+        "Cara": (1, True, 3, 5, 50.0, 100.0, 85.0, 3, 4),
+        "Dana": (2, False, 2, 3, 80.0, 88.24, 96.472, 4, 1),
+        "Evan": (1, False, 3, 5, 95.0, 90.0, 67.0, 1, 1),
+    }
+    observed = {
+        name: (
+            s.tier,
+            s.in_grace_period,
+            s.eff_min_wkly,
+            s.eff_max_wkly,
+            s.attendance_reliability_pct,
+            s.on_time_pct,
+            s.composite_score,
+            s.computed_shift_rank,
+            s.final_shift_rank,
+        )
+        for name, s in snaps.items()
+    }
+    assert observed == golden_oracle
+
+    # Verify median imputation provenance on Bob (missing both custom metrics)
+    bob_contribs = {c.metric_key: c for c in snaps["Bob"].metric_contributions}
+    assert bob_contribs["shifts_finished_early"].was_imputed is True
+    assert bob_contribs["shifts_finished_early"].imputed_value == 10.0
+    assert bob_contribs["shifts_finished_early"].status == "imputed"
+    assert bob_contribs["speed_percentage"].was_imputed is True
+    assert bob_contribs["speed_percentage"].imputed_value == 2.0
+    assert bob_contribs["speed_percentage"].status == "imputed"
+    assert (
+        bob_contribs[BUILTIN_METRIC_ATTENDANCE_RELIABILITY].status
+        == "excluded_tier_gate"
+    )
+    assert bob_contribs[BUILTIN_METRIC_AVAIL_DAYS].status == "disabled"
+
+    # 3. Zero-spread fleet_minmax produces neutral 50.0 with status="zero_spread"
+    zero_spread_snaps = evaluate_driver_rankings(
+        drivers[:2],
+        metrics=default_metrics,
+        attendance_by_driver=attendance,
+        custom_values={
+            ("Alice", "shifts_finished_early"): 10.0,
+            ("Bob", "shifts_finished_early"): 10.0,
+            ("Alice", "speed_percentage"): 2.5,
+            ("Bob", "speed_percentage"): 2.5,
+        },
+    )
+    assert (
+        zero_spread_snaps["Alice"].normalized_metric_scores["speed_percentage"] == 50.0
+    )
+    assert zero_spread_snaps["Bob"].normalized_metric_scores["speed_percentage"] == 50.0
+    alice_zs = next(
+        c
+        for c in zero_spread_snaps["Alice"].metric_contributions
+        if c.metric_key == "speed_percentage"
+    )
+    assert alice_zs.status == "zero_spread"
+
+
+def test_ranking_policy_d014_defaults_and_to_performance_policy() -> None:
+    """Verifies all 12 D-014 fields default accurately and convert cleanly to `PerformancePolicyConfig`."""
+    policy = RankingPolicyConfig()
+    assert policy.use_scorecard_ranking_inputs is False
+    assert policy.driving_target_minutes == 390
+    assert policy.min_performance_shifts == 5
+    assert policy.morning_shift_start_time == time(6, 0)
+    assert policy.afternoon_shift_start_time == time(14, 30)
+    assert policy.shift_midpoint_cutoff_time == time(12, 0)
+    assert policy.short_shift_display_minutes == 360
+    assert policy.scorecard_drive_weight == Decimal(50)
+    assert policy.scorecard_on_time_weight == Decimal(30)
+    assert policy.scorecard_speed_weight == Decimal(20)
+    assert policy.scorecard_target_weight == Decimal(0)
+    assert policy.scorecard_incomplete_weight == Decimal(0)
+    assert policy.to_performance_policy() == PerformancePolicyConfig()
+
+    custom = RankingPolicyConfig(
+        use_scorecard_ranking_inputs=True,
+        driving_target_minutes=405,
+        min_performance_shifts=7,
+        morning_shift_start_time=time(5, 30),
+        shift_midpoint_cutoff_time=time(11, 45),
+        afternoon_shift_start_time=time(15, 0),
+        short_shift_display_minutes=345,
+        scorecard_drive_weight=Decimal("45.25"),
+        scorecard_on_time_weight=cast(Any, 25.5),
+        scorecard_speed_weight=Decimal("19.2500"),
+        scorecard_target_weight=Decimal("5.5"),
+        scorecard_incomplete_weight=Decimal("4.5"),
+    )
+    assert custom.scorecard_on_time_weight == Decimal("25.5")
+    assert custom.to_performance_policy() == PerformancePolicyConfig(
+        use_scorecard_ranking_inputs=True,
+        driving_target_minutes=405,
+        min_performance_shifts=7,
+        morning_shift_start_time=time(5, 30),
+        afternoon_shift_start_time=time(15, 0),
+        shift_midpoint_cutoff_time=time(11, 45),
+        short_shift_display_minutes=345,
+        scorecard_drive_weight=Decimal("45.25"),
+        scorecard_on_time_weight=Decimal("25.5"),
+        scorecard_speed_weight=Decimal("19.2500"),
+        scorecard_target_weight=Decimal("5.5"),
+        scorecard_incomplete_weight=Decimal("4.5"),
+    )
+
+
+def test_ranking_policy_d014_validation_rejects_invalid_values() -> None:
+    """Verifies strict validation of all 12 D-014 fields matching DB CheckConstraints and Numeric(7,4)."""
+    # Clock ordering & naive-time enforcement
+    with pytest.raises(ValueError, match="strict ordering"):
+        RankingPolicyConfig(
+            morning_shift_start_time=time(12, 0),
+            shift_midpoint_cutoff_time=time(12, 0),
+            afternoon_shift_start_time=time(14, 30),
+        )
+    with pytest.raises(ValueError, match="strict ordering"):
+        RankingPolicyConfig(
+            morning_shift_start_time=time(6, 0),
+            shift_midpoint_cutoff_time=time(15, 0),
+            afternoon_shift_start_time=time(14, 30),
+        )
+    with pytest.raises(ValueError, match="naive"):
+        RankingPolicyConfig(morning_shift_start_time=time(6, 0, tzinfo=UTC))
+
+    # Positive integer checks & strict bool rejection
+    with pytest.raises(ValueError, match="driving_target_minutes"):
+        RankingPolicyConfig(driving_target_minutes=0)
+    with pytest.raises(ValueError, match="min_performance_shifts"):
+        RankingPolicyConfig(min_performance_shifts=0)
+    with pytest.raises(ValueError, match="short_shift_display_minutes"):
+        RankingPolicyConfig(short_shift_display_minutes=-10)
+    with pytest.raises(TypeError, match="bool"):
+        RankingPolicyConfig(use_scorecard_ranking_inputs=cast(Any, 1))
+    with pytest.raises(TypeError, match="int"):
+        RankingPolicyConfig(driving_target_minutes=cast(Any, True))
+    with pytest.raises(TypeError, match="int"):
+        RankingPolicyConfig(min_performance_shifts=cast(Any, False))
+    with pytest.raises(TypeError, match="int"):
+        RankingPolicyConfig(short_shift_display_minutes=cast(Any, True))
+
+    # Scorecard weight bounds, finiteness, scale, and bool rejection
+    with pytest.raises(ValueError, match="scorecard_drive_weight"):
+        RankingPolicyConfig(scorecard_drive_weight=Decimal("-0.0001"))
+    with pytest.raises(ValueError, match="scorecard_on_time_weight"):
+        RankingPolicyConfig(scorecard_on_time_weight=Decimal("NaN"))
+    with pytest.raises(ValueError, match="scorecard_speed_weight"):
+        RankingPolicyConfig(scorecard_speed_weight=Decimal("Infinity"))
+    with pytest.raises(ValueError, match="scorecard_target_weight"):
+        RankingPolicyConfig(scorecard_target_weight=cast(Any, float("nan")))
+    with pytest.raises(ValueError, match="scorecard_incomplete_weight"):
+        RankingPolicyConfig(scorecard_incomplete_weight=Decimal("1000.0000"))
+    with pytest.raises(ValueError, match="scorecard_drive_weight"):
+        RankingPolicyConfig(scorecard_drive_weight=Decimal("12.34567"))
+    with pytest.raises(TypeError, match="scorecard_drive_weight"):
+        RankingPolicyConfig(scorecard_drive_weight=cast(Any, True))

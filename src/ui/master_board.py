@@ -31,6 +31,10 @@ from src.models import (
     _is_open_or_unassigned_cell,
     get_hub_today,
 )
+from src.schedule_block_windows import (
+    analyze_published_block_coverage,
+    classify_block_role_badge,
+)
 from src.schedule_manager import _refresh_session_cache_from_db
 from src.serialization import _collect_grid_driver_shift_votes
 from src.ui.board_dialogs import (
@@ -50,6 +54,10 @@ from src.ui.interactive_board import (
     InteractiveBoardPickupEvent,
     InteractiveBoardSaveEvent,
     render_interactive_board,
+)
+from src.ui.performance_tab import (
+    render_manager_scorecard_shortcut_button,
+    resolve_scheduler_scorecard_driver_key,
 )
 
 logger = logging.getLogger(__name__)
@@ -778,14 +786,28 @@ def _render_master_schedule_section(
         if blocks_arg and len(blocks_arg) > 1
         else [(cd.week1_start.isoformat(), f"Cycle: {cd.window_summary}", res, True)]
     )
+    coverage_summary = analyze_published_block_coverage(blocks_list)
+    if eff_is_manager:
+        if coverage_summary.warning_message:
+            st.warning(f"⚠️ {coverage_summary.warning_message}")
+    elif coverage_summary.driver_notice:
+        st.warning(f"⚠️ {coverage_summary.driver_notice}")
 
     if len(blocks_list) == 1:
         w1_lbl = f"Week 1 ({cd.week1_start.strftime('%b %d')} – {cd.week1_end.strftime('%b %d')})"
         w2_lbl = f"Week 2 ({cd.week2_start.strftime('%b %d')} – {cd.week2_end.strftime('%b %d')})"
         window_opts = ["Full 2-Week Schedule", w1_lbl, w2_lbl]
     else:
-        total_wks = len(blocks_list) * 2
-        window_opts = [f"All Published Weeks ({total_wks} Weeks Stacked)"]
+        if coverage_summary.is_contiguous:
+            all_blocks_opt = (
+                f"All Published Weeks ({coverage_summary.coverage_label} Stacked)"
+            )
+        else:
+            all_blocks_opt = (
+                f"All Published Blocks ({coverage_summary.coverage_label}"
+                f"{coverage_summary.short_status_suffix})"
+            )
+        window_opts = [all_blocks_opt]
         for idx, (_, _, b_res, _) in enumerate(blocks_list, start=1):
             window_opts.append(f"Block {idx} ({b_res.cycle_dates.window_summary})")
 
@@ -841,6 +863,17 @@ def _render_master_schedule_section(
             ["🎨 Visual Dispatch Board", "📊 Color-Coded Grid"],
             horizontal=True,
             key=f"{key_prefix}_master_display_mode",
+        )
+
+    if eff_is_manager and hl_driver != "ALL":
+        canonical_key = resolve_scheduler_scorecard_driver_key(hl_driver)
+        shortcut_key_suffix = canonical_key if canonical_key is not None else "invalid"
+        render_manager_scorecard_shortcut_button(
+            hl_driver,
+            source="Master Schedule Board",
+            button_key=f"perf_master_open_scorecard_{key_prefix}_{shortcut_key_suffix}",
+            auth_context=auth_ctx,
+            db_degraded=db_degraded,
         )
 
     component_mode: BoardMode | None = None
@@ -957,7 +990,7 @@ def _render_master_schedule_section(
                 allow_quick_log_attendance = True
                 st.caption(
                     "Drag drivers between slots or from the roster rail (or tap source → target on mobile). "
-                    "Drop onto a `CALLED OUT` cell to backfill while preserving the 60-day call-out ledger."
+                    "Drop onto a `CALLED OUT` cell to backfill while preserving the persistent call-out ledger."
                 )
     elif eff_board_mode == "manager_draft_edit" and eff_is_manager:
         component_mode = "read_only" if db_degraded else "manager_edit"
@@ -1041,7 +1074,11 @@ def _render_master_schedule_section(
             for idx, b_id, b_lbl, b_res, is_prim in selected_blocks:
                 wk_offset = idx * 2
                 cls_extra = "" if is_prim else "stacked"
-                role_tag = "Primary Active Block" if is_prim else "Stacked Block"
+                role_tag = classify_block_role_badge(
+                    b_res.cycle_dates,
+                    is_primary=is_prim,
+                    today=active_today,
+                )
                 st.markdown(
                     f"""
                     <div class="block-banner-card {cls_extra}">

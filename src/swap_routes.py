@@ -5,19 +5,21 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from copy import deepcopy
+from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
-from sqlalchemy import and_, delete, func, select, update
+from sqlalchemy import and_, delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 from sqlalchemy.orm.attributes import flag_modified
 
+from src.attendance_time import coerce_db_utc_datetime, normalize_aware_utc_datetime
 from src.auth import (
     AuthContext,
     AuthorizationError,
@@ -76,6 +78,7 @@ from src.models import (
     _parse_shift_and_seat,
     _shift_key_for_seat,
     generate_day_labels,
+    get_hub_today,
     is_open_shift_entity,
     is_synthetic_slot_status,
     is_worked_driver_lookup_entry,
@@ -88,6 +91,7 @@ from src.serialization import (
     _serialize_schedule_result,
 )
 from src.state_persistence import (
+    _decode_meta_payload,
     _load_json_meta_row,
     _save_json_meta_row,
 )
@@ -1065,6 +1069,8 @@ async def _update_driver_unavailable_days_in_db(
 async def apply_swap_to_schedule_db(
     session: AsyncSession,
     swap_req: SwapRequest,
+    *,
+    meta_orm: ActiveScheduleMetadataORM | None = None,
 ) -> bool:
     """
     Applies a swap, 1-way giveaway, open-shift pickup, or Time-Off (PTO) request to the
@@ -1078,17 +1084,19 @@ async def apply_swap_to_schedule_db(
     day_labels_map = {d[0]: d for d in day_labels}
     _, _, db_crew_sizes = await _load_email_and_crew_snapshot_from_db(session)
 
-    meta_orm = (
-        (
-            await session.execute(
-                select(ActiveScheduleMetadataORM)
-                .where(ActiveScheduleMetadataORM.id == PRIMARY_ACTIVE_META_ID)
-                .with_for_update()
+    if meta_orm is None:
+        meta_orm = (
+            (
+                await session.execute(
+                    select(ActiveScheduleMetadataORM)
+                    .where(ActiveScheduleMetadataORM.id == PRIMARY_ACTIVE_META_ID)
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
             )
+            .scalars()
+            .first()
         )
-        .scalars()
-        .first()
-    )
     grid_serialized: dict[str, str] = (
         dict(meta_orm.grid_lookup_serialized)
         if (meta_orm and meta_orm.grid_lookup_serialized)
@@ -1441,6 +1449,8 @@ async def apply_swap_to_schedule_db(
 async def revert_swap_from_schedule_db(
     session: AsyncSession,
     swap_req: SwapRequest,
+    *,
+    meta_orm: ActiveScheduleMetadataORM | None = None,
 ) -> bool:
     """
     Reverses a previously approved swap, 1-way shift giveaway, open-shift pickup, or
@@ -1453,17 +1463,19 @@ async def revert_swap_from_schedule_db(
     day_labels_map = {d[0]: d for d in day_labels}
     _, _, db_crew_sizes = await _load_email_and_crew_snapshot_from_db(session)
 
-    meta_orm = (
-        (
-            await session.execute(
-                select(ActiveScheduleMetadataORM)
-                .where(ActiveScheduleMetadataORM.id == PRIMARY_ACTIVE_META_ID)
-                .with_for_update()
+    if meta_orm is None:
+        meta_orm = (
+            (
+                await session.execute(
+                    select(ActiveScheduleMetadataORM)
+                    .where(ActiveScheduleMetadataORM.id == PRIMARY_ACTIVE_META_ID)
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
             )
+            .scalars()
+            .first()
         )
-        .scalars()
-        .first()
-    )
     grid_serialized: dict[str, str] = (
         dict(meta_orm.grid_lookup_serialized)
         if (meta_orm and meta_orm.grid_lookup_serialized)
@@ -1797,6 +1809,956 @@ async def _generate_next_swap_id(
     return f"SWP-{next_num}"
 
 
+@dataclass
+class _LiveBlockSnapshot:
+    """Authoritative locked snapshot of a live published Primary or Stacked schedule block."""
+
+    block_id: str
+    is_primary: bool
+    week1_start: date
+    cycle_length_days: int
+    day_labels: list[tuple[int, int, str, str]]
+    day_iso_by_idx: dict[int, str]
+    iso_to_day_idx: dict[str, int]
+    grid: dict[tuple[int, str, str], str]
+    fleet: list[VehicleSpec]
+    stacked_idx: int | None = None
+    raw_stacked_dict: dict[str, Any] | None = None
+
+
+@dataclass(frozen=True)
+class _ValidatedSwapSlots:
+    """Resolved & validated slot coordinates for a swap, giveaway, pickup, or time-off request."""
+
+    request_kind: Literal["swap", "giveaway", "pickup", "time_off"]
+    d1_norm: str
+    d2_norm: str
+    d1_day_idx: int | None
+    d1_vehicle: str
+    d1_shift: str
+    d2_day_idx: int | None
+    d2_vehicle: str
+    d2_shift: str
+    pto_days: tuple[int, ...] = ()
+    vacated_slots: tuple[tuple[int, str, str], ...] = ()
+
+
+async def _lock_and_load_live_blocks(
+    session: AsyncSession,
+    *,
+    lock_assignments: bool = True,
+) -> tuple[
+    ActiveScheduleMetadataORM | None,
+    ActiveScheduleMetadataORM | None,
+    list[dict[str, Any]],
+    list[_LiveBlockSnapshot],
+]:
+    """
+    Acquires `SELECT ... FOR UPDATE` locks in strict canonical `D-008` ascending order
+    (`ActiveScheduleMetadataORM(1)` -> `ActiveScheduleMetadataORM(3)`) with
+    `populate_existing=True` and returns `(primary_meta, stacked_meta, raw_stacked_blocks, live_blocks)`.
+
+    Any stacked mirror entry whose `week1_start` matches the live Primary block is omitted
+    from `live_blocks` (Primary `id=1` is authoritative for that cycle) while kept in
+    `raw_stacked_blocks` for post-mutation mirror synchronization.
+    """
+    primary_meta = (
+        (
+            await session.execute(
+                select(ActiveScheduleMetadataORM)
+                .where(ActiveScheduleMetadataORM.id == PRIMARY_ACTIVE_META_ID)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+        )
+        .scalars()
+        .first()
+    )
+    primary_cd_orm = (
+        (
+            await session.execute(
+                select(CycleDateConfigORM)
+                .where(CycleDateConfigORM.id == 1)
+                .execution_options(populate_existing=True)
+            )
+        )
+        .scalars()
+        .first()
+    )
+
+    live_blocks: list[_LiveBlockSnapshot] = []
+    primary_block_id: str | None = None
+    if (
+        primary_meta is not None
+        and primary_cd_orm is not None
+        and primary_cd_orm.week1_start is not None
+    ):
+        primary_block_id = primary_cd_orm.week1_start.isoformat()
+        p_len = int(primary_cd_orm.cycle_length_days)
+        p_day_labels = generate_day_labels(primary_cd_orm.week1_start, p_len)
+        p_grid: dict[tuple[int, str, str], str] = {}
+        for k_str, val in (primary_meta.grid_lookup_serialized or {}).items():
+            parts = str(k_str).split("|")
+            if len(parts) == 3 and parts[0].strip().lstrip("-").isdigit():
+                p_grid[(int(parts[0]), parts[1].strip(), parts[2].strip())] = str(
+                    val or ""
+                ).strip()
+        assign_stmt = select(AssignmentRecordORM).execution_options(
+            populate_existing=True
+        )
+        if lock_assignments:
+            assign_stmt = assign_stmt.with_for_update()
+        live_rows = (await session.execute(assign_stmt)).scalars().all()
+        for r in live_rows:
+            p_grid[(int(r.day_idx), str(r.vehicle).strip(), str(r.shift).strip())] = (
+                str(r.driver or "").strip()
+            )
+        v_rows = (
+            (
+                await session.execute(
+                    select(VehicleSpecORM).order_by(
+                        VehicleSpecORM.display_order, VehicleSpecORM.vehicle_id
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        p_fleet = [v.to_domain() for v in v_rows]
+        live_blocks.append(
+            _LiveBlockSnapshot(
+                block_id=primary_block_id,
+                is_primary=True,
+                week1_start=primary_cd_orm.week1_start,
+                cycle_length_days=p_len,
+                day_labels=p_day_labels,
+                day_iso_by_idx={d[0]: d[3] for d in p_day_labels},
+                iso_to_day_idx={d[3]: d[0] for d in p_day_labels},
+                grid=p_grid,
+                fleet=p_fleet,
+            )
+        )
+
+    stacked_meta = (
+        (
+            await session.execute(
+                select(ActiveScheduleMetadataORM)
+                .where(ActiveScheduleMetadataORM.id == STACKED_BLOCKS_META_ID)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+        )
+        .scalars()
+        .first()
+    )
+    stacked_wrapper = _decode_meta_payload(stacked_meta)
+    raw_blocks: list[dict[str, Any]] = (
+        [b for b in stacked_wrapper.get("blocks", []) if isinstance(b, dict)]
+        if isinstance(stacked_wrapper, dict)
+        and isinstance(stacked_wrapper.get("blocks"), list)
+        else []
+    )
+
+    for idx, b in enumerate(raw_blocks):
+        b_week_of = str(
+            b.get("block_id") or (b.get("cycle_dates") or {}).get("week1_start") or ""
+        ).strip()
+        if not b_week_of:
+            continue
+        if primary_block_id is not None and b_week_of == primary_block_id:
+            continue
+        res = _deserialize_schedule_result(b, include_grid_former_drivers=True)
+        b_day_labels = list(res.cycle_dates.day_labels)
+        live_blocks.append(
+            _LiveBlockSnapshot(
+                block_id=b_week_of,
+                is_primary=False,
+                week1_start=res.cycle_dates.week1_start,
+                cycle_length_days=int(res.cycle_dates.cycle_length_days),
+                day_labels=b_day_labels,
+                day_iso_by_idx={d[0]: d[3] for d in b_day_labels},
+                iso_to_day_idx={d[3]: d[0] for d in b_day_labels},
+                grid=dict(res.grid_lookup),
+                fleet=list(res.fleet),
+                stacked_idx=idx,
+                raw_stacked_dict=b,
+            )
+        )
+
+    return primary_meta, stacked_meta, raw_blocks, live_blocks
+
+
+def _find_live_block(
+    live_blocks: Sequence[_LiveBlockSnapshot],
+    week_of: str | None,
+) -> _LiveBlockSnapshot | None:
+    clean_week = str(week_of or "").strip()
+    if not clean_week:
+        return None
+    for blk in live_blocks:
+        if blk.block_id == clean_week:
+            return blk
+    return None
+
+
+def _resolve_slot_on_block(
+    block: _LiveBlockSnapshot,
+    day_idx: int,
+    shift_label_str: str | None,
+    entity_name: str,
+    explicit_vehicle: str,
+    *,
+    db_crew_sizes: Mapping[str, int] | None = None,
+) -> tuple[str, str]:
+    """
+    Resolves `(vehicle_id, exact_shift_key)` against a locked `_LiveBlockSnapshot`
+    without ignoring an explicitly supplied `explicit_vehicle` or shift label.
+    """
+    base_shf, explicit_seat = _parse_shift_and_seat(shift_label_str)
+    has_explicit_seat = bool(
+        re.search(r"seat\s*[12]", str(shift_label_str or ""), flags=re.IGNORECASE)
+    )
+    veh_id = (explicit_vehicle or "").strip()
+
+    if not veh_id:
+        if not is_open_shift_entity(entity_name) and not _is_pto_or_time_off_entity(
+            entity_name
+        ):
+            norm_d = normalize_driver_name(entity_name)
+            for (t_k, v_k, s_k), occ_k in block.grid.items():
+                if (
+                    t_k == day_idx
+                    and normalize_raw_shift(s_k) == base_shf
+                    and _occupant_matches_driver(occ_k, norm_d)
+                ):
+                    return v_k, _normalize_shift_preserving_seat(s_k)
+        else:
+            for v_spec in block.fleet:
+                if v_spec.is_active_on_day(day_idx):
+                    c_size = (
+                        _normalize_crew_size(db_crew_sizes[v_spec.vehicle_id])
+                        if (db_crew_sizes and v_spec.vehicle_id in db_crew_sizes)
+                        else _get_vehicle_crew_size(v_spec)
+                    )
+                    cand_keys = (
+                        [base_shf, f"{base_shf}{SEAT_2_SUFFIX}"]
+                        if c_size == 2
+                        else [base_shf]
+                    )
+                    for ck in cand_keys:
+                        occ = block.grid.get(
+                            (day_idx, v_spec.vehicle_id, ck), OPEN_SHIFT_LABEL
+                        )
+                        if is_open_shift_entity(occ) or _is_open_or_unassigned_cell(
+                            occ
+                        ):
+                            return v_spec.vehicle_id, ck
+            for (t_k, v_k, s_k), occ_k in block.grid.items():
+                if (
+                    t_k == day_idx
+                    and normalize_raw_shift(s_k) == base_shf
+                    and (
+                        is_open_shift_entity(occ_k)
+                        or _is_open_or_unassigned_cell(occ_k)
+                    )
+                ):
+                    return v_k, _normalize_shift_preserving_seat(s_k)
+
+        fallback_veh = next(
+            (v.vehicle_id for v in block.fleet if v.is_active_on_day(day_idx)), None
+        )
+        if fallback_veh is None and block.fleet:
+            fallback_veh = block.fleet[0].vehicle_id
+        if fallback_veh is None:
+            fallback_veh = next((v for (_, v, _) in block.grid if str(v).strip()), None)
+        if fallback_veh is None:
+            raise SwapConflictError(
+                "Cannot resolve vehicle for shift slot: no vehicles exist in the live fleet."
+            )
+        veh_id = fallback_veh
+
+    if db_crew_sizes and veh_id in db_crew_sizes:
+        c_size = _normalize_crew_size(db_crew_sizes[veh_id])
+    else:
+        matched_v = next((v for v in block.fleet if v.vehicle_id == veh_id), None)
+        c_size = _get_vehicle_crew_size(matched_v) if matched_v is not None else 1
+
+    seat2_key = f"{base_shf}{SEAT_2_SUFFIX}"
+    has_seat2_in_grid = (day_idx, veh_id, seat2_key) in block.grid
+    if c_size == 2 or has_seat2_in_grid:
+        if has_explicit_seat:
+            return veh_id, _shift_key_for_seat(base_shf, explicit_seat)
+        if not is_open_shift_entity(entity_name) and not _is_pto_or_time_off_entity(
+            entity_name
+        ):
+            norm_d = normalize_driver_name(entity_name)
+            occ2 = str(block.grid.get((day_idx, veh_id, seat2_key), "")).strip()
+            if _occupant_matches_driver(occ2, norm_d):
+                return veh_id, seat2_key
+            return veh_id, base_shf
+        occ1 = str(
+            block.grid.get((day_idx, veh_id, base_shf), OPEN_SHIFT_LABEL)
+        ).strip()
+        occ2 = str(
+            block.grid.get((day_idx, veh_id, seat2_key), OPEN_SHIFT_LABEL)
+        ).strip()
+        if not _is_open_or_unassigned_cell(occ1) and _is_open_or_unassigned_cell(occ2):
+            return veh_id, seat2_key
+        return veh_id, base_shf
+
+    return veh_id, _normalize_shift_preserving_seat(shift_label_str)
+
+
+def _assert_no_cross_block_double_booking(
+    live_blocks: Sequence[_LiveBlockSnapshot],
+    target_iso_date: str,
+    driver_name: str,
+    *,
+    ignore_block_slots: set[tuple[str, int, str, str]] | None = None,
+) -> None:
+    """
+    Raises `SwapConflictError` if `driver_name` already holds any worked shift on
+    calendar date `target_iso_date` across ANY live published block (`Primary` + `Stacked`),
+    excluding slots explicitly vacated by the same exchange (`ignore_block_slots`).
+    """
+    if is_open_shift_entity(driver_name) or _is_pto_or_time_off_entity(driver_name):
+        return
+    norm_d = normalize_driver_name(driver_name)
+    ignored = ignore_block_slots or set()
+    for blk in live_blocks:
+        blk_day_idx = blk.iso_to_day_idx.get(target_iso_date)
+        if blk_day_idx is None:
+            continue
+        for (t_k, v_k, s_k), occ_k in blk.grid.items():
+            if t_k != blk_day_idx:
+                continue
+            if (blk.block_id, t_k, v_k, s_k) in ignored:
+                continue
+            if _occupant_matches_driver(occ_k, norm_d):
+                raise SwapConflictError(
+                    f"Driver '{norm_d}' is already scheduled on {target_iso_date} "
+                    f"(block {blk.block_id}, Van {v_k} {s_k}); same-day double-booking is not allowed."
+                )
+
+
+def _classify_request_kind(
+    *,
+    request_kind: str | None,
+    open_shift_mode: str | None,
+    d1: str,
+    d2: str,
+    d1_day_idx: int | None,
+    d2_day_idx: int | None,
+) -> Literal["swap", "giveaway", "pickup", "time_off"]:
+    if (
+        request_kind == "time_off"
+        or _is_pto_or_time_off_entity(d2)
+        or _is_pto_or_time_off_entity(d1)
+    ):
+        return "time_off"
+    if request_kind == "pickup" or (
+        request_kind is None
+        and (
+            open_shift_mode == "pickup"
+            or (
+                d1_day_idx is None
+                and is_open_shift_entity(d2)
+                and d2_day_idx is not None
+            )
+        )
+    ):
+        return "pickup"
+    if request_kind == "giveaway" or (
+        request_kind is None
+        and (
+            open_shift_mode == "giveaway"
+            or (
+                d1_day_idx is not None
+                and d2_day_idx is None
+                and not is_open_shift_entity(d2)
+                and not _is_pto_or_time_off_entity(d2)
+            )
+        )
+    ):
+        return "giveaway"
+    return "swap"
+
+
+def _validate_swap_for_live_blocks(
+    *,
+    request_kind: Literal["swap", "giveaway", "pickup", "time_off"],
+    d1_raw: str,
+    d2_raw: str,
+    d1_day_idx: int | None,
+    d1_day_text: str | None,
+    d1_shift: str | None,
+    d1_veh: str | None,
+    d2_day_idx: int | None,
+    d2_day_text: str | None,
+    d2_shift: str | None,
+    d2_veh: str | None,
+    pto_day_indices: Sequence[int] | None,
+    vacated_slots: Sequence[Mapping[str, Any]] | None,
+    target_block: _LiveBlockSnapshot,
+    live_blocks: Sequence[_LiveBlockSnapshot],
+    effective_today: date,
+    db_crew_sizes: Mapping[str, int] | None = None,
+    action_label: str = "submit",
+) -> _ValidatedSwapSlots:
+    """
+    Validates every date (`>= effective_today`), horizon bound, slot occupant, self/same-slot
+    prohibition, and cross-block same-day double-booking across all live published blocks.
+    """
+    today_iso = effective_today.isoformat()
+
+    def _require_non_past_day(day_idx: int, label: str) -> str:
+        if not (0 <= day_idx < target_block.cycle_length_days):
+            raise SwapConflictError(
+                f"{label} day index {day_idx} is outside the valid cycle horizon "
+                f"(0..{target_block.cycle_length_days - 1})."
+            )
+        iso_dt = target_block.day_iso_by_idx[day_idx]
+        if iso_dt < today_iso:
+            raise SwapConflictError(
+                f"Cannot {action_label} request for past date {iso_dt} "
+                f"(today is {today_iso})."
+            )
+        return iso_dt
+
+    if request_kind == "time_off":
+        target_drv_raw = d2_raw if _is_pto_or_time_off_entity(d1_raw) else d1_raw
+        d1_norm = normalize_driver_name(target_drv_raw)
+        raw_days: list[int]
+        if pto_day_indices is not None:
+            raw_days = [int(d) for d in pto_day_indices]
+        else:
+            fb1 = (
+                int(d1_day_idx)
+                if d1_day_idx is not None
+                else _resolve_single_day_idx_from_text(
+                    d1_day_text, day_labels=target_block.day_labels
+                )
+            )
+            fb2 = (
+                int(d2_day_idx)
+                if d2_day_idx is not None
+                else _resolve_single_day_idx_from_text(
+                    d2_day_text, day_labels=target_block.day_labels
+                )
+            )
+            raw_days = [int(idx) for idx in (fb1, fb2) if idx is not None]
+        if not raw_days:
+            raise SwapConflictError(
+                "Time-off request requires at least one valid day index."
+            )
+        for d_idx in raw_days:
+            _require_non_past_day(d_idx, "Time-off")
+
+        validated_vacated: list[tuple[int, str, str]] = []
+        for entry in vacated_slots or ():
+            if not isinstance(entry, Mapping):
+                raise SwapConflictError("Invalid vacated_slots entry.")
+            raw_vs_day = entry.get("day_idx")
+            vs_veh = str(entry.get("vehicle") or "").strip()
+            vs_shf = str(entry.get("shift") or "").strip()
+            if (
+                raw_vs_day is None
+                or isinstance(raw_vs_day, bool)
+                or not vs_veh
+                or not vs_shf
+            ):
+                raise SwapConflictError("Malformed vacated_slots entry.")
+            vs_day_int = int(raw_vs_day)
+            _require_non_past_day(vs_day_int, "Time-off vacated slot")
+            norm_vs_shf = _normalize_shift_preserving_seat(vs_shf)
+            _assert_slot_occupant_grid(
+                target_block.grid, (vs_day_int, vs_veh, norm_vs_shf), d1_norm
+            )
+            validated_vacated.append((vs_day_int, vs_veh, norm_vs_shf))
+
+        sorted_days = tuple(sorted(set(raw_days)))
+        return _ValidatedSwapSlots(
+            request_kind="time_off",
+            d1_norm=d1_norm,
+            d2_norm=TIME_OFF_PARTNER_KEY,
+            d1_day_idx=sorted_days[0],
+            d1_vehicle="",
+            d1_shift="Time Off",
+            d2_day_idx=sorted_days[-1],
+            d2_vehicle="",
+            d2_shift="PTO / Unavailability",
+            pto_days=sorted_days,
+            vacated_slots=tuple(sorted(set(validated_vacated))),
+        )
+
+    if request_kind == "giveaway":
+        d1_norm = normalize_driver_name(d1_raw)
+        d2_norm = normalize_driver_name(d2_raw)
+        if d1_norm.lower() == d2_norm.lower():
+            raise SwapConflictError(
+                "Cannot give away a shift to yourself (driver1 and driver2 are identical)."
+            )
+        if is_open_shift_entity(d1_norm) or is_open_shift_entity(d2_norm):
+            raise SwapConflictError(
+                "Shift giveaway requires two distinct drivers (not OPEN SHIFTS)."
+            )
+        day1 = (
+            int(d1_day_idx)
+            if d1_day_idx is not None
+            else _resolve_single_day_idx_from_text(
+                d1_day_text, day_labels=target_block.day_labels
+            )
+        )
+        if day1 is None:
+            raise SwapConflictError("Shift giveaway requires a valid driver1DayIdx.")
+        d1_iso = _require_non_past_day(day1, "Giveaway")
+        v1, s1 = _resolve_slot_on_block(
+            target_block,
+            day1,
+            d1_shift,
+            d1_norm,
+            (d1_veh or d2_veh or "").strip(),
+            db_crew_sizes=db_crew_sizes,
+        )
+        _assert_slot_occupant_grid(target_block.grid, (day1, v1, s1), d1_norm)
+        _assert_no_cross_block_double_booking(live_blocks, d1_iso, d2_norm)
+        return _ValidatedSwapSlots(
+            request_kind="giveaway",
+            d1_norm=d1_norm,
+            d2_norm=d2_norm,
+            d1_day_idx=day1,
+            d1_vehicle=v1,
+            d1_shift=s1,
+            d2_day_idx=None,
+            d2_vehicle=v1,
+            d2_shift="",
+        )
+
+    if request_kind == "pickup":
+        d1_norm = normalize_driver_name(d1_raw)
+        day2 = (
+            int(d2_day_idx)
+            if d2_day_idx is not None
+            else _resolve_single_day_idx_from_text(
+                d2_day_text, day_labels=target_block.day_labels
+            )
+        )
+        if day2 is None:
+            raise SwapConflictError("Open-shift pickup requires a valid driver2DayIdx.")
+        d2_iso = _require_non_past_day(day2, "Pickup")
+        v2, s2 = _resolve_slot_on_block(
+            target_block,
+            day2,
+            d2_shift,
+            OPEN_SHIFTS_KEY,
+            (d2_veh or "").strip(),
+            db_crew_sizes=db_crew_sizes,
+        )
+        _assert_slot_occupant_grid(target_block.grid, (day2, v2, s2), OPEN_SHIFTS_KEY)
+        _assert_no_cross_block_double_booking(live_blocks, d2_iso, d1_norm)
+        return _ValidatedSwapSlots(
+            request_kind="pickup",
+            d1_norm=d1_norm,
+            d2_norm=OPEN_SHIFTS_KEY,
+            d1_day_idx=None,
+            d1_vehicle="",
+            d1_shift="",
+            d2_day_idx=day2,
+            d2_vehicle=v2,
+            d2_shift=s2,
+        )
+
+    # request_kind == "swap"
+    d1_norm = normalize_driver_name(d1_raw)
+    d2_norm = normalize_driver_name(d2_raw)
+    if d1_norm.lower() == d2_norm.lower():
+        raise SwapConflictError(
+            "Cannot swap shifts with the same driver (driver1 and driver2 are identical)."
+        )
+    day1 = (
+        int(d1_day_idx)
+        if d1_day_idx is not None
+        else _resolve_single_day_idx_from_text(
+            d1_day_text, day_labels=target_block.day_labels
+        )
+    )
+    day2 = (
+        int(d2_day_idx)
+        if d2_day_idx is not None
+        else _resolve_single_day_idx_from_text(
+            d2_day_text, day_labels=target_block.day_labels
+        )
+    )
+    if day1 is None or day2 is None:
+        raise SwapConflictError(
+            "Shift swap requires valid driver1DayIdx and driver2DayIdx."
+        )
+    d1_iso = _require_non_past_day(day1, "Swap slot 1")
+    d2_iso = _require_non_past_day(day2, "Swap slot 2")
+    v1, s1 = _resolve_slot_on_block(
+        target_block,
+        day1,
+        d1_shift,
+        d1_norm,
+        (d1_veh or "").strip(),
+        db_crew_sizes=db_crew_sizes,
+    )
+    v2, s2 = _resolve_slot_on_block(
+        target_block,
+        day2,
+        d2_shift,
+        d2_norm,
+        (d2_veh or "").strip(),
+        db_crew_sizes=db_crew_sizes,
+    )
+    if (day1, v1, _normalize_shift_preserving_seat(s1)) == (
+        day2,
+        v2,
+        _normalize_shift_preserving_seat(s2),
+    ):
+        raise SwapConflictError(
+            "Cannot swap a shift slot with itself (identical day, vehicle, and shift)."
+        )
+    _assert_slot_occupant_grid(target_block.grid, (day1, v1, s1), d1_norm)
+    _assert_slot_occupant_grid(target_block.grid, (day2, v2, s2), d2_norm)
+    vacating_pair = {
+        (target_block.block_id, day1, v1, s1),
+        (target_block.block_id, day2, v2, s2),
+    }
+    _assert_no_cross_block_double_booking(
+        live_blocks, d2_iso, d1_norm, ignore_block_slots=vacating_pair
+    )
+    _assert_no_cross_block_double_booking(
+        live_blocks, d1_iso, d2_norm, ignore_block_slots=vacating_pair
+    )
+    return _ValidatedSwapSlots(
+        request_kind="swap",
+        d1_norm=d1_norm,
+        d2_norm=d2_norm,
+        d1_day_idx=day1,
+        d1_vehicle=v1,
+        d1_shift=s1,
+        d2_day_idx=day2,
+        d2_vehicle=v2,
+        d2_shift=s2,
+    )
+
+
+def _validate_revert_cross_block(
+    swap_req: SwapRequest,
+    target_block: _LiveBlockSnapshot,
+    live_blocks: Sequence[_LiveBlockSnapshot],
+    *,
+    db_crew_sizes: Mapping[str, int] | None = None,
+) -> None:
+    """Checks cross-block same-day double-booking before reverting an Approved request."""
+    kind = _classify_request_kind(
+        request_kind=swap_req.request_kind,
+        open_shift_mode=swap_req.openShiftRequestMode,
+        d1=swap_req.driver1,
+        d2=swap_req.driver2,
+        d1_day_idx=swap_req.driver1DayIdx,
+        d2_day_idx=swap_req.driver2DayIdx,
+    )
+    if kind == "time_off":
+        pto_days, vacated_map = _extract_pto_days_and_slots(swap_req)
+        target_drv = (
+            swap_req.driver2
+            if _is_pto_or_time_off_entity(swap_req.driver1)
+            else swap_req.driver1
+        )
+        for d_idx in pto_days:
+            if d_idx in vacated_map and d_idx in target_block.day_iso_by_idx:
+                _assert_no_cross_block_double_booking(
+                    live_blocks, target_block.day_iso_by_idx[d_idx], target_drv
+                )
+        return
+    if kind == "giveaway":
+        day1 = (
+            int(swap_req.driver1DayIdx)
+            if swap_req.driver1DayIdx is not None
+            else _resolve_single_day_idx_from_text(
+                swap_req.driver1Day, day_labels=target_block.day_labels
+            )
+        )
+        if day1 is not None and day1 in target_block.day_iso_by_idx:
+            v1, s1 = _resolve_slot_on_block(
+                target_block,
+                day1,
+                swap_req.driver1Shift,
+                swap_req.driver2,
+                (swap_req.driver1Vehicle or swap_req.driver2Vehicle or "").strip(),
+                db_crew_sizes=db_crew_sizes,
+            )
+            _assert_no_cross_block_double_booking(
+                live_blocks,
+                target_block.day_iso_by_idx[day1],
+                swap_req.driver1,
+                ignore_block_slots={(target_block.block_id, day1, v1, s1)},
+            )
+        return
+    if kind == "swap":
+        day1 = (
+            int(swap_req.driver1DayIdx)
+            if swap_req.driver1DayIdx is not None
+            else _resolve_single_day_idx_from_text(
+                swap_req.driver1Day, day_labels=target_block.day_labels
+            )
+        )
+        day2 = (
+            int(swap_req.driver2DayIdx)
+            if swap_req.driver2DayIdx is not None
+            else _resolve_single_day_idx_from_text(
+                swap_req.driver2Day, day_labels=target_block.day_labels
+            )
+        )
+        if (
+            day1 is not None
+            and day2 is not None
+            and day1 in target_block.day_iso_by_idx
+            and day2 in target_block.day_iso_by_idx
+        ):
+            v1, s1 = _resolve_slot_on_block(
+                target_block,
+                day1,
+                swap_req.driver1Shift,
+                swap_req.driver2,
+                (swap_req.driver1Vehicle or "").strip(),
+                db_crew_sizes=db_crew_sizes,
+            )
+            v2, s2 = _resolve_slot_on_block(
+                target_block,
+                day2,
+                swap_req.driver2Shift,
+                swap_req.driver1,
+                (swap_req.driver2Vehicle or "").strip(),
+                db_crew_sizes=db_crew_sizes,
+            )
+            pair = {
+                (target_block.block_id, day1, v1, s1),
+                (target_block.block_id, day2, v2, s2),
+            }
+            _assert_no_cross_block_double_booking(
+                live_blocks,
+                target_block.day_iso_by_idx[day1],
+                swap_req.driver1,
+                ignore_block_slots=pair,
+            )
+            _assert_no_cross_block_double_booking(
+                live_blocks,
+                target_block.day_iso_by_idx[day2],
+                swap_req.driver2,
+                ignore_block_slots=pair,
+            )
+
+
+def _swap_duplicate_signature_from_validated(
+    week_of: str,
+    v: _ValidatedSwapSlots,
+) -> tuple[Any, ...]:
+    if v.request_kind == "time_off":
+        return (
+            week_of,
+            "time_off",
+            v.d1_norm.lower(),
+            TIME_OFF_PARTNER_KEY.lower(),
+            v.pto_days,
+            v.vacated_slots,
+        )
+    if v.request_kind == "pickup":
+        return (
+            week_of,
+            "pickup",
+            v.d1_norm.lower(),
+            OPEN_SHIFTS_KEY.lower(),
+            None,
+            "",
+            "",
+            v.d2_day_idx,
+            v.d2_vehicle.strip(),
+            _normalize_shift_preserving_seat(v.d2_shift),
+        )
+    if v.request_kind == "giveaway":
+        return (
+            week_of,
+            "giveaway",
+            v.d1_norm.lower(),
+            v.d2_norm.lower(),
+            v.d1_day_idx,
+            v.d1_vehicle.strip(),
+            _normalize_shift_preserving_seat(v.d1_shift),
+            None,
+            "",
+            "",
+        )
+    return (
+        week_of,
+        "swap",
+        v.d1_norm.lower(),
+        v.d2_norm.lower(),
+        v.d1_day_idx,
+        v.d1_vehicle.strip(),
+        _normalize_shift_preserving_seat(v.d1_shift),
+        v.d2_day_idx,
+        v.d2_vehicle.strip(),
+        _normalize_shift_preserving_seat(v.d2_shift),
+    )
+
+
+def _swap_duplicate_signature_from_orm(row: SwapRequest) -> tuple[Any, ...]:
+    week_of = str(row.weekOf or "").strip()
+    kind = _classify_request_kind(
+        request_kind=row.request_kind,
+        open_shift_mode=row.openShiftRequestMode,
+        d1=row.driver1,
+        d2=row.driver2,
+        d1_day_idx=row.driver1DayIdx,
+        d2_day_idx=row.driver2DayIdx,
+    )
+    if kind == "time_off":
+        target_drv = (
+            row.driver2 if _is_pto_or_time_off_entity(row.driver1) else row.driver1
+        )
+        pto_days_list, vac_map = _extract_pto_days_and_slots(row)
+        if not pto_days_list and row.driver1DayIdx is not None:
+            pto_days_list = [int(row.driver1DayIdx)]
+        vac_tuples: list[tuple[int, str, str]] = []
+        if isinstance(row.vacated_slots, list):
+            for entry in row.vacated_slots:
+                if isinstance(entry, Mapping) and entry.get("day_idx") is not None:
+                    vac_tuples.append(
+                        (
+                            int(entry["day_idx"]),
+                            str(entry.get("vehicle") or "").strip(),
+                            _normalize_shift_preserving_seat(
+                                str(entry.get("shift") or "")
+                            ),
+                        )
+                    )
+        else:
+            for d_idx, (shf, veh) in vac_map.items():
+                vac_tuples.append(
+                    (
+                        int(d_idx),
+                        str(veh).strip(),
+                        _normalize_shift_preserving_seat(shf),
+                    )
+                )
+        return (
+            week_of,
+            "time_off",
+            normalize_driver_name(target_drv).strip().lower(),
+            TIME_OFF_PARTNER_KEY.lower(),
+            tuple(sorted(set(pto_days_list))),
+            tuple(sorted(set(vac_tuples))),
+        )
+    if kind == "pickup":
+        return (
+            week_of,
+            "pickup",
+            normalize_driver_name(row.driver1).strip().lower(),
+            OPEN_SHIFTS_KEY.lower(),
+            None,
+            "",
+            "",
+            int(row.driver2DayIdx) if row.driver2DayIdx is not None else None,
+            str(row.driver2Vehicle or "").strip(),
+            _normalize_shift_preserving_seat(row.driver2Shift),
+        )
+    if kind == "giveaway":
+        veh = str(row.driver1Vehicle or row.driver2Vehicle or "").strip()
+        return (
+            week_of,
+            "giveaway",
+            normalize_driver_name(row.driver1).strip().lower(),
+            normalize_driver_name(row.driver2).strip().lower(),
+            int(row.driver1DayIdx) if row.driver1DayIdx is not None else None,
+            veh,
+            _normalize_shift_preserving_seat(row.driver1Shift),
+            None,
+            "",
+            "",
+        )
+    return (
+        week_of,
+        "swap",
+        normalize_driver_name(row.driver1).strip().lower(),
+        normalize_driver_name(row.driver2).strip().lower(),
+        int(row.driver1DayIdx) if row.driver1DayIdx is not None else None,
+        str(row.driver1Vehicle or "").strip(),
+        _normalize_shift_preserving_seat(row.driver1Shift),
+        int(row.driver2DayIdx) if row.driver2DayIdx is not None else None,
+        str(row.driver2Vehicle or "").strip(),
+        _normalize_shift_preserving_seat(row.driver2Shift),
+    )
+
+
+async def _assert_no_duplicate_pending_swap_db(
+    session: AsyncSession,
+    week_of: str,
+    validated: _ValidatedSwapSlots,
+) -> None:
+    """
+    Re-checks `swap_requests` (unlocked `SELECT` AFTER acquiring `Meta(1) -> Meta(3)` locks
+    so concurrent submits serialize on block locks with zero AB-BA deadlock risk against
+    approvals) and rejects matching `Pending` requests with `SwapConflictError`.
+    """
+    target_sig = _swap_duplicate_signature_from_validated(week_of, validated)
+    existing_pending = (
+        (
+            await session.execute(
+                select(SwapRequest).where(
+                    and_(
+                        SwapRequest.status == "Pending",
+                        SwapRequest.weekOf == week_of,
+                    )
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    for row in existing_pending:
+        if _swap_duplicate_signature_from_orm(row) == target_sig:
+            raise SwapConflictError(
+                f"A duplicate pending {validated.request_kind} request ({row.id}) "
+                f"already exists for cycle '{week_of}'."
+            )
+
+
+async def _apply_or_revert_on_stacked_blocks(
+    session: AsyncSession,
+    swap_orm: SwapRequest,
+    raw_blocks: list[dict[str, Any]],
+    matching_idx: int,
+    *,
+    stacked_meta: ActiveScheduleMetadataORM | None,
+    revert: bool,
+) -> None:
+    """Applies or reverts `swap_orm` onto `raw_blocks[matching_idx]` and persists `Meta(3)`."""
+    roster_drivers = await _load_roster_drivers_from_db(session)
+    target_res = _deserialize_schedule_result(raw_blocks[matching_idx])
+    _merge_roster_drivers_into_result(target_res, roster_drivers)
+    updated_res = _apply_swap_or_revert_on_schedule_result(
+        target_res, swap_orm, revert=revert
+    )
+    raw_blocks[matching_idx] = _serialize_schedule_result(
+        updated_res,
+        block_label=str(raw_blocks[matching_idx].get("block_label", "")),
+        notes=str(raw_blocks[matching_idx].get("notes", "")),
+    )
+    save_kwargs: dict[str, Any] = {}
+    if stacked_meta is not None:
+        save_kwargs["existing_row"] = stacked_meta
+    await _save_json_meta_row(
+        session,
+        STACKED_BLOCKS_META_ID,
+        status_label=f"STACKED_BLOCKS ({len(raw_blocks)})",
+        payload={"blocks": raw_blocks},
+        **save_kwargs,
+    )
+
+
 async def submit_swap_request_db(
     payload: SwapRequestCreatePayload,
     session: AsyncSession,
@@ -1804,11 +2766,14 @@ async def submit_swap_request_db(
     auth_context: AuthContext | None = None,
     current_passcode_version: int | None = None,
     current_pin_version: int | None = None,
+    today: date | None = None,
 ) -> SwapMutationResult:
     """
     Submits a new shift swap, 1-way shift giveaway, open shift pickup, or PTO request.
-    Enforces `require_driver_pin(..., allow_manager=True)` and forces non-manager submissions
-    to `status="Pending"`, persisting structured metadata columns instead of note regexes.
+    Enforces `require_driver_pin(..., allow_manager=True)`, fails closed on missing/archived
+    blocks, locks `Meta(1) -> Meta(3)` in canonical `D-008` order, validates every date
+    (`>= today`), slot ownership, cross-block double-booking, and duplicate `Pending` guard
+    before inserting any `SwapRequest` row.
     """
     d1_norm = normalize_driver_name(payload.driver1)
     d2_norm = normalize_driver_name(payload.driver2)
@@ -1824,6 +2789,7 @@ async def submit_swap_request_db(
     effective_status: Literal["Pending", "Approved", "Declined"] = (
         payload.status if ctx.is_manager else "Pending"
     )
+    effective_today = today if today is not None else get_hub_today()
 
     # Caller supplies an already-initialized AsyncSession; do not touch the global engine here.
     await _enforce_db_version_rechecks(
@@ -1833,66 +2799,102 @@ async def submit_swap_request_db(
         current_pin_version=current_pin_version,
     )
 
+    # Acquire D-008 ascending row locks Meta(1) -> Meta(3) and load ALL live published blocks
+    (
+        primary_meta,
+        stacked_meta,
+        raw_blocks,
+        live_blocks,
+    ) = await _lock_and_load_live_blocks(session, lock_assignments=True)
+    target_week_of = str(payload.weekOf or "").strip()
+    target_block = _find_live_block(live_blocks, target_week_of)
+    if target_block is None:
+        raise LookupError(
+            f"Schedule block '{target_week_of}' not found (missing, archived, or stale); "
+            "cannot submit swap request."
+        )
+
+    _, _, db_crew_sizes = await _load_email_and_crew_snapshot_from_db(session)
+    req_kind = _classify_request_kind(
+        request_kind=payload.requestKind,
+        open_shift_mode=payload.openShiftRequestMode,
+        d1=d1_norm,
+        d2=d2_norm,
+        d1_day_idx=payload.driver1DayIdx,
+        d2_day_idx=payload.driver2DayIdx,
+    )
+    validated = _validate_swap_for_live_blocks(
+        request_kind=req_kind,
+        d1_raw=d1_norm,
+        d2_raw=d2_norm,
+        d1_day_idx=payload.driver1DayIdx,
+        d1_day_text=payload.driver1Day,
+        d1_shift=payload.driver1Shift,
+        d1_veh=payload.driver1Vehicle,
+        d2_day_idx=payload.driver2DayIdx,
+        d2_day_text=payload.driver2Day,
+        d2_shift=payload.driver2Shift,
+        d2_veh=payload.driver2Vehicle,
+        pto_day_indices=payload.ptoDayIndices,
+        vacated_slots=payload.vacatedSlots,
+        target_block=target_block,
+        live_blocks=live_blocks,
+        effective_today=effective_today,
+        db_crew_sizes=db_crew_sizes,
+        action_label="submit",
+    )
+    await _assert_no_duplicate_pending_swap_db(session, target_week_of, validated)
+
     req_id = await _generate_next_swap_id(session, preferred_id=payload.id)
     submitted_at = (payload.submittedAt or "").strip() or _pacific_today_iso()
-
-    day_labels = await _resolve_cycle_day_metadata(session)
-    day_labels_map = {d[0]: f"{d[2]} (W{d[1]})" for d in day_labels}
+    day_labels_map = {d[0]: f"{d[2]} (W{d[1]})" for d in target_block.day_labels}
 
     d1_veh = (payload.driver1Vehicle or "").strip()
     d2_veh = (payload.driver2Vehicle or "").strip()
 
     db_open_mode = payload.openShiftRequestMode
-    request_kind: str = payload.requestKind or payload.openShiftRequestMode
+    request_kind: str = validated.request_kind
     pto_day_indices: list[int] | None = (
-        sorted({int(d) for d in payload.ptoDayIndices if int(d) >= 0})
-        if payload.ptoDayIndices is not None
-        else None
+        list(validated.pto_days) if validated.request_kind == "time_off" else None
     )
     vacated_slots: list[dict[str, Any]] | None = (
-        list(payload.vacatedSlots) if payload.vacatedSlots is not None else None
+        [
+            {"day_idx": vs_day, "shift": vs_shf, "vehicle": vs_veh}
+            for vs_day, vs_veh, vs_shf in validated.vacated_slots
+        ]
+        if validated.request_kind == "time_off" and payload.vacatedSlots is not None
+        else None
     )
 
-    if request_kind == "time_off" or _is_pto_or_time_off_entity(d2_norm):
-        request_kind = "time_off"
+    d1_day_idx: int | None
+    d2_day_idx: int | None
+    if validated.request_kind == "time_off":
         db_open_mode = "swap"
-        d1_day_idx = (
-            int(payload.driver1DayIdx)
-            if payload.driver1DayIdx is not None
-            else (pto_day_indices[0] if pto_day_indices else 0)
-        )
-        d2_day_idx = (
-            int(payload.driver2DayIdx)
-            if payload.driver2DayIdx is not None
-            else (pto_day_indices[-1] if pto_day_indices else d1_day_idx)
-        )
+        d1_day_idx = validated.d1_day_idx
+        d2_day_idx = validated.d2_day_idx
         d1_day_str = payload.driver1Day or day_labels_map.get(
-            d1_day_idx, f"Day {d1_day_idx}"
+            int(d1_day_idx or 0), f"Day {d1_day_idx}"
         )
         d2_day_str = payload.driver2Day or "Lock Requested Day(s) Off as PTO"
         d1_shift_str = payload.driver1Shift or "Time Off"
         d2_shift_str = payload.driver2Shift or "PTO / Unavailability"
         notes_final = payload.notes or ""
-        if pto_day_indices is None:
-            pto_day_indices = [d1_day_idx]
-    elif payload.openShiftRequestMode == "pickup":
-        request_kind = "pickup"
+    elif validated.request_kind == "pickup":
         db_open_mode = "pickup"
         d1_day_idx = None
         d1_day_str = payload.driver1Day or "Pick Up Only (No Shift Given Up)"
         d1_shift_str = payload.driver1Shift or "Extra Shift Pickup"
         d1_veh = ""
 
-        d2_day_idx = (
-            int(payload.driver2DayIdx) if payload.driver2DayIdx is not None else 0
-        )
+        d2_day_idx = validated.d2_day_idx
+        d2_veh = validated.d2_vehicle
         d2_day_str = payload.driver2Day or day_labels_map.get(
-            d2_day_idx, f"Day {d2_day_idx}"
+            int(d2_day_idx or 0), f"Day {d2_day_idx}"
         )
-        d2_shift_str = payload.driver2Shift or "Morning Shift"
+        d2_shift_str = payload.driver2Shift or validated.d2_shift or "Morning Shift"
 
         auto_note = (
-            f"Open Shift Pickup: {d1_norm} claiming OPEN"
+            f"Open Shift Pickup: {validated.d1_norm} claiming OPEN"
             f"{f' Van {d2_veh}' if d2_veh else ''} on {d2_day_str} ({d2_shift_str})"
         )
         notes_final = (
@@ -1900,24 +2902,22 @@ async def submit_swap_request_db(
             if "open shift pickup" in (payload.notes or "").lower()
             else (f"{auto_note} • {payload.notes}" if payload.notes else auto_note)
         )
-    elif payload.openShiftRequestMode == "giveaway":
-        request_kind = "giveaway"
+    elif validated.request_kind == "giveaway":
         db_open_mode = "giveaway"
-        d1_day_idx = (
-            int(payload.driver1DayIdx) if payload.driver1DayIdx is not None else 0
-        )
+        d1_day_idx = validated.d1_day_idx
         d2_day_idx = None
+        d1_veh = validated.d1_vehicle
+        d2_veh = validated.d1_vehicle
         d1_day_str = payload.driver1Day or day_labels_map.get(
-            d1_day_idx, f"Day {d1_day_idx}"
+            int(d1_day_idx or 0), f"Day {d1_day_idx}"
         )
-        d1_shift_str = payload.driver1Shift or "Morning Shift"
+        d1_shift_str = payload.driver1Shift or validated.d1_shift or "Morning Shift"
         d2_day_str = payload.driver2Day or f"Covers {d1_day_str}"
         d2_shift_str = payload.driver2Shift or f"Take Over {d1_shift_str}"
-        d2_veh = d1_veh or d2_veh
 
         auto_note = (
-            f"Shift Giveaway: {d1_norm} giving"
-            f"{f' Van {d1_veh}' if d1_veh else ''} on {d1_day_str} ({d1_shift_str}) to {d2_norm}"
+            f"Shift Giveaway: {validated.d1_norm} giving"
+            f"{f' Van {d1_veh}' if d1_veh else ''} on {d1_day_str} ({d1_shift_str}) to {validated.d2_norm}"
         )
         notes_final = (
             payload.notes
@@ -1925,25 +2925,22 @@ async def submit_swap_request_db(
             else (f"{auto_note} • {payload.notes}" if payload.notes else auto_note)
         )
     else:
-        request_kind = "swap"
         db_open_mode = "swap"
-        d1_day_idx = (
-            int(payload.driver1DayIdx) if payload.driver1DayIdx is not None else 0
-        )
-        d2_day_idx = (
-            int(payload.driver2DayIdx) if payload.driver2DayIdx is not None else 0
-        )
+        d1_day_idx = validated.d1_day_idx
+        d2_day_idx = validated.d2_day_idx
+        d1_veh = validated.d1_vehicle
+        d2_veh = validated.d2_vehicle
         d1_day_str = payload.driver1Day or day_labels_map.get(
-            d1_day_idx, f"Day {d1_day_idx}"
+            int(d1_day_idx or 0), f"Day {d1_day_idx}"
         )
         d2_day_str = payload.driver2Day or day_labels_map.get(
-            d2_day_idx, f"Day {d2_day_idx}"
+            int(d2_day_idx or 0), f"Day {d2_day_idx}"
         )
-        d1_shift_str = payload.driver1Shift or "Morning Shift"
-        d2_shift_str = payload.driver2Shift or "Morning Shift"
+        d1_shift_str = payload.driver1Shift or validated.d1_shift or "Morning Shift"
+        d2_shift_str = payload.driver2Shift or validated.d2_shift or "Morning Shift"
 
         if d1_veh and d2_veh and "⇄" not in (payload.notes or ""):
-            auto_note = f"Van {d1_veh} ({d1_norm}) ⇄ Van {d2_veh} ({d2_norm})"
+            auto_note = f"Van {d1_veh} ({validated.d1_norm}) ⇄ Van {d2_veh} ({validated.d2_norm})"
             notes_final = (
                 f"{auto_note} • {payload.notes}" if payload.notes else auto_note
             )
@@ -1954,9 +2951,9 @@ async def submit_swap_request_db(
     swap_orm = SwapRequest(
         id=req_id,
         submittedAt=submitted_at,
-        weekOf=payload.weekOf,
-        driver1=d1_norm,
-        driver2=d2_norm,
+        weekOf=target_week_of,
+        driver1=validated.d1_norm,
+        driver2=validated.d2_norm,
         driver1DayIdx=d1_day_idx,
         driver1Day=d1_day_str,
         driver1Shift=d1_shift_str,
@@ -1978,6 +2975,42 @@ async def submit_swap_request_db(
     bind = session.get_bind()
     dialect_name = bind.dialect.name if bind is not None else "postgresql"
 
+    async def _apply_immediate_approval() -> bool:
+        if target_block.is_primary:
+            updated = await apply_swap_to_schedule_db(
+                session, swap_orm, meta_orm=primary_meta
+            )
+            mirror_idx = next(
+                (
+                    idx
+                    for idx, b in enumerate(raw_blocks)
+                    if str(b.get("block_id", "")) == target_week_of
+                    or str((b.get("cycle_dates") or {}).get("week1_start", ""))
+                    == target_week_of
+                ),
+                None,
+            )
+            if updated and mirror_idx is not None:
+                await _apply_or_revert_on_stacked_blocks(
+                    session,
+                    swap_orm,
+                    raw_blocks,
+                    mirror_idx,
+                    stacked_meta=stacked_meta,
+                    revert=False,
+                )
+            return updated
+        assert target_block.stacked_idx is not None
+        await _apply_or_revert_on_stacked_blocks(
+            session,
+            swap_orm,
+            raw_blocks,
+            target_block.stacked_idx,
+            stacked_meta=stacked_meta,
+            revert=False,
+        )
+        return True
+
     attempted_ids: set[str] = set()
     schedule_updated = False
     for attempt in range(3):
@@ -1991,17 +3024,13 @@ async def submit_swap_request_db(
             if dialect_name == "sqlite":
                 session.add(swap_orm)
                 if effective_status == "Approved":
-                    schedule_updated = await apply_swap_to_schedule_db(
-                        session, swap_orm
-                    )
+                    schedule_updated = await _apply_immediate_approval()
                 await session.flush()
             else:
                 async with session.begin_nested():
                     session.add(swap_orm)
                     if effective_status == "Approved":
-                        schedule_updated = await apply_swap_to_schedule_db(
-                            session, swap_orm
-                        )
+                        schedule_updated = await _apply_immediate_approval()
                     await session.flush()
             break
         except IntegrityError:
@@ -2087,14 +3116,15 @@ async def update_swap_status_db(
     driver_email_map: Mapping[str, str] | None = None,
     persisted_smtp_config: Mapping[str, Any] | None = None,
     ephemeral_smtp_password: str | None = None,
+    today: date | None = None,
 ) -> SwapMutationResult:
     """
-    Updates a swap request's approval status in PostgreSQL under `SELECT ... FOR UPDATE`.
-    Enforces `require_manager()`, rejects terminal/duplicate transitions and same-day
-    double-bookings, and flushes without prematurely committing the caller's `session`.
-    `dispatch_email` defaults to `False` because post-commit SMTP delivery and email
-    dispatch logging belong to transaction-owning wrappers like `_execute_swap_status_update()`;
-    passing `dispatch_email=True` while `session.in_transaction()` is active raises `RuntimeError`.
+    Updates a swap request's approval status in PostgreSQL under canonical `SELECT ... FOR UPDATE`
+    locks (`SwapRequest` -> `Meta(1)` -> `Meta(3)`). Enforces `require_manager()`, freshly
+    revalidates live block existence, target shift dates (`>= today`), slot occupancy, and
+    cross-block same-day double-booking before mutating, allows `Pending -> Declined` on
+    missing/archived blocks (`scheduleUpdated=False`), and flushes without prematurely
+    committing the caller's `session`.
     """
     ctx = require_manager(auth_context)
     if dispatch_email and session.in_transaction():
@@ -2102,19 +3132,22 @@ async def update_swap_status_db(
             "Cannot dispatch status email inside an uncommitted caller transaction; "
             "commit first or use _execute_swap_status_update()."
         )
-    await init_db()
+    # Caller supplies an already-initialized AsyncSession; do not touch the global engine here.
+    effective_today = today if today is not None else get_hub_today()
 
     clean_id = request_id.strip()
     swap_orm = (
         (
             await session.execute(
-                select(SwapRequest).where(SwapRequest.id == clean_id).with_for_update()
+                select(SwapRequest)
+                .where(SwapRequest.id == clean_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
             )
         )
         .scalars()
         .first()
     )
-    prev_status = swap_orm.status if swap_orm is not None else "Pending"
 
     if swap_orm is None:
         if payload.request is None:
@@ -2123,6 +3156,7 @@ async def update_swap_status_db(
             payload.request.model_copy(update={"id": clean_id, "status": "Pending"}),
             session=session,
             auth_context=ctx,
+            today=effective_today,
         )
         swap_orm = (
             (
@@ -2130,6 +3164,7 @@ async def update_swap_status_db(
                     select(SwapRequest)
                     .where(SwapRequest.id == create_res.id)
                     .with_for_update()
+                    .execution_options(populate_existing=True)
                 )
             )
             .scalars()
@@ -2139,18 +3174,140 @@ async def update_swap_status_db(
             raise LookupError(
                 f"SwapRequest '{create_res.id}' not found after creation."
             )
-        prev_status = "Pending"
 
+    prev_status = swap_orm.status
     new_status = payload.status
     _validate_status_transition(
         swap_orm.id, prev_status, new_status, allow_revert=allow_revert
     )
 
+    # Lock Meta(1) -> Meta(3) in strict D-008 ascending order and freshly re-read live blocks
+    (
+        primary_meta,
+        stacked_meta,
+        raw_blocks,
+        live_blocks,
+    ) = await _lock_and_load_live_blocks(session, lock_assignments=True)
+    effective_week_of = str(swap_orm.weekOf or "").strip()
+    target_block = _find_live_block(live_blocks, effective_week_of)
+
+    is_revert = prev_status == "Approved" and new_status in ("Declined", "Pending")
     schedule_updated = False
+
     if new_status == "Approved":
-        schedule_updated = await apply_swap_to_schedule_db(session, swap_orm)
-    elif prev_status == "Approved" and new_status != "Approved":
-        schedule_updated = await revert_swap_from_schedule_db(session, swap_orm)
+        if target_block is None:
+            raise LookupError(
+                f"Schedule block '{effective_week_of}' not found (archived or removed); "
+                f"cannot approve swap '{swap_orm.id}'."
+            )
+        _, _, db_crew_sizes = await _load_email_and_crew_snapshot_from_db(session)
+        req_kind = _classify_request_kind(
+            request_kind=swap_orm.request_kind,
+            open_shift_mode=swap_orm.openShiftRequestMode,
+            d1=swap_orm.driver1,
+            d2=swap_orm.driver2,
+            d1_day_idx=swap_orm.driver1DayIdx,
+            d2_day_idx=swap_orm.driver2DayIdx,
+        )
+        _validate_swap_for_live_blocks(
+            request_kind=req_kind,
+            d1_raw=swap_orm.driver1,
+            d2_raw=swap_orm.driver2,
+            d1_day_idx=swap_orm.driver1DayIdx,
+            d1_day_text=swap_orm.driver1Day,
+            d1_shift=swap_orm.driver1Shift,
+            d1_veh=swap_orm.driver1Vehicle,
+            d2_day_idx=swap_orm.driver2DayIdx,
+            d2_day_text=swap_orm.driver2Day,
+            d2_shift=swap_orm.driver2Shift,
+            d2_veh=swap_orm.driver2Vehicle,
+            pto_day_indices=swap_orm.pto_day_indices,
+            vacated_slots=swap_orm.vacated_slots,
+            target_block=target_block,
+            live_blocks=live_blocks,
+            effective_today=effective_today,
+            db_crew_sizes=db_crew_sizes,
+            action_label="approve",
+        )
+        if target_block.is_primary:
+            schedule_updated = await apply_swap_to_schedule_db(
+                session, swap_orm, meta_orm=primary_meta
+            )
+            mirror_idx = next(
+                (
+                    idx
+                    for idx, b in enumerate(raw_blocks)
+                    if str(b.get("block_id", "")) == effective_week_of
+                    or str((b.get("cycle_dates") or {}).get("week1_start", ""))
+                    == effective_week_of
+                ),
+                None,
+            )
+            if schedule_updated and mirror_idx is not None:
+                await _apply_or_revert_on_stacked_blocks(
+                    session,
+                    swap_orm,
+                    raw_blocks,
+                    mirror_idx,
+                    stacked_meta=stacked_meta,
+                    revert=False,
+                )
+        else:
+            assert target_block.stacked_idx is not None
+            await _apply_or_revert_on_stacked_blocks(
+                session,
+                swap_orm,
+                raw_blocks,
+                target_block.stacked_idx,
+                stacked_meta=stacked_meta,
+                revert=False,
+            )
+            schedule_updated = True
+    elif is_revert:
+        if target_block is None:
+            raise LookupError(
+                f"Schedule block '{effective_week_of}' not found (archived or removed); "
+                f"cannot revert swap '{swap_orm.id}'."
+            )
+        _, _, db_crew_sizes = await _load_email_and_crew_snapshot_from_db(session)
+        _validate_revert_cross_block(
+            swap_orm, target_block, live_blocks, db_crew_sizes=db_crew_sizes
+        )
+        if target_block.is_primary:
+            schedule_updated = await revert_swap_from_schedule_db(
+                session, swap_orm, meta_orm=primary_meta
+            )
+            mirror_idx = next(
+                (
+                    idx
+                    for idx, b in enumerate(raw_blocks)
+                    if str(b.get("block_id", "")) == effective_week_of
+                    or str((b.get("cycle_dates") or {}).get("week1_start", ""))
+                    == effective_week_of
+                ),
+                None,
+            )
+            if schedule_updated and mirror_idx is not None:
+                await _apply_or_revert_on_stacked_blocks(
+                    session,
+                    swap_orm,
+                    raw_blocks,
+                    mirror_idx,
+                    stacked_meta=stacked_meta,
+                    revert=True,
+                )
+        else:
+            assert target_block.stacked_idx is not None
+            await _apply_or_revert_on_stacked_blocks(
+                session,
+                swap_orm,
+                raw_blocks,
+                target_block.stacked_idx,
+                stacked_meta=stacked_meta,
+                revert=True,
+            )
+            schedule_updated = True
+    # Else: Pending -> Declined is allowed even on missing/archived blocks (scheduleUpdated=False)
 
     swap_orm.status = new_status
     swap_orm.updatedAt = datetime.now(UTC)
@@ -2272,6 +3429,7 @@ async def _execute_swap_submit(
     auth_context: AuthContext | None = None,
     current_passcode_version: int | None = None,
     current_pin_version: int | None = None,
+    today: date | None = None,
 ) -> SwapMutationResult:
     """Submits a new shift swap, giveaway, or open-shift pickup inside a managed `AsyncSession`."""
     await init_db()
@@ -2282,6 +3440,7 @@ async def _execute_swap_submit(
             auth_context=auth_context,
             current_passcode_version=current_passcode_version,
             current_pin_version=current_pin_version,
+            today=today,
         )
         await session.commit()
         return res
@@ -2410,7 +3569,7 @@ def _assert_slot_occupant_grid(
             or _is_called_out_cell(cur_occ)
         ):
             raise SwapConflictError(
-                f"Slot day {slot[0]} Van {slot[1]} ({slot[2]}) is occupied by '{cur_occ}' and is not open."
+                f"Slot day {slot[0]} Van {slot[1]} ({slot[2]}) is already occupied by '{cur_occ}' and is not open."
             )
         return
     norm_expected = normalize_driver_name(expected_entity)
@@ -2683,56 +3842,38 @@ async def _execute_swap_status_update(
     driver_email_map: Mapping[str, str] | None = None,
     persisted_smtp_config: Mapping[str, Any] | None = None,
     ephemeral_smtp_password: str | None = None,
+    today: date | None = None,
 ) -> SwapMutationResult:
     """
     Updates a swap request's approval status across primary or stacked schedule blocks
-    under `SELECT ... FOR UPDATE` locks, resolving `effective_week_of` before block lookup,
-    raising `LookupError` on missing/archived blocks and `SwapConflictError` on terminal
-    transitions or double-bookings. Offloads SMTP post-commit outside any open DB session
-    via `asyncio.to_thread` using DB/caller email & SMTP snapshots (zero `_bg_loop` session reads).
+    under canonical `SELECT ... FOR UPDATE` locks (`SwapRequest` -> `Meta(1)` -> `Meta(3)`),
+    freshly revalidating block existence, non-past shift dates (`>= today`), occupancy, and
+    cross-block conflicts. Allows `Pending -> Declined` on archived blocks (`scheduleUpdated=False`).
+    Offloads SMTP post-commit outside any open DB session via `asyncio.to_thread` using
+    DB/caller email & SMTP snapshots (zero `_bg_loop` session reads).
     """
     ctx = require_manager(auth_context)
     await init_db()
 
-    should_send_email = False
     new_status = payload.status
     req_snapshot: SwapRequestResponse | None = None
     sched_updated = False
+    should_send_email = False
     eff_email_map: dict[str, str] = {}
     eff_smtp_cfg: dict[str, Any] = {}
 
     async with get_db_session() as session:
-        clean_id = request_id.strip()
-        swap_orm = (
-            (
-                await session.execute(
-                    select(SwapRequest)
-                    .where(SwapRequest.id == clean_id)
-                    .with_for_update()
-                )
-            )
-            .scalars()
-            .first()
-        )
-        primary_cd_orm = await session.get(CycleDateConfigORM, 1)
-        primary_week_of = (
-            primary_cd_orm.week1_start.isoformat()
-            if primary_cd_orm is not None
-            else "2026-10-25"
+        mut_res = await update_swap_status_db(
+            request_id,
+            payload,
+            session,
+            auth_context=ctx,
+            allow_revert=allow_revert,
+            dispatch_email=False,
+            today=today,
         )
 
-        # Resolve effective_week_of BEFORE locking Meta(3) so primary-cycle updates acquire
-        # Meta(1) strictly before Meta(3), matching canonical lock order (D-008: 1 -> 2 -> 3 -> 4 -> 5).
-        effective_week_of = str(
-            (swap_orm.weekOf if swap_orm is not None else None)
-            or (payload.request.weekOf if payload.request is not None else "")
-            or ""
-        ).strip()
-        is_non_primary = bool(
-            effective_week_of and effective_week_of != primary_week_of
-        )
-
-        # Snapshot DB id=5 email & SMTP settings (read-only, no FOR UPDATE) inside the open session
+        # Snapshot DB id=5 email & SMTP settings AFTER Meta(1) -> Meta(3) locks (strict 1 -> 3 -> 5)
         if driver_email_map is None or persisted_smtp_config is None:
             db_emails, db_smtp, _ = await _load_email_and_crew_snapshot_from_db(session)
             eff_email_map = (
@@ -2747,174 +3888,10 @@ async def _execute_swap_status_update(
             eff_email_map = dict(driver_email_map)
             eff_smtp_cfg = dict(persisted_smtp_config)
 
-        # Case 1: Request targets a stacked (non-primary) schedule block (Meta(1) is never touched)
-        if is_non_primary:
-            stacked_wrapper = await _load_json_meta_row(
-                session, STACKED_BLOCKS_META_ID, for_update=True
-            )
-            blocks_raw: list[dict[str, Any]] = (
-                list(stacked_wrapper.get("blocks", []))
-                if isinstance(stacked_wrapper, dict)
-                else []
-            )
-            matching_idx = next(
-                (
-                    idx
-                    for idx, b in enumerate(blocks_raw)
-                    if str(b.get("block_id", "")) == effective_week_of
-                    or str((b.get("cycle_dates") or {}).get("week1_start", ""))
-                    == effective_week_of
-                ),
-                None,
-            )
-            # Refuse missing/archived non-primary block rather than silently mutating primary!
-            if matching_idx is None:
-                raise LookupError(
-                    f"Schedule block '{effective_week_of}' not found (archived or removed); "
-                    f"cannot update swap '{clean_id}'."
-                )
-
-            if swap_orm is None:
-                if payload.request is None:
-                    raise LookupError(
-                        f"SwapRequest '{clean_id}' not found in database."
-                    )
-                create_res = await submit_swap_request_db(
-                    payload.request.model_copy(
-                        update={"id": clean_id, "status": "Pending"}
-                    ),
-                    session=session,
-                    auth_context=ctx,
-                )
-                swap_orm = (
-                    (
-                        await session.execute(
-                            select(SwapRequest)
-                            .where(SwapRequest.id == create_res.id)
-                            .with_for_update()
-                        )
-                    )
-                    .scalars()
-                    .first()
-                )
-                if swap_orm is None:
-                    raise LookupError(
-                        f"SwapRequest '{create_res.id}' not found after creation."
-                    )
-            prev_status = swap_orm.status
-            _validate_status_transition(
-                swap_orm.id, prev_status, new_status, allow_revert=allow_revert
-            )
-            roster_drivers = await _load_roster_drivers_from_db(session)
-            target_res = _deserialize_schedule_result(blocks_raw[matching_idx])
-            _merge_roster_drivers_into_result(target_res, roster_drivers)
-            sched_updated = False
-
-            if new_status == "Approved":
-                target_res = _apply_swap_or_revert_on_schedule_result(
-                    target_res, swap_orm, revert=False
-                )
-                sched_updated = True
-            elif prev_status == "Approved" and new_status in ("Declined", "Pending"):
-                target_res = _apply_swap_or_revert_on_schedule_result(
-                    target_res, swap_orm, revert=True
-                )
-                sched_updated = True
-
-            if sched_updated:
-                blocks_raw[matching_idx] = _serialize_schedule_result(
-                    target_res,
-                    block_label=str(blocks_raw[matching_idx].get("block_label", "")),
-                    notes=str(blocks_raw[matching_idx].get("notes", "")),
-                )
-                await _save_json_meta_row(
-                    session,
-                    STACKED_BLOCKS_META_ID,
-                    status_label=f"STACKED_BLOCKS ({len(blocks_raw)})",
-                    payload={"blocks": blocks_raw},
-                )
-
-            swap_orm.status = new_status
-            swap_orm.updatedAt = datetime.now(UTC)
-            await session.commit()
-            await session.refresh(swap_orm)
-            req_snapshot = SwapRequestResponse(**swap_orm.to_dict())
-            should_send_email = (
-                new_status in ("Approved", "Declined") and prev_status != new_status
-            )
-        else:
-            # Case 2: Request targets the primary schedule block.
-            # Run update_swap_status_db() FIRST (acquiring Meta(1)) before locking Meta(3)
-            # to preserve canonical ascending lock order (Meta(1) -> Meta(3)).
-            prev_before_primary = swap_orm.status if swap_orm is not None else "Pending"
-            primary_res = await update_swap_status_db(
-                request_id,
-                payload,
-                session,
-                auth_context=ctx,
-                allow_revert=allow_revert,
-                dispatch_email=False,
-            )
-
-            # Sync mirror in stacked_blocks (Meta(3)) only after Meta(1) is locked/updated
-            mirror_is_revert = prev_before_primary == "Approved" and new_status in (
-                "Declined",
-                "Pending",
-            )
-            if effective_week_of and (new_status == "Approved" or mirror_is_revert):
-                stacked_wrapper = await _load_json_meta_row(
-                    session, STACKED_BLOCKS_META_ID, for_update=True
-                )
-                blocks_raw = (
-                    list(stacked_wrapper.get("blocks", []))
-                    if isinstance(stacked_wrapper, dict)
-                    else []
-                )
-                matching_idx = next(
-                    (
-                        idx
-                        for idx, b in enumerate(blocks_raw)
-                        if str(b.get("block_id", "")) == effective_week_of
-                        or str((b.get("cycle_dates") or {}).get("week1_start", ""))
-                        == effective_week_of
-                    ),
-                    None,
-                )
-                swap_orm_for_mirror = (
-                    swap_orm
-                    if swap_orm is not None
-                    else await session.get(SwapRequest, primary_res.id)
-                )
-                if swap_orm_for_mirror is not None and matching_idx is not None:
-                    roster_drivers = await _load_roster_drivers_from_db(session)
-                    target_res = _deserialize_schedule_result(blocks_raw[matching_idx])
-                    _merge_roster_drivers_into_result(target_res, roster_drivers)
-                    target_res = _apply_swap_or_revert_on_schedule_result(
-                        target_res,
-                        swap_orm_for_mirror,
-                        revert=mirror_is_revert,
-                    )
-                    blocks_raw[matching_idx] = _serialize_schedule_result(
-                        target_res,
-                        block_label=str(
-                            blocks_raw[matching_idx].get("block_label", "")
-                        ),
-                        notes=str(blocks_raw[matching_idx].get("notes", "")),
-                    )
-                    await _save_json_meta_row(
-                        session,
-                        STACKED_BLOCKS_META_ID,
-                        status_label=f"STACKED_BLOCKS ({len(blocks_raw)})",
-                        payload={"blocks": blocks_raw},
-                    )
-
-            await session.commit()
-            req_snapshot = primary_res.request
-            sched_updated = primary_res.scheduleUpdated
-            should_send_email = (
-                new_status in ("Approved", "Declined")
-                and prev_before_primary != new_status
-            )
+        await session.commit()
+        req_snapshot = mut_res.request
+        sched_updated = mut_res.scheduleUpdated
+        should_send_email = new_status in ("Approved", "Declined")
 
     # DB session is now CLOSED; dispatch SMTP post-commit off `_bg_loop` with snapshot
     assert req_snapshot is not None
@@ -2959,12 +3936,13 @@ async def _execute_time_off_submit(
     auth_context: AuthContext | None = None,
     current_passcode_version: int | None = None,
     current_pin_version: int | None = None,
+    today: date | None = None,
 ) -> SwapRequestResponse:
     """
     Creates and persists a Time-Off / PTO / Drop-Shift request in `swap_requests` using
     structured `request_kind`, `pto_day_indices`, `vacated_slots`, and `submitted_by_role`
-    columns (never note-tag regexes). Enforces `require_driver_pin(..., allow_manager=True)`
-    and always creates with `status="Pending"`.
+    columns via `submit_swap_request_db` (fail-closed live block check, `Meta(1) -> Meta(3)`
+    locking, non-past date verification, ownership check, and duplicate `Pending` guard).
     """
     norm_drv = normalize_driver_name(driver_name)
     ctx = require_driver_pin(
@@ -2974,127 +3952,106 @@ async def _execute_time_off_submit(
         current_pin_version=current_pin_version,
         allow_manager=True,
     )
-    submitted_by_role = "manager" if ctx.is_manager else "driver"
 
     horizon = (
         int(block_res.cycle_dates.cycle_length_days)
         if (block_res is not None and block_res.cycle_dates is not None)
         else 14
     )
-    sorted_days = sorted(
-        {int(d) for d in selected_day_indices if 0 <= int(d) < horizon}
-    )
-    if not sorted_days:
+    sorted_days = sorted({int(d) for d in selected_day_indices})
+    if not sorted_days or any(not (0 <= d < horizon) for d in sorted_days):
         raise ValueError(
             "At least one valid day index within the cycle is required for Time-Off."
         )
 
+    resolved_week_of = (
+        block_res.cycle_dates.week1_start.isoformat()
+        if (block_res is not None and block_res.cycle_dates is not None)
+        else week_of_iso
+    )
+    day_map = {d[0]: d for d in block_res.cycle_dates.day_labels}
+
+    day_labels_list: list[str] = []
+    shifts_summary_list: list[str] = []
+    vacated_slots: list[dict[str, Any]] = []
+    first_day_veh = ""
+
+    for d_idx in sorted_days:
+        _, wk_n, d_lbl, _ = day_map.get(
+            d_idx, (d_idx, (d_idx // 7) + 1, f"Day {d_idx}", "")
+        )
+        day_labels_list.append(f"{d_lbl} (W{wk_n})")
+        exact_seat_info = _get_driver_exact_seat_key_on_day(block_res, norm_drv, d_idx)
+        if exact_seat_info is not None:
+            exact_shf_key, veh_id, seat_num = exact_seat_info
+            c_size = _get_vehicle_crew_size(veh_id, result=block_res)
+            seat_tag = f" (Seat {seat_num})" if c_size == 2 else ""
+            shifts_summary_list.append(
+                f"{d_lbl}: Drop {normalize_raw_shift(exact_shf_key)}{seat_tag} Van {veh_id}"
+            )
+            vacated_slots.append(
+                {
+                    "day_idx": int(d_idx),
+                    "shift": str(exact_shf_key),
+                    "vehicle": str(veh_id),
+                }
+            )
+            if d_idx == sorted_days[0]:
+                first_day_veh = str(veh_id)
+        else:
+            shifts_summary_list.append(f"{d_lbl}: Unscheduled PTO")
+
+    d1_day_str = ", ".join(day_labels_list)[:64]
+    d1_shift_str = (
+        f"Drop {len(vacated_slots)} Shift(s) + PTO"
+        if vacated_slots
+        else f"Time Off ({len(sorted_days)} Day{'s' if len(sorted_days) != 1 else ''})"
+    )[:64]
+    d2_day_str = (
+        f"Vacate {len(vacated_slots)} Van(s) to OPEN & Lock PTO"
+        if vacated_slots
+        else "Lock Requested Day(s) Off as PTO"
+    )[:64]
+
+    detail_str = "; ".join(shifts_summary_list)
+    clean_reason = reason_notes.strip()
+    full_notes = f"Time Off Request ({detail_str})"
+    if clean_reason:
+        full_notes += f" • Reason: {clean_reason}"
+
+    pto_payload = SwapRequestCreatePayload(
+        submittedAt=_pacific_today_iso(),
+        weekOf=resolved_week_of,
+        driver1=norm_drv,
+        driver2=TIME_OFF_PARTNER_KEY,
+        driver1DayIdx=sorted_days[0],
+        driver1Day=d1_day_str,
+        driver1Shift=d1_shift_str,
+        driver1Vehicle=first_day_veh,
+        driver2DayIdx=sorted_days[-1],
+        driver2Day=d2_day_str,
+        driver2Shift="PTO / Unavailability",
+        driver2Vehicle="",
+        openShiftRequestMode="swap",
+        requestKind="time_off",
+        ptoDayIndices=sorted_days,
+        vacatedSlots=vacated_slots,
+        notes=full_notes,
+        status="Pending",
+    )
+
     await init_db()
     async with get_db_session() as session:
-        await _enforce_db_version_rechecks(
-            ctx,
+        res = await submit_swap_request_db(
+            pto_payload,
             session,
+            auth_context=ctx,
             current_passcode_version=current_passcode_version,
             current_pin_version=current_pin_version,
+            today=today,
         )
-        req_id = await _generate_next_swap_id(session)
-
-        resolved_week_of = (
-            block_res.cycle_dates.week1_start.isoformat()
-            if (block_res is not None and block_res.cycle_dates is not None)
-            else week_of_iso
-        )
-        day_map = {d[0]: d for d in block_res.cycle_dates.day_labels}
-
-        day_labels_list: list[str] = []
-        shifts_summary_list: list[str] = []
-        vacated_slots: list[dict[str, Any]] = []
-        first_day_veh = ""
-
-        for d_idx in sorted_days:
-            _, wk_n, d_lbl, _ = day_map.get(
-                d_idx, (d_idx, (d_idx // 7) + 1, f"Day {d_idx}", "")
-            )
-            day_labels_list.append(f"{d_lbl} (W{wk_n})")
-            exact_seat_info = _get_driver_exact_seat_key_on_day(
-                block_res, norm_drv, d_idx
-            )
-            if exact_seat_info is not None:
-                exact_shf_key, veh_id, seat_num = exact_seat_info
-                c_size = _get_vehicle_crew_size(veh_id, result=block_res)
-                seat_tag = f" (Seat {seat_num})" if c_size == 2 else ""
-                shifts_summary_list.append(
-                    f"{d_lbl}: Drop {normalize_raw_shift(exact_shf_key)}{seat_tag} Van {veh_id}"
-                )
-                vacated_slots.append(
-                    {
-                        "day_idx": int(d_idx),
-                        "shift": str(exact_shf_key),
-                        "vehicle": str(veh_id),
-                    }
-                )
-                if d_idx == sorted_days[0]:
-                    first_day_veh = str(veh_id)
-            else:
-                shifts_summary_list.append(f"{d_lbl}: Unscheduled PTO")
-
-        d1_day_str = ", ".join(day_labels_list)[:64]
-        d1_shift_str = (
-            f"Drop {len(vacated_slots)} Shift(s) + PTO"
-            if vacated_slots
-            else f"Time Off ({len(sorted_days)} Day{'s' if len(sorted_days) != 1 else ''})"
-        )[:64]
-        d2_day_str = (
-            f"Vacate {len(vacated_slots)} Van(s) to OPEN & Lock PTO"
-            if vacated_slots
-            else "Lock Requested Day(s) Off as PTO"
-        )[:64]
-
-        detail_str = "; ".join(shifts_summary_list)
-        clean_reason = reason_notes.strip()
-        full_notes = f"Time Off Request ({detail_str})"
-        if clean_reason:
-            full_notes += f" • Reason: {clean_reason}"
-
-        new_row = SwapRequest(
-            id=req_id,
-            submittedAt=_pacific_today_iso(),
-            weekOf=resolved_week_of,
-            driver1=norm_drv,
-            driver2=TIME_OFF_PARTNER_KEY,
-            driver1DayIdx=sorted_days[0],
-            driver1Day=d1_day_str,
-            driver1Shift=d1_shift_str,
-            driver1Vehicle=first_day_veh,
-            driver2DayIdx=sorted_days[-1],
-            driver2Day=d2_day_str,
-            driver2Shift="PTO / Unavailability",
-            driver2Vehicle="",
-            openShiftRequestMode="swap",
-            request_kind="time_off",
-            pto_day_indices=sorted_days,
-            vacated_slots=vacated_slots,
-            submitted_by_role=submitted_by_role,
-            notes=full_notes,
-            status="Pending",
-            updatedAt=datetime.now(UTC),
-        )
-        attempted_ids: set[str] = set()
-        for attempt in range(3):
-            if attempt > 0:
-                new_row.id = await _generate_next_swap_id(
-                    session, exclude_ids=attempted_ids
-                )
-            attempted_ids.add(new_row.id)
-            session.add(new_row)
-            try:
-                await session.commit()
-                break
-            except IntegrityError:
-                await session.rollback()
-                if attempt == 2:
-                    raise
-        return SwapRequestResponse(**new_row.to_dict())
+        await session.commit()
+        return res.request
 
 
 async def _execute_list_swaps(
@@ -3278,6 +4235,32 @@ class AttendanceConflictError(ValueError):
     """Raised when an attendance write conflicts with an existing or concurrently updated record."""
 
 
+def _validate_callout_cancellation_details(
+    scheduled_start_time: datetime | None = None,
+    cancelled_at: datetime | None = None,
+    notice_minutes: int | None = None,
+) -> tuple[datetime | None, datetime | None, int | None]:
+    """Validates optional call-out timing fields (`notice_minutes >= 0`, tz-aware instants)."""
+    norm_sched = normalize_aware_utc_datetime(
+        scheduled_start_time, "scheduled_start_time"
+    )
+    norm_canc = normalize_aware_utc_datetime(cancelled_at, "cancelled_at")
+    if notice_minutes is not None:
+        if isinstance(notice_minutes, bool) or not isinstance(notice_minutes, int):
+            raise TypeError(
+                f"notice_minutes must be an int or None, got {type(notice_minutes).__name__}."
+            )
+        if notice_minutes < 0:
+            raise ValueError(f"notice_minutes must be >= 0, got {notice_minutes}.")
+        norm_notice: int | None = int(notice_minutes)
+    elif norm_sched is not None and norm_canc is not None:
+        delta_seconds = int((norm_sched - norm_canc).total_seconds())
+        norm_notice = max(0, delta_seconds // 60)
+    else:
+        norm_notice = None
+    return (norm_sched, norm_canc, norm_notice)
+
+
 class CallOutRecordResponse(BaseModel):
     """Serialized `CallOutRecordORM` representation for the UI and 60-Day Analytics tab."""
 
@@ -3292,8 +4275,34 @@ class CallOutRecordResponse(BaseModel):
     vacatedToOpen: bool
     isExcused: bool | None = None
     incidentCategory: str | None = None
+    scheduledStartTime: datetime | None = None
+    cancelledAt: datetime | None = None
+    noticeMinutes: int | None = None
     notes: str
     createdAt: str
+
+
+def _callout_orm_to_response(
+    co_orm: CallOutRecordORM, *, redacted: bool = False
+) -> CallOutRecordResponse:
+    """Converts `CallOutRecordORM` to `CallOutRecordResponse`, redacting manager-only fields when requested."""
+    payload = co_orm.to_dict()
+    if redacted:
+        payload["isExcused"] = None
+        payload["incidentCategory"] = None
+        payload["scheduledStartTime"] = None
+        payload["cancelledAt"] = None
+        payload["noticeMinutes"] = None
+        payload["notes"] = ""
+    else:
+        payload["scheduledStartTime"] = coerce_db_utc_datetime(
+            co_orm.scheduled_start_time
+        )
+        payload["cancelledAt"] = coerce_db_utc_datetime(co_orm.cancelled_at)
+        payload["noticeMinutes"] = (
+            int(co_orm.notice_minutes) if co_orm.notice_minutes is not None else None
+        )
+    return CallOutRecordResponse(**payload)
 
 
 async def _execute_mark_slot_called_out(
@@ -3307,6 +4316,9 @@ async def _execute_mark_slot_called_out(
     *,
     is_excused: bool = False,
     incident_category: str | None = None,
+    scheduled_start_time: datetime | None = None,
+    cancelled_at: datetime | None = None,
+    notice_minutes: int | None = None,
     allow_overwrite_existing: bool = False,
     auth_context: AuthContext | None = None,
 ) -> CallOutRecordResponse:
@@ -3317,6 +4329,11 @@ async def _execute_mark_slot_called_out(
     _require_explicit_manager_callout(auth_context)
     validated_excused, validated_category = _validate_callout_excused_category(
         is_excused, incident_category
+    )
+    norm_sched, norm_canc, norm_notice = _validate_callout_cancellation_details(
+        scheduled_start_time=scheduled_start_time,
+        cancelled_at=cancelled_at,
+        notice_minutes=notice_minutes,
     )
     await init_db()
     norm_drv = normalize_driver_name(driver_name)
@@ -3404,6 +4421,12 @@ async def _execute_mark_slot_called_out(
             co_orm.vacated_to_open = bool(vacate_to_open)
             co_orm.is_excused = validated_excused
             co_orm.incident_category = validated_category
+            if norm_sched is not None:
+                co_orm.scheduled_start_time = norm_sched
+            if norm_canc is not None:
+                co_orm.cancelled_at = norm_canc
+            if norm_notice is not None:
+                co_orm.notice_minutes = norm_notice
             co_orm.notes = notes.strip() or co_orm.notes
             co_orm.created_at = now_utc
         else:
@@ -3418,6 +4441,9 @@ async def _execute_mark_slot_called_out(
                 vacated_to_open=bool(vacate_to_open),
                 is_excused=validated_excused,
                 incident_category=validated_category,
+                scheduled_start_time=norm_sched,
+                cancelled_at=norm_canc,
+                notice_minutes=norm_notice,
                 notes=notes.strip(),
                 created_at=now_utc,
             )
@@ -3455,7 +4481,7 @@ async def _execute_mark_slot_called_out(
             )
             await session.commit()
             await session.refresh(co_orm)
-            return CallOutRecordResponse(**co_orm.to_dict())
+            return _callout_orm_to_response(co_orm, redacted=False)
 
         existing_stmt = (
             select(AssignmentRecordORM)
@@ -3499,7 +4525,7 @@ async def _execute_mark_slot_called_out(
 
         await session.commit()
         await session.refresh(co_orm)
-        return CallOutRecordResponse(**co_orm.to_dict())
+        return _callout_orm_to_response(co_orm, redacted=False)
 
 
 async def _execute_list_call_out_records(
@@ -3540,14 +4566,8 @@ async def _execute_list_call_out_records(
             )
         rows = (await session.execute(stmt)).scalars().all()
         if ctx.is_manager:
-            return [CallOutRecordResponse(**r.to_dict()) for r in rows]
-        redacted_rows: list[CallOutRecordResponse] = []
-        for r in rows:
-            payload = r.to_dict()
-            payload["isExcused"] = None
-            payload["incidentCategory"] = None
-            redacted_rows.append(CallOutRecordResponse(**payload))
-        return redacted_rows
+            return [_callout_orm_to_response(r, redacted=False) for r in rows]
+        return [_callout_orm_to_response(r, redacted=True) for r in rows]
 
 
 async def _execute_update_call_out_excused(
@@ -3556,6 +4576,9 @@ async def _execute_update_call_out_excused(
     is_excused: bool,
     incident_category: str | None = None,
     notes: str | None = None,
+    scheduled_start_time: datetime | None = None,
+    cancelled_at: datetime | None = None,
+    notice_minutes: int | None = None,
     calendar_date: str | None = None,
     driver_name: str | None = None,
     vehicle_id: str | None = None,
@@ -3579,20 +4602,107 @@ async def _execute_update_call_out_excused(
     validated_excused, validated_category = _validate_callout_excused_category(
         is_excused, incident_category
     )
+    norm_sched, norm_canc, norm_notice = _validate_callout_cancellation_details(
+        scheduled_start_time=scheduled_start_time,
+        cancelled_at=cancelled_at,
+        notice_minutes=notice_minutes,
+    )
     if session is None:
         await init_db()
 
     async def _run(db: AsyncSession) -> CallOutRecordResponse:
         now_utc = datetime.now(UTC)
-        if record_id is not None:
-            stmt = (
-                select(CallOutRecordORM)
-                .where(CallOutRecordORM.id == int(record_id))
-                .with_for_update()
+
+        async def _lock_slot_siblings(
+            cal_iso: str,
+            drv_lower: str,
+            base_shift: str,
+            *,
+            include_id: int | None = None,
+        ) -> list[CallOutRecordORM]:
+            # `include_id` folds the target row into the SAME single ascending lock even
+            # when its stored `driver` is a legacy alias / un-normalized spelling that
+            # the normalized `lower(driver)` sibling predicate would not match.
+            slot_pred = and_(
+                CallOutRecordORM.calendar_date == cal_iso,
+                func.lower(CallOutRecordORM.driver) == drv_lower,
             )
-            co_orm = (await db.execute(stmt)).scalars().first()
-            if co_orm is None:
+            where_pred = (
+                slot_pred
+                if include_id is None
+                else or_(slot_pred, CallOutRecordORM.id == int(include_id))
+            )
+            sib_rows = (
+                (
+                    await db.execute(
+                        select(CallOutRecordORM)
+                        .where(where_pred)
+                        .order_by(CallOutRecordORM.id.asc())
+                        .with_for_update()
+                        .execution_options(populate_existing=True)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            return [
+                r
+                for r in sib_rows
+                if normalize_raw_shift(r.shift) == base_shift
+                or (include_id is not None and int(r.id) == int(include_id))
+            ]
+
+        def _slot_winner(rows: list[CallOutRecordORM]) -> CallOutRecordORM | None:
+            if not rows:
+                return None
+            return max(
+                rows,
+                key=lambda r: (
+                    coerce_db_utc_datetime(r.created_at)
+                    or datetime.min.replace(tzinfo=UTC),
+                    int(r.id),
+                ),
+            )
+
+        if record_id is not None:
+            # Resolve the slot key with a plain UNLOCKED read, then acquire row locks
+            # exactly once in strictly ascending `id` order via `_lock_slot_siblings`.
+            # Locking `record_id` first would invert lock order against a concurrent
+            # update of a lower-id sibling (AB-BA deadlock on PostgreSQL).
+            slot_key = (
+                await db.execute(
+                    select(
+                        CallOutRecordORM.calendar_date,
+                        CallOutRecordORM.driver,
+                        CallOutRecordORM.shift,
+                    ).where(CallOutRecordORM.id == int(record_id))
+                )
+            ).first()
+            if slot_key is None:
                 raise LookupError(f"Call-out record id={record_id} not found.")
+            lookup_key = (
+                str(slot_key.calendar_date),
+                normalize_driver_name(slot_key.driver).strip().lower(),
+                normalize_raw_shift(slot_key.shift),
+            )
+            siblings = await _lock_slot_siblings(*lookup_key, include_id=int(record_id))
+            co_orm = next((r for r in siblings if int(r.id) == int(record_id)), None)
+            if co_orm is None:
+                # Deleted by a concurrent session between the unlocked lookup and the
+                # locked fetch (the `id` predicate always matches a surviving row).
+                raise LookupError(f"Call-out record id={record_id} not found.")
+            locked_key = (
+                str(co_orm.calendar_date),
+                normalize_driver_name(co_orm.driver).strip().lower(),
+                normalize_raw_shift(co_orm.shift),
+            )
+            if locked_key != lookup_key:
+                # Re-keyed to another slot by a concurrent session after the lookup.
+                raise AttendanceConflictError(
+                    f"Call-out record id={record_id} was moved by another session. "
+                    "Refresh to view the current classification."
+                )
+            winner = _slot_winner(siblings)
             if expected_is_excused is not None and bool(co_orm.is_excused) != bool(
                 expected_is_excused
             ):
@@ -3600,9 +4710,45 @@ async def _execute_update_call_out_excused(
                     f"Call-out for {co_orm.driver} on {co_orm.calendar_date} was already "
                     "updated by another session. Refresh to view the current classification."
                 )
-            co_orm.is_excused = validated_excused
-            co_orm.incident_category = validated_category
-            co_orm.created_at = now_utc
+            is_winner = winner is None or int(winner.id) == int(co_orm.id)
+            has_metadata_edit = (
+                notes is not None
+                or norm_sched is not None
+                or norm_canc is not None
+                or norm_notice is not None
+            )
+            category_unchanged_or_omitted = (
+                not str(incident_category or "").strip()
+                or str(co_orm.incident_category or "") == validated_category
+            )
+            superseded_metadata_only = (
+                not is_winner
+                and bool(co_orm.is_excused) == validated_excused
+                and category_unchanged_or_omitted
+                and has_metadata_edit
+            )
+            if not superseded_metadata_only:
+                # Reclassification updates the slot winner and aligns sibling rows
+                # so the slot never splits across Scorecard/Ranking readers.
+                co_orm.is_excused = validated_excused
+                co_orm.incident_category = validated_category
+                co_orm.created_at = now_utc
+                for sib in siblings:
+                    if int(sib.id) != int(co_orm.id):
+                        sib.is_excused = validated_excused
+                        sib.incident_category = validated_category
+                        flag_modified(sib, "created_at")
+            else:
+                # Same (is_excused, incident_category): keep the row's classification
+                # and prevent SQLAlchemy's `onupdate=func.now()` from bumping a
+                # superseded row past the current slot winner on a metadata-only edit.
+                flag_modified(co_orm, "created_at")
+            if norm_sched is not None:
+                co_orm.scheduled_start_time = norm_sched
+            if norm_canc is not None:
+                co_orm.cancelled_at = norm_canc
+            if norm_notice is not None:
+                co_orm.notice_minutes = norm_notice
             if notes is not None:
                 co_orm.notes = notes.strip()
         else:
@@ -3618,19 +4764,18 @@ async def _execute_update_call_out_excused(
                     "driver_name, vehicle_id, and shift are required when record_id is None."
                 )
 
-            nat_stmt = (
-                select(CallOutRecordORM)
-                .where(
-                    and_(
-                        CallOutRecordORM.calendar_date == iso_clean,
-                        func.lower(CallOutRecordORM.driver) == norm_drv.lower(),
-                        CallOutRecordORM.vehicle == clean_veh,
-                        CallOutRecordORM.shift == clean_shift,
-                    )
-                )
-                .with_for_update()
+            siblings = await _lock_slot_siblings(
+                iso_clean, norm_drv.lower(), normalize_raw_shift(clean_shift)
             )
-            co_orm = (await db.execute(nat_stmt)).scalars().first()
+            winner = _slot_winner(siblings)
+            co_orm = next(
+                (
+                    r
+                    for r in siblings
+                    if r.vehicle == clean_veh and r.shift == clean_shift
+                ),
+                None,
+            )
             if co_orm is not None:
                 if expected_is_excused is not None and bool(co_orm.is_excused) != bool(
                     expected_is_excused
@@ -3639,9 +4784,40 @@ async def _execute_update_call_out_excused(
                         f"Call-out for {co_orm.driver} on {co_orm.calendar_date} was already "
                         "updated by another session. Refresh to view the current classification."
                     )
-                co_orm.is_excused = validated_excused
-                co_orm.incident_category = validated_category
-                co_orm.created_at = now_utc
+                is_winner = winner is None or int(winner.id) == int(co_orm.id)
+                has_metadata_edit = (
+                    notes is not None
+                    or norm_sched is not None
+                    or norm_canc is not None
+                    or norm_notice is not None
+                )
+                category_unchanged_or_omitted = (
+                    not str(incident_category or "").strip()
+                    or str(co_orm.incident_category or "") == validated_category
+                )
+                superseded_metadata_only = (
+                    not is_winner
+                    and bool(co_orm.is_excused) == validated_excused
+                    and category_unchanged_or_omitted
+                    and has_metadata_edit
+                )
+                if not superseded_metadata_only:
+                    co_orm.is_excused = validated_excused
+                    co_orm.incident_category = validated_category
+                    co_orm.created_at = now_utc
+                    for sib in siblings:
+                        if int(sib.id) != int(co_orm.id):
+                            sib.is_excused = validated_excused
+                            sib.incident_category = validated_category
+                            flag_modified(sib, "created_at")
+                else:
+                    flag_modified(co_orm, "created_at")
+                if norm_sched is not None:
+                    co_orm.scheduled_start_time = norm_sched
+                if norm_canc is not None:
+                    co_orm.cancelled_at = norm_canc
+                if norm_notice is not None:
+                    co_orm.notice_minutes = norm_notice
                 if notes is not None:
                     co_orm.notes = notes.strip()
             else:
@@ -3676,10 +4852,17 @@ async def _execute_update_call_out_excused(
                     vacated_to_open=bool(vacated_to_open),
                     is_excused=validated_excused,
                     incident_category=validated_category,
+                    scheduled_start_time=norm_sched,
+                    cancelled_at=norm_canc,
+                    notice_minutes=norm_notice,
                     notes=(notes or "").strip(),
                     created_at=now_utc,
                 )
                 db.add(co_orm)
+                for sib in siblings:
+                    sib.is_excused = validated_excused
+                    sib.incident_category = validated_category
+                    flag_modified(sib, "created_at")
 
         if session is None:
             await db.commit()
@@ -3687,7 +4870,7 @@ async def _execute_update_call_out_excused(
         else:
             await db.flush()
             await db.refresh(co_orm)
-        return CallOutRecordResponse(**co_orm.to_dict())
+        return _callout_orm_to_response(co_orm, redacted=False)
 
     if session is not None:
         return await _run(session)
@@ -3701,6 +4884,9 @@ async def update_call_out_excused(
     is_excused: bool,
     incident_category: str | None = None,
     notes: str | None = None,
+    scheduled_start_time: datetime | None = None,
+    cancelled_at: datetime | None = None,
+    notice_minutes: int | None = None,
     calendar_date: str | None = None,
     driver_name: str | None = None,
     vehicle_id: str | None = None,
@@ -3719,6 +4905,9 @@ async def update_call_out_excused(
         is_excused=is_excused,
         incident_category=incident_category,
         notes=notes,
+        scheduled_start_time=scheduled_start_time,
+        cancelled_at=cancelled_at,
+        notice_minutes=notice_minutes,
         calendar_date=calendar_date,
         driver_name=driver_name,
         vehicle_id=vehicle_id,

@@ -1,0 +1,39 @@
+Driver name,Driver status,Total shifts worked,Total drive time (HH:MM),Avg drive time per shift (HH:MM),Avg on-duty time per shift (HH:MM),Avg garage departure time,Avg garage return time,Avg total break time per shift (HH:MM),Avg speeding percentage (pooled),Total speeding duration (HH:MM),Shifts with >=6:00 driving,% shifts meeting 6:30 target,Shifts with <6:00 driving,Shifts with <4:00 driving,Data notes,Samsara driver ID
+Fixture Driver 01,Active,6,36:28,06:05,07:03,06:05,13:04,01:04,0.42%,00:09,4,50.00%,2,0,Duty n=5,D01
+Fixture Driver 02,Active,6,35:09,05:52,06:56,14:35,21:21,01:04,0.44%,00:09,4,50.00%,2,1,Duty n=6,D02
+Fixture Driver 03,Active,6,33:25,05:34,07:03,06:05,12:33,01:04,0.46%,00:09,4,50.00%,2,2,Duty n=5,D03
+Fixture Driver 04,Active,6,40:05,06:41,07:49,14:35,22:10,01:04,0.38%,00:09,6,66.67%,0,0,Duty n=5,D04
+Fixture Driver 05,Active,6,38:30,06:25,07:31,06:05,13:24,01:04,0.40%,00:09,6,50.00%,0,0,Duty n=5,D05
+Fixture Driver 06,Active,6,34:24,05:44,06:48,14:35,21:13,01:04,0.45%,00:09,4,33.33%,2,1,Duty n=6,D06
+Fixture Driver 07,Active,6,36:08,06:01,07:05,06:05,13:00,01:04,0.43%,00:09,4,33.33%,2,0,Duty n=6,D07
+Fixture Driver 08,Active,6,39:30,06:35,07:39,14:35,22:04,01:04,0.39%,00:09,6,100.00%,0,0,Duty n=6,D08
+Fixture Driver 09,Active,6,35:09,05:52,06:56,06:05,12:51,01:04,0.39%,00:08,4,50.00%,2,1,Duty n=6,D09
+Fixture Driver 10,Active,6,37:54,06:19,07:23,14:35,21:48,01:04,0.36%,00:08,5,50.00%,1,0,Duty n=6,D10
+Fixture Driver 11,Active,6,35:48,05:58,07:02,06:05,12:57,01:04,0.38%,00:08,4,16.67%,2,0,Duty n=6,D11
+Fixture Driver 12,Active,6,39:10,06:32,07:36,14:35,22:01,01:04,0.35%,00:08,6,83.33%,0,0,Duty n=6,D12
+Fixture Driver 13,Active,6,34:08,05:41,06:45,06:05,12:40,01:04,0.40%,00:08,3,50.00%,3,1,Duty n=6,D13
+Fixture Driver 14,Active,6,37:54,06:19,07:23,14:35,21:48,01:04,0.36%,00:08,5,50.00%,1,0,Duty n=6,D14
+Fixture Driver 15,Active,5,32:40,06:32,07:40,06:05,13:31,01:04,0.37%,00:07,5,60.00%,0,0,Duty n=4,D15
+Fixture Driver 16,Active,5,25:04,05:01,06:05,14:35,20:30,01:04,0.48%,00:07,2,20.00%,3,2,Duty n=5,D16
+Fixture Driver 17,Active,5,28:50,05:46,06:50,06:05,12:45,01:04,0.42%,00:07,4,20.00%,1,1,Duty n=5,D17
+Fixture Driver 18,Deactivated,5,30:54,06:11,07:15,14:35,21:40,01:04,0.39%,00:07,4,40.00%,1,0,Duty n=5,D18
+Fixture Driver 19,Active,0,00:00,,,,,,,00:00,0,,0,0,No qualifying start,D19
+Fixture Driver 20,Active,0,00:00,,,,,,,00:00,0,,0,0,No qualifying start,D20
+Fixture Driver 21,Active,0,00:00,,,,,,,00:00,0,,0,0,No qualifying start,D21
+Fixture Driver 22,Active,0,00:00,,,,,,,00:00,0,,0,0,No qualifying start,D22
+Fixture Driver 23,Active,0,00:00,,,,,,,00:00,0,,0,0,No qualifying start,D23
+Fixture Driver 24,Active,0,00:00,,,,,,,00:00,0,,0,0,No qualifying start,D24
+Fixture Driver 25,Active,0,00:00,,,,,,,00:00,0,,0,0,No qualifying start,D25
+Fixture Driver 26,Deactivated,0,00:00,,,,,,,00:00,0,,0,0,No qualifying start,D26
+Fixture Driver 27,Deactivated,0,00:00,,,,,,,00:00,0,,0,0,No qualifying start,D27
+Fixture Driver 28,Deactivated,0,00:00,,,,,,,00:00,0,,0,0,No qualifying start,D28
+Fixture Driver 29,Deactivated,0,00:00,,,,,,,00:00,0,,0,0,No qualifying start,D29
+Fixture Driver 30,Deactivated,0,00:00,,,,,,,00:00,0,,0,0,No qualifying start,D30
+Fixture Driver 31,Deactivated,0,00:00,,,,,,,00:00,0,,0,0,No qualifying start,D31
+Fixture Driver 32,Deactivated,0,00:00,,,,,,,00:00,0,,0,0,No qualifying start,D32
+Fixture Driver 33,Deactivated,0,00:00,,,,,,,00:00,0,,0,0,No qualifying start,D33
+Fixture Driver 34,Deactivated,0,00:00,,,,,,,00:00,0,,0,0,No qualifying start,D34
+Fixture Driver 35,Deactivated,0,00:00,,,,,,,00:00,0,,0,0,No qualifying start,D35
+Fixture Driver 36,Deactivated,0,00:00,,,,,,,00:00,0,,0,0,No qualifying start,D36
+Fixture Driver 37,Deactivated,0,00:00,,,,,,,00:00,0,,0,0,No qualifying start,D37
+Fixture Driver 38,Deactivated,0,00:00,,,,,,,00:00,0,,0,0,No qualifying start,D38

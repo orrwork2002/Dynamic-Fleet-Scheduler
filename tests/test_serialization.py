@@ -2,17 +2,20 @@
 
 from __future__ import annotations
 
+import io
 import threading
 from datetime import UTC, date, datetime
 from typing import Any
 from unittest.mock import patch
 
+import openpyxl  # type: ignore[import-untyped]
 import pytest
 import streamlit as st
 
 import src.default_data as default_data_mod
 import src.models as models_mod
 from src.attendance_service import (
+    _collect_all_schedule_blocks_for_analytics,
     _compute_rolling_callout_metrics,
     _find_driver_shift_on_date,
     _get_driver_scheduled_dates_list,
@@ -26,6 +29,7 @@ from src.default_data import (
     get_default_drivers,
     get_default_fleet,
 )
+from src.excel_exporter import export_schedule_to_excel
 from src.models import (
     ALL_VEHICLES,
     DRIVER_EMAILS,
@@ -54,6 +58,12 @@ from src.models import (
     normalize_raw_shift,
     parse_shift_label,
 )
+from src.schedule_ledger_store import (
+    GridCallOutSlot,
+    SlotKey,
+    ingest_serialized_grid_slots,
+)
+from src.schedule_manager import _reconcile_driver_profiles_with_active_roster
 from src.serialization import (
     _build_archived_driver_profile,
     _collect_grid_driver_shift_votes,
@@ -990,3 +1000,307 @@ def test_serialization_round_trips_hard_min_wkly_and_solver_rank_config() -> Non
     assert legacy_restored.config.weight_rank_priority_bonus == 4000
     legacy_floors = {d.name: d.hard_min_wkly for d in legacy_restored.driver_profiles}
     assert legacy_floors == {"Alex": 2, "Morgan": 2, "Taylor": 0}
+
+
+def test_reconstruct_legacy_fleet_archive_full_round_trip(
+    fake_session_state: AttrDict,
+) -> None:
+    """Task 8b(a): Legacy-fleet archive (731/745/758 + Jordan/Andrew/Json, no snapshot) round-trips across assignments, .xlsx export, restore reconciliation, and analytics."""
+    mgr_ctx = AuthContext.manager("fleet.manager@example.com")
+    base_fleet = get_default_fleet()  # 101..107
+    base_drivers = get_default_drivers()
+    legacy_grid_ser = {
+        "0|731|Morning": "Jordan",
+        "0|731|Afternoon": "Andrew",
+        "0|745|Morning": "Json",
+        "0|745|Afternoon": "GROUNDED",
+        "0|758|Morning": "GROUNDED",
+        "0|758|Afternoon": "GROUNDED",
+        "1|731|Morning": "Jordan",
+        "1|745|Afternoon": "Andrew",
+        "1|758|Morning": "CALLED OUT: Json",
+        "1|758|Afternoon": "GROUNDED",
+    }
+    rec = HistoricalCycleRecord(
+        record_id="cycle-legacy-731-745-758",
+        cycle_label="Cycle: Sep 13, 2026 – Sep 26, 2026",
+        saved_at="2026-09-26T18:00:00+00:00",
+        driver_shift_counts={"Jordan": 2, "Andrew": 2, "Json": 1},
+        driver_targets={"Jordan": 8, "Andrew": 8, "Json": 6},
+        grid_lookup_serialized=legacy_grid_ser,
+        notes="Legacy fleet archive",
+    )
+
+    # 1. Assignment & legacy fleet reconstruction round-trip (zero st.session_state reads)
+    with patch.object(st, "session_state", _ExplodingSessionState()):
+        res = _reconstruct_schedule_from_history_record(
+            rec,
+            ext_snapshots={},
+            base_fleet=base_fleet,
+            base_drivers=base_drivers,
+            base_sys_params=SystemConstraintParams(),
+            base_config=SolverConfig(),
+        )
+
+    fleet_ids = [v.vehicle_id for v in res.fleet]
+    assert set(fleet_ids) == {"731", "745", "758"}
+    assert set(fleet_ids).isdisjoint({"101", "102", "103", "104", "105", "106", "107"})
+    assert all(v.grounded_from_day_idx is None for v in res.fleet)
+    assert all(v.status == "Active" for v in res.fleet)
+
+    actual_assignments = {
+        (a.day_idx, a.vehicle, a.shift, a.driver) for a in res.assignments
+    }
+    assert actual_assignments == {
+        (0, "731", "Morning", "Jordan"),
+        (0, "731", "Afternoon", "Andrew"),
+        (0, "745", "Morning", "Json"),
+        (1, "731", "Morning", "Jordan"),
+        (1, "745", "Afternoon", "Andrew"),
+    }
+    assert res.grid_lookup[(0, "745", "Afternoon")] == "GROUNDED"
+    assert res.grid_lookup[(0, "758", "Morning")] == "GROUNDED"
+    assert res.grid_lookup[(0, "758", "Afternoon")] == "GROUNDED"
+    assert res.grid_lookup[(1, "758", "Afternoon")] == "GROUNDED"
+    assert res.grid_lookup[(1, "758", "Morning")] == "CALLED OUT: Json"
+    assert res.driver_lookup[("Json", 1)] == ("CALLED OUT (Morning)", "758")
+
+    andrew_prof = next(d for d in res.driver_profiles if d.name == "Andrew")
+    json_prof = next(d for d in res.driver_profiles if d.name == "Json")
+    assert andrew_prof.status == "Inactive"
+    assert andrew_prof.target_2wk == 8
+    assert andrew_prof.previous_cycle_shifts == 2
+    assert json_prof.status == "Inactive"
+    assert json_prof.target_2wk == 6
+    assert json_prof.previous_cycle_shifts == 1
+
+    # 2. .xlsx export round-trip via real excel_exporter
+    xlsx_bytes = export_schedule_to_excel(res, auth_context=mgr_ctx)
+    wb = openpyxl.load_workbook(io.BytesIO(xlsx_bytes), data_only=False)
+    ws_master = wb["2-Week Master Schedule"]
+    header_vals = {
+        str(ws_master.cell(row=1, column=c).value or "").strip()
+        for c in range(1, ws_master.max_column + 1)
+    }
+    assert any("731" in h for h in header_vals)
+    assert any("745" in h for h in header_vals)
+    assert any("758" in h for h in header_vals)
+    assert not any(
+        ghost in h
+        for h in header_vals
+        for ghost in ("101", "102", "103", "104", "105", "106", "107")
+    )
+    master_cells = {
+        str(ws_master.cell(row=r, column=c).value or "").strip()
+        for r in range(2, ws_master.max_row + 1)
+        for c in range(3, ws_master.max_column + 1)
+    }
+    assert {"Jordan", "Andrew", "Json", "GROUNDED"}.issubset(master_cells)
+    assert "Andrew" in wb.sheetnames
+    assert "Json" in wb.sheetnames
+
+    # 3. Restore/activation reconciliation + serialize/deserialize round-trip
+    reconciled_roster = _reconcile_driver_profiles_with_active_roster(
+        res, base_drivers, preserve_active_roster_profiles=True
+    )
+    reconciled_names = {d.name for d in reconciled_roster}
+    assert "Andrew" not in reconciled_names
+    assert "Json" not in reconciled_names
+    assert reconciled_names == {d.name for d in base_drivers}
+    # Reconciling active roster never mutates legacy fleet/grid/assignments
+    assert [v.vehicle_id for v in res.fleet] == fleet_ids
+    assert {
+        (a.day_idx, a.vehicle, a.shift, a.driver) for a in res.assignments
+    } == actual_assignments
+
+    res_roundtrip = _deserialize_schedule_result(_serialize_schedule_result(res))
+    assert {v.vehicle_id for v in res_roundtrip.fleet} == {"731", "745", "758"}
+    assert {
+        (a.day_idx, a.vehicle, a.shift, a.driver) for a in res_roundtrip.assignments
+    } == actual_assignments
+    assert res_roundtrip.grid_lookup[(0, "745", "Afternoon")] == "GROUNDED"
+    assert res_roundtrip.grid_lookup[(1, "758", "Morning")] == "CALLED OUT: Json"
+
+    # 4. Analytics scheduled-shift collection round-trip (attendance_service + schedule_ledger_store)
+    current_primary = ScheduleResult(
+        status="OPTIMAL",
+        objective_value=0.0,
+        solve_time_seconds=0.0,
+        fleet=base_fleet,
+        system_params=SystemConstraintParams(),
+        cycle_dates=CycleDateConfig(week1_start=date(2026, 10, 25)),
+        driver_profiles=base_drivers,
+        assignments=[],
+        grid_lookup={},
+        driver_lookup={},
+        config=SolverConfig(),
+    )
+    fake_session_state["schedule_result"] = current_primary
+    fake_session_state["stacked_blocks_raw"] = []
+    fake_session_state["history_records"] = [rec]
+    fake_session_state["archive_snapshots_map"] = {}
+    fake_session_state["fleet"] = base_fleet
+    fake_session_state["drivers"] = base_drivers
+    fake_session_state["system_params"] = SystemConstraintParams()
+    fake_session_state["config"] = SolverConfig()
+
+    with (
+        patch.object(st, "session_state", fake_session_state),
+        patch("src.attendance_service._pacific_today", return_value=date(2026, 9, 26)),
+    ):
+        all_blocks = _collect_all_schedule_blocks_for_analytics(auth_context=mgr_ctx)
+        hist_block = next(b for b in all_blocks if not b[2])
+        assert {v.vehicle_id for v in hist_block[1].fleet} == {"731", "745", "758"}
+        jordan_dates = _get_driver_scheduled_dates_list(
+            "Jordan", all_blocks, auth_context=mgr_ctx
+        )
+        andrew_dates = _get_driver_scheduled_dates_list(
+            "Andrew", all_blocks, auth_context=mgr_ctx
+        )
+        json_dates = _get_driver_scheduled_dates_list(
+            "Json", all_blocks, auth_context=mgr_ctx
+        )
+    assert [(d["calendar_date"], d["vehicle"]) for d in jordan_dates] == [
+        ("2026-09-14", "731"),
+        ("2026-09-13", "731"),
+    ]
+    assert [(d["calendar_date"], d["vehicle"]) for d in andrew_dates] == [
+        ("2026-09-14", "745"),
+        ("2026-09-13", "731"),
+    ]
+    assert [(d["calendar_date"], d["vehicle"]) for d in json_dates] == [
+        ("2026-09-14", "758"),
+        ("2026-09-13", "745"),
+    ]
+
+    # Schedule ledger store ingestion round-trip on reconstructed grid
+    ledger_slots: dict[SlotKey, str] = {}
+    ledger_callouts: dict[SlotKey, GridCallOutSlot] = {}
+    ingest_serialized_grid_slots(
+        {f"{k[0]}|{k[1]}|{k[2]}": v for k, v in res.grid_lookup.items()},
+        res.cycle_dates.week1_start,
+        start_date=date(2026, 9, 13),
+        end_date=date(2026, 9, 26),
+        scheduled_slots=ledger_slots,
+        grid_callout_slots=ledger_callouts,
+    )
+    assert len(ledger_slots) == 6  # 5 worked + 1 called-out
+    assert ("2026-09-14", "json", "Morning") in ledger_callouts
+    assert ledger_callouts[("2026-09-14", "json", "Morning")].vehicle_id == "758"
+
+
+def test_deserialize_partial_snapshots_and_unknown_metadata_keys() -> None:
+    """Task 8b(b): Partial snapshots (missing fleet, missing driver_profiles, extra grid van 731) and unknown extra JSON metadata keys preserve observed data with 0 fabricated shifts."""
+    with patch.object(st, "session_state", _ExplodingSessionState()):
+        # (1) Missing "fleet" + unknown extra JSON metadata keys
+        partial_no_fleet: dict[str, Any] = {
+            "cycle_dates": {
+                "week1_start": "2026-09-13",
+                "cycle_length_days": 14,
+                "unknown_cd_key": "ignored",
+            },
+            "config": {"time_limit_seconds": 10.0, "future_solver_flag": True},
+            "schema_version": 99,
+            "extra_metadata_v2": {"source": "legacy-import"},
+            "driver_profiles": [
+                {"name": "Jordan", "shift_type": "Morning", "status": "Active"}
+            ],
+            "grid_lookup_serialized": {
+                "0|731|Morning": "Jordan",
+                "0|745|Afternoon": "GROUNDED",
+            },
+        }
+        res_no_fleet = _deserialize_schedule_result(
+            partial_no_fleet, fallback_fleet=get_default_fleet()
+        )
+        assert {v.vehicle_id for v in res_no_fleet.fleet} == {"731", "745"}
+        assert {
+            (a.day_idx, a.vehicle, a.shift, a.driver) for a in res_no_fleet.assignments
+        } == {(0, "731", "Morning", "Jordan")}
+        v731 = next(v for v in res_no_fleet.fleet if v.vehicle_id == "731")
+        v745 = next(v for v in res_no_fleet.fleet if v.vehicle_id == "745")
+        assert v731.status == "Active" and v731.grounded_from_day_idx is None
+        assert v745.status == "Grounded" and v745.grounded_from_day_idx is None
+        assert res_no_fleet.grid_lookup[(0, "745", "Afternoon")] == "GROUNDED"
+
+        # (2) Missing "driver_profiles"
+        partial_no_drivers: dict[str, Any] = {
+            "cycle_dates": {"week1_start": "2026-09-13", "cycle_length_days": 14},
+            "fleet": [{"vehicle_id": "731", "status": "Active", "shifts_per_day": 2}],
+            "grid_lookup_serialized": {
+                "0|731|Morning": "Andrew",
+                "0|731|Afternoon": "Json",
+            },
+            "unexpected_top_key": ["a", "b"],
+        }
+        res_no_drivers = _deserialize_schedule_result(partial_no_drivers)
+        assert {d.name for d in res_no_drivers.driver_profiles} == {"Andrew", "Json"}
+        assert {
+            (a.day_idx, a.vehicle, a.shift, a.driver)
+            for a in res_no_drivers.assignments
+        } == {
+            (0, "731", "Morning", "Andrew"),
+            (0, "731", "Afternoon", "Json"),
+        }
+
+        # (3) Extra grid van 731 absent from "fleet"
+        partial_extra_van: dict[str, Any] = {
+            "cycle_dates": {"week1_start": "2026-09-13", "cycle_length_days": 14},
+            "fleet": [{"vehicle_id": "101", "status": "Active", "shifts_per_day": 2}],
+            "driver_profiles": [
+                {"name": "Alex", "shift_type": "Morning", "status": "Active"},
+                {"name": "Jordan", "shift_type": "Afternoon", "status": "Active"},
+            ],
+            "grid_lookup_serialized": {
+                "0|101|Morning": "Alex",
+                "0|731|Afternoon": "Jordan",
+                "1|731|Morning": "GROUNDED",
+            },
+        }
+        res_extra_van = _deserialize_schedule_result(partial_extra_van)
+        assert {v.vehicle_id for v in res_extra_van.fleet} == {"101", "731"}
+        assert {
+            (a.day_idx, a.vehicle, a.shift, a.driver) for a in res_extra_van.assignments
+        } == {
+            (0, "101", "Morning", "Alex"),
+            (0, "731", "Afternoon", "Jordan"),
+        }
+        assert res_extra_van.grid_lookup[(1, "731", "Morning")] == "GROUNDED"
+
+
+def test_reconstruct_empty_history_record_returns_summary_only_without_fabrication() -> (
+    None
+):
+    """Task 8b(c): Empty grid_lookup_serialized + no snapshot returns 0 fabricated assignments, summary-only status, and preserves recorded counts/targets."""
+    rec = HistoricalCycleRecord(
+        record_id="cycle-empty-summary-only",
+        cycle_label="Cycle: Aug 30, 2026 – Sep 12, 2026",
+        saved_at="2026-09-12T18:00:00+00:00",
+        driver_shift_counts={"Jordan": 8, "Andrew": 6},
+        driver_targets={"Jordan": 8, "Andrew": 7},
+        grid_lookup_serialized={},
+        notes="Summary-only legacy cycle",
+    )
+    with patch.object(st, "session_state", _ExplodingSessionState()):
+        res = _reconstruct_schedule_from_history_record(
+            rec,
+            ext_snapshots={},
+            base_fleet=get_default_fleet(),
+            base_drivers=get_default_drivers(),
+            base_sys_params=SystemConstraintParams(),
+            base_config=SolverConfig(),
+        )
+
+    assert res.status == "ARCHIVED — Summary Only (No Grid Snapshot)"
+    assert res.assignments == []
+    assert res.grid_lookup == {}
+    assert res.driver_lookup == {}
+    assert res.fleet == []
+
+    jordan = next(d for d in res.driver_profiles if d.name == "Jordan")
+    andrew = next(d for d in res.driver_profiles if d.name == "Andrew")
+    assert jordan.previous_cycle_shifts == 8
+    assert jordan.target_2wk == 8
+    assert andrew.status == "Inactive"
+    assert andrew.previous_cycle_shifts == 6
+    assert andrew.target_2wk == 7

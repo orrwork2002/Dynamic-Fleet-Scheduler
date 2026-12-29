@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 from sqlalchemy import select
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.auth import AuthContext, AuthorizationError
@@ -1230,6 +1231,7 @@ def test_preview_open_shift_pickup_rejects_callout_assigned_frozen_and_computes_
         BoardSlotRef(day_idx=3, vehicle_id="103", shift_key="Morning"),
         driver_name="Alex",
         auth_context=_DRV_ALEX_CTX,
+        today=date(2026, 10, 25),
     )
     assert preview_ok.is_eligible is True
     assert preview_ok.blockers == []
@@ -1243,6 +1245,7 @@ def test_preview_open_shift_pickup_rejects_callout_assigned_frozen_and_computes_
         BoardSlotRef(day_idx=3, vehicle_id="102", shift_key=f"Morning{SEAT_2_SUFFIX}"),
         driver_name="Taylor",
         auth_context=_DRV_TAYLOR_CTX,
+        today=date(2026, 10, 25),
     )
     assert preview_blocked.is_eligible is False
     assert any("already scheduled" in b for b in preview_blocked.blockers)
@@ -1293,6 +1296,7 @@ def test_preview_open_shift_pickup_enforces_driver_pin_ownership_and_streak_fall
         pto_open_slot,
         driver_name="Alex",
         auth_context=_MGR_CTX,
+        today=date(2026, 10, 25),
     )
     assert mgr_prev.is_available_day is False
     assert any("PTO" in w for w in mgr_prev.warnings)
@@ -1312,6 +1316,7 @@ def test_preview_open_shift_pickup_enforces_driver_pin_ownership_and_streak_fall
                 False,
             )
         ],
+        today=date(2026, 10, 25),
     )
     assert prev_with_other.projected_streak_days >= 1
 
@@ -1377,6 +1382,7 @@ async def test_submit_open_shift_pickup_rbac_pending_submission_and_conflicts(
             open_slot,
             driver_name="Taylor",
             auth_context=_DRV_TAYLOR_CTX,
+            today=date(2026, 10, 25),
             session=async_db_session,
         )
 
@@ -1387,6 +1393,7 @@ async def test_submit_open_shift_pickup_rbac_pending_submission_and_conflicts(
         driver_name="Alex",
         notes="Happy to cover!",
         auth_context=_DRV_ALEX_CTX,
+        today=date(2026, 10, 25),
         session=async_db_session,
     )
     assert submit_res.success is True
@@ -1406,6 +1413,7 @@ async def test_submit_open_shift_pickup_rbac_pending_submission_and_conflicts(
             open_slot,
             driver_name="Alex",
             auth_context=_DRV_ALEX_CTX,
+            today=date(2026, 10, 25),
             session=async_db_session,
         )
 
@@ -1415,6 +1423,7 @@ async def test_submit_open_shift_pickup_rbac_pending_submission_and_conflicts(
         BoardSlotRef(day_idx=3, vehicle_id="102", shift_key=f"Morning{SEAT_2_SUFFIX}"),
         driver_name="Alex",
         auth_context=_MGR_CTX,
+        today=date(2026, 10, 25),
         session=async_db_session,
     )
     assert mgr_submit.success is True
@@ -1497,6 +1506,7 @@ async def test_submit_open_shift_pickup_rejects_stale_db_toctou_and_duplicate_pe
         open_slot,
         driver_name="Alex",
         auth_context=_DRV_ALEX_CTX,
+        today=date(2026, 10, 25),
         session=async_db_session,
     )
     assert first.success is True
@@ -1506,6 +1516,7 @@ async def test_submit_open_shift_pickup_rejects_stale_db_toctou_and_duplicate_pe
             open_slot,
             driver_name="Alex",
             auth_context=_DRV_ALEX_CTX,
+            today=date(2026, 10, 25),
             session=async_db_session,
         )
 
@@ -1526,6 +1537,7 @@ async def test_submit_open_shift_pickup_rejects_stale_db_toctou_and_duplicate_pe
             open_slot,
             driver_name="Alex",
             auth_context=_DRV_ALEX_CTX,
+            today=date(2026, 10, 25),
             session=async_db_session,
         )
     # Stale tap on another open slot same day fails with SwapConflictError because Alex is now double-booked in live DB
@@ -1535,6 +1547,7 @@ async def test_submit_open_shift_pickup_rejects_stale_db_toctou_and_duplicate_pe
             seat2_slot,
             driver_name="Alex",
             auth_context=_DRV_ALEX_CTX,
+            today=date(2026, 10, 25),
             session=async_db_session,
         )
 
@@ -1553,6 +1566,7 @@ async def test_submit_open_shift_pickup_rejects_stale_db_toctou_and_duplicate_pe
             seat2_slot,
             driver_name="Alex",
             auth_context=_DRV_ALEX_CTX,
+            today=date(2026, 10, 25),
             session=async_db_session,
         )
 
@@ -1574,6 +1588,7 @@ async def test_submit_open_shift_pickup_rejects_stale_db_toctou_and_duplicate_pe
             open_slot,
             driver_name="Alex",
             auth_context=_DRV_ALEX_CTX,
+            today=date(2026, 10, 25),
             session=async_db_session,
         )
 
@@ -1688,3 +1703,282 @@ async def test_build_board_payload_verified_forwards_allow_quick_log_attendance(
         session=async_db_session,
     )
     assert drv_payload["canQuickLogAttendance"] is False
+
+
+def test_build_board_payload_marks_past_open_seats_non_tappable() -> None:
+    """Task 3: Past-date open seats have isTappable=False; today and future open seats stay isTappable=True."""
+    res = _make_board_fixture(
+        week1_start=date(2026, 10, 25),
+        freeze_before_day_idx=0,
+    )
+    # Day 2 = 2026-10-27 (past), Day 3 = 2026-10-28 (today), Day 4 = 2026-10-29 (future)
+    res.grid_lookup[(2, "103", "Morning")] = OPEN_SHIFT_LABEL
+    res.grid_lookup[(3, "103", "Morning")] = OPEN_SHIFT_LABEL
+    res.grid_lookup[(4, "103", "Morning")] = OPEN_SHIFT_LABEL
+
+    payload = build_board_payload(
+        res,
+        auth_context=_DRV_TAYLOR_CTX,
+        board_mode="driver_pickup",
+        today=date(2026, 10, 28),
+    )
+
+    past_seat = _find_seat(payload, day_idx=2, shift="Morning", vehicle_id="103")
+    today_seat = _find_seat(payload, day_idx=3, shift="Morning", vehicle_id="103")
+    future_seat = _find_seat(payload, day_idx=4, shift="Morning", vehicle_id="103")
+
+    assert past_seat["status"] == "open"
+    assert past_seat["isTappable"] is False
+    assert today_seat["status"] == "open"
+    assert today_seat["isTappable"] is True
+    assert future_seat["status"] == "open"
+    assert future_seat["isTappable"] is True
+
+
+def test_preview_open_shift_pickup_blocks_past_date_and_cross_block_dec11() -> None:
+    """Task 3: preview_open_shift_pickup hard-blocks past dates and cross-block same-day double-booking."""
+    # Block 2: Sun Nov 29..Sat Dec 12 (Day 12 = Fri 2026-12-11)
+    block2 = _make_board_fixture(
+        week1_start=date(2026, 11, 29), freeze_before_day_idx=0
+    )
+    # Ensure Alex works Fri Dec 11 (day_idx=12) on Van 104 Morning in Block 2
+    grid2 = dict(block2.grid_lookup)
+    for k_slot, occ_val in list(grid2.items()):
+        if k_slot[0] == 12 and str(occ_val).strip().lower() == "alex":
+            grid2[k_slot] = OPEN_SHIFT_LABEL
+    grid2[(12, "104", "Morning")] = "Alex"
+    a2, g2, dl2 = _rebuild_assignments_and_lookups_from_grid(
+        grid2, block2.fleet, block2.driver_profiles, block2.cycle_dates
+    )
+    block2.assignments, block2.grid_lookup, block2.driver_lookup = a2, g2, dl2
+
+    # Block 3: Sun Dec 6..Sat Dec 19 (Day 5 = Fri 2026-12-11)
+    block3 = _make_board_fixture(week1_start=date(2026, 12, 6), freeze_before_day_idx=0)
+    grid3 = dict(block3.grid_lookup)
+    for k_slot, occ_val in list(grid3.items()):
+        if k_slot[0] == 5 and str(occ_val).strip().lower() == "alex":
+            grid3[k_slot] = OPEN_SHIFT_LABEL
+    grid3[(5, "103", "Morning")] = OPEN_SHIFT_LABEL
+    a3, g3, dl3 = _rebuild_assignments_and_lookups_from_grid(
+        grid3, block3.fleet, block3.driver_profiles, block3.cycle_dates
+    )
+    block3.assignments, block3.grid_lookup, block3.driver_lookup = a3, g3, dl3
+
+    dec11_slot = BoardSlotRef(day_idx=5, vehicle_id="103", shift_key="Morning")
+
+    # 1. Past-date hard blocker (today=2026-12-12 > 2026-12-11)
+    past_preview = preview_open_shift_pickup(
+        block3,
+        dec11_slot,
+        driver_name="Alex",
+        auth_context=_DRV_ALEX_CTX,
+        today=date(2026, 12, 12),
+    )
+    assert past_preview.is_eligible is False
+    assert any("past" in b.lower() for b in past_preview.blockers)
+
+    # 2. Cross-block double-booking hard blocker on Fri Dec 11
+    cross_preview = preview_open_shift_pickup(
+        block3,
+        dec11_slot,
+        driver_name="Alex",
+        auth_context=_DRV_ALEX_CTX,
+        all_blocks=[
+            (block2.cycle_dates.week1_start.isoformat(), "Block 2", block2, True),
+            (block3.cycle_dates.week1_start.isoformat(), "Block 3", block3, False),
+        ],
+        today=date(2026, 12, 11),
+    )
+    assert cross_preview.is_eligible is False
+    assert any("already scheduled" in b.lower() for b in cross_preview.blockers)
+    assert any(
+        "2026-12-11" in b or "block 2" in b.lower() for b in cross_preview.blockers
+    )
+
+
+@pytest.mark.asyncio
+async def test_submit_open_shift_pickup_db_fresh_locked_revalidation_and_zero_writes(
+    async_db_session: AsyncSession,
+) -> None:
+    """Task 3: submit_open_shift_pickup_db locks Meta(1)->Meta(3), ignores stale caller all_blocks, blocks past/cross-block/missing/filled with 0 DB writes."""
+    from src.database import SwapRequest
+
+    block2 = _make_board_fixture(
+        week1_start=date(2026, 11, 29), freeze_before_day_idx=0
+    )
+    grid2 = dict(block2.grid_lookup)
+    for k_slot, occ_val in list(grid2.items()):
+        if k_slot[0] == 12 and str(occ_val).strip().lower() == "alex":
+            grid2[k_slot] = OPEN_SHIFT_LABEL
+    grid2[(12, "104", "Morning")] = "Alex"
+    a2, g2, dl2 = _rebuild_assignments_and_lookups_from_grid(
+        grid2, block2.fleet, block2.driver_profiles, block2.cycle_dates
+    )
+    block2.assignments, block2.grid_lookup, block2.driver_lookup = a2, g2, dl2
+
+    block3 = _make_board_fixture(week1_start=date(2026, 12, 6), freeze_before_day_idx=0)
+    grid3 = dict(block3.grid_lookup)
+    for k_slot, occ_val in list(grid3.items()):
+        if k_slot[0] == 5 and str(occ_val).strip().lower() == "alex":
+            grid3[k_slot] = OPEN_SHIFT_LABEL
+    grid3[(5, "103", "Morning")] = OPEN_SHIFT_LABEL
+    a3, g3, dl3 = _rebuild_assignments_and_lookups_from_grid(
+        grid3, block3.fleet, block3.driver_profiles, block3.cycle_dates
+    )
+    block3.assignments, block3.grid_lookup, block3.driver_lookup = a3, g3, dl3
+
+    await _seed_primary_schedule_in_db(async_db_session, block2)
+    await _save_stacked_blocks_to_db(
+        [_serialize_schedule_result(block3, block_label="Block 3")],
+        session=async_db_session,
+        auth_context=_MGR_CTX,
+    )
+    await ensure_app_passcode_seeded("fleet-pass-1", session=async_db_session)
+    await set_driver_pin_if_unset("Alex", "4829", session=async_db_session)
+
+    dec11_slot = BoardSlotRef(day_idx=5, vehicle_id="103", shift_key="Morning")
+
+    # 1. Past-date refusal -> SwapConflictError, 0 DB rows written
+    with pytest.raises(SwapConflictError, match="past"):
+        await submit_open_shift_pickup_db(
+            block3,
+            dec11_slot,
+            driver_name="Alex",
+            auth_context=_DRV_ALEX_CTX,
+            all_blocks=[],
+            today=date(2026, 12, 12),
+            session=async_db_session,
+        )
+
+    # 2. Cross-block conflict detected from fresh locked DB even when caller passes stale/empty all_blocks=[]
+    with pytest.raises(SwapConflictError, match="already scheduled"):
+        await submit_open_shift_pickup_db(
+            block3,
+            dec11_slot,
+            driver_name="Alex",
+            auth_context=_DRV_ALEX_CTX,
+            all_blocks=[],
+            today=date(2026, 12, 11),
+            session=async_db_session,
+        )
+
+    # 3. Missing / stale block -> BoardConflictError
+    ghost_block = _make_board_fixture(
+        week1_start=date(2027, 1, 3), freeze_before_day_idx=0
+    )
+    with pytest.raises(BoardConflictError, match="no longer live"):
+        await submit_open_shift_pickup_db(
+            ghost_block,
+            BoardSlotRef(day_idx=3, vehicle_id="103", shift_key="Morning"),
+            driver_name="Alex",
+            auth_context=_DRV_ALEX_CTX,
+            today=date(2027, 1, 3),
+            session=async_db_session,
+        )
+
+    # Confirm 0 SwapRequest rows were written across all rejected attempts
+    rows_after = (await async_db_session.execute(select(SwapRequest))).scalars().all()
+    assert len(rows_after) == 0
+
+
+@pytest.mark.asyncio
+async def test_submit_open_shift_pickup_db_lock_order_no_swap_for_update_and_rejects_duplicate(
+    async_db_session: AsyncSession,
+) -> None:
+    """High #1: submit_open_shift_pickup_db locks Meta(1)->Meta(3), never FOR UPDATE on swap_requests, and rejects duplicate Pending pickups."""
+    from src.database import SwapRequest
+
+    res = _make_board_fixture(week1_start=date(2026, 11, 29), freeze_before_day_idx=0)
+    grid = dict(res.grid_lookup)
+    for k_slot, occ_val in list(grid.items()):
+        if k_slot[0] == 3 and str(occ_val).strip().lower() == "alex":
+            grid[k_slot] = OPEN_SHIFT_LABEL
+    grid[(3, "103", "Morning")] = OPEN_SHIFT_LABEL
+    a_new, g_new, dl_new = _rebuild_assignments_and_lookups_from_grid(
+        grid, res.fleet, res.driver_profiles, res.cycle_dates
+    )
+    res.assignments, res.grid_lookup, res.driver_lookup = a_new, g_new, dl_new
+
+    await _seed_primary_schedule_in_db(async_db_session, res)
+    await ensure_app_passcode_seeded("fleet-pass-1", session=async_db_session)
+    await set_driver_pin_if_unset("Alex", "4829", session=async_db_session)
+
+    slot = BoardSlotRef(day_idx=3, vehicle_id="103", shift_key="Morning")
+    pg_trace: list[tuple[str, bool, dict[str, object]]] = []
+    orig_execute = async_db_session.execute
+
+    async def _traced_execute(
+        statement: object, *args: object, **kwargs: object
+    ) -> object:
+        if hasattr(statement, "compile"):
+            compiled = statement.compile(dialect=postgresql.dialect())  # type: ignore[union-attr]
+            pg_sql = " ".join(str(compiled).upper().split())
+            is_for_update = getattr(statement, "_for_update_arg", None) is not None
+            pg_trace.append((pg_sql, is_for_update, dict(compiled.params)))
+        return await orig_execute(statement, *args, **kwargs)  # type: ignore[arg-type]
+
+    async_db_session.execute = _traced_execute  # type: ignore[method-assign]
+    try:
+        # 1. First pickup submission succeeds and acquires Meta(1) -> Meta(3) with zero SwapRequest FOR UPDATE
+        first = await submit_open_shift_pickup_db(
+            res,
+            slot,
+            driver_name="Alex",
+            notes="Can cover morning route",
+            auth_context=_DRV_ALEX_CTX,
+            today=date(2026, 11, 29),
+            session=async_db_session,
+        )
+        assert first.status == "Pending"
+
+        first_meta_locks = [
+            next(iter(params.values()))
+            for sql, fu, params in pg_trace
+            if fu and "FROM ACTIVE_SCHEDULE_METADATA" in sql
+        ]
+        assert first_meta_locks[:2] == [
+            PRIMARY_ACTIVE_META_ID,
+            STACKED_BLOCKS_META_ID,
+        ]
+        first_swap_locks = [
+            sql
+            for sql, fu, _params in pg_trace
+            if "FROM SWAP_REQUESTS" in sql and (fu or "FOR UPDATE" in sql)
+        ]
+        assert first_swap_locks == [], (
+            f"Unexpected FOR UPDATE on swap_requests: {first_swap_locks}"
+        )
+
+        # 2. Duplicate Pending pickup is rejected while still issuing Meta(1) -> Meta(3) and zero SwapRequest FOR UPDATE
+        pg_trace.clear()
+        with pytest.raises(SwapConflictError, match="already exists"):
+            await submit_open_shift_pickup_db(
+                res,
+                slot,
+                driver_name="Alex",
+                notes="Duplicate tap",
+                auth_context=_DRV_ALEX_CTX,
+                today=date(2026, 11, 29),
+                session=async_db_session,
+            )
+
+        dup_meta_locks = [
+            next(iter(params.values()))
+            for sql, fu, params in pg_trace
+            if fu and "FROM ACTIVE_SCHEDULE_METADATA" in sql
+        ]
+        assert dup_meta_locks == [PRIMARY_ACTIVE_META_ID, STACKED_BLOCKS_META_ID]
+        dup_swap_locks = [
+            sql
+            for sql, fu, _params in pg_trace
+            if "FROM SWAP_REQUESTS" in sql and (fu or "FOR UPDATE" in sql)
+        ]
+        assert dup_swap_locks == [], (
+            f"Unexpected FOR UPDATE on swap_requests: {dup_swap_locks}"
+        )
+    finally:
+        async_db_session.execute = orig_execute  # type: ignore[method-assign]
+
+    rows = (await async_db_session.execute(select(SwapRequest))).scalars().all()
+    assert len(rows) == 1
+    assert rows[0].id == first.id

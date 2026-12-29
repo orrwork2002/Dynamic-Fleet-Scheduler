@@ -143,31 +143,44 @@ async def save_persistent_app_state(
     session: AsyncSession | None = None,
     *,
     auth_context: AuthContext | None = None,
+    caller_holds_d008_locks: bool = False,
 ) -> None:
     """
     Asynchronously persists all live settings, system constraint parameters,
     cycle dates, solver config, fleet specs, driver profiles, and active schedule
     assignments directly to Neon PostgreSQL. Requires Dispatch Manager authorization.
+    When `caller_holds_d008_locks=True` (requires a caller-managed `session`), skips
+    re-issuing `FOR UPDATE` on `SystemConstraintParamsORM(1)` and `Meta(1)` so callers
+    that already locked `SysParams(1) -> Meta(1) -> Meta(3)` preserve monotonic lock order.
     """
     require_manager(auth_context)
+    if caller_holds_d008_locks and session is None:
+        raise ValueError(
+            "caller_holds_d008_locks=True requires a caller-managed session."
+        )
     if session is None:
         await init_db()
 
     async def _execute_save(db: AsyncSession) -> None:
         now_utc = datetime.now(UTC)
 
-        # Canonical lock order (D-008): SystemConstraintParamsORM(1) BEFORE ActiveScheduleMetadataORM(1)
-        await db.execute(
-            select(SystemConstraintParamsORM)
-            .where(SystemConstraintParamsORM.id == 1)
-            .with_for_update()
-        )
-        primary_meta_stmt = (
-            select(ActiveScheduleMetadataORM)
-            .where(ActiveScheduleMetadataORM.id == PRIMARY_ACTIVE_META_ID)
-            .with_for_update()
-        )
-        existing_meta = (await db.execute(primary_meta_stmt)).scalars().first()
+        if caller_holds_d008_locks:
+            existing_meta = await db.get(
+                ActiveScheduleMetadataORM, PRIMARY_ACTIVE_META_ID
+            )
+        else:
+            # Canonical lock order (D-008): SystemConstraintParamsORM(1) BEFORE ActiveScheduleMetadataORM(1)
+            await db.execute(
+                select(SystemConstraintParamsORM)
+                .where(SystemConstraintParamsORM.id == 1)
+                .with_for_update()
+            )
+            primary_meta_stmt = (
+                select(ActiveScheduleMetadataORM)
+                .where(ActiveScheduleMetadataORM.id == PRIMARY_ACTIVE_META_ID)
+                .with_for_update()
+            )
+            existing_meta = (await db.execute(primary_meta_stmt)).scalars().first()
 
         # 1. Upsert singleton configuration tables
         sp_orm = SystemConstraintParamsORM.from_domain(system_params, row_id=1)
@@ -223,15 +236,19 @@ async def save_persistent_app_state(
                     db.add(AssignmentRecordORM.from_domain(a_rec))
 
             grid_serialized = {
-                f"{k[0]}|{k[1]}|{k[2]}": v for k, v in schedule_result.grid_lookup.items()
+                f"{k[0]}|{k[1]}|{k[2]}": v
+                for k, v in schedule_result.grid_lookup.items()
             }
             driver_serialized = {
-                f"{k[0]}|{k[1]}": [v[0], v[1]] for k, v in schedule_result.driver_lookup.items()
+                f"{k[0]}|{k[1]}": [v[0], v[1]]
+                for k, v in schedule_result.driver_lookup.items()
             }
             if existing_meta is not None:
                 existing_meta.status = schedule_result.status
                 existing_meta.objective_value = float(schedule_result.objective_value)
-                existing_meta.solve_time_seconds = float(schedule_result.solve_time_seconds)
+                existing_meta.solve_time_seconds = float(
+                    schedule_result.solve_time_seconds
+                )
                 existing_meta.grid_lookup_serialized = grid_serialized
                 existing_meta.driver_lookup_serialized = driver_serialized
                 existing_meta.saved_at = now_utc
@@ -389,11 +406,18 @@ async def load_persistent_app_state(
             if meta_orm is not None and meta_orm.driver_lookup_serialized:
                 for k_str, val_list in meta_orm.driver_lookup_serialized.items():
                     parts = k_str.split("|")
-                    if len(parts) == 2 and len(val_list) >= 2 and parts[1].strip().lstrip("-").isdigit():
+                    if (
+                        len(parts) == 2
+                        and len(val_list) >= 2
+                        and parts[1].strip().lstrip("-").isdigit()
+                    ):
                         shift_str, veh_str = str(val_list[0]), str(val_list[1])
                         if (not assignments) or ("CALLED OUT" in shift_str.upper()):
                             _ensure_driver_days_initialized(parts[0])
-                            driver_lookup[(parts[0], int(parts[1]))] = (shift_str, veh_str)
+                            driver_lookup[(parts[0], int(parts[1]))] = (
+                                shift_str,
+                                veh_str,
+                            )
 
             for a in assignments:
                 _ensure_driver_days_initialized(a.driver)
@@ -407,8 +431,15 @@ async def load_persistent_app_state(
                     if co_drv and not is_synthetic_slot_status(co_drv):
                         _ensure_driver_days_initialized(co_drv)
                         if driver_lookup.get((co_drv, g_day), ("OFF", "—"))[0] == "OFF":
-                            base_shf = "Morning" if str(g_shf).startswith("Morning") else "Afternoon"
-                            driver_lookup[(co_drv, g_day)] = (f"CALLED OUT ({base_shf})", g_veh)
+                            base_shf = (
+                                "Morning"
+                                if str(g_shf).startswith("Morning")
+                                else "Afternoon"
+                            )
+                            driver_lookup[(co_drv, g_day)] = (
+                                f"CALLED OUT ({base_shf})",
+                                g_veh,
+                            )
 
             freeze_cutoff = max(0, int(config.freeze_before_day_idx))
             for day_idx, _, _, _ in cycle_dates.day_labels:
@@ -430,7 +461,9 @@ async def load_persistent_app_state(
             result = ScheduleResult(
                 status=meta_orm.status if meta_orm else "OPTIMAL",
                 objective_value=float(meta_orm.objective_value) if meta_orm else 0.0,
-                solve_time_seconds=float(meta_orm.solve_time_seconds) if meta_orm else 0.0,
+                solve_time_seconds=float(meta_orm.solve_time_seconds)
+                if meta_orm
+                else 0.0,
                 fleet=fleet,
                 system_params=system_params,
                 cycle_dates=cycle_dates,
@@ -633,7 +666,11 @@ async def archive_current_schedule(
         if not is_worked_driver_lookup_entry(entry):
             continue
         norm_d = normalize_driver_name(drv_name)
-        if norm_d and not is_synthetic_slot_status(norm_d) and norm_d.lower() not in profile_names_lower:
+        if (
+            norm_d
+            and not is_synthetic_slot_status(norm_d)
+            and norm_d.lower() not in profile_names_lower
+        ):
             extra_drivers.setdefault(norm_d.lower(), norm_d)
     for raw_occ in result.grid_lookup.values():
         occ_s = str(raw_occ or "").strip()
@@ -642,7 +679,9 @@ async def archive_current_schedule(
         drv_candidate = (
             _extract_called_out_driver(occ_s)
             if _is_called_out_cell(occ_s)
-            else ("" if is_synthetic_slot_status(occ_s) else normalize_driver_name(occ_s))
+            else (
+                "" if is_synthetic_slot_status(occ_s) else normalize_driver_name(occ_s)
+            )
         )
         if (
             drv_candidate
@@ -681,7 +720,10 @@ async def archive_current_schedule(
         # Exact case-insensitive match via func.lower() avoids SQL ILIKE %/_ wildcard injection
         match_stmt = (
             select(HistoricalCycleRecordORM)
-            .where(func.lower(func.trim(HistoricalCycleRecordORM.cycle_label)) == normalized_label)
+            .where(
+                func.lower(func.trim(HistoricalCycleRecordORM.cycle_label))
+                == normalized_label
+            )
             .with_for_update()
         )
         existing_orm = (await db.execute(match_stmt)).scalars().first()
@@ -739,7 +781,9 @@ def apply_historical_priority_boosts(
     updated: list[DriverProfile] = []
     recent_two = (all_records or [past_record])[:2]
     for d in drivers:
-        prev_shifts = past_record.driver_shift_counts.get(d.name, d.previous_cycle_shifts)
+        prev_shifts = past_record.driver_shift_counts.get(
+            d.name, d.previous_cycle_shifts
+        )
         prev_target = past_record.driver_targets.get(d.name, d.target_2wk)
         d.previous_cycle_shifts = prev_shifts
 
@@ -751,7 +795,9 @@ def apply_historical_priority_boosts(
             d.last_30_days_shifts = prev_shifts * 2
 
         under_target = prev_shifts < prev_target
-        under_benchmark = (prev_shifts < fair_share_benchmark) and (len(d.available_weekdays) >= 5)
+        under_benchmark = (prev_shifts < fair_share_benchmark) and (
+            len(d.available_weekdays) >= 5
+        )
 
         if not _is_driver_fill_in(d) and (under_target or under_benchmark):
             d.priority_boost = True

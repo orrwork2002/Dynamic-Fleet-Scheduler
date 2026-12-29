@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from datetime import date, datetime
 from typing import Any
 
 import pandas as pd
@@ -40,7 +41,17 @@ from src.swap_routes import (
     _execute_mark_slot_called_out,
     _execute_update_call_out_excused,
 )
-from src.ui.board_dialogs import REDACTED_OPEN_SHIFT_BROADCAST_CONTEXT
+from src.ui.board_dialogs import (
+    REDACTED_OPEN_SHIFT_BROADCAST_CONTEXT,
+    _parse_optional_non_negative_int,
+    _parse_optional_shift_clock_time,
+)
+from src.ui.performance_tab import (
+    CALLOUT_STATS_TAB_LABEL,
+    render_manager_performance_exceptions_shortcut_button,
+    render_manager_scorecard_shortcut_button,
+    resolve_scheduler_scorecard_driver_key,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -251,9 +262,17 @@ def _render_callout_stats_tab() -> None:
         return
 
     db_degraded = bool(st.session_state.get("db_read_error", False))
+    raw_win = st.session_state.get("callout_stats_window_days", 60)
+    intro_window_days = (
+        int(raw_win)
+        if isinstance(raw_win, int)
+        and not isinstance(raw_win, bool)
+        and raw_win in (30, 60, 90)
+        else 60
+    )
     st.markdown("### 📊 Driver Call-Out, Tardiness & Fleet Reliability Analytics")
     st.caption(
-        "Manager-only console to log and track **Call-Outs** and **Tardiness** over a rolling **60-day window**. "
+        f"Manager-only console to log and track **Call-Outs** and **Tardiness** over a rolling **{intro_window_days}-day window**. "
         "Excused absences are excluded from reliability penalties and effective scheduled denominators."
     )
     if db_degraded:
@@ -287,6 +306,43 @@ def _render_callout_stats_tab() -> None:
     driver_names = [d.name for d in primary_res.driver_profiles]
     driver_shift_map = {d.name: d.shift_type for d in primary_res.driver_profiles}
     hub_today = get_hub_today()
+
+    # ── Reciprocal Manager-Only Navigation to Performance & Rankings (Tab 9) ─
+    with st.container(border=True):
+        nav_c1, nav_c2, nav_c3 = st.columns([1.4, 1.3, 1.3])
+        with nav_c1:
+            if driver_names:
+                nav_driver = str(
+                    st.selectbox(
+                        "Jump to Driver Scorecard (Tab 9):",
+                        options=driver_names,
+                        key="callout_stats_scorecard_driver_select",
+                    )
+                    or driver_names[0]
+                )
+            else:
+                nav_driver = ""
+        with nav_c2:
+            if nav_driver:
+                st.write("")
+                nav_driver_canonical = (
+                    resolve_scheduler_scorecard_driver_key(nav_driver) or nav_driver
+                )
+                render_manager_scorecard_shortcut_button(
+                    nav_driver,
+                    source=CALLOUT_STATS_TAB_LABEL,
+                    button_key=f"callout_stats_open_scorecard_btn_{nav_driver_canonical}",
+                    auth_context=auth_ctx,
+                    db_degraded=db_degraded,
+                )
+        with nav_c3:
+            st.write("")
+            render_manager_performance_exceptions_shortcut_button(
+                source=CALLOUT_STATS_TAB_LABEL,
+                button_key="callout_stats_open_exceptions_btn",
+                auth_context=auth_ctx,
+                db_degraded=db_degraded,
+            )
 
     ctrl_col1, ctrl_col2, ctrl_col3 = st.columns([1.15, 1.35, 1.0])
     with ctrl_col1:
@@ -332,6 +388,7 @@ def _render_callout_stats_tab() -> None:
             metrics = _compute_rolling_callout_metrics(
                 window_days=int(window_days),
                 include_future_cycle_days=bool(include_future),
+                today=hub_today,
                 auth_context=auth_ctx,
             )
         except (
@@ -363,12 +420,21 @@ def _render_callout_stats_tab() -> None:
             value=hub_today,
             key="stats_daily_quick_log_date",
         )
-        quick_log_iso = quick_log_dt.isoformat()
+        quick_log_date = (
+            quick_log_dt.date() if isinstance(quick_log_dt, datetime) else quick_log_dt
+        )
+        quick_log_iso = quick_log_date.isoformat()
+        is_future_quick_log_date = quick_log_date > hub_today
         if db_degraded:
             st.info(
                 "Daily Quick-Log is paused while the database connection is degraded."
             )
         else:
+            if is_future_quick_log_date:
+                st.warning(
+                    f"Selected date `{quick_log_iso}` is in the future (after `{hub_today.isoformat()}`). "
+                    "Tardiness cannot be logged for future dates; future Call-Outs remain enabled."
+                )
             qlog_load_failed = False
             try:
                 qlog_co_events, qlog_td_events = run_async(
@@ -402,6 +468,21 @@ def _render_callout_stats_tab() -> None:
                         f"No scheduled shifts found on `{quick_log_iso}` across loaded schedule blocks."
                     )
                 else:
+                    distinct_live_weeks = {
+                        str(r.get("week_of") or "").strip()
+                        for r in qlog_rows
+                        if bool(r.get("is_live", False))
+                        and str(r.get("week_of") or "").strip()
+                    }
+                    distinct_live_sources = {
+                        str(r.get("source_label") or "").strip()
+                        for r in qlog_rows
+                        if bool(r.get("is_live", False))
+                        and str(r.get("source_label") or "").strip()
+                    }
+                    show_source_tag = (
+                        len(distinct_live_weeks) > 1 and len(distinct_live_sources) > 1
+                    )
                     class_labels = list(_QUICK_LOG_CLASSIFICATION_OPTIONS.keys())
                     for row in qlog_rows:
                         rkey = _quick_log_row_key(row)
@@ -411,13 +492,19 @@ def _render_callout_stats_tab() -> None:
                         default_class_idx = _default_quick_log_classification_index(
                             row, class_labels
                         )
+                        source_lbl = str(row.get("source_label") or "").strip()
+                        source_tag = (
+                            f" • `{source_lbl}`"
+                            if (show_source_tag and source_lbl)
+                            else ""
+                        )
                         q_c1, q_c2, q_c3, q_c4, q_c5 = st.columns(
                             [1.8, 1.35, 0.9, 0.8, 0.75]
                         )
                         with q_c1:
                             st.markdown(
                                 f"**{row['driver']}** • `{row['shift_key']}` • "
-                                f"Van {row['vehicle']} — *{row['status']}*"
+                                f"Van {row['vehicle']} — *{row['status']}*{source_tag}"
                             )
                         with q_c2:
                             sel_q_class = str(
@@ -473,128 +560,232 @@ def _render_callout_stats_tab() -> None:
                             q_td_clicked = st.button(
                                 "⏱️ Tardy",
                                 width="stretch",
-                                disabled=db_degraded or has_existing_td,
+                                disabled=db_degraded
+                                or has_existing_td
+                                or is_future_quick_log_date,
                                 help=(
-                                    "Tardy already logged — use 1-Click Reclassification below to edit."
-                                    if has_existing_td
-                                    else None
+                                    "Tardiness cannot be logged for future dates."
+                                    if is_future_quick_log_date
+                                    else (
+                                        "Tardy already logged — use 1-Click Reclassification below to edit."
+                                        if has_existing_td
+                                        else None
+                                    )
                                 ),
                                 key=f"btn_qlog_tardy_{rkey}",
                             )
 
-                        if q_co_clicked:
-                            try:
-                                co_rec = run_async(
-                                    _execute_mark_slot_called_out(
-                                        day_idx=int(row["day_idx"]),
-                                        vehicle_id=str(row["vehicle"]),
-                                        shift=str(row["shift_key"]),
-                                        driver_name=str(row["driver"]),
-                                        block_week_of=str(row["week_of"]),
-                                        vacate_to_open=q_vacate,
-                                        notes="",
-                                        is_excused=q_excused,
-                                        incident_category=q_co_cat,
-                                        auth_context=auth_ctx,
-                                    )
+                        with st.expander(
+                            f"⏱️ Optional Timing Details — {row['driver']} ({row['shift_key']}, Van {row['vehicle']})",
+                            expanded=False,
+                        ):
+                            t_c1, t_c2, t_c3, t_c4 = st.columns(4)
+                            with t_c1:
+                                q_notice_raw = st.text_input(
+                                    "Call-Out Notice (min)",
+                                    value="",
+                                    placeholder="e.g. 45 or 0",
+                                    disabled=db_degraded
+                                    or (not is_live_row)
+                                    or has_existing_co,
+                                    key=f"qlog_notice_min_{rkey}",
                                 )
-                                email_warning = False
-                                if q_vacate and is_live_row:
-                                    try:
-                                        target_res = _resolve_block_res_for_row(
-                                            row, all_blocks, primary_res
-                                        )
-                                        published_blocks = (
-                                            _get_published_schedule_blocks()
-                                        )
-                                        _notify_eligible_drivers_of_open_shift(
-                                            target_res,
+                            with t_c2:
+                                q_sched_start_raw = st.text_input(
+                                    "Scheduled Start (HH:MM PT)",
+                                    value="",
+                                    placeholder="e.g. 06:00",
+                                    disabled=db_degraded
+                                    or (has_existing_co and has_existing_td),
+                                    key=f"qlog_sched_start_{rkey}",
+                                )
+                            with t_c3:
+                                q_actual_arrival_raw = st.text_input(
+                                    "Actual Arrival (HH:MM PT)",
+                                    value="",
+                                    placeholder="e.g. 06:15",
+                                    disabled=db_degraded or has_existing_td,
+                                    key=f"qlog_actual_arrival_{rkey}",
+                                )
+                            with t_c4:
+                                q_minutes_late_raw = st.text_input(
+                                    "Minutes Late",
+                                    value="",
+                                    placeholder="e.g. 15 or 0",
+                                    disabled=db_degraded or has_existing_td,
+                                    key=f"qlog_minutes_late_{rkey}",
+                                )
+
+                            parsed_notice, notice_err = (
+                                _parse_optional_non_negative_int(
+                                    q_notice_raw, field_label="Call-Out Notice (min)"
+                                )
+                            )
+                            parsed_q_sched, q_sched_err = (
+                                _parse_optional_shift_clock_time(
+                                    q_sched_start_raw,
+                                    calendar_date_iso=str(row["calendar_date"]),
+                                    field_label="Scheduled Start",
+                                )
+                            )
+                            parsed_td_arr, td_arr_err = (
+                                _parse_optional_shift_clock_time(
+                                    q_actual_arrival_raw,
+                                    calendar_date_iso=str(row["calendar_date"]),
+                                    field_label="Actual Arrival",
+                                )
+                            )
+                            parsed_td_min, td_min_err = (
+                                _parse_optional_non_negative_int(
+                                    q_minutes_late_raw, field_label="Minutes Late"
+                                )
+                            )
+                            for timing_err in (
+                                notice_err,
+                                q_sched_err,
+                                td_arr_err,
+                                td_min_err,
+                            ):
+                                if timing_err:
+                                    st.warning(timing_err)
+
+                        if q_co_clicked:
+                            if notice_err or q_sched_err:
+                                st.error(
+                                    notice_err or q_sched_err or "Invalid timing input."
+                                )
+                            else:
+                                try:
+                                    co_rec = run_async(
+                                        _execute_mark_slot_called_out(
                                             day_idx=int(row["day_idx"]),
                                             vehicle_id=str(row["vehicle"]),
-                                            raw_shift=str(row["shift_key"]),
-                                            reason_context=REDACTED_OPEN_SHIFT_BROADCAST_CONTEXT,
-                                            blocks_list=published_blocks,
+                                            shift=str(row["shift_key"]),
+                                            driver_name=str(row["driver"]),
+                                            block_week_of=str(row["week_of"]),
+                                            vacate_to_open=q_vacate,
+                                            notes="",
+                                            is_excused=q_excused,
+                                            incident_category=q_co_cat,
+                                            scheduled_start_time=parsed_q_sched,
+                                            notice_minutes=parsed_notice,
                                             auth_context=auth_ctx,
-                                            active_roster=list(
-                                                st.session_state.get("drivers") or []
-                                            ),
                                         )
-                                    except (
-                                        OSError,
-                                        RuntimeError,
-                                        ValueError,
-                                        SQLAlchemyError,
-                                        DatabaseConfigurationError,
-                                    ):
-                                        logger.exception(
-                                            "Call-out saved, but open-shift broadcast email failed for %s on %s",
-                                            row.get("driver"),
-                                            quick_log_iso,
-                                        )
-                                        email_warning = True
-                                _refresh_session_cache_from_db(auth_context=auth_ctx)
-                                if email_warning:
-                                    st.warning(
-                                        "Call-out saved, but the open-shift alert email could not be sent."
                                     )
-                                st.success(
-                                    f"Logged **{'Excused Absence' if q_excused else 'Call-Out'}** "
-                                    f"for **{row['driver']}** on **{co_rec.calendarDate}**."
-                                )
-                                st.rerun()
-                            except AuthorizationError:
-                                st.error(
-                                    "Manager access required to record attendance incidents."
-                                )
-                            except AttendanceConflictError as exc:
-                                _refresh_session_cache_from_db(auth_context=auth_ctx)
-                                st.warning(str(exc))
-                            except Exception:
-                                logger.exception(
-                                    "Failed to log Daily Quick-Log call-out for %s on %s",
-                                    row.get("driver"),
-                                    quick_log_iso,
-                                )
-                                st.error(
-                                    "Unable to save the call-out right now. Please try again."
-                                )
+                                    email_warning = False
+                                    if q_vacate and is_live_row:
+                                        try:
+                                            target_res = _resolve_block_res_for_row(
+                                                row, all_blocks, primary_res
+                                            )
+                                            published_blocks = (
+                                                _get_published_schedule_blocks()
+                                            )
+                                            _notify_eligible_drivers_of_open_shift(
+                                                target_res,
+                                                day_idx=int(row["day_idx"]),
+                                                vehicle_id=str(row["vehicle"]),
+                                                raw_shift=str(row["shift_key"]),
+                                                reason_context=REDACTED_OPEN_SHIFT_BROADCAST_CONTEXT,
+                                                blocks_list=published_blocks,
+                                                auth_context=auth_ctx,
+                                                active_roster=list(
+                                                    st.session_state.get("drivers")
+                                                    or []
+                                                ),
+                                            )
+                                        except (
+                                            OSError,
+                                            RuntimeError,
+                                            ValueError,
+                                            SQLAlchemyError,
+                                            DatabaseConfigurationError,
+                                        ):
+                                            logger.exception(
+                                                "Call-out saved, but open-shift broadcast email failed for %s on %s",
+                                                row.get("driver"),
+                                                quick_log_iso,
+                                            )
+                                            email_warning = True
+                                    _refresh_session_cache_from_db(
+                                        auth_context=auth_ctx
+                                    )
+                                    if email_warning:
+                                        st.warning(
+                                            "Call-out saved, but the open-shift alert email could not be sent."
+                                        )
+                                    st.success(
+                                        f"Logged **{'Excused Absence' if q_excused else 'Call-Out'}** "
+                                        f"for **{row['driver']}** on **{co_rec.calendarDate}**."
+                                    )
+                                    st.rerun()
+                                except AuthorizationError:
+                                    st.error(
+                                        "Manager access required to record attendance incidents."
+                                    )
+                                except AttendanceConflictError as exc:
+                                    _refresh_session_cache_from_db(
+                                        auth_context=auth_ctx
+                                    )
+                                    st.warning(str(exc))
+                                except ValueError as exc:
+                                    st.error(str(exc))
+                                except Exception:
+                                    logger.exception(
+                                        "Failed to log Daily Quick-Log call-out for %s on %s",
+                                        row.get("driver"),
+                                        quick_log_iso,
+                                    )
+                                    st.error(
+                                        "Unable to save the call-out right now. Please try again."
+                                    )
                         elif q_td_clicked:
-                            try:
-                                td_saved = run_async(
-                                    _db_record_tardiness(
-                                        calendar_date_iso=str(row["calendar_date"]),
-                                        driver_name=str(row["driver"]),
-                                        vehicle_id=str(row["vehicle"]),
-                                        shift_key=str(row["shift_key"]),
-                                        day_idx=int(row["day_idx"]),
-                                        day_label=str(row["day_label"]),
-                                        week_of=str(row["week_of"]),
-                                        notes="",
-                                        is_excused=q_excused,
-                                        incident_category=q_td_cat,
-                                        auth_context=auth_ctx,
+                            first_td_err = q_sched_err or td_arr_err or td_min_err
+                            if first_td_err:
+                                st.error(first_td_err)
+                            else:
+                                try:
+                                    td_saved = run_async(
+                                        _db_record_tardiness(
+                                            calendar_date_iso=str(row["calendar_date"]),
+                                            driver_name=str(row["driver"]),
+                                            vehicle_id=str(row["vehicle"]),
+                                            shift_key=str(row["shift_key"]),
+                                            day_idx=int(row["day_idx"]),
+                                            day_label=str(row["day_label"]),
+                                            week_of=str(row["week_of"]),
+                                            notes="",
+                                            is_excused=q_excused,
+                                            incident_category=q_td_cat,
+                                            scheduled_start_time=parsed_q_sched,
+                                            actual_arrival_time=parsed_td_arr,
+                                            minutes_late=parsed_td_min,
+                                            today=hub_today,
+                                            auth_context=auth_ctx,
+                                        )
                                     )
-                                )
-                                st.success(
-                                    f"Logged **{'Excused Tardy' if q_excused else 'Tardy'}** "
-                                    f"for **{row['driver']}** on **{td_saved['calendarDate']}**."
-                                )
-                                st.rerun()
-                            except AuthorizationError:
-                                st.error(
-                                    "Manager access required to record attendance incidents."
-                                )
-                            except AttendanceConflictError as exc:
-                                st.warning(str(exc))
-                            except Exception:
-                                logger.exception(
-                                    "Failed to log Daily Quick-Log tardy for %s on %s",
-                                    row.get("driver"),
-                                    quick_log_iso,
-                                )
-                                st.error(
-                                    "Unable to save the tardiness record right now. Please try again."
-                                )
+                                    st.success(
+                                        f"Logged **{'Excused Tardy' if q_excused else 'Tardy'}** "
+                                        f"for **{row['driver']}** on **{td_saved['calendarDate']}**."
+                                    )
+                                    st.rerun()
+                                except AuthorizationError:
+                                    st.error(
+                                        "Manager access required to record attendance incidents."
+                                    )
+                                except AttendanceConflictError as exc:
+                                    st.warning(str(exc))
+                                except ValueError as exc:
+                                    st.error(str(exc))
+                                except Exception:
+                                    logger.exception(
+                                        "Failed to log Daily Quick-Log tardy for %s on %s",
+                                        row.get("driver"),
+                                        quick_log_iso,
+                                    )
+                                    st.error(
+                                        "Unable to save the tardiness record right now. Please try again."
+                                    )
 
     # ── Ad-Hoc Single-Driver Logging Form (Expander) ─────────────────────────
     with st.expander(
@@ -754,6 +945,117 @@ def _render_callout_stats_tab() -> None:
                 key="stats_log_notes_input",
             )
 
+        adhoc_notice_raw = ""
+        adhoc_sched_start_raw = ""
+        adhoc_actual_arrival_raw = ""
+        adhoc_minutes_late_raw = ""
+        if incident_mode == "tardy":
+            at_c1, at_c2, at_c3 = st.columns(3)
+            with at_c1:
+                adhoc_sched_start_raw = st.text_input(
+                    "Scheduled Start (HH:MM PT, optional):",
+                    value="",
+                    placeholder="e.g. 06:00",
+                    key="stats_log_sched_start_input",
+                )
+            with at_c2:
+                adhoc_actual_arrival_raw = st.text_input(
+                    "Actual Arrival (HH:MM PT, optional):",
+                    value="",
+                    placeholder="e.g. 06:15",
+                    key="stats_log_actual_arrival_input",
+                )
+            with at_c3:
+                adhoc_minutes_late_raw = st.text_input(
+                    "Minutes Late (optional):",
+                    value="",
+                    placeholder="e.g. 15 or 0",
+                    key="stats_log_minutes_late_input",
+                )
+        else:
+            ac_c1, ac_c2 = st.columns(2)
+            with ac_c1:
+                adhoc_notice_raw = st.text_input(
+                    "Notice Given (minutes, optional):",
+                    value="",
+                    placeholder="e.g. 45 or 0",
+                    key="stats_log_notice_minutes_input",
+                )
+            with ac_c2:
+                adhoc_sched_start_raw = st.text_input(
+                    "Scheduled Start (HH:MM PT, optional):",
+                    value="",
+                    placeholder="e.g. 06:00",
+                    key="stats_log_sched_start_input",
+                )
+
+        adhoc_cal_iso = (
+            str(resolved_shift_info["calendar_date"])
+            if resolved_shift_info is not None
+            else hub_today.isoformat()
+        )
+        a_sched: datetime | None = None
+        a_sched_err: str | None = None
+        a_arr: datetime | None = None
+        a_arr_err: str | None = None
+        a_min: int | None = None
+        a_min_err: str | None = None
+        a_notice: int | None = None
+        a_notice_err: str | None = None
+        a_co_sched: datetime | None = None
+        a_co_sched_err: str | None = None
+        if incident_mode == "tardy":
+            a_sched, a_sched_err = _parse_optional_shift_clock_time(
+                adhoc_sched_start_raw,
+                calendar_date_iso=adhoc_cal_iso,
+                field_label="Scheduled Start",
+            )
+            a_arr, a_arr_err = _parse_optional_shift_clock_time(
+                adhoc_actual_arrival_raw,
+                calendar_date_iso=adhoc_cal_iso,
+                field_label="Actual Arrival",
+            )
+            a_min, a_min_err = _parse_optional_non_negative_int(
+                adhoc_minutes_late_raw,
+                field_label="Minutes Late",
+            )
+            for timing_err in (a_sched_err, a_arr_err, a_min_err):
+                if timing_err:
+                    st.warning(timing_err)
+        else:
+            a_notice, a_notice_err = _parse_optional_non_negative_int(
+                adhoc_notice_raw,
+                field_label="Notice Given (minutes)",
+            )
+            a_co_sched, a_co_sched_err = _parse_optional_shift_clock_time(
+                adhoc_sched_start_raw,
+                calendar_date_iso=adhoc_cal_iso,
+                field_label="Scheduled Start",
+            )
+            for timing_err in (a_notice_err, a_co_sched_err):
+                if timing_err:
+                    st.warning(timing_err)
+
+        adhoc_selected_date: date | None = None
+        if resolved_shift_info is not None:
+            try:
+                adhoc_selected_date = date.fromisoformat(
+                    str(resolved_shift_info["calendar_date"])[:10]
+                )
+            except ValueError:
+                adhoc_selected_date = None
+        is_future_adhoc_tardy = (
+            incident_mode == "tardy"
+            and adhoc_selected_date is not None
+            and adhoc_selected_date > hub_today
+        )
+        if is_future_adhoc_tardy and adhoc_selected_date is not None:
+            st.warning(
+                f"Selected date `{adhoc_selected_date.isoformat()}` is in the future "
+                f"(after `{hub_today.isoformat()}`). Tardiness cannot be logged for future dates; "
+                "switch to a Call-Out mode if logging an advance call-out."
+            )
+
         is_unmatched_callout = (incident_mode != "tardy") and (
             resolved_shift_info is None
             or not bool(resolved_shift_info.get("is_live", False))
@@ -775,7 +1077,7 @@ def _render_callout_stats_tab() -> None:
                 btn_label,
                 type="primary",
                 width="stretch",
-                disabled=db_degraded or is_unmatched_callout,
+                disabled=db_degraded or is_unmatched_callout or is_future_adhoc_tardy,
                 key="btn_stats_submit_incident",
             )
             and resolved_shift_info is not None
@@ -788,89 +1090,106 @@ def _render_callout_stats_tab() -> None:
 
             try:
                 if incident_mode == "tardy":
-                    td_saved = run_async(
-                        _db_record_tardiness(
-                            calendar_date_iso=c_cal_dt,
-                            driver_name=sel_driver,
-                            vehicle_id=chosen_van,
-                            shift_key=c_shf_key,
-                            day_idx=c_day_idx,
-                            day_label=c_day_lbl,
-                            week_of=c_wk_of,
-                            notes=incident_notes,
-                            is_excused=adhoc_is_excused,
-                            incident_category=adhoc_category,
-                            auth_context=auth_ctx,
+                    first_adhoc_err = a_sched_err or a_arr_err or a_min_err
+                    if first_adhoc_err:
+                        st.error(first_adhoc_err)
+                    else:
+                        td_saved = run_async(
+                            _db_record_tardiness(
+                                calendar_date_iso=c_cal_dt,
+                                driver_name=sel_driver,
+                                vehicle_id=chosen_van,
+                                shift_key=c_shf_key,
+                                day_idx=c_day_idx,
+                                day_label=c_day_lbl,
+                                week_of=c_wk_of,
+                                notes=incident_notes,
+                                is_excused=adhoc_is_excused,
+                                incident_category=adhoc_category,
+                                scheduled_start_time=a_sched,
+                                actual_arrival_time=a_arr,
+                                minutes_late=a_min,
+                                today=hub_today,
+                                auth_context=auth_ctx,
+                            )
                         )
-                    )
-                    st.success(
-                        f"Saved internal **Tardiness** for **{sel_driver}** on **{td_saved['calendarDate']}** "
-                        f"({c_shf_key}, Van {chosen_van}) — Note: *{td_saved['notes'] or '—'}*"
-                    )
-                    st.rerun()
+                        st.success(
+                            f"Saved internal **Tardiness** for **{sel_driver}** on **{td_saved['calendarDate']}** "
+                            f"({c_shf_key}, Van {chosen_van}) — Note: *{td_saved['notes'] or '—'}*"
+                        )
+                        st.rerun()
                 elif not bool(resolved_shift_info.get("is_live", False)):
                     st.error(
                         f"Cannot record a Call-Out for {sel_driver} on {c_cal_dt}: no live scheduled shift matches that date."
                     )
                 else:
-                    vacate_bool = incident_mode == "callout_vacate"
-                    co_rec = run_async(
-                        _execute_mark_slot_called_out(
-                            day_idx=c_day_idx,
-                            vehicle_id=chosen_van,
-                            shift=c_shf_key,
-                            driver_name=sel_driver,
-                            block_week_of=c_wk_of,
-                            vacate_to_open=vacate_bool,
-                            notes=incident_notes,
-                            is_excused=adhoc_is_excused,
-                            incident_category=adhoc_category,
-                            auth_context=auth_ctx,
+                    if a_notice_err or a_co_sched_err:
+                        st.error(
+                            a_notice_err or a_co_sched_err or "Invalid timing input."
                         )
-                    )
-                    email_warning = False
-                    if vacate_bool and resolved_shift_info.get("is_live"):
-                        try:
-                            published_blocks = _get_published_schedule_blocks()
-                            _notify_eligible_drivers_of_open_shift(
-                                resolved_shift_info["block_res"],
+                    else:
+                        vacate_bool = incident_mode == "callout_vacate"
+                        co_rec = run_async(
+                            _execute_mark_slot_called_out(
                                 day_idx=c_day_idx,
                                 vehicle_id=chosen_van,
-                                raw_shift=c_shf_key,
-                                reason_context=REDACTED_OPEN_SHIFT_BROADCAST_CONTEXT,
-                                blocks_list=published_blocks,
+                                shift=c_shf_key,
+                                driver_name=sel_driver,
+                                block_week_of=c_wk_of,
+                                vacate_to_open=vacate_bool,
+                                notes=incident_notes,
+                                is_excused=adhoc_is_excused,
+                                incident_category=adhoc_category,
+                                scheduled_start_time=a_co_sched,
+                                notice_minutes=a_notice,
                                 auth_context=auth_ctx,
-                                active_roster=list(
-                                    st.session_state.get("drivers") or []
-                                ),
                             )
-                        except (
-                            OSError,
-                            RuntimeError,
-                            ValueError,
-                            SQLAlchemyError,
-                            DatabaseConfigurationError,
-                        ):
-                            logger.exception(
-                                "Call-out saved, but open-shift broadcast email failed for %s on %s",
-                                sel_driver,
-                                c_cal_dt,
-                            )
-                            email_warning = True
-                    _refresh_session_cache_from_db(auth_context=auth_ctx)
-                    if email_warning:
-                        st.warning(
-                            "Call-out saved, but the open-shift alert email could not be sent."
                         )
-                    st.success(
-                        f"Recorded **Call-Out** for **{sel_driver}** on **{co_rec.calendarDate}** "
-                        f"({c_shf_key}, Van {chosen_van}) — Note: *{co_rec.notes or '—'}*"
-                    )
-                    st.rerun()
+                        email_warning = False
+                        if vacate_bool and resolved_shift_info.get("is_live"):
+                            try:
+                                published_blocks = _get_published_schedule_blocks()
+                                _notify_eligible_drivers_of_open_shift(
+                                    resolved_shift_info["block_res"],
+                                    day_idx=c_day_idx,
+                                    vehicle_id=chosen_van,
+                                    raw_shift=c_shf_key,
+                                    reason_context=REDACTED_OPEN_SHIFT_BROADCAST_CONTEXT,
+                                    blocks_list=published_blocks,
+                                    auth_context=auth_ctx,
+                                    active_roster=list(
+                                        st.session_state.get("drivers") or []
+                                    ),
+                                )
+                            except (
+                                OSError,
+                                RuntimeError,
+                                ValueError,
+                                SQLAlchemyError,
+                                DatabaseConfigurationError,
+                            ):
+                                logger.exception(
+                                    "Call-out saved, but open-shift broadcast email failed for %s on %s",
+                                    sel_driver,
+                                    c_cal_dt,
+                                )
+                                email_warning = True
+                        _refresh_session_cache_from_db(auth_context=auth_ctx)
+                        if email_warning:
+                            st.warning(
+                                "Call-out saved, but the open-shift alert email could not be sent."
+                            )
+                        st.success(
+                            f"Recorded **Call-Out** for **{sel_driver}** on **{co_rec.calendarDate}** "
+                            f"({c_shf_key}, Van {chosen_van}) — Note: *{co_rec.notes or '—'}*"
+                        )
+                        st.rerun()
             except AuthorizationError:
                 st.error("Manager access required to record attendance incidents.")
             except AttendanceConflictError as exc:
                 st.warning(str(exc))
+            except ValueError as exc:
+                st.error(str(exc))
             except Exception:
                 logger.exception("Failed to record attendance incident")
                 st.error(

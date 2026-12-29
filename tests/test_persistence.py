@@ -1401,6 +1401,15 @@ def test_conflicting_attendance_records_match_between_attendance_ui_and_ranking_
     async def _load_rank_summary() -> Any:
         async with maker() as s:
             return await rs_mod._load_db_attendance_summaries(
+                s,
+                lookback_days=60,
+                as_of_date=date(2026, 10, 29),
+                auth_context=mgr_ctx,
+            )
+
+    async def _load_rank_summary_denied() -> Any:
+        async with maker() as s:
+            return await rs_mod._load_db_attendance_summaries(
                 s, lookback_days=60, as_of_date=date(2026, 10, 29)
             )
 
@@ -1413,6 +1422,8 @@ def test_conflicting_attendance_records_match_between_attendance_ui_and_ranking_
         patch.object(att_mod, "get_db_session", _db_ctx),
         patch.object(att_mod, "run_async", side_effect=asyncio.run),
     ):
+        with pytest.raises(AuthorizationError):
+            asyncio.run(_load_rank_summary_denied())
         ui_metrics = att_mod._compute_rolling_callout_metrics(
             window_days=60, include_future_cycle_days=False, auth_context=mgr_ctx
         )
@@ -1563,3 +1574,977 @@ async def test_record_tardiness_rejects_stale_overwrite_and_date_loader_enforces
             session=async_db_session,
             auth_context=mgr_ctx,
         )
+
+
+@pytest.mark.asyncio
+async def test_save_persistent_app_state_roster_reload_preserves_all_performance_tables(
+    async_db_session: AsyncSession,
+) -> None:
+    """
+    Verifies full roster replacement via `save_persistent_app_state()` leaves ALL 12
+    scorecard/performance tables plus additive policy/attendance columns 100% intact.
+    """
+    from datetime import UTC, date, datetime, time
+    from decimal import Decimal
+
+    from src.database import (
+        DriverCoachingRecordORM,
+        PerformanceArchivedDriverORM,
+        PerformanceExceptionAuditLogORM,
+        PerformanceExceptionORM,
+        PerformanceReviewSnapshotORM,
+        RankingSnapshotORM,
+        SamsaraDriverMappingORM,
+        SamsaraDriverSummaryORM,
+        SamsaraHubSummaryORM,
+        SamsaraImportBatchORM,
+        SamsaraShiftRecordORM,
+        SamsaraShiftRevisionORM,
+    )
+
+    fleet = get_default_fleet()
+    drivers = get_default_drivers()
+    sys_params = SystemConstraintParams()
+    cycle_dates = CycleDateConfig()
+    config = SolverConfig()
+    sched_res = build_control_panel_baseline_result(
+        fleet, drivers, sys_params, cycle_dates, config
+    )
+
+    # 1. Persist initial roster state
+    await save_persistent_app_state(
+        fleet=fleet,
+        drivers=drivers,
+        system_params=sys_params,
+        cycle_dates=cycle_dates,
+        config=config,
+        schedule_result=sched_res,
+        session=async_db_session,
+        auth_context=_MGR_CTX,
+    )
+
+    # 2. Populate policy, attendance ledgers with new fields, and all 12 performance tables
+    policy = RankingPolicyConfigORM(
+        id=1,
+        use_scorecard_ranking_inputs=True,
+        driving_target_minutes=400,
+        morning_shift_start_time=time(5, 45),
+        shift_midpoint_cutoff_time=time(11, 30),
+        afternoon_shift_start_time=time(14, 15),
+        scorecard_drive_weight=Decimal("45.0000"),
+    )
+    callout = CallOutRecordORM(
+        week_of="2026-12-06",
+        day_idx=1,
+        day_label="Mon 7th",
+        calendar_date="2026-12-07",
+        vehicle="102",
+        shift="Morning",
+        driver="Alex",
+        scheduled_start_time=datetime(2026, 12, 7, 14, 0, tzinfo=UTC),
+        cancelled_at=datetime(2026, 12, 7, 13, 0, tzinfo=UTC),
+        notice_minutes=60,
+    )
+    tardy = TardinessRecordORM(
+        week_of="2026-12-06",
+        day_idx=2,
+        day_label="Tue 8th",
+        calendar_date="2026-12-08",
+        vehicle="102",
+        shift="Morning",
+        driver="Alex",
+        scheduled_start_time=datetime(2026, 12, 8, 14, 0, tzinfo=UTC),
+        actual_arrival_time=datetime(2026, 12, 8, 14, 15, tzinfo=UTC),
+        minutes_late=15,
+    )
+    batch = SamsaraImportBatchORM(
+        status="committed",
+        window_start_date=date(2026, 12, 9),
+        window_end_date=date(2026, 12, 22),
+        content_set_digest="sha256:save-state-reload",
+        preview_digest="sha256:prev-save-state",
+        actor="fleet.manager@example.com",
+    )
+    archived = PerformanceArchivedDriverORM(
+        display_label="Archived D18",
+        normalized_label="archived d18",
+        samsara_driver_id="ext-d18-reload",
+        created_by="fleet.manager@example.com",
+    )
+    async_db_session.add_all([policy, callout, tardy, batch, archived])
+    await async_db_session.flush()
+
+    mapping = SamsaraDriverMappingORM(
+        source_key="id:ext-alex-reload",
+        source_label="Alex",
+        samsara_driver_id="ext-alex-reload",
+        scheduler_driver_name="Alex",
+        actor="fleet.manager@example.com",
+    )
+    shift = SamsaraShiftRecordORM(
+        canonical_driver_key="scheduler:alex",
+        shift_date=date(2026, 12, 9),
+        driving_seconds=23400,
+        natural_shift_key="scheduler:alex|2026-12-09|reload-test",
+        source_import_batch_id=batch.id,
+        last_updated_batch_id=batch.id,
+    )
+    async_db_session.add_all([mapping, shift])
+    await async_db_session.flush()
+
+    rev = SamsaraShiftRevisionORM(
+        batch_id=batch.id,
+        logical_shift_key=shift.natural_shift_key,
+        sequence_no=1,
+        operation="insert",
+        after_json={"driving_seconds": 23400},
+        resulting_version=1,
+    )
+    drv_sum = SamsaraDriverSummaryORM(
+        batch_id=batch.id,
+        source_identity_key="id:ext-alex-reload",
+        source_driver_name="Alex",
+        resolved_driver_key="scheduler:alex",
+        driver_status="Active",
+        window_start_date=date(2026, 12, 9),
+        window_end_date=date(2026, 12, 22),
+        total_shifts_worked=1,
+        total_drive_seconds=23400,
+        validation_result="validated",
+    )
+    hub_sum = SamsaraHubSummaryORM(
+        batch_id=batch.id,
+        metric_name="Total Driving Time",
+        value_text="06:30",
+        numeric_value=Decimal("23400.0000"),
+    )
+    exc = PerformanceExceptionORM(
+        canonical_driver_key="scheduler:alex",
+        shift_date=date(2026, 12, 9),
+        samsara_shift_record_id=shift.id,
+        logical_shift_key=shift.natural_shift_key,
+        category="weather_interruption",
+        is_excused=True,
+        exclude_from_drive_time=True,
+        created_by="fleet.manager@example.com",
+        updated_by="fleet.manager@example.com",
+    )
+    coaching = DriverCoachingRecordORM(
+        canonical_driver_key="scheduler:alex",
+        coaching_date=date(2026, 12, 23),
+        agreed_objectives="Consistent on-time departure",
+        created_by="fleet.manager@example.com",
+        updated_by="fleet.manager@example.com",
+    )
+    async_db_session.add_all([rev, drv_sum, hub_sum, exc, coaching])
+    await async_db_session.flush()
+
+    audit = PerformanceExceptionAuditLogORM(
+        exception_id=exc.id,
+        actor="fleet.manager@example.com",
+        action="create",
+        after_json={"category": "weather_interruption"},
+    )
+    review_snap = PerformanceReviewSnapshotORM(
+        canonical_driver_key="scheduler:alex",
+        as_of_date=date(2026, 12, 23),
+        window_start_date=date(2026, 12, 9),
+        window_end_date=date(2026, 12, 22),
+        actor="fleet.manager@example.com",
+        snapshot_payload_json={"avg_drive_seconds": 23400},
+        coaching_record_id=coaching.id,
+    )
+    rank_snap = RankingSnapshotORM(
+        event_id="evt-reload-001",
+        cause="samsara_import_commit",
+        import_batch_id=batch.id,
+        actor="fleet.manager@example.com",
+        window_start_date=date(2026, 12, 9),
+        window_end_date=date(2026, 12, 22),
+        ranking_mode="scorecard",
+        policy_json={},
+        weights_json={},
+        input_summary_json={},
+        driver_entries_json=[],
+    )
+    async_db_session.add_all([audit, review_snap, rank_snap])
+    await async_db_session.commit()
+
+    # 3. Full roster replacement via save_persistent_app_state() removing "Alex"
+    replaced_drivers = [d for d in drivers if d.name != "Alex"]
+    replaced_res = build_control_panel_baseline_result(
+        fleet, replaced_drivers, sys_params, cycle_dates, config
+    )
+    await save_persistent_app_state(
+        fleet=fleet,
+        drivers=replaced_drivers,
+        system_params=sys_params,
+        cycle_dates=cycle_dates,
+        config=config,
+        schedule_result=replaced_res,
+        session=async_db_session,
+        auth_context=_MGR_CTX,
+    )
+    await async_db_session.commit()
+
+    # 4. Verify "Alex" is gone from driver_profiles, while ALL 12 performance tables & policy/ledgers survive
+    assert await async_db_session.get(DriverProfileORM, "Alex") is None
+
+    reloaded_policy = await async_db_session.get(RankingPolicyConfigORM, 1)
+    assert reloaded_policy is not None
+    assert reloaded_policy.use_scorecard_ranking_inputs is True
+    assert reloaded_policy.driving_target_minutes == 400
+    assert reloaded_policy.scorecard_drive_weight == Decimal("45.0000")
+
+    reloaded_co = (
+        await async_db_session.execute(
+            select(CallOutRecordORM).where(CallOutRecordORM.driver == "Alex")
+        )
+    ).scalar_one()
+    assert reloaded_co.notice_minutes == 60
+    reloaded_td = (
+        await async_db_session.execute(
+            select(TardinessRecordORM).where(TardinessRecordORM.driver == "Alex")
+        )
+    ).scalar_one()
+    assert reloaded_td.minutes_late == 15
+
+    for orm_cls in (
+        SamsaraImportBatchORM,
+        PerformanceArchivedDriverORM,
+        SamsaraDriverMappingORM,
+        SamsaraShiftRecordORM,
+        SamsaraShiftRevisionORM,
+        SamsaraDriverSummaryORM,
+        SamsaraHubSummaryORM,
+        PerformanceExceptionORM,
+        PerformanceExceptionAuditLogORM,
+        DriverCoachingRecordORM,
+        PerformanceReviewSnapshotORM,
+        RankingSnapshotORM,
+    ):
+        rows = (await async_db_session.execute(select(orm_cls))).scalars().all()
+        assert len(rows) == 1, (
+            f"{orm_cls.__tablename__} lost rows after save_persistent_app_state() roster reload"
+        )
+
+
+@pytest.mark.asyncio
+async def test_tardiness_optional_arrival_and_minutes_validation_derivation_and_two_session_conflicts(
+    tmp_path: Path,
+) -> None:
+    """Task 15: Optional arrival/minutes validation, derivation, persistence, date reads, and two-session conflict guards."""
+    from datetime import UTC, date, datetime
+    from zoneinfo import ZoneInfo
+
+    from sqlalchemy.ext.asyncio import (
+        AsyncSession,
+        async_sessionmaker,
+        create_async_engine,
+    )
+
+    from src import attendance_service as att_mod
+    from src.database import Base, CallOutRecordORM, CycleDateConfigORM
+    from src.swap_routes import AttendanceConflictError
+
+    pt_tz = ZoneInfo("America/Los_Angeles")
+    db_path = tmp_path / "tardiness_task15.db"
+    engine = create_async_engine(f"sqlite+aiosqlite:///{db_path.as_posix()}")
+    maker = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    async with maker() as seed:
+        seed.add(
+            CycleDateConfigORM(
+                id=1, week1_start=date(2026, 10, 25), cycle_length_days=14
+            )
+        )
+        await seed.commit()
+
+    sched_pt = datetime(2026, 10, 26, 6, 0, tzinfo=pt_tz)
+    arr_pt = datetime(2026, 10, 26, 6, 18, tzinfo=pt_tz)
+    early_pt = datetime(2026, 10, 26, 5, 55, tzinfo=pt_tz)
+    sched_utc = sched_pt.astimezone(UTC)
+    arr_utc = arr_pt.astimezone(UTC)
+    early_utc = early_pt.astimezone(UTC)
+
+    try:
+        async with maker() as s1:
+            # 1. Legacy quick entry (all None) -> unknown distinct from 0
+            legacy = await att_mod._db_record_tardiness(
+                "2026-10-26",
+                "Alex",
+                "102",
+                "Morning",
+                day_idx=1,
+                notes="Legacy quick tardy",
+                session=s1,
+                auth_context=_MGR_CTX,
+            )
+            assert legacy["scheduledStartTime"] is None
+            assert legacy["actualArrivalTime"] is None
+            assert legacy["minutesLate"] is None
+
+            # 2. Explicit 0 minutes late (distinct from None)
+            zero_late = await att_mod._db_record_tardiness(
+                "2026-10-27",
+                "Alex",
+                "102",
+                "Morning",
+                day_idx=2,
+                minutes_late=0,
+                session=s1,
+                auth_context=_MGR_CTX,
+            )
+            assert zero_late["minutesLate"] == 0
+
+            # 3. Auto-derive minutes_late when both aware timestamps provided and actual >= scheduled
+            derived = await att_mod._db_record_tardiness(
+                "2026-10-28",
+                "Alex",
+                "102",
+                "Morning",
+                day_idx=3,
+                scheduled_start_time=sched_pt,
+                actual_arrival_time=arr_pt,
+                session=s1,
+                auth_context=_MGR_CTX,
+            )
+            assert derived["scheduledStartTime"] == sched_utc
+            assert derived["actualArrivalTime"] == arr_utc
+            assert derived["minutesLate"] == 18
+
+            # 4. When actual < scheduled and minutes_late omitted -> do NOT derive negative; remains None
+            early_rec = await att_mod._db_record_tardiness(
+                "2026-10-29",
+                "Alex",
+                "102",
+                "Morning",
+                day_idx=4,
+                scheduled_start_time=sched_pt,
+                actual_arrival_time=early_pt,
+                session=s1,
+                auth_context=_MGR_CTX,
+            )
+            assert early_rec["scheduledStartTime"] == sched_utc
+            assert early_rec["actualArrivalTime"] == early_utc
+            assert early_rec["minutesLate"] is None
+
+            # 5. All 3 consistent -> succeeds; inconsistent all 3 -> ValueError
+            consistent = await att_mod._db_record_tardiness(
+                "2026-08-10",  # past date outside rolling 60-day window
+                "Taylor",
+                "103",
+                "Afternoon",
+                day_idx=0,
+                scheduled_start_time=sched_pt,
+                actual_arrival_time=arr_pt,
+                minutes_late=18,
+                is_excused=True,
+                incident_category="excused_tardy",
+                session=s1,
+                auth_context=_MGR_CTX,
+            )
+            assert consistent["minutesLate"] == 18
+            assert consistent["isExcused"] is True
+
+            # Seed a future call-out with notice details on a future date outside rolling cutoff
+            s1.add(
+                CallOutRecordORM(
+                    week_of="2026-12-06",
+                    day_idx=3,
+                    day_label="Wed 9th",
+                    calendar_date="2026-12-09",
+                    vehicle="103",
+                    shift="Afternoon",
+                    driver="Taylor",
+                    vacated_to_open=True,
+                    is_excused=False,
+                    incident_category="unexcused_callout",
+                    scheduled_start_time=sched_utc,
+                    cancelled_at=early_utc,
+                    notice_minutes=5,
+                )
+            )
+
+            # Validation errors (negative minutes, inconsistent 3-tuple, naive datetimes)
+            with pytest.raises(ValueError, match="minutes_late"):
+                await att_mod._db_record_tardiness(
+                    "2026-10-30",
+                    "Alex",
+                    "102",
+                    "Morning",
+                    minutes_late=-3,
+                    session=s1,
+                    auth_context=_MGR_CTX,
+                )
+            with pytest.raises(ValueError, match="consistent|match|minutes_late"):
+                await att_mod._db_record_tardiness(
+                    "2026-10-30",
+                    "Alex",
+                    "102",
+                    "Morning",
+                    scheduled_start_time=sched_pt,
+                    actual_arrival_time=arr_pt,
+                    minutes_late=45,
+                    session=s1,
+                    auth_context=_MGR_CTX,
+                )
+            with pytest.raises(ValueError, match="timezone-aware"):
+                await att_mod._db_record_tardiness(
+                    "2026-10-30",
+                    "Alex",
+                    "102",
+                    "Morning",
+                    scheduled_start_time=datetime(2026, 10, 30, 6, 0),
+                    session=s1,
+                    auth_context=_MGR_CTX,
+                )
+            with pytest.raises(ValueError, match="timezone-aware"):
+                await att_mod._db_record_tardiness(
+                    "2026-10-30",
+                    "Alex",
+                    "102",
+                    "Morning",
+                    actual_arrival_time=datetime(2026, 10, 30, 6, 10),
+                    session=s1,
+                    auth_context=_MGR_CTX,
+                )
+            await s1.commit()
+
+        # 6. Second independent session: stale repeat write rejected (AttendanceConflictError)
+        async with maker() as s2:
+            with pytest.raises(AttendanceConflictError, match="already logged"):
+                await att_mod._db_record_tardiness(
+                    "2026-10-28",
+                    "Alex",
+                    "102",
+                    "Morning",
+                    minutes_late=99,
+                    session=s2,
+                    auth_context=_MGR_CTX,
+                )
+
+            # 1-click reclassification without timing args preserves derived minutes_late=18!
+            reclassed = await att_mod.update_tardiness_excused(
+                derived["id"],
+                is_excused=True,
+                incident_category="excused_tardy",
+                expected_is_excused=False,
+                session=s2,
+                auth_context=_MGR_CTX,
+            )
+            assert reclassed["isExcused"] is True
+            assert reclassed["scheduledStartTime"] == sched_utc
+            assert reclassed["actualArrivalTime"] == arr_utc
+            assert reclassed["minutesLate"] == 18
+            await s2.commit()
+
+        # 7. Third session: stale reclassification rejected; explicit timing enrichment works
+        async with maker() as s3:
+            with pytest.raises(AttendanceConflictError, match="already updated"):
+                await att_mod.update_tardiness_excused(
+                    derived["id"],
+                    is_excused=True,
+                    expected_is_excused=False,
+                    session=s3,
+                    auth_context=_MGR_CTX,
+                )
+
+            enriched = await att_mod.update_tardiness_excused(
+                legacy["id"],
+                is_excused=False,
+                scheduled_start_time=sched_pt,
+                actual_arrival_time=arr_pt,
+                session=s3,
+                auth_context=_MGR_CTX,
+            )
+            assert enriched["minutesLate"] == 18
+            assert enriched["scheduledStartTime"] == sched_utc
+            assert enriched["actualArrivalTime"] == arr_utc
+            await s3.commit()
+
+            # List all tardiness records + selected-day reads outside rolling window (past & future)
+            listed = await att_mod._db_list_tardiness_records(
+                session=s3, auth_context=_MGR_CTX
+            )
+            by_id = {r["id"]: r for r in listed}
+            assert by_id[zero_late["id"]]["minutesLate"] == 0
+            assert by_id[early_rec["id"]]["minutesLate"] is None
+            assert by_id[derived["id"]]["minutesLate"] == 18
+
+            _, past_tds = await att_mod._db_list_incidents_for_date(
+                "2026-08-10", session=s3, auth_context=_MGR_CTX
+            )
+            assert len(past_tds) == 1
+            assert past_tds[0]["minutes_late"] == 18
+            assert past_tds[0]["scheduled_start_time"] == sched_utc
+            assert past_tds[0]["actual_arrival_time"] == arr_utc
+
+            future_cos, _ = await att_mod._db_list_incidents_for_date(
+                "2026-12-09", session=s3, auth_context=_MGR_CTX
+            )
+            assert len(future_cos) == 1
+            assert future_cos[0]["notice_minutes"] == 5
+            assert future_cos[0]["scheduled_start_time"] == sched_utc
+            assert future_cos[0]["cancelled_at"] == early_utc
+    finally:
+        await engine.dispose()
+
+
+def test_rolling_callout_metrics_known_tardy_minutes_vs_unknown_and_legacy_keys(
+    tmp_path: Path,
+    fake_session_state: AttrDict,
+) -> None:
+    """Task 15: Rolling metrics average tardiness minutes strictly over known values (distinguishing 0 from None) using real SQLite persistence while preserving all legacy keys."""
+    from contextlib import asynccontextmanager
+    from datetime import UTC, date, datetime
+    from unittest.mock import AsyncMock, patch
+
+    import streamlit as st
+    from sqlalchemy.ext.asyncio import (
+        AsyncSession,
+        async_sessionmaker,
+        create_async_engine,
+    )
+
+    from src import attendance_service as att_mod
+    from src import swap_routes as sr_mod
+    from src.database import Base, CycleDateConfigORM
+    from src.models import (
+        CycleDateConfig,
+        DriverProfile,
+        ScheduleResult,
+        SolverConfig,
+        SystemConstraintParams,
+        VehicleSpec,
+    )
+
+    db_path = tmp_path / "rolling_tardy_mins.db"
+    engine = create_async_engine(f"sqlite+aiosqlite:///{db_path.as_posix()}")
+    maker = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+
+    @asynccontextmanager
+    async def _db_ctx():
+        async with maker() as s:
+            yield s
+
+    sched_utc = datetime(2026, 10, 26, 13, 0, tzinfo=UTC)
+    arr_utc = datetime(2026, 10, 26, 13, 20, tzinfo=UTC)
+
+    async def _seed() -> None:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        async with maker() as s:
+            s.add(
+                CycleDateConfigORM(
+                    id=1, week1_start=date(2026, 10, 25), cycle_length_days=14
+                )
+            )
+            await s.flush()
+            # Alex: 1 unknown (None) + 1 known (20 min via timestamps)
+            await att_mod._db_record_tardiness(
+                "2026-10-25",
+                "Alex",
+                "101",
+                "Morning",
+                day_idx=0,
+                week_of="2026-10-25",
+                session=s,
+                auth_context=_MGR_CTX,
+            )
+            await att_mod._db_record_tardiness(
+                "2026-10-26",
+                "Alex",
+                "101",
+                "Morning",
+                day_idx=1,
+                week_of="2026-10-25",
+                scheduled_start_time=sched_utc,
+                actual_arrival_time=arr_utc,
+                session=s,
+                auth_context=_MGR_CTX,
+            )
+            # Taylor: 2 known (0 min explicit + 10 min explicit)
+            await att_mod._db_record_tardiness(
+                "2026-10-25",
+                "Taylor",
+                "102",
+                "Afternoon",
+                day_idx=0,
+                week_of="2026-10-25",
+                minutes_late=0,
+                session=s,
+                auth_context=_MGR_CTX,
+            )
+            await att_mod._db_record_tardiness(
+                "2026-10-26",
+                "Taylor",
+                "102",
+                "Afternoon",
+                day_idx=1,
+                week_of="2026-10-25",
+                minutes_late=10,
+                session=s,
+                auth_context=_MGR_CTX,
+            )
+            await s.commit()
+
+    asyncio.run(_seed())
+
+    cd = CycleDateConfig(week1_start=date(2026, 10, 25), cycle_length_days=14)
+    fleet = [
+        VehicleSpec(vehicle_id="101", status="Active", shifts_per_day=2),
+        VehicleSpec(vehicle_id="102", status="Active", shifts_per_day=2),
+    ]
+    drivers = [
+        DriverProfile(
+            name="Alex",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=7,
+            min_wkly=3,
+            max_wkly=5,
+            target_2wk=8,
+            target_w1=4,
+            target_w2=4,
+        ),
+        DriverProfile(
+            name="Taylor",
+            shift_type="Afternoon",
+            status="Active",
+            avail_days_per_wk=7,
+            min_wkly=3,
+            max_wkly=5,
+            target_2wk=8,
+            target_w1=4,
+            target_w2=4,
+        ),
+    ]
+    res = ScheduleResult(
+        status="OPTIMAL",
+        objective_value=0.0,
+        solve_time_seconds=0.1,
+        fleet=fleet,
+        system_params=SystemConstraintParams(),
+        cycle_dates=cd,
+        driver_profiles=drivers,
+        assignments=[],
+        grid_lookup={
+            (0, "101", "Morning"): "Alex",
+            (1, "101", "Morning"): "Alex",
+            (0, "102", "Afternoon"): "Taylor",
+            (1, "102", "Afternoon"): "Taylor",
+        },
+        driver_lookup={},
+        config=SolverConfig(),
+    )
+    fake_session_state.fleet = fleet
+    fake_session_state.drivers = drivers
+    fake_session_state.schedule_result = res
+    fake_session_state.stacked_blocks_raw = []
+    fake_session_state.history_records = []
+    fake_session_state.archive_snapshots_map = {}
+
+    try:
+        with (
+            patch.object(st, "session_state", fake_session_state),
+            patch.object(att_mod, "_pacific_today", return_value=date(2026, 10, 29)),
+            patch.object(sr_mod, "init_db", AsyncMock()),
+            patch.object(sr_mod, "get_db_session", _db_ctx),
+            patch.object(att_mod, "init_db", AsyncMock()),
+            patch.object(att_mod, "get_db_session", _db_ctx),
+            patch.object(att_mod, "run_async", side_effect=asyncio.run),
+        ):
+            metrics = att_mod._compute_rolling_callout_metrics(
+                window_days=60, include_future_cycle_days=False, auth_context=_MGR_CTX
+            )
+    finally:
+        asyncio.run(engine.dispose())
+
+    assert metrics["fleet_known_tardy_minutes_n"] == 3
+    assert metrics["fleet_total_minutes_late"] == 30
+    assert metrics["fleet_avg_minutes_late"] == 10.0
+
+    rows_by_drv = {r["Driver"]: r for r in metrics["driver_rows"]}
+    # Alex: 1 unknown + 1 known (20 min) -> avg 20.0 over n=1 (NEVER divided by 2!)
+    assert rows_by_drv["Alex"]["Known Tardy Minutes n"] == 1
+    assert rows_by_drv["Alex"]["Total Minutes Late"] == 20
+    assert rows_by_drv["Alex"]["Avg Minutes Late"] == 20.0
+    # Taylor: 2 known (0 min + 10 min) -> avg 5.0 over n=2!
+    assert rows_by_drv["Taylor"]["Known Tardy Minutes n"] == 2
+    assert rows_by_drv["Taylor"]["Total Minutes Late"] == 10
+    assert rows_by_drv["Taylor"]["Avg Minutes Late"] == 5.0
+    # Legacy keys preserved
+    for legacy_key in (
+        "Driver",
+        "Shift Window",
+        "Scheduled Shifts",
+        "Shifts Worked",
+        "Call-Outs",
+        "Tardies",
+        "Attendance Reliability %",
+        "On-Time %",
+    ):
+        assert legacy_key in rows_by_drv["Alex"]
+
+
+@pytest.mark.asyncio
+async def test_attendance_time_canonical_utc_helpers_and_consumer_deduplication(
+    async_db_engine: AsyncEngine,
+) -> None:
+    """R05: `src/attendance_time.py` is the single UTC conversion owner across all three consumers."""
+    import ast
+    from datetime import UTC, date, datetime, timedelta, timezone, tzinfo
+    from zoneinfo import ZoneInfo
+
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    import src.attendance_service as att_mod
+    import src.swap_routes as sr_mod
+    from src.attendance_time import (
+        coerce_db_utc_datetime,
+        normalize_aware_utc_datetime,
+    )
+
+    class _NullOffsetTZ(tzinfo):
+        def utcoffset(self, dt: datetime | None) -> timedelta | None:
+            return None
+
+        def dst(self, dt: datetime | None) -> timedelta | None:
+            return None
+
+        def tzname(self, dt: datetime | None) -> str | None:
+            return "NULL"
+
+    # 1. Layer & zero-duplication AST checks
+    time_source = (REPO_ROOT / "src" / "attendance_time.py").read_text(encoding="utf-8")
+    time_tree = ast.parse(time_source)
+    time_imports: set[str] = set()
+    for node in ast.walk(time_tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                time_imports.add(alias.name.split(".")[0])
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            time_imports.add(node.module.split(".")[0])
+    assert "streamlit" not in time_imports
+    assert "sqlalchemy" not in time_imports
+    assert "src" not in time_imports
+
+    for consumer_rel in (
+        "src/attendance_service.py",
+        "src/swap_routes.py",
+        "src/performance_store.py",
+    ):
+        consumer_src = (REPO_ROOT / consumer_rel).read_text(encoding="utf-8")
+        consumer_tree = ast.parse(consumer_src)
+        defined_funcs = {
+            node.name
+            for node in ast.walk(consumer_tree)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        }
+        imported_from_time = {
+            alias.name
+            for node in ast.walk(consumer_tree)
+            if isinstance(node, ast.ImportFrom) and node.module == "src.attendance_time"
+            for alias in node.names
+        }
+        assert "_coerce_db_utc_datetime" not in defined_funcs, consumer_rel
+        assert "_normalize_aware_utc_datetime" not in defined_funcs, consumer_rel
+        assert {
+            "coerce_db_utc_datetime",
+            "normalize_aware_utc_datetime",
+        }.issubset(imported_from_time), consumer_rel
+
+    # 2. Direct unit proofs: nulls, aware offsets, naive DB reads, rejected naive & bad types
+    assert normalize_aware_utc_datetime(None, "ts") is None
+    assert coerce_db_utc_datetime(None) is None
+
+    utc_dt = datetime(2026, 11, 2, 14, 30, tzinfo=UTC)
+    assert normalize_aware_utc_datetime(utc_dt, "ts") == utc_dt
+    assert coerce_db_utc_datetime(utc_dt) == utc_dt
+
+    pacific_pst = datetime(
+        2026, 11, 2, 6, 30, tzinfo=ZoneInfo("America/Los_Angeles")
+    )  # UTC-8
+    ist_plus = datetime(
+        2026, 11, 2, 20, 0, tzinfo=timezone(timedelta(hours=5, minutes=30))
+    )
+    assert normalize_aware_utc_datetime(pacific_pst, "scheduled_start_time") == utc_dt
+    assert normalize_aware_utc_datetime(ist_plus, "cancelled_at") == utc_dt
+    assert coerce_db_utc_datetime(pacific_pst) == utc_dt
+    assert coerce_db_utc_datetime(ist_plus) == utc_dt
+
+    # Naive DB read coerced to UTC without shifting wall-clock time
+    naive_dt = datetime(2026, 11, 2, 14, 30)
+    coerced_naive = coerce_db_utc_datetime(naive_dt)
+    assert coerced_naive == utc_dt
+    assert coerced_naive is not None and coerced_naive.tzinfo is UTC
+
+    null_offset_dt = datetime(2026, 11, 2, 14, 30, tzinfo=_NullOffsetTZ())
+    assert coerce_db_utc_datetime(null_offset_dt) == utc_dt
+
+    # Naive input & null-offset tzinfo rejected by normalize_aware_utc_datetime
+    with pytest.raises(ValueError, match="scheduled_start_time.*timezone-aware"):
+        normalize_aware_utc_datetime(naive_dt, "scheduled_start_time")
+    with pytest.raises(ValueError, match="cancelled_at.*timezone-aware"):
+        normalize_aware_utc_datetime(null_offset_dt, "cancelled_at")
+
+    # Non-datetime inputs rejected with TypeError
+    for bad_val in (date(2026, 11, 2), "2026-11-02T14:30:00Z", 12345):
+        with pytest.raises(TypeError, match="occurred_at_utc"):
+            normalize_aware_utc_datetime(bad_val, "occurred_at_utc")  # type: ignore[arg-type]
+
+    # 3. End-to-end SQLite round-trip through attendance_service and swap_routes
+    session_factory = async_sessionmaker(
+        bind=async_db_engine, class_=AsyncSession, expire_on_commit=False
+    )
+    sched_pacific = datetime(
+        2026, 11, 2, 6, 0, tzinfo=ZoneInfo("America/Los_Angeles")
+    )  # 14:00Z
+    arrival_pacific = datetime(
+        2026, 11, 2, 6, 15, tzinfo=ZoneInfo("America/Los_Angeles")
+    )  # 14:15Z
+    cancelled_pacific = datetime(
+        2026, 11, 2, 5, 0, tzinfo=ZoneInfo("America/Los_Angeles")
+    )  # 13:00Z
+
+    async with session_factory() as db:
+        with pytest.raises(ValueError, match="timezone-aware"):
+            await att_mod._db_record_tardiness(
+                "2026-11-02",
+                "Alex",
+                "101",
+                "Morning",
+                scheduled_start_time=datetime(2026, 11, 2, 14, 0),
+                session=db,
+                auth_context=_MGR_CTX,
+            )
+
+        tardy_resp = await att_mod._db_record_tardiness(
+            "2026-11-02",
+            "Alex",
+            "101",
+            "Morning",
+            day_idx=1,
+            week_of="2026-11-01",
+            scheduled_start_time=sched_pacific,
+            actual_arrival_time=arrival_pacific,
+            session=db,
+            auth_context=_MGR_CTX,
+        )
+        assert tardy_resp["scheduledStartTime"] == datetime(
+            2026, 11, 2, 14, 0, tzinfo=UTC
+        )
+        assert tardy_resp["actualArrivalTime"] == datetime(
+            2026, 11, 2, 14, 15, tzinfo=UTC
+        )
+        assert tardy_resp["minutesLate"] == 15
+
+        co_row = CallOutRecordORM(
+            week_of="2026-11-01",
+            day_idx=1,
+            day_label="Mon 2nd",
+            calendar_date="2026-11-02",
+            vehicle="101",
+            shift="Morning",
+            driver="Alex",
+            vacated_to_open=False,
+            is_excused=False,
+            incident_category="unexcused_callout",
+            notes="R05 callout",
+        )
+        db.add(co_row)
+        await db.flush()
+        co_id = int(co_row.id)
+
+        with pytest.raises(ValueError, match="timezone-aware"):
+            await sr_mod.update_call_out_excused(
+                record_id=co_id,
+                is_excused=True,
+                incident_category="excused_sick",
+                cancelled_at=datetime(2026, 11, 2, 13, 0),
+                session=db,
+                auth_context=_MGR_CTX,
+            )
+
+        co_resp = await sr_mod.update_call_out_excused(
+            record_id=co_id,
+            is_excused=True,
+            incident_category="excused_sick",
+            scheduled_start_time=sched_pacific,
+            cancelled_at=cancelled_pacific,
+            session=db,
+            auth_context=_MGR_CTX,
+        )
+        assert co_resp.scheduledStartTime == datetime(2026, 11, 2, 14, 0, tzinfo=UTC)
+        assert co_resp.cancelledAt == datetime(2026, 11, 2, 13, 0, tzinfo=UTC)
+        assert co_resp.noticeMinutes == 60
+        await db.commit()
+
+
+@pytest.mark.asyncio
+async def test_save_persistent_app_state_caller_holds_d008_locks_guard_and_behavior(
+    async_db_session: AsyncSession,
+) -> None:
+    """`caller_holds_d008_locks=True` requires an explicit session and updates metadata cleanly."""
+    from datetime import date
+
+    from src.default_data import generate_synthetic_drivers, generate_synthetic_fleet
+    from src.models import ScheduleResult
+
+    fleet = generate_synthetic_fleet(1, 1)
+    drivers = generate_synthetic_drivers(2, fleet)
+    sys_params = SystemConstraintParams(
+        total_driver_headcount=2,
+        morning_drivers_headcount=1,
+        afternoon_drivers_headcount=1,
+    )
+    cycle_dates = CycleDateConfig(week1_start=date(2026, 11, 1))
+    config = SolverConfig()
+    res = ScheduleResult(
+        status="OPTIMAL",
+        objective_value=1.0,
+        solve_time_seconds=0.1,
+        fleet=fleet,
+        driver_profiles=drivers,
+        system_params=sys_params,
+        cycle_dates=cycle_dates,
+        config=config,
+        assignments=[],
+        grid_lookup={},
+        driver_lookup={},
+    )
+
+    with pytest.raises(ValueError, match="caller-managed session"):
+        await save_persistent_app_state(
+            fleet=fleet,
+            drivers=drivers,
+            system_params=sys_params,
+            cycle_dates=cycle_dates,
+            config=config,
+            schedule_result=res,
+            session=None,
+            auth_context=_MGR_CTX,
+            caller_holds_d008_locks=True,
+        )
+
+    await save_persistent_app_state(
+        fleet=fleet,
+        drivers=drivers,
+        system_params=sys_params,
+        cycle_dates=cycle_dates,
+        config=config,
+        schedule_result=res,
+        session=async_db_session,
+        auth_context=_MGR_CTX,
+        caller_holds_d008_locks=True,
+    )
+    await async_db_session.commit()
+
+    loaded = await load_persistent_app_state(
+        session=async_db_session, auth_context=_MGR_CTX
+    )
+    assert loaded is not None
+    assert loaded[5].status == "OPTIMAL"

@@ -7,10 +7,12 @@ import concurrent.futures
 import inspect as py_inspect
 import os
 import re
+import sqlite3
 import ssl
 import sys
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, time
+from decimal import Decimal
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -20,6 +22,7 @@ from urllib.parse import urlsplit
 import pytest
 import streamlit as st
 from alembic.config import Config
+from alembic.script import ScriptDirectory
 from dotenv import dotenv_values
 from sqlalchemy import create_engine, delete, event, inspect, select, text
 from sqlalchemy.engine import Connection
@@ -58,8 +61,51 @@ _RANKING_TABLES = {
     "driver_ranking_values",
     "driver_rank_overrides",
 }
+_PERFORMANCE_TABLES = {
+    "samsara_import_batches",
+    "performance_archived_drivers",
+    "samsara_driver_mappings",
+    "samsara_shift_records",
+    "samsara_shift_revisions",
+    "samsara_driver_summaries",
+    "samsara_hub_summaries",
+    "performance_exceptions",
+    "performance_exception_audit_logs",
+    "driver_coaching_records",
+    "performance_review_snapshots",
+    "ranking_snapshots",
+}
+_0005_ADDED_COLUMNS_BY_TABLE: dict[str, set[str]] = {
+    "ranking_policy_configs": {
+        "use_scorecard_ranking_inputs",
+        "driving_target_minutes",
+        "min_performance_shifts",
+        "morning_shift_start_time",
+        "afternoon_shift_start_time",
+        "shift_midpoint_cutoff_time",
+        "short_shift_display_minutes",
+        "scorecard_drive_weight",
+        "scorecard_on_time_weight",
+        "scorecard_speed_weight",
+        "scorecard_target_weight",
+        "scorecard_incomplete_weight",
+    },
+    "call_out_records": {
+        "scheduled_start_time",
+        "cancelled_at",
+        "notice_minutes",
+    },
+    "tardiness_records": {
+        "scheduled_start_time",
+        "actual_arrival_time",
+        "minutes_late",
+    },
+}
+_REV_0001 = "0001_neon_hardening_and_auth"
+_REV_0002 = "0002_driver_pins_lower_unique"
 _REV_0003 = "0003_drop_assignment_driver_fk"
 _REV_0004 = "0004_driver_rankings_and_excused"
+_REV_0005 = "0005_driver_scorecards"
 _STRUCTURED_SWAP_COLS = (
     "request_kind",
     "pto_day_indices",
@@ -863,12 +909,13 @@ def test_alembic_upgrade_downgrade_upgrade_round_trip_and_row_preservation_sqlit
     sync_url = f"sqlite:///{db_file.as_posix()}"
     cfg = _make_alembic_config(f"sqlite+aiosqlite:///{db_file.as_posix()}")
 
-    # 1. Upgrade to head (0004) and verify expanded schema, ranking tables, functional unique index, and dropped driver FK
+    # 1. Upgrade to head (0005) and verify expanded schema, ranking + performance tables, functional unique index, and dropped driver FK
     command.upgrade(cfg, "head")
     tables, cols = _sqlite_schema_snapshot(sync_url)
     assert (
         _NEW_TABLES
         | _RANKING_TABLES
+        | _PERFORMANCE_TABLES
         | {
             "assignment_records",
             "historical_grid_cells",
@@ -921,7 +968,13 @@ def test_alembic_upgrade_downgrade_upgrade_round_trip_and_row_preservation_sqlit
     finally:
         eng.dispose()
 
-    # 2. Downgrade -1 reverses 0004 only (drops 4 ranking tables, preserves 0003 FK drop and driver_pins)
+    # 2a. Downgrade -1 reverses 0005 only (drops 12 performance tables, preserves 0004 ranking tables and driver_pins)
+    command.downgrade(cfg, "-1")
+    tables_0004, _ = _sqlite_schema_snapshot(sync_url)
+    assert _PERFORMANCE_TABLES.isdisjoint(tables_0004)
+    assert _RANKING_TABLES.issubset(tables_0004)
+
+    # 2b. Downgrade -1 reverses 0004 only (drops 4 ranking tables, preserves 0003 FK drop and driver_pins)
     command.downgrade(cfg, "-1")
     tables_0003, _ = _sqlite_schema_snapshot(sync_url)
     assert _RANKING_TABLES.isdisjoint(tables_0003)
@@ -997,9 +1050,9 @@ def test_alembic_upgrade_downgrade_upgrade_round_trip_and_row_preservation_sqlit
 
     command.upgrade(cfg, "head")
     tables, cols = _sqlite_schema_snapshot(sync_url)
-    assert (_NEW_TABLES | _RANKING_TABLES).issubset(tables) and cols[
-        "assignment_records"
-    ]["shift"]["type"].length == 32
+    assert (_NEW_TABLES | _RANKING_TABLES | _PERFORMANCE_TABLES).issubset(
+        tables
+    ) and cols["assignment_records"]["shift"]["type"].length == 32
     fks_reupgraded = _sqlite_assignment_fks(sync_url)
     assert not any(fk["referred_table"] == "driver_profiles" for fk in fks_reupgraded)
     assert any(fk["referred_table"] == "vehicle_specs" for fk in fks_reupgraded)
@@ -1586,8 +1639,8 @@ def test_alembic_0004_upgrade_downgrade_upgrade_backfill_survival_and_metadata_p
     finally:
         eng.dispose()
 
-    # 2. Upgrade 0003 -> 0004 (head)
-    command.upgrade(cfg, "head")
+    # 2. Upgrade 0003 -> 0004 (pinned historical revision)
+    command.upgrade(cfg, _REV_0004)
 
     eng = _create_sqlite_engine_with_fk_enforcement(sync_url)
     try:
@@ -1595,17 +1648,23 @@ def test_alembic_0004_upgrade_downgrade_upgrade_backfill_survival_and_metadata_p
         migrated_tables = set(insp.get_table_names())
         assert _RANKING_TABLES.issubset(migrated_tables)
 
-        # Verify migrated schema matches Base.metadata (all ORM tables & columns present with matching nullability)
-        expected_orm_tables = set(db_mod.Base.metadata.tables.keys())
-        assert expected_orm_tables == (migrated_tables - {"alembic_version"})
-        for tbl_name, orm_table in db_mod.Base.metadata.tables.items():
+        # Verify 0004 migrated schema matches all 0004-era ORM tables & columns with matching nullability
+        expected_0004_tables = (
+            set(db_mod.Base.metadata.tables.keys()) - _PERFORMANCE_TABLES
+        )
+        assert expected_0004_tables == (migrated_tables - {"alembic_version"})
+        for tbl_name in expected_0004_tables:
+            orm_table = db_mod.Base.metadata.tables[tbl_name]
             reflected_cols = {c["name"]: c for c in insp.get_columns(tbl_name)}
-            orm_col_names = {c.name for c in orm_table.columns}
+            excluded_0005_cols = _0005_ADDED_COLUMNS_BY_TABLE.get(tbl_name, set())
+            orm_col_names = {c.name for c in orm_table.columns} - excluded_0005_cols
             assert set(reflected_cols.keys()) == orm_col_names, (
                 f"Column mismatch on table {tbl_name!r}: "
                 f"migrated={sorted(reflected_cols)} vs orm={sorted(orm_col_names)}"
             )
             for col in orm_table.columns:
+                if col.name in excluded_0005_cols:
+                    continue
                 assert bool(reflected_cols[col.name]["nullable"]) is bool(
                     col.nullable
                 ), f"Nullability mismatch on {tbl_name}.{col.name}"
@@ -1837,8 +1896,8 @@ def test_alembic_0004_upgrade_downgrade_upgrade_backfill_survival_and_metadata_p
     finally:
         eng.dispose()
 
-    # 5. Re-upgrade 0003 -> 0004 (head) cleanly restores tables, constraints, and Fill-In backfill
-    command.upgrade(cfg, "head")
+    # 5. Re-upgrade 0003 -> 0004 (pinned historical revision) cleanly restores tables, constraints, and Fill-In backfill
+    command.upgrade(cfg, _REV_0004)
     eng = _create_sqlite_engine_with_fk_enforcement(sync_url)
     try:
         insp = inspect(eng)
@@ -1897,8 +1956,8 @@ def test_alembic_0004_succeeds_after_init_db_precreated_ranking_tables_sqlite(
     finally:
         eng.dispose()
 
-    # 3. `alembic upgrade head` must succeed cleanly and finish all 0004 columns/backfills/indexes
-    command.upgrade(cfg, "head")
+    # 3. `alembic upgrade 0004` must succeed cleanly and finish all 0004 columns/backfills/indexes
+    command.upgrade(cfg, _REV_0004)
     eng = _create_sqlite_engine_with_fk_enforcement(sync_url)
     try:
         insp_after = inspect(eng)
@@ -1953,4 +2012,1106 @@ def test_alembic_0004_fails_fast_on_incompatible_preexisting_ranking_table_sqlit
         eng.dispose()
 
     with pytest.raises(RuntimeError, match="tier1_reliability_threshold"):
-        command.upgrade(cfg, "head")
+        command.upgrade(cfg, _REV_0004)
+
+
+def _assert_full_orm_metadata_parity_sqlite(sync_url: str) -> None:
+    """Asserts 100% Base.metadata parity (36 tables, columns, nullability, PK/UQ/FK/CK/indexes) on SQLite."""
+    eng = _create_sqlite_engine_with_fk_enforcement(sync_url)
+    try:
+        insp = inspect(eng)
+        migrated_tables = set(insp.get_table_names()) - {"alembic_version"}
+        expected_orm_tables = set(db_mod.Base.metadata.tables.keys())
+        assert len(expected_orm_tables) == 36
+        assert migrated_tables == expected_orm_tables
+
+        for tbl_name, orm_table in db_mod.Base.metadata.tables.items():
+            reflected_cols = {c["name"]: c for c in insp.get_columns(tbl_name)}
+            orm_col_names = {c.name for c in orm_table.columns}
+            assert set(reflected_cols.keys()) == orm_col_names, (
+                f"Column mismatch on {tbl_name!r}: "
+                f"migrated={sorted(reflected_cols)} vs orm={sorted(orm_col_names)}"
+            )
+            for col in orm_table.columns:
+                assert bool(reflected_cols[col.name]["nullable"]) is bool(
+                    col.nullable
+                ), f"Nullability mismatch on {tbl_name}.{col.name}"
+
+            # PK columns match on every table; PK name matches on all 12 new performance tables
+            pk_info = insp.get_pk_constraint(tbl_name)
+            expected_pk_cols = [c.name for c in orm_table.primary_key.columns]
+            assert pk_info["constrained_columns"] == expected_pk_cols, (
+                f"PK column mismatch on {tbl_name!r}"
+            )
+            if tbl_name in _PERFORMANCE_TABLES:
+                assert pk_info["name"] == f"pk_{tbl_name}", (
+                    f"PK name mismatch on {tbl_name!r}: {pk_info}"
+                )
+
+            # Unique constraints match
+            expected_uqs = {
+                con.name: [c.name for c in con.columns]
+                for con in orm_table.constraints
+                if isinstance(con, db_mod.UniqueConstraint) and con.name
+            }
+            reflected_uqs = {
+                uq["name"]: uq["column_names"]
+                for uq in insp.get_unique_constraints(tbl_name)
+                if uq.get("name")
+            }
+            for uq_name, uq_cols in expected_uqs.items():
+                assert reflected_uqs.get(uq_name) == uq_cols, (
+                    f"UniqueConstraint mismatch on {tbl_name!r}.{uq_name}: {reflected_uqs}"
+                )
+
+            # Foreign keys match
+            reflected_fks = insp.get_foreign_keys(tbl_name)
+            expected_fks = [
+                (
+                    fk.constraint.name if fk.constraint is not None else None,
+                    [fk.parent.name],
+                    fk.column.table.name,
+                    [fk.column.name],
+                    (fk.ondelete or "").upper(),
+                )
+                for fk in orm_table.foreign_keys
+            ]
+            actual_fk_tuples = [
+                (
+                    fk.get("name"),
+                    list(fk["constrained_columns"]),
+                    fk["referred_table"],
+                    list(fk["referred_columns"]),
+                    str((fk.get("options") or {}).get("ondelete") or "").upper(),
+                )
+                for fk in reflected_fks
+            ]
+            for (
+                exp_name,
+                exp_cols,
+                exp_ref_tbl,
+                exp_ref_cols,
+                exp_ondelete,
+            ) in expected_fks:
+                assert any(
+                    a_cols == exp_cols
+                    and a_ref_tbl == exp_ref_tbl
+                    and a_ref_cols == exp_ref_cols
+                    and a_ondelete == exp_ondelete
+                    and (tbl_name not in _PERFORMANCE_TABLES or a_name == exp_name)
+                    for a_name, a_cols, a_ref_tbl, a_ref_cols, a_ondelete in actual_fk_tuples
+                ), (
+                    f"Missing FK on {tbl_name!r}: {(exp_name, exp_cols, exp_ref_tbl, exp_ondelete)} in {actual_fk_tuples}"
+                )
+
+            if tbl_name in _PERFORMANCE_TABLES:
+                assert not any(
+                    fk["referred_table"] == "driver_profiles" for fk in reflected_fks
+                ), f"Forbidden FK to driver_profiles on {tbl_name!r}"
+                assert not any(
+                    str((fk.get("options") or {}).get("ondelete") or "").upper()
+                    == "CASCADE"
+                    for fk in reflected_fks
+                ), f"Forbidden CASCADE FK on {tbl_name!r}"
+
+            # CheckConstraints match by name on all performance + altered tables
+            if tbl_name in _PERFORMANCE_TABLES | {
+                "ranking_policy_configs",
+                "call_out_records",
+                "tardiness_records",
+            }:
+                expected_cks = {
+                    con.name
+                    for con in orm_table.constraints
+                    if isinstance(con, db_mod.CheckConstraint) and con.name
+                }
+                reflected_cks = {
+                    ck["name"]
+                    for ck in insp.get_check_constraints(tbl_name)
+                    if ck.get("name")
+                }
+                assert expected_cks.issubset(reflected_cks), (
+                    f"Missing CheckConstraints on {tbl_name!r}: "
+                    f"{sorted(expected_cks - reflected_cks)}"
+                )
+
+            # Indexes (including partial unique indexes) match
+            expected_idxs = {idx.name: idx for idx in orm_table.indexes if idx.name}
+            reflected_idxs = {
+                idx["name"]: idx
+                for idx in insp.get_indexes(tbl_name)
+                if idx.get("name")
+            }
+            with eng.connect() as conn:
+                raw_idx_sql = {
+                    str(r[0]): str(r[1] or "")
+                    for r in conn.execute(
+                        text(
+                            "SELECT name, sql FROM sqlite_master "
+                            "WHERE type = 'index' AND tbl_name = :tbl"
+                        ),
+                        {"tbl": tbl_name},
+                    ).all()
+                }
+            for idx_name, orm_idx in expected_idxs.items():
+                assert idx_name in raw_idx_sql, (
+                    f"Missing index {idx_name!r} on {tbl_name!r}"
+                )
+                if idx_name in reflected_idxs:
+                    ref_idx = reflected_idxs[idx_name]
+                    assert bool(ref_idx["unique"]) is bool(orm_idx.unique), (
+                        f"Index uniqueness mismatch on {tbl_name!r}.{idx_name}"
+                    )
+                sqlite_where = orm_idx.dialect_options["sqlite"].get("where")
+                if sqlite_where is not None:
+                    assert "WHERE" in raw_idx_sql[idx_name].upper(), (
+                        f"Expected partial WHERE index on {tbl_name!r}.{idx_name}: {raw_idx_sql[idx_name]}"
+                    )
+
+        # samsara_shift_revisions must carry NO FK to samsara_shift_records
+        rev_fks = insp.get_foreign_keys("samsara_shift_revisions")
+        assert not any(
+            fk["referred_table"] == "samsara_shift_records" for fk in rev_fks
+        )
+    finally:
+        eng.dispose()
+
+
+def test_alembic_0005_single_head_and_linear_chain() -> None:
+    """Verifies a single Alembic head (`0005_driver_scorecards`, <= 32 chars) and linear 0001..0005 graph."""
+    cfg = _make_alembic_config("sqlite+aiosqlite:///:memory:")
+    script = ScriptDirectory.from_config(cfg)
+    heads = script.get_heads()
+    assert heads == [_REV_0005]
+    assert len(_REV_0005) <= 32
+
+    revs_oldest_first = [
+        rev.revision for rev in reversed(list(script.walk_revisions("base", "heads")))
+    ]
+    assert revs_oldest_first == [
+        _REV_0001,
+        _REV_0002,
+        _REV_0003,
+        _REV_0004,
+        _REV_0005,
+    ]
+
+
+def test_alembic_0005_clean_install_and_full_orm_metadata_parity_sqlite(
+    tmp_path: Path,
+) -> None:
+    """Verifies clean install (`upgrade head`) reaches `0005_driver_scorecards` with full 36-table ORM parity."""
+    db_file = tmp_path / "alembic_0005_clean.db"
+    sync_url = f"sqlite:///{db_file.as_posix()}"
+    cfg = _make_alembic_config(f"sqlite+aiosqlite:///{db_file.as_posix()}")
+
+    command.upgrade(cfg, "head")
+    eng = _create_sqlite_engine_with_fk_enforcement(sync_url)
+    try:
+        with eng.connect() as conn:
+            assert (
+                conn.execute(
+                    text("SELECT version_num FROM alembic_version")
+                ).scalar_one()
+                == _REV_0005
+            )
+    finally:
+        eng.dispose()
+
+    _assert_full_orm_metadata_parity_sqlite(sync_url)
+
+
+def test_alembic_0005_populated_upgrade_downgrade_upgrade_and_roster_reload_sqlite(
+    tmp_path: Path,
+) -> None:
+    """
+    Verifies populated `0004 -> 0005 -> 0004 -> 0005` on SQLite:
+    1. Legacy 0004 rows (`ranking_policy_configs`, `call_out_records`, `tardiness_records`,
+       `driver_profiles`, `driver_ranking_values`, `driver_rank_overrides`) survive with exact 0005 defaults.
+    2. Full 36-table `Base.metadata` parity, CheckConstraints, and partial unique indexes enforce cleanly.
+    3. All 12 new tables survive roster reload (`delete(DriverProfileORM)`) under `PRAGMA foreign_keys=ON`.
+    4. `downgrade -1` (`0005 -> 0004`) drops ONLY 0005 objects while leaving 0004 tables, rows, checks, and indexes intact.
+    5. Re-upgrade (`0004 -> 0005`) restores full parity and legacy rows cleanly.
+    """
+    db_file = tmp_path / "alembic_0005_roundtrip.db"
+    sync_url = f"sqlite:///{db_file.as_posix()}"
+    async_url = f"sqlite+aiosqlite:///{db_file.as_posix()}"
+    cfg = _make_alembic_config(async_url)
+
+    # 1. Start at 0004 and seed populated legacy rows
+    command.upgrade(cfg, _REV_0004)
+    eng = _create_sqlite_engine_with_fk_enforcement(sync_url)
+    try:
+        with eng.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO driver_profiles "
+                    "(name, shift_type, status, avail_days_per_wk, min_wkly, max_wkly, target_2wk, "
+                    "target_w1, target_w2, require_consecutive_days, min_weekend_days_off, "
+                    "max_consecutive_days, priority_boost, previous_cycle_shifts, "
+                    "last_30_days_shifts, custom_notes, roster_order, hard_min_wkly) VALUES "
+                    "('Alex', 'Morning', 'Active', 7, 3, 5, 8, 4, 4, 0, 0, 5, 0, 8, 16, '', 0, 2)"
+                )
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO ranking_policy_configs "
+                    "(id, enabled, tier1_reliability_threshold, tier2_floor_reliability_pct, "
+                    "tardy_weight, lookback_days, min_scheduled_shifts_for_tier2, "
+                    "legacy_review_acknowledged, updated_by) VALUES "
+                    "(1, 1, 96.0, 72.0, 0.5, 90, 6, 1, 'lead@example.com')"
+                )
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO ranking_metric_definitions (metric_key, display_name, weight) "
+                    "VALUES ('safety_score', 'Safety Score', 50.0)"
+                )
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO driver_ranking_values (driver_name, metric_key, numeric_value) "
+                    "VALUES ('Alex', 'safety_score', 94.5)"
+                )
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO driver_rank_overrides (driver_name, manual_rank, override_reason) "
+                    "VALUES ('Alex', 1, 'Lead mentor')"
+                )
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO call_out_records "
+                    "(week_of, day_idx, day_label, calendar_date, vehicle, shift, driver, "
+                    "vacated_to_open, is_excused, incident_category, notes) VALUES "
+                    "('2026-12-06', 0, 'Sun 12/06', '2026-12-06', '102', 'Morning', 'Alex', "
+                    "0, 0, 'unexcused_callout', 'legacy callout')"
+                )
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO tardiness_records "
+                    "(week_of, day_idx, day_label, calendar_date, vehicle, shift, driver, "
+                    "is_excused, incident_category, notes) VALUES "
+                    "('2026-12-06', 1, 'Mon 12/07', '2026-12-07', '102', 'Morning', 'Alex', "
+                    "0, 'unexcused_tardy', 'legacy tardy')"
+                )
+            )
+    finally:
+        eng.dispose()
+
+    # 2. Upgrade 0004 -> 0005 (head)
+    command.upgrade(cfg, "head")
+    _assert_full_orm_metadata_parity_sqlite(sync_url)
+
+    eng = _create_sqlite_engine_with_fk_enforcement(sync_url)
+    try:
+        with eng.connect() as conn:
+            assert (
+                conn.execute(
+                    text("SELECT version_num FROM alembic_version")
+                ).scalar_one()
+                == _REV_0005
+            )
+            pol = conn.execute(
+                text(
+                    "SELECT tier1_reliability_threshold, lookback_days, updated_by, "
+                    "use_scorecard_ranking_inputs, driving_target_minutes, min_performance_shifts, "
+                    "morning_shift_start_time, afternoon_shift_start_time, shift_midpoint_cutoff_time, "
+                    "short_shift_display_minutes, scorecard_drive_weight, scorecard_on_time_weight, "
+                    "scorecard_speed_weight, scorecard_target_weight, scorecard_incomplete_weight "
+                    "FROM ranking_policy_configs WHERE id = 1"
+                )
+            ).one()
+            assert pol[0] == pytest.approx(96.0)
+            assert pol[1] == 90
+            assert pol[2] == "lead@example.com"
+            assert bool(pol[3]) is False
+            assert pol[4] == 390
+            assert pol[5] == 5
+            assert str(pol[6]).startswith("06:00:00")
+            assert str(pol[7]).startswith("14:30:00")
+            assert str(pol[8]).startswith("12:00:00")
+            assert pol[9] == 360
+            assert Decimal(str(pol[10])) == Decimal("50.0000")
+            assert Decimal(str(pol[11])) == Decimal("30.0000")
+            assert Decimal(str(pol[12])) == Decimal("20.0000")
+            assert Decimal(str(pol[13])) == Decimal("0.0000")
+            assert Decimal(str(pol[14])) == Decimal("0.0000")
+
+            co = conn.execute(
+                text(
+                    "SELECT notes, scheduled_start_time, cancelled_at, notice_minutes "
+                    "FROM call_out_records WHERE driver = 'Alex'"
+                )
+            ).one()
+            assert co == ("legacy callout", None, None, None)
+
+            tr = conn.execute(
+                text(
+                    "SELECT notes, scheduled_start_time, actual_arrival_time, minutes_late "
+                    "FROM tardiness_records WHERE driver = 'Alex'"
+                )
+            ).one()
+            assert tr == ("legacy tardy", None, None, None)
+
+        # Verify 0005 CheckConstraints reject invalid rows on altered tables
+        for bad_sql in (
+            "UPDATE ranking_policy_configs SET driving_target_minutes = 0 WHERE id = 1",
+            "UPDATE ranking_policy_configs SET min_performance_shifts = 0 WHERE id = 1",
+            "UPDATE ranking_policy_configs SET short_shift_display_minutes = 0 WHERE id = 1",
+            "UPDATE ranking_policy_configs SET morning_shift_start_time = '12:00:00', shift_midpoint_cutoff_time = '12:00:00' WHERE id = 1",
+            "UPDATE ranking_policy_configs SET scorecard_drive_weight = -1 WHERE id = 1",
+            "UPDATE call_out_records SET notice_minutes = -1 WHERE driver = 'Alex'",
+            "UPDATE tardiness_records SET minutes_late = -1 WHERE driver = 'Alex'",
+            "UPDATE call_out_records SET is_excused = true, incident_category = 'unexcused_callout' WHERE driver = 'Alex'",
+            "UPDATE tardiness_records SET is_excused = true, incident_category = 'unexcused_tardy' WHERE driver = 'Alex'",
+        ):
+            with pytest.raises(IntegrityError), eng.begin() as conn:
+                conn.execute(text(bad_sql))
+    finally:
+        eng.dispose()
+
+    # 3. Populate all 12 new tables via ORM, test partial unique indexes & roster reload survival
+    async def _seed_0005_and_verify_roster_reload() -> None:
+        async_eng = create_async_engine(async_url)
+
+        @event.listens_for(async_eng.sync_engine, "connect")
+        def _enable_fk(dbapi_connection: Any, _connection_record: Any) -> None:
+            cursor = dbapi_connection.cursor()
+            cursor.execute("PRAGMA foreign_keys=ON")
+            cursor.close()
+
+        try:
+            async with AsyncSession(async_eng, expire_on_commit=False) as session:
+                batch = db_mod.SamsaraImportBatchORM(
+                    status="committed",
+                    window_start_date=date(2026, 12, 9),
+                    window_end_date=date(2026, 12, 22),
+                    source_basenames_json=["shifts.csv", "drivers.csv", "hub.csv"],
+                    file_sha256_hashes_json={"shifts.csv": "abc"},
+                    content_set_digest="sha256:mig-0005-batch",
+                    reconciliation_json={"status": "validated"},
+                    inserted_shift_count=1,
+                    preview_digest="sha256:mig-0005-prev",
+                    yellow_acknowledgements_json={},
+                    actor="lead@example.com",
+                    committed_at=datetime(2026, 12, 23, 18, 0, tzinfo=UTC),
+                )
+                preview_same_digest = db_mod.SamsaraImportBatchORM(
+                    status="preview",
+                    window_start_date=date(2026, 12, 9),
+                    window_end_date=date(2026, 12, 22),
+                    content_set_digest="sha256:mig-0005-batch",
+                    preview_digest="sha256:mig-0005-prev-2",
+                    actor="lead@example.com",
+                )
+                arch = db_mod.PerformanceArchivedDriverORM(
+                    display_label="Sam Archived",
+                    normalized_label="sam archived",
+                    samsara_driver_id="sam-ext-18",
+                    created_by="lead@example.com",
+                )
+                session.add_all([batch, preview_same_digest, arch])
+                await session.flush()
+
+                mapping = db_mod.SamsaraDriverMappingORM(
+                    source_key="id:sam-ext-01",
+                    source_label="Alex S.",
+                    samsara_driver_id="sam-ext-01",
+                    scheduler_driver_name="Alex",
+                    actor="lead@example.com",
+                )
+                shift = db_mod.SamsaraShiftRecordORM(
+                    canonical_driver_key="scheduler:alex",
+                    shift_date=date(2026, 12, 9),
+                    driving_seconds=22500,
+                    break_seconds=1800,
+                    speeding_seconds=60,
+                    on_duty_seconds=26100,
+                    speed_tracked_seconds=22000,
+                    samsara_shift_id="shift-ext-1",
+                    natural_shift_key="scheduler:alex|2026-12-09|1",
+                    source_import_batch_id=batch.id,
+                    last_updated_batch_id=batch.id,
+                )
+                coaching = db_mod.DriverCoachingRecordORM(
+                    canonical_driver_key="scheduler:alex",
+                    coaching_date=date(2026, 12, 20),
+                    agreed_objectives="Maintain 6h30 target",
+                    manager_notes="Internal note",
+                    follow_up_date=date(2027, 1, 3),
+                    completion_status="Open",
+                    created_by="lead@example.com",
+                    updated_by="lead@example.com",
+                )
+                session.add_all([mapping, shift, coaching])
+                await session.flush()
+
+                exc = db_mod.PerformanceExceptionORM(
+                    canonical_driver_key="scheduler:alex",
+                    shift_date=date(2026, 12, 9),
+                    samsara_shift_record_id=shift.id,
+                    logical_shift_key=shift.natural_shift_key,
+                    duration_minutes=20,
+                    category="vehicle_failure",
+                    is_excused=True,
+                    exclude_from_drive_time=True,
+                    created_by="lead@example.com",
+                    updated_by="lead@example.com",
+                )
+                session.add(exc)
+                await session.flush()
+
+                session.add_all(
+                    [
+                        db_mod.SamsaraShiftRevisionORM(
+                            batch_id=batch.id,
+                            logical_shift_key=shift.natural_shift_key,
+                            sequence_no=1,
+                            operation="insert",
+                            before_json=None,
+                            after_json={"driving_seconds": 22500},
+                            resulting_version=1,
+                        ),
+                        db_mod.SamsaraDriverSummaryORM(
+                            batch_id=batch.id,
+                            source_identity_key="id:sam-ext-01",
+                            source_driver_name="Alex S.",
+                            resolved_driver_key="scheduler:alex",
+                            driver_status="active",
+                            window_start_date=date(2026, 12, 9),
+                            window_end_date=date(2026, 12, 22),
+                            total_shifts_worked=1,
+                            total_drive_seconds=22500,
+                            validation_result="validated",
+                        ),
+                        db_mod.SamsaraHubSummaryORM(
+                            batch_id=batch.id,
+                            metric_name="total_driving_time",
+                            value_text="06:15",
+                            numeric_value=Decimal("22500.0000"),
+                            unit="seconds",
+                        ),
+                        db_mod.PerformanceExceptionAuditLogORM(
+                            exception_id=exc.id,
+                            actor="lead@example.com",
+                            action="create",
+                            before_json=None,
+                            after_json={"category": "vehicle_failure"},
+                        ),
+                        db_mod.PerformanceReviewSnapshotORM(
+                            canonical_driver_key="scheduler:alex",
+                            as_of_date=date(2026, 12, 22),
+                            window_start_date=date(2026, 12, 9),
+                            window_end_date=date(2026, 12, 22),
+                            actor="lead@example.com",
+                            snapshot_payload_json={"drive_mean_s": 22500},
+                            coaching_record_id=coaching.id,
+                        ),
+                        db_mod.RankingSnapshotORM(
+                            event_id="evt-mig-0005-1",
+                            cause="samsara_import_commit",
+                            import_batch_id=batch.id,
+                            actor="lead@example.com",
+                            window_start_date=date(2026, 12, 9),
+                            window_end_date=date(2026, 12, 22),
+                            ranking_mode="legacy",
+                            policy_json={"use_scorecard_ranking_inputs": False},
+                            weights_json={"drive": 50},
+                            input_summary_json={"drivers": 1},
+                            driver_entries_json=[{"driver": "Alex", "rank": 1}],
+                        ),
+                    ]
+                )
+                await session.commit()
+
+                # Duplicate committed batch rejected by partial unique index
+                async with session.begin_nested():
+                    session.add(
+                        db_mod.SamsaraImportBatchORM(
+                            status="committed",
+                            window_start_date=date(2026, 12, 9),
+                            window_end_date=date(2026, 12, 22),
+                            content_set_digest="sha256:mig-0005-batch",
+                            preview_digest="sha256:dup",
+                            actor="lead@example.com",
+                        )
+                    )
+                    with pytest.raises(IntegrityError):
+                        await session.flush()
+
+                # Roster reload wipe must preserve ALL 12 new performance tables
+                await session.execute(delete(DriverProfileORM))
+                await session.commit()
+                assert (
+                    await session.execute(select(db_mod.SamsaraShiftRecordORM))
+                ).scalar_one().natural_shift_key == shift.natural_shift_key
+                assert (
+                    await session.execute(select(db_mod.SamsaraDriverMappingORM))
+                ).scalar_one().scheduler_driver_name == "Alex"
+                assert (
+                    await session.execute(select(db_mod.RankingSnapshotORM))
+                ).scalar_one().event_id == "evt-mig-0005-1"
+
+                # Restore Alex in roster before downgrade
+                session.add(
+                    DriverProfileORM(
+                        name="Alex",
+                        shift_type="Morning",
+                        status="Active",
+                        min_wkly=3,
+                        hard_min_wkly=2,
+                    )
+                )
+                await session.commit()
+        finally:
+            await async_eng.dispose()
+
+    asyncio.run(_seed_0005_and_verify_roster_reload())
+
+    # 4. Downgrade -1 (0005 -> 0004): drops ONLY 0005 additions; 0004 tables, rows, checks, and indexes stay intact
+    command.downgrade(cfg, "-1")
+    eng = _create_sqlite_engine_with_fk_enforcement(sync_url)
+    try:
+        insp = inspect(eng)
+        tables_after_down = set(insp.get_table_names())
+        assert _PERFORMANCE_TABLES.isdisjoint(tables_after_down)
+        assert _RANKING_TABLES.issubset(tables_after_down)
+
+        for tbl_name, removed_cols in _0005_ADDED_COLUMNS_BY_TABLE.items():
+            actual_cols = {c["name"] for c in insp.get_columns(tbl_name)}
+            assert removed_cols.isdisjoint(actual_cols), (
+                f"0005 columns remained on {tbl_name!r} after downgrade: "
+                f"{sorted(removed_cols & actual_cols)}"
+            )
+
+        with eng.connect() as conn:
+            assert (
+                conn.execute(
+                    text("SELECT version_num FROM alembic_version")
+                ).scalar_one()
+                == _REV_0004
+            )
+            assert conn.execute(
+                text(
+                    "SELECT tier1_reliability_threshold, lookback_days, updated_by "
+                    "FROM ranking_policy_configs WHERE id = 1"
+                )
+            ).one() == (96.0, 90, "lead@example.com")
+            assert (
+                conn.execute(
+                    text("SELECT notes FROM call_out_records WHERE driver = 'Alex'")
+                ).scalar_one()
+                == "legacy callout"
+            )
+            assert (
+                conn.execute(
+                    text("SELECT notes FROM tardiness_records WHERE driver = 'Alex'")
+                ).scalar_one()
+                == "legacy tardy"
+            )
+            assert conn.execute(
+                text(
+                    "SELECT numeric_value FROM driver_ranking_values WHERE driver_name = 'Alex'"
+                )
+            ).scalar_one() == pytest.approx(94.5)
+            assert (
+                conn.execute(
+                    text(
+                        "SELECT manual_rank FROM driver_rank_overrides WHERE driver_name = 'Alex'"
+                    )
+                ).scalar_one()
+                == 1
+            )
+            # 0004 unique index still present
+            override_idxs = set(
+                conn.execute(
+                    text(
+                        "SELECT name FROM sqlite_master "
+                        "WHERE type = 'index' AND tbl_name = 'driver_rank_overrides'"
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            assert "uq_driver_rank_overrides_lower_name" in override_idxs
+
+        # 0004 CheckConstraints still enforce after downgrade
+        for bad_0004_sql in (
+            "UPDATE call_out_records SET is_excused = true, incident_category = 'unexcused_callout'",
+            "UPDATE tardiness_records SET is_excused = true, incident_category = 'unexcused_tardy'",
+            "UPDATE ranking_policy_configs SET lookback_days = 0 WHERE id = 1",
+        ):
+            with pytest.raises(IntegrityError), eng.begin() as conn:
+                conn.execute(text(bad_0004_sql))
+    finally:
+        eng.dispose()
+
+    # 5. Re-upgrade 0004 -> 0005 restores full parity & legacy rows cleanly
+    command.upgrade(cfg, "head")
+    _assert_full_orm_metadata_parity_sqlite(sync_url)
+    eng = _create_sqlite_engine_with_fk_enforcement(sync_url)
+    try:
+        with eng.connect() as conn:
+            assert (
+                conn.execute(
+                    text("SELECT version_num FROM alembic_version")
+                ).scalar_one()
+                == _REV_0005
+            )
+            assert (
+                conn.execute(
+                    text(
+                        "SELECT driving_target_minutes FROM ranking_policy_configs WHERE id = 1"
+                    )
+                ).scalar_one()
+                == 390
+            )
+    finally:
+        eng.dispose()
+
+
+def test_alembic_0005_precreated_create_all_idempotency_and_lookalike_rejection_sqlite(
+    tmp_path: Path,
+) -> None:
+    """
+    Verifies 0005 online pre-created object handling:
+    1. Matching `Base.metadata.create_all` precreation on a 0004 DB upgrades cleanly to 0005 with full parity.
+    2. Incompatible pre-created lookalike table, nullability, missing constraint, wrong index, or
+       incompatible pre-created additive column fails fast with a clear `RuntimeError`.
+    """
+    # --- Case 1: Matching Base.metadata.create_all precreation ---
+    ok_db = tmp_path / "alembic_0005_create_all.db"
+    ok_sync = f"sqlite:///{ok_db.as_posix()}"
+    ok_cfg = _make_alembic_config(f"sqlite+aiosqlite:///{ok_db.as_posix()}")
+
+    command.upgrade(ok_cfg, _REV_0004)
+    eng = _create_sqlite_engine_with_fk_enforcement(ok_sync)
+    try:
+        with eng.begin() as conn:
+            conn.execute(text("INSERT INTO ranking_policy_configs (id) VALUES (1)"))
+        db_mod.Base.metadata.create_all(eng)
+        insp_before = inspect(eng)
+        assert _PERFORMANCE_TABLES.issubset(set(insp_before.get_table_names()))
+        assert "use_scorecard_ranking_inputs" not in {
+            c["name"] for c in insp_before.get_columns("ranking_policy_configs")
+        }
+    finally:
+        eng.dispose()
+
+    command.upgrade(ok_cfg, "head")
+    _assert_full_orm_metadata_parity_sqlite(ok_sync)
+
+    # --- Case 2: Lookalike table missing columns ---
+    missing_col_db = tmp_path / "alembic_0005_missing_col.db"
+    missing_sync = f"sqlite:///{missing_col_db.as_posix()}"
+    missing_cfg = _make_alembic_config(
+        f"sqlite+aiosqlite:///{missing_col_db.as_posix()}"
+    )
+    command.upgrade(missing_cfg, _REV_0004)
+    eng = _create_sqlite_engine_with_fk_enforcement(missing_sync)
+    try:
+        with eng.begin() as conn:
+            conn.execute(
+                text(
+                    "CREATE TABLE samsara_import_batches ("
+                    "id INTEGER NOT NULL PRIMARY KEY, "
+                    "status VARCHAR(24) NOT NULL DEFAULT 'preview')"
+                )
+            )
+    finally:
+        eng.dispose()
+    with pytest.raises(RuntimeError, match="samsara_import_batches"):
+        command.upgrade(missing_cfg, "head")
+
+    # --- Case 3: Lookalike table with wrong nullability ---
+    bad_null_db = tmp_path / "alembic_0005_bad_null.db"
+    bad_null_sync = f"sqlite:///{bad_null_db.as_posix()}"
+    bad_null_cfg = _make_alembic_config(f"sqlite+aiosqlite:///{bad_null_db.as_posix()}")
+    command.upgrade(bad_null_cfg, _REV_0004)
+    eng = _create_sqlite_engine_with_fk_enforcement(bad_null_sync)
+    try:
+        with eng.begin() as conn:
+            conn.execute(
+                text(
+                    "CREATE TABLE performance_archived_drivers ("
+                    "id INTEGER NOT NULL, "
+                    "display_label VARCHAR(128) NULL, "
+                    "normalized_label VARCHAR(128) NOT NULL, "
+                    "samsara_driver_id VARCHAR(128), "
+                    "created_by VARCHAR(128) NOT NULL, "
+                    "created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, "
+                    "updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, "
+                    "CONSTRAINT pk_performance_archived_drivers PRIMARY KEY (id), "
+                    "CONSTRAINT ck_perf_archived_drivers_label_non_empty CHECK (length(trim(display_label)) > 0), "
+                    "CONSTRAINT ck_perf_archived_drivers_norm_non_empty CHECK (length(trim(normalized_label)) > 0))"
+                )
+            )
+    finally:
+        eng.dispose()
+    with pytest.raises(RuntimeError, match="display_label"):
+        command.upgrade(bad_null_cfg, "head")
+
+    # --- Case 4: Lookalike table missing CheckConstraint ---
+    missing_ck_db = tmp_path / "alembic_0005_missing_ck.db"
+    missing_ck_sync = f"sqlite:///{missing_ck_db.as_posix()}"
+    missing_ck_cfg = _make_alembic_config(
+        f"sqlite+aiosqlite:///{missing_ck_db.as_posix()}"
+    )
+    command.upgrade(missing_ck_cfg, _REV_0004)
+    eng = _create_sqlite_engine_with_fk_enforcement(missing_ck_sync)
+    try:
+        with eng.begin() as conn:
+            conn.execute(
+                text(
+                    "CREATE TABLE performance_archived_drivers ("
+                    "id INTEGER NOT NULL, "
+                    "display_label VARCHAR(128) NOT NULL, "
+                    "normalized_label VARCHAR(128) NOT NULL, "
+                    "samsara_driver_id VARCHAR(128), "
+                    "created_by VARCHAR(128) NOT NULL, "
+                    "created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, "
+                    "updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, "
+                    "CONSTRAINT pk_performance_archived_drivers PRIMARY KEY (id))"
+                )
+            )
+    finally:
+        eng.dispose()
+    with pytest.raises(RuntimeError, match="ck_perf_archived_drivers_label_non_empty"):
+        command.upgrade(missing_ck_cfg, "head")
+
+    # --- Case 5: Lookalike non-unique index colliding with partial unique index ---
+    bad_idx_db = tmp_path / "alembic_0005_bad_idx.db"
+    bad_idx_sync = f"sqlite:///{bad_idx_db.as_posix()}"
+    bad_idx_cfg = _make_alembic_config(f"sqlite+aiosqlite:///{bad_idx_db.as_posix()}")
+    command.upgrade(bad_idx_cfg, _REV_0004)
+    eng = _create_sqlite_engine_with_fk_enforcement(bad_idx_sync)
+    try:
+        db_mod.Base.metadata.create_all(eng)
+        with eng.begin() as conn:
+            conn.execute(text("DROP INDEX uq_perf_archived_drivers_samsara_id"))
+            conn.execute(
+                text(
+                    "CREATE INDEX uq_perf_archived_drivers_samsara_id "
+                    "ON performance_archived_drivers (samsara_driver_id)"
+                )
+            )
+    finally:
+        eng.dispose()
+    with pytest.raises(RuntimeError, match="uq_perf_archived_drivers_samsara_id"):
+        command.upgrade(bad_idx_cfg, "head")
+
+    # --- Case 6: Incompatible pre-created additive column on existing table ---
+    bad_col_db = tmp_path / "alembic_0005_bad_existing_col.db"
+    bad_col_sync = f"sqlite:///{bad_col_db.as_posix()}"
+    bad_col_cfg = _make_alembic_config(f"sqlite+aiosqlite:///{bad_col_db.as_posix()}")
+    command.upgrade(bad_col_cfg, _REV_0004)
+    eng = _create_sqlite_engine_with_fk_enforcement(bad_col_sync)
+    try:
+        with eng.begin() as conn:
+            conn.execute(
+                text(
+                    "ALTER TABLE call_out_records ADD COLUMN notice_minutes INTEGER NOT NULL DEFAULT 0"
+                )
+            )
+    finally:
+        eng.dispose()
+    with pytest.raises(RuntimeError, match="notice_minutes"):
+        command.upgrade(bad_col_cfg, "head")
+
+
+def test_alembic_0005_offline_postgres_upgrade_and_downgrade_sql(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verifies deterministic offline PG `--sql` for 0005 upgrade and downgrade."""
+    cfg = _make_alembic_config(
+        "postgresql://u:p@ep-dev-direct.us-west-2.aws.neon.tech/neondb?sslmode=verify-full"
+    )
+    command.upgrade(cfg, f"{_REV_0004}:{_REV_0005}", sql=True)
+    upgrade_sql_1 = capsys.readouterr().out
+    command.upgrade(cfg, f"{_REV_0004}:{_REV_0005}", sql=True)
+    upgrade_sql_2 = capsys.readouterr().out
+    assert upgrade_sql_1 == upgrade_sql_2
+
+    for expected in (
+        "SET lock_timeout = '5s'",
+        "SET statement_timeout = '30s'",
+        "ADD COLUMN use_scorecard_ranking_inputs BOOLEAN DEFAULT false NOT NULL",
+        "ADD COLUMN driving_target_minutes INTEGER DEFAULT 390 NOT NULL",
+        "ADD COLUMN min_performance_shifts INTEGER DEFAULT 5 NOT NULL",
+        "ADD COLUMN morning_shift_start_time TIME WITHOUT TIME ZONE DEFAULT '06:00:00' NOT NULL",
+        "ADD COLUMN afternoon_shift_start_time TIME WITHOUT TIME ZONE DEFAULT '14:30:00' NOT NULL",
+        "ADD COLUMN shift_midpoint_cutoff_time TIME WITHOUT TIME ZONE DEFAULT '12:00:00' NOT NULL",
+        "ADD COLUMN short_shift_display_minutes INTEGER DEFAULT 360 NOT NULL",
+        "ADD COLUMN scorecard_drive_weight NUMERIC(7, 4) DEFAULT 50.0000 NOT NULL",
+        "ADD COLUMN scorecard_on_time_weight NUMERIC(7, 4) DEFAULT 30.0000 NOT NULL",
+        "ADD COLUMN scorecard_speed_weight NUMERIC(7, 4) DEFAULT 20.0000 NOT NULL",
+        "ADD COLUMN scorecard_target_weight NUMERIC(7, 4) DEFAULT 0.0000 NOT NULL",
+        "ADD COLUMN scorecard_incomplete_weight NUMERIC(7, 4) DEFAULT 0.0000 NOT NULL",
+        "NOT VALID",
+        "VALIDATE CONSTRAINT ck_ranking_policy_driving_target_pos",
+        "VALIDATE CONSTRAINT ck_ranking_policy_min_perf_shifts_pos",
+        "VALIDATE CONSTRAINT ck_ranking_policy_short_shift_display_pos",
+        "VALIDATE CONSTRAINT ck_ranking_policy_shift_clock_order",
+        "VALIDATE CONSTRAINT ck_ranking_policy_sc_drive_w_non_neg",
+        "VALIDATE CONSTRAINT ck_ranking_policy_sc_on_time_w_non_neg",
+        "VALIDATE CONSTRAINT ck_ranking_policy_sc_speed_w_non_neg",
+        "VALIDATE CONSTRAINT ck_ranking_policy_sc_target_w_non_neg",
+        "VALIDATE CONSTRAINT ck_ranking_policy_sc_incomp_w_non_neg",
+        "VALIDATE CONSTRAINT ck_call_out_records_notice_minutes_non_neg",
+        "VALIDATE CONSTRAINT ck_tardiness_records_minutes_late_non_neg",
+        "CREATE TABLE samsara_import_batches",
+        "CREATE TABLE performance_archived_drivers",
+        "CREATE TABLE samsara_driver_mappings",
+        "CREATE TABLE samsara_shift_records",
+        "CREATE TABLE samsara_shift_revisions",
+        "CREATE TABLE samsara_driver_summaries",
+        "CREATE TABLE samsara_hub_summaries",
+        "CREATE TABLE performance_exceptions",
+        "CREATE TABLE performance_exception_audit_logs",
+        "CREATE TABLE driver_coaching_records",
+        "CREATE TABLE performance_review_snapshots",
+        "CREATE TABLE ranking_snapshots",
+        "JSONB",
+        "CREATE UNIQUE INDEX uq_samsara_import_batches_active_committed",
+        "WHERE status = 'committed'",
+        "CREATE UNIQUE INDEX uq_perf_archived_drivers_samsara_id",
+        "WHERE samsara_driver_id IS NOT NULL",
+        "CREATE UNIQUE INDEX uq_samsara_shift_records_samsara_id",
+        "WHERE samsara_shift_id IS NOT NULL",
+        _REV_0005,
+    ):
+        assert expected in upgrade_sql_1, f"Missing expected SQL token: {expected!r}"
+
+    # Deltas-only & invariants
+    assert "DROP TABLE" not in upgrade_sql_1
+    assert "CREATE TABLE ranking_policy_configs" not in upgrade_sql_1
+    assert "CREATE TABLE call_out_records" not in upgrade_sql_1
+    assert "CREATE TABLE tardiness_records" not in upgrade_sql_1
+    assert "REFERENCES driver_profiles" not in upgrade_sql_1
+    assert "ON DELETE CASCADE" not in upgrade_sql_1
+
+    command.downgrade(cfg, f"{_REV_0005}:{_REV_0004}", sql=True)
+    downgrade_sql_1 = capsys.readouterr().out
+    command.downgrade(cfg, f"{_REV_0005}:{_REV_0004}", sql=True)
+    downgrade_sql_2 = capsys.readouterr().out
+    assert downgrade_sql_1 == downgrade_sql_2
+
+    for expected in (
+        "SET lock_timeout = '5s'",
+        "SET statement_timeout = '30s'",
+        "DROP TABLE ranking_snapshots",
+        "DROP TABLE performance_review_snapshots",
+        "DROP TABLE driver_coaching_records",
+        "DROP TABLE performance_exception_audit_logs",
+        "DROP TABLE performance_exceptions",
+        "DROP TABLE samsara_hub_summaries",
+        "DROP TABLE samsara_driver_summaries",
+        "DROP TABLE samsara_shift_revisions",
+        "DROP TABLE samsara_shift_records",
+        "DROP TABLE samsara_driver_mappings",
+        "DROP TABLE performance_archived_drivers",
+        "DROP TABLE samsara_import_batches",
+        "DROP CONSTRAINT ck_tardiness_records_minutes_late_non_neg",
+        "DROP CONSTRAINT ck_call_out_records_notice_minutes_non_neg",
+        "DROP CONSTRAINT ck_ranking_policy_driving_target_pos",
+        "DROP COLUMN use_scorecard_ranking_inputs",
+        _REV_0004,
+    ):
+        assert expected in downgrade_sql_1, (
+            f"Missing expected downgrade SQL: {expected!r}"
+        )
+
+    # Verify dependency-reversed drop ordering (children before parents)
+    assert downgrade_sql_1.index(
+        "DROP TABLE ranking_snapshots"
+    ) < downgrade_sql_1.index("DROP TABLE samsara_import_batches")
+    assert downgrade_sql_1.index(
+        "DROP TABLE performance_exception_audit_logs"
+    ) < downgrade_sql_1.index("DROP TABLE performance_exceptions")
+    assert downgrade_sql_1.index(
+        "DROP TABLE performance_exceptions"
+    ) < downgrade_sql_1.index("DROP TABLE samsara_shift_records")
+    assert downgrade_sql_1.index(
+        "DROP TABLE samsara_shift_records"
+    ) < downgrade_sql_1.index("DROP TABLE samsara_import_batches")
+    assert downgrade_sql_1.index(
+        "DROP TABLE samsara_driver_mappings"
+    ) < downgrade_sql_1.index("DROP TABLE performance_archived_drivers")
+    assert downgrade_sql_1.index(
+        "DROP TABLE performance_review_snapshots"
+    ) < downgrade_sql_1.index("DROP TABLE driver_coaching_records")
+
+    # Never drops untouched 0004 tables
+    for preserved_tbl in _RANKING_TABLES | {
+        "driver_profiles",
+        "call_out_records",
+        "tardiness_records",
+    }:
+        assert f"DROP TABLE {preserved_tbl}" not in downgrade_sql_1
+
+
+def test_alembic_0005_sqlite_backup_and_restore_proof(tmp_path: Path) -> None:
+    """
+    Actual database backup & restore proof on SQLite:
+    1. Populate 0004 + 0005 state.
+    2. Take a real `sqlite3.Connection.backup()` copy.
+    3. Destructively downgrade live DB `0005 -> 0004` (confirming 0005 data is dropped).
+    4. Restore from backup into a fresh DB and verify revision, row counts, values, and constraints.
+    """
+    live_db = tmp_path / "live_0005.db"
+    backup_db = tmp_path / "backup_0005.db"
+    restored_db = tmp_path / "restored_0005.db"
+
+    live_sync = f"sqlite:///{live_db.as_posix()}"
+    live_async = f"sqlite+aiosqlite:///{live_db.as_posix()}"
+    live_cfg = _make_alembic_config(live_async)
+
+    command.upgrade(live_cfg, "head")
+
+    async def _populate(url: str) -> None:
+        eng = create_async_engine(url)
+        try:
+            async with AsyncSession(eng, expire_on_commit=False) as session:
+                session.add_all(
+                    [
+                        DriverProfileORM(
+                            name="Alex", shift_type="Morning", status="Active"
+                        ),
+                        db_mod.RankingPolicyConfigORM(
+                            id=1,
+                            use_scorecard_ranking_inputs=True,
+                            driving_target_minutes=405,
+                            morning_shift_start_time=time(5, 30),
+                            shift_midpoint_cutoff_time=time(11, 45),
+                            afternoon_shift_start_time=time(14, 0),
+                            scorecard_drive_weight=Decimal("45.0000"),
+                            scorecard_on_time_weight=Decimal("35.0000"),
+                            scorecard_speed_weight=Decimal("20.0000"),
+                        ),
+                        db_mod.CallOutRecordORM(
+                            week_of="2026-12-06",
+                            day_idx=0,
+                            day_label="Sun 12/06",
+                            calendar_date="2026-12-06",
+                            vehicle="102",
+                            shift="Morning",
+                            driver="Alex",
+                            notice_minutes=45,
+                            notes="Backup test callout",
+                        ),
+                    ]
+                )
+                batch = db_mod.SamsaraImportBatchORM(
+                    status="committed",
+                    window_start_date=date(2026, 12, 9),
+                    window_end_date=date(2026, 12, 22),
+                    source_basenames_json=["shifts.csv"],
+                    file_sha256_hashes_json={"shifts.csv": "deadbeef"},
+                    content_set_digest="sha256:backup-proof",
+                    reconciliation_json={"matched": 1},
+                    inserted_shift_count=1,
+                    preview_digest="sha256:backup-prev",
+                    yellow_acknowledgements_json={"ack": True},
+                    actor="lead@example.com",
+                    committed_at=datetime(2026, 12, 23, 18, 0, tzinfo=UTC),
+                )
+                session.add(batch)
+                await session.flush()
+                session.add(
+                    db_mod.SamsaraShiftRecordORM(
+                        canonical_driver_key="scheduler:alex",
+                        shift_date=date(2026, 12, 9),
+                        driving_seconds=23400,
+                        speeding_seconds=30,
+                        speed_tracked_seconds=23000,
+                        samsara_shift_id="backup-shift-1",
+                        natural_shift_key="scheduler:alex|2026-12-09|backup",
+                        source_import_batch_id=batch.id,
+                        last_updated_batch_id=batch.id,
+                    )
+                )
+                await session.commit()
+        finally:
+            await eng.dispose()
+
+    asyncio.run(_populate(live_async))
+
+    # 2. Take a real SQLite binary backup via sqlite3.Connection.backup()
+    src_conn = sqlite3.connect(live_db)
+    bkp_conn = sqlite3.connect(backup_db)
+    try:
+        src_conn.backup(bkp_conn)
+    finally:
+        bkp_conn.close()
+        src_conn.close()
+
+    # 3. Simulate destructive downgrade on live DB
+    command.downgrade(live_cfg, _REV_0004)
+    eng = _create_sqlite_engine_with_fk_enforcement(live_sync)
+    try:
+        assert "samsara_shift_records" not in set(inspect(eng).get_table_names())
+    finally:
+        eng.dispose()
+
+    # 4. Restore backup into a brand-new DB file and verify full state + constraint enforcement
+    bkp_read = sqlite3.connect(backup_db)
+    dst_conn = sqlite3.connect(restored_db)
+    try:
+        bkp_read.backup(dst_conn)
+    finally:
+        dst_conn.close()
+        bkp_read.close()
+
+    restored_sync = f"sqlite:///{restored_db.as_posix()}"
+    _assert_full_orm_metadata_parity_sqlite(restored_sync)
+
+    eng = _create_sqlite_engine_with_fk_enforcement(restored_sync)
+    try:
+        with eng.connect() as conn:
+            assert (
+                conn.execute(
+                    text("SELECT version_num FROM alembic_version")
+                ).scalar_one()
+                == _REV_0005
+            )
+            assert conn.execute(
+                text(
+                    "SELECT use_scorecard_ranking_inputs, driving_target_minutes "
+                    "FROM ranking_policy_configs WHERE id = 1"
+                )
+            ).one() == (1, 405)
+            assert (
+                conn.execute(
+                    text(
+                        "SELECT notice_minutes FROM call_out_records WHERE driver = 'Alex'"
+                    )
+                ).scalar_one()
+                == 45
+            )
+            assert conn.execute(
+                text(
+                    "SELECT canonical_driver_key, driving_seconds, samsara_shift_id "
+                    "FROM samsara_shift_records"
+                )
+            ).one() == ("scheduler:alex", 23400, "backup-shift-1")
+
+        # Constraints & partial unique indexes still enforce in restored DB
+        with pytest.raises(IntegrityError), eng.begin() as conn:
+            conn.execute(
+                text(
+                    "UPDATE call_out_records SET notice_minutes = -5 WHERE driver = 'Alex'"
+                )
+            )
+        with pytest.raises(IntegrityError), eng.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO samsara_import_batches "
+                    "(status, window_start_date, window_end_date, content_set_digest, preview_digest, actor) "
+                    "VALUES ('committed', '2026-12-09', '2026-12-22', 'sha256:backup-proof', 'dup', 'lead@example.com')"
+                )
+            )
+    finally:
+        eng.dispose()

@@ -6,7 +6,9 @@ import ast
 import asyncio
 import json
 import os
-from datetime import date, timedelta
+from dataclasses import replace
+from datetime import date, time, timedelta
+from decimal import Decimal
 from pathlib import Path
 from unittest.mock import patch
 
@@ -20,7 +22,12 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 
-from src.auth import SESSION_MANAGER_EMAIL_KEY, AuthContext, AuthorizationError
+from src.auth import (
+    SESSION_MANAGER_EMAIL_KEY,
+    AuthContext,
+    AuthorizationError,
+    format_manager_actor,
+)
 from src.database import (
     ARCHIVE_SNAPSHOTS_META_ID,
     PAYLOAD_JSON_KEY,
@@ -61,6 +68,7 @@ from src.ranking_engine import (
     RankingPolicyConfig,
 )
 from src.ranking_store import (
+    _execute_acknowledge_legacy_review,
     _execute_bulk_upsert_driver_ranking_values,
     _execute_delete_driver_rank_override,
     _execute_delete_driver_ranking_value,
@@ -74,6 +82,8 @@ from src.ranking_store import (
     _execute_upsert_driver_rank_override,
     _execute_upsert_driver_ranking_value,
     _execute_upsert_ranking_metric,
+    _load_db_attendance_summaries,
+    acknowledge_legacy_review,
     bulk_upsert_driver_ranking_values,
     compute_live_ranking_snapshots_db,
     delete_driver_rank_override,
@@ -336,6 +346,8 @@ async def test_ranking_store_denies_non_managers_and_none_context_across_all_api
                 await _execute_delete_driver_rank_override(
                     session, "Alex", auth_context=ctx
                 )
+            with pytest.raises(AuthorizationError):
+                await _load_db_attendance_summaries(session, auth_context=ctx)
 
 
 @pytest.mark.asyncio
@@ -1834,3 +1846,560 @@ async def test_read_only_paths_match_post_upgrade_scores_on_untouched_legacy_db_
             assert seeded_avail.weight == 25.0
         finally:
             await custom_engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_legacy_9f24a9c_loaders_seeds_and_active_roster_golden() -> None:
+    """Task 1 golden characterization freezing both DB loaders across unseeded, untouched legacy, and customized DBs."""
+    drivers = [
+        _make_driver("Alice", shift_type="Morning", avail_days=5),
+        _make_driver("Bob", shift_type="Morning", avail_days=4),
+        DriverProfile(
+            name="InactiveOutlier",
+            shift_type="Morning",
+            status="Inactive",
+            avail_days_per_wk=7,
+            min_wkly=3,
+            max_wkly=5,
+            target_2wk=8,
+            target_w1=4,
+            target_w2=4,
+            available_weekdays=[0, 1, 2, 3, 4, 5, 6],
+            hard_min_wkly=2,
+        ),
+    ]
+    as_of = date(2026, 11, 7)
+
+    # Case A: Fresh unseeded DB — read-only bundle and live loader match identically without mutating DB
+    fresh_engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    try:
+        async with fresh_engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        fresh_sf = async_sessionmaker(
+            bind=fresh_engine, class_=AsyncSession, expire_on_commit=False
+        )
+        (
+            pol_ro,
+            metrics_ro,
+            vals_ro,
+            ovs_ro,
+            att_ro,
+            snaps_bundle_ro,
+        ) = await load_rankings_bundle_db(
+            drivers,
+            auth_context=_MGR_CTX,
+            as_of_date=as_of,
+            seed_defaults=False,
+            session_factory=fresh_sf,
+        )
+        snaps_live_ro = await compute_live_ranking_snapshots_db(
+            None,
+            drivers,
+            auth_context=_MGR_CTX,
+            as_of_date=as_of,
+            session_factory=fresh_sf,
+        )
+        assert pol_ro == RankingPolicyConfig()
+        assert [m.metric_key for m in metrics_ro] == [
+            "shifts_finished_early",
+            BUILTIN_METRIC_ON_TIME,
+            "speed_percentage",
+            BUILTIN_METRIC_AVAIL_DAYS,
+            BUILTIN_METRIC_ATTENDANCE_RELIABILITY,
+        ]
+        assert vals_ro == {}
+        assert ovs_ro == []
+        assert att_ro == {}
+        assert snaps_bundle_ro == snaps_live_ro
+        assert set(snaps_bundle_ro.keys()) == {"Alice", "Bob"}
+        assert "InactiveOutlier" not in snaps_bundle_ro
+        assert snaps_bundle_ro["Alice"].final_shift_rank == 1
+        assert snaps_bundle_ro["Bob"].final_shift_rank == 2
+        # Confirm unseeded read-only did not insert policy or metric rows
+        async with fresh_sf() as check_db:
+            assert await check_db.get(RankingPolicyConfigORM, 1) is None
+            assert (
+                await check_db.execute(select(RankingMetricDefinitionORM))
+            ).scalars().all() == []
+
+        # Case B: Seeded + customized metric values + manual override — both loaders stay identical
+        await seed_default_ranking_metrics(
+            auth_context=_MGR_CTX, session_factory=fresh_sf
+        )
+        await bulk_upsert_driver_ranking_values(
+            {
+                ("Alice", "shifts_finished_early"): 30.0,
+                ("Bob", "shifts_finished_early"): 5.0,
+                ("Alice", "speed_percentage"): 4.0,
+                ("Bob", "speed_percentage"): 1.0,
+                ("InactiveOutlier", "speed_percentage"): 50.0,
+            },
+            auth_context=_MGR_CTX,
+            session_factory=fresh_sf,
+        )
+        await upsert_driver_rank_override(
+            "Alice",
+            1,
+            "Legacy pin parity check",
+            auth_context=_MGR_CTX,
+            session_factory=fresh_sf,
+        )
+
+        _, _, _, _, _, snaps_bundle_seeded = await load_rankings_bundle_db(
+            drivers,
+            auth_context=_MGR_CTX,
+            as_of_date=as_of,
+            seed_defaults=True,
+            session_factory=fresh_sf,
+        )
+        snaps_live_seeded = await compute_live_ranking_snapshots_db(
+            None,
+            drivers,
+            auth_context=_MGR_CTX,
+            as_of_date=as_of,
+            session_factory=fresh_sf,
+        )
+        assert snaps_bundle_seeded == snaps_live_seeded
+        assert {
+            k: (s.composite_score, s.computed_shift_rank, s.final_shift_rank)
+            for k, s in snaps_live_seeded.items()
+        } == {
+            "Bob": (97.5, 1, 2),
+            "Alice": (65.0, 2, 1),
+        }
+    finally:
+        await fresh_engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_ranking_store_uses_canonical_format_manager_actor_without_local_copy(
+    async_db_engine: AsyncEngine,
+) -> None:
+    """R04: `ranking_store` imports `src.auth.format_manager_actor` directly and preserves trimming, fallback, and 128-char cap."""
+    source = (REPO_ROOT / "src" / "ranking_store.py").read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    defined_funcs = {
+        node.name
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    auth_imports = {
+        alias.name
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ImportFrom) and node.module == "src.auth"
+        for alias in node.names
+    }
+    assert "_actor_from_ctx" not in defined_funcs
+    assert "format_manager_actor" in auth_imports
+
+    session_factory = async_sessionmaker(
+        bind=async_db_engine, class_=AsyncSession, expire_on_commit=False
+    )
+    padded_ctx = AuthContext(role="manager", manager_email="  Ops.Lead@Example.com  ")
+    blank_ctx = AuthContext(role="manager", manager_email="   \t  ")
+    overlong_email = f"{'r' * 140}@example.com"
+    long_ctx = AuthContext.manager(overlong_email)
+
+    # 1. Policy seed records trimmed actor
+    await get_ranking_policy(auth_context=padded_ctx, session_factory=session_factory)
+    async with session_factory() as db:
+        policy_row = await db.get(RankingPolicyConfigORM, 1)
+        assert policy_row is not None
+        assert policy_row.updated_by == "Ops.Lead@Example.com"
+
+    # 2. Policy update with whitespace-only email falls back to "manager"
+    await update_ranking_policy(
+        RankingPolicyConfig(lookback_days=45),
+        auth_context=blank_ctx,
+        session_factory=session_factory,
+    )
+    async with session_factory() as db:
+        policy_row = await db.get(RankingPolicyConfigORM, 1)
+        assert policy_row is not None
+        assert policy_row.updated_by == "manager"
+
+    # 3. Metric values & overrides cap overlong manager email at 128 chars identically
+    await upsert_ranking_metric(
+        RankingMetricSpec(
+            metric_key="safety_r04",
+            display_name="Safety R04",
+            weight=20.0,
+            direction=DIRECTION_HIGHER_IS_BETTER,
+            normalization_mode=NORM_MODE_PERCENT_0_100,
+        ),
+        auth_context=padded_ctx,
+        session_factory=session_factory,
+    )
+    await upsert_driver_ranking_value(
+        "Alex",
+        "safety_r04",
+        91.0,
+        auth_context=long_ctx,
+        session_factory=session_factory,
+    )
+    await bulk_upsert_driver_ranking_values(
+        {("Taylor", "safety_r04"): 88.0},
+        auth_context=blank_ctx,
+        session_factory=session_factory,
+    )
+    override = await upsert_driver_rank_override(
+        "Alex",
+        1,
+        "Canonical actor test",
+        auth_context=long_ctx,
+        session_factory=session_factory,
+    )
+
+    expected_long = format_manager_actor(long_ctx)
+    assert len(expected_long) == 128
+    assert override.updated_by == expected_long
+
+    async with session_factory() as db:
+        val_rows = (await db.execute(select(DriverRankingValueORM))).scalars().all()
+        by_driver = {row.driver_name: row.updated_by for row in val_rows}
+        assert by_driver == {
+            "Alex": expected_long,
+            "Taylor": "manager",
+        }
+        ov_row = (await db.execute(select(DriverRankOverrideORM))).scalars().first()
+        assert ov_row is not None
+        assert ov_row.updated_by == expected_long
+
+
+@pytest.mark.asyncio
+async def test_policy_d014_round_trip_all_12_fields_and_preserve_custom_legacy_weights(
+    async_db_engine: AsyncEngine,
+) -> None:
+    """Verifies all 12 D-014 policy fields round-trip cleanly without altering custom legacy metric weights."""
+    session_factory = async_sessionmaker(
+        bind=async_db_engine, class_=AsyncSession, expire_on_commit=False
+    )
+
+    # Seed custom legacy metric weights
+    await upsert_ranking_metric(
+        RankingMetricSpec(
+            metric_key="shifts_finished_early",
+            display_name="Shifts Finished Early %",
+            weight=60.0,
+            direction=DIRECTION_LOWER_IS_BETTER,
+            normalization_mode=NORM_MODE_PERCENT_0_100,
+        ),
+        auth_context=_MGR_CTX,
+        session_factory=session_factory,
+    )
+    await upsert_ranking_metric(
+        RankingMetricSpec(
+            metric_key=BUILTIN_METRIC_ON_TIME,
+            display_name="On-Time Arrival %",
+            weight=25.0,
+            direction=DIRECTION_HIGHER_IS_BETTER,
+            normalization_mode=NORM_MODE_PERCENT_0_100,
+            is_builtin=True,
+        ),
+        auth_context=_MGR_CTX,
+        session_factory=session_factory,
+    )
+    await upsert_ranking_metric(
+        RankingMetricSpec(
+            metric_key="custom_safety",
+            display_name="Custom Safety",
+            weight=15.0,
+            direction=DIRECTION_HIGHER_IS_BETTER,
+            normalization_mode=NORM_MODE_FLEET_MINMAX,
+        ),
+        auth_context=_MGR_CTX,
+        session_factory=session_factory,
+    )
+
+    custom_policy = RankingPolicyConfig(
+        enabled=True,
+        tier1_reliability_threshold=92.5,
+        tier2_floor_reliability_pct=68.0,
+        tardy_weight=0.75,
+        lookback_days=45,
+        min_scheduled_shifts_for_tier2=4,
+        legacy_review_acknowledged=False,
+        use_scorecard_ranking_inputs=False,
+        driving_target_minutes=405,
+        min_performance_shifts=7,
+        morning_shift_start_time=time(5, 30),
+        afternoon_shift_start_time=time(15, 0),
+        shift_midpoint_cutoff_time=time(11, 45),
+        short_shift_display_minutes=345,
+        scorecard_drive_weight=Decimal("42.5000"),
+        scorecard_on_time_weight=Decimal("27.2500"),
+        scorecard_speed_weight=Decimal("18.7500"),
+        scorecard_target_weight=Decimal("6.5000"),
+        scorecard_incomplete_weight=Decimal("5.0000"),
+    )
+
+    saved = await update_ranking_policy(
+        custom_policy, auth_context=_MGR_CTX, session_factory=session_factory
+    )
+    assert saved == custom_policy
+
+    # Reload via fresh session (read-only policy loader + bundle loader)
+    reloaded = await get_ranking_policy(
+        auth_context=_MGR_CTX,
+        seed_if_missing=False,
+        session_factory=session_factory,
+    )
+    assert reloaded == custom_policy
+
+    bundle_policy, bundle_metrics, _, _, _, _ = await load_rankings_bundle_db(
+        [_make_driver("Alex")],
+        auth_context=_MGR_CTX,
+        seed_defaults=False,
+        session_factory=session_factory,
+    )
+    assert bundle_policy == custom_policy
+    weights_by_key = {m.metric_key: m.weight for m in bundle_metrics}
+    assert weights_by_key == {
+        "shifts_finished_early": 60.0,
+        BUILTIN_METRIC_ON_TIME: 25.0,
+        "custom_safety": 15.0,
+    }
+
+
+@pytest.mark.asyncio
+async def test_policy_update_blocks_direct_scorecard_activation_and_preserves_existing(
+    async_db_engine: AsyncEngine,
+) -> None:
+    """Verifies generic `update_ranking_policy` fences `False -> True` activation with zero DB mutation."""
+    session_factory = async_sessionmaker(
+        bind=async_db_engine, class_=AsyncSession, expire_on_commit=False
+    )
+
+    # 1. Empty DB: attempting direct activation fails and leaves table empty
+    with pytest.raises(ValueError, match="use_scorecard_ranking_inputs"):
+        await update_ranking_policy(
+            RankingPolicyConfig(use_scorecard_ranking_inputs=True),
+            auth_context=_MGR_CTX,
+            session_factory=session_factory,
+        )
+    async with session_factory() as check_db:
+        assert await check_db.get(RankingPolicyConfigORM, 1) is None
+
+    # 2. Existing row with False: attempting False -> True fails and mutates nothing
+    base_custom = RankingPolicyConfig(
+        lookback_days=30,
+        driving_target_minutes=410,
+        scorecard_drive_weight=Decimal("44.0000"),
+        use_scorecard_ranking_inputs=False,
+    )
+    await update_ranking_policy(
+        base_custom, auth_context=_MGR_CTX, session_factory=session_factory
+    )
+
+    with pytest.raises(ValueError, match="use_scorecard_ranking_inputs"):
+        await update_ranking_policy(
+            replace(
+                base_custom,
+                use_scorecard_ranking_inputs=True,
+                lookback_days=90,
+            ),
+            auth_context=_MGR_CTX,
+            session_factory=session_factory,
+        )
+
+    reloaded_after_reject = await get_ranking_policy(
+        auth_context=_MGR_CTX, seed_if_missing=False, session_factory=session_factory
+    )
+    assert reloaded_after_reject == base_custom
+
+    # 3. Pre-activated row (True in DB): unrelated update preserving True succeeds, and True -> False deactivation succeeds
+    async with session_factory() as seed_db:
+        row = await seed_db.get(RankingPolicyConfigORM, 1)
+        assert row is not None
+        row.use_scorecard_ranking_inputs = True
+        await seed_db.commit()
+
+    active_updated = replace(
+        base_custom,
+        use_scorecard_ranking_inputs=True,
+        lookback_days=45,
+        short_shift_display_minutes=330,
+    )
+    saved_active = await update_ranking_policy(
+        active_updated, auth_context=_MGR_CTX, session_factory=session_factory
+    )
+    assert saved_active == active_updated
+    assert (
+        await get_ranking_policy(
+            auth_context=_MGR_CTX,
+            seed_if_missing=False,
+            session_factory=session_factory,
+        )
+        == active_updated
+    )
+
+    deactivated = replace(active_updated, use_scorecard_ranking_inputs=False)
+    saved_off = await update_ranking_policy(
+        deactivated, auth_context=_MGR_CTX, session_factory=session_factory
+    )
+    assert saved_off == deactivated
+    assert (
+        await get_ranking_policy(
+            auth_context=_MGR_CTX,
+            seed_if_missing=False,
+            session_factory=session_factory,
+        )
+        == deactivated
+    )
+
+
+@pytest.mark.asyncio
+async def test_acknowledge_legacy_review_preserves_all_d014_fields_and_legacy_weights(
+    async_db_engine: AsyncEngine,
+) -> None:
+    """Verifies `acknowledge_legacy_review` sets only `legacy_review_acknowledged=True`, preserving all D-014 fields & RBAC."""
+    session_factory = async_sessionmaker(
+        bind=async_db_engine, class_=AsyncSession, expire_on_commit=False
+    )
+
+    # Fail-closed RBAC before any SQL/write
+    for denied_ctx in (None, _UNAUTH_CTX, _DRV_CTX):
+        with pytest.raises(AuthorizationError):
+            await acknowledge_legacy_review(
+                auth_context=denied_ctx, session_factory=session_factory
+            )
+        async with session_factory() as db:
+            with pytest.raises(AuthorizationError):
+                await _execute_acknowledge_legacy_review(db, auth_context=denied_ctx)
+
+    async with session_factory() as check_db:
+        assert await check_db.get(RankingPolicyConfigORM, 1) is None
+
+    # Seed customized row (including use_scorecard_ranking_inputs=True) and custom legacy metric
+    async with session_factory() as seed_db:
+        seed_db.add(
+            RankingPolicyConfigORM(
+                id=1,
+                enabled=True,
+                tier1_reliability_threshold=91.0,
+                tier2_floor_reliability_pct=66.0,
+                tardy_weight=0.4,
+                lookback_days=75,
+                min_scheduled_shifts_for_tier2=6,
+                legacy_review_acknowledged=False,
+                use_scorecard_ranking_inputs=True,
+                driving_target_minutes=415,
+                min_performance_shifts=8,
+                morning_shift_start_time=time(5, 45),
+                afternoon_shift_start_time=time(15, 15),
+                shift_midpoint_cutoff_time=time(12, 15),
+                short_shift_display_minutes=350,
+                scorecard_drive_weight=Decimal("41.2500"),
+                scorecard_on_time_weight=Decimal("28.7500"),
+                scorecard_speed_weight=Decimal("15.0000"),
+                scorecard_target_weight=Decimal("10.0000"),
+                scorecard_incomplete_weight=Decimal("5.0000"),
+                updated_by="seed.manager@example.com",
+            )
+        )
+        seed_db.add(
+            RankingMetricDefinitionORM(
+                metric_key="legacy_custom_metric",
+                display_name="Legacy Custom",
+                is_builtin=False,
+                is_active=True,
+                weight=77.5,
+                direction=DIRECTION_HIGHER_IS_BETTER,
+                normalization_mode=NORM_MODE_PERCENT_0_100,
+                display_order=1,
+            )
+        )
+        await seed_db.commit()
+
+    acked = await acknowledge_legacy_review(
+        auth_context=_MGR_CTX, session_factory=session_factory
+    )
+    assert acked.legacy_review_acknowledged is True
+    assert acked.use_scorecard_ranking_inputs is True
+    assert acked.driving_target_minutes == 415
+    assert acked.min_performance_shifts == 8
+    assert acked.morning_shift_start_time == time(5, 45)
+    assert acked.afternoon_shift_start_time == time(15, 15)
+    assert acked.shift_midpoint_cutoff_time == time(12, 15)
+    assert acked.short_shift_display_minutes == 350
+    assert acked.scorecard_drive_weight == Decimal("41.2500")
+    assert acked.scorecard_on_time_weight == Decimal("28.7500")
+    assert acked.scorecard_speed_weight == Decimal("15.0000")
+    assert acked.scorecard_target_weight == Decimal("10.0000")
+    assert acked.scorecard_incomplete_weight == Decimal("5.0000")
+
+    # Fresh session reload confirms durability and untouched legacy metrics
+    reloaded = await get_ranking_policy(
+        auth_context=_MGR_CTX, seed_if_missing=False, session_factory=session_factory
+    )
+    assert reloaded == acked
+    metrics = await list_ranking_metrics(
+        auth_context=_MGR_CTX, seed_defaults=False, session_factory=session_factory
+    )
+    assert [(m.metric_key, m.weight) for m in metrics] == [
+        ("legacy_custom_metric", 77.5)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_empty_and_historical_legacy_db_readonly_loads_return_d014_defaults_without_writes(
+    async_db_engine: AsyncEngine,
+) -> None:
+    """Verifies empty and legacy DB read-only loads return D-014 defaults with zero writes and retain legacy weights."""
+    session_factory = async_sessionmaker(
+        bind=async_db_engine, class_=AsyncSession, expire_on_commit=False
+    )
+
+    # 1. Empty DB: read-only loads return full D-014 defaults with zero DB writes
+    empty_policy = await get_ranking_policy(
+        auth_context=_MGR_CTX, seed_if_missing=False, session_factory=session_factory
+    )
+    assert empty_policy == RankingPolicyConfig()
+    assert empty_policy.use_scorecard_ranking_inputs is False
+    assert empty_policy.driving_target_minutes == 390
+    assert empty_policy.scorecard_drive_weight == Decimal(50)
+
+    bundle_policy, _, _, _, _, _ = await load_rankings_bundle_db(
+        [_make_driver("Alex")],
+        auth_context=_MGR_CTX,
+        seed_defaults=False,
+        session_factory=session_factory,
+    )
+    assert bundle_policy == RankingPolicyConfig()
+    async with session_factory() as check_db:
+        assert await check_db.get(RankingPolicyConfigORM, 1) is None
+
+    # 2. Historical DB with custom legacy weights and default D-014 policy row
+    async with session_factory() as seed_db:
+        seed_db.add(
+            RankingPolicyConfigORM(
+                id=1,
+                lookback_days=90,
+                updated_by="legacy.mgr@example.com",
+            )
+        )
+        seed_db.add(
+            RankingMetricDefinitionORM(
+                metric_key="legacy_hist_metric",
+                display_name="Legacy Historical",
+                is_builtin=False,
+                is_active=True,
+                weight=82.0,
+                direction=DIRECTION_HIGHER_IS_BETTER,
+                normalization_mode=NORM_MODE_PERCENT_0_100,
+                display_order=1,
+            )
+        )
+        await seed_db.commit()
+
+    hist_policy, hist_metrics, _, _, _, _ = await load_rankings_bundle_db(
+        [_make_driver("Alex")],
+        auth_context=_MGR_CTX,
+        seed_defaults=False,
+        session_factory=session_factory,
+    )
+    assert hist_policy == RankingPolicyConfig(lookback_days=90)
+    assert hist_policy.use_scorecard_ranking_inputs is False
+    assert [(m.metric_key, m.weight) for m in hist_metrics] == [
+        ("legacy_hist_metric", 82.0)
+    ]

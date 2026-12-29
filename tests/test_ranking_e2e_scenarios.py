@@ -1262,6 +1262,7 @@ async def test_e2e_scenario_5_d003_cross_layer_privacy_and_rbac_denial(
             vehicle_id="101",
             raw_shift="Morning",
             reason_context=REDACTED_OPEN_SHIFT_BROADCAST_CONTEXT,
+            today=_CYCLE_START,
             auth_context=_MGR_CTX,
             driver_email_map={
                 "Alice": "alice@example.com",
@@ -1503,3 +1504,628 @@ async def test_e2e_scenario_6_hierarchical_ranking_priority_and_surplus_allocati
     assert t2_w2 <= snaps["Tier2Ace"].eff_max_wkly
     assert t2_w1 >= snaps["Tier2Ace"].hard_min_wkly
     assert t2_w2 >= snaps["Tier2Ace"].hard_min_wkly
+
+
+@pytest.mark.asyncio
+async def test_legacy_9f24a9c_dual_flag_precedence_floor_save_and_quick_log_guards(
+    e2e_sqlite_db: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    """Task 1 regression characterization: dual-flag precedence, 65ee2a2 atomic floor-save rollback, and fee1491 Quick-Log stale-overwrite guard."""
+    from src.attendance_service import AttendanceConflictError
+    from src.state_persistence import _persist_and_sync_state_async
+
+    _engine, session_factory = e2e_sqlite_db
+    fleet = [_make_van("101"), _make_van("102")]
+    drivers = [
+        _make_driver("Alice", min_wkly=3, max_wkly=5, hard_min_wkly=2),
+        _make_driver("Bob", min_wkly=3, max_wkly=5, hard_min_wkly=2),
+        _make_driver("Cara", min_wkly=3, max_wkly=5, hard_min_wkly=2),
+        _make_driver("Dana", min_wkly=3, max_wkly=5, hard_min_wkly=2),
+    ]
+    assignments: list[tuple[int, str, str, str]] = []
+    for day_idx in range(10):
+        assignments.append((day_idx, "101", "Morning", "Alice"))
+        assignments.append((day_idx, "102", "Morning", "Bob"))
+        assignments.append((day_idx, "101", "Afternoon", "Cara"))
+        assignments.append((day_idx, "102", "Afternoon", "Dana"))
+    cd = await _seed_primary_schedule_in_db(
+        session_factory, fleet=fleet, drivers=drivers, assignments_spec=assignments
+    )
+
+    # Make Dana Tier 2 (70% reliability -> eff_max_wkly == hard_min_wkly == 2)
+    for d_i in (0, 1, 2):
+        await _execute_mark_slot_called_out(
+            day_idx=d_i,
+            vehicle_id="102",
+            shift="Afternoon",
+            driver_name="Dana",
+            vacate_to_open=False,
+            is_excused=False,
+            incident_category="unexcused_callout",
+            auth_context=_MGR_CTX,
+        )
+
+    snaps = await compute_live_ranking_snapshots_db(
+        None,
+        drivers,
+        auth_context=_MGR_CTX,
+        as_of_date=_CYCLE_END,
+        session_factory=session_factory,
+    )
+    assert snaps["Dana"].tier == 2
+    assert snaps["Dana"].eff_max_wkly == 2
+
+    # 1. Dual-flag precedence: use_rank_priority_mode=False ignores snapshots (Legacy Fair-Share parity)
+    res_flag_off_with_snaps = FleetScheduleSolver(
+        fleet=fleet,
+        drivers=drivers,
+        system_params=SystemConstraintParams(),
+        cycle_dates=cd,
+        config=SolverConfig(
+            use_rank_priority_mode=False,
+            num_search_workers=1,
+            time_limit_seconds=10.0,
+        ),
+        ranking_snapshots=snaps,
+    ).solve()
+    res_flag_off_no_snaps = FleetScheduleSolver(
+        fleet=fleet,
+        drivers=drivers,
+        system_params=SystemConstraintParams(),
+        cycle_dates=cd,
+        config=SolverConfig(
+            use_rank_priority_mode=False,
+            num_search_workers=1,
+            time_limit_seconds=10.0,
+        ),
+        ranking_snapshots=None,
+    ).solve()
+    assert res_flag_off_with_snaps.status.startswith(("OPTIMAL", "FEASIBLE"))
+    assert res_flag_off_with_snaps.grid_lookup == res_flag_off_no_snaps.grid_lookup
+
+    # Policy enabled=False yields empty snapshots in live gate (dual-flag off), whereas both True caps Tier 2 Dana
+    res_flag_on = FleetScheduleSolver(
+        fleet=fleet,
+        drivers=drivers,
+        system_params=SystemConstraintParams(),
+        cycle_dates=cd,
+        config=SolverConfig(
+            use_rank_priority_mode=True,
+            num_search_workers=1,
+            time_limit_seconds=10.0,
+        ),
+        ranking_snapshots=snaps,
+    ).solve()
+    assert res_flag_on.status.startswith(("OPTIMAL", "FEASIBLE"))
+    dana_w1, dana_w2 = _driver_weekly_counts(res_flag_on, "Dana")
+    assert dana_w1 == 2 and dana_w2 == 2
+
+    # 2. Regression 65ee2a2: Hard Floor edit + invalid ranking value rolls back BOTH atomically
+    edited_drivers = [
+        _make_driver("Alice", min_wkly=3, max_wkly=5, hard_min_wkly=3),
+        *drivers[1:],
+    ]
+    with pytest.raises(ValueError, match="Unknown ranking metric_key"):
+        await _persist_and_sync_state_async(
+            re_solve=False,
+            anchor_ref=False,
+            target_fleet=fleet,
+            target_drivers=edited_drivers,
+            target_sys_params=SystemConstraintParams(),
+            target_cycle_dates=cd,
+            target_config=SolverConfig(use_rank_priority_mode=True),
+            updated_crew_sizes={v.vehicle_id: v.crew_size for v in fleet},
+            updated_driver_qual={
+                d.name: d.two_person_qualified for d in edited_drivers
+            },
+            updated_driver_fill_in={d.name: d.is_fill_in for d in edited_drivers},
+            auth_context=_MGR_CTX,
+            ranking_value_upserts={("Alice", "nonexistent_metric"): 10.0},
+            session_factory=session_factory,
+        )
+    async with session_factory() as check_db:
+        alice_row = (
+            (
+                await check_db.execute(
+                    select(DriverProfileORM).where(DriverProfileORM.name == "Alice")
+                )
+            )
+            .scalars()
+            .one()
+        )
+        assert alice_row.hard_min_wkly == 2
+
+    # 3. Regression fee1491: Quick-Log tardiness rejects duplicate overwrite and stale expected_is_excused
+    td = await _db_record_tardiness(
+        calendar_date_iso=_CYCLE_START.isoformat(),
+        driver_name="Alice",
+        vehicle_id="101",
+        shift_key="Morning",
+        notes="Initial unexcused tardy",
+        is_excused=False,
+        incident_category="unexcused_tardy",
+        auth_context=_MGR_CTX,
+    )
+    with pytest.raises(AttendanceConflictError):
+        await _db_record_tardiness(
+            calendar_date_iso=_CYCLE_START.isoformat(),
+            driver_name="Alice",
+            vehicle_id="101",
+            shift_key="Morning",
+            notes="Duplicate quick-log overwrite attempt",
+            is_excused=True,
+            incident_category="excused_tardy",
+            auth_context=_MGR_CTX,
+        )
+    reclassified = await update_tardiness_excused(
+        record_id=int(td["id"]),
+        is_excused=True,
+        incident_category="excused_tardy",
+        notes="Session A excused",
+        expected_is_excused=False,
+        auth_context=_MGR_CTX,
+    )
+    assert reclassified["isExcused"] is True
+    assert reclassified["incidentCategory"] == "excused_tardy"
+    with pytest.raises(AttendanceConflictError):
+        await update_tardiness_excused(
+            record_id=int(td["id"]),
+            is_excused=False,
+            incident_category="unexcused_tardy",
+            notes="Stale Session B overwrite",
+            expected_is_excused=False,
+            auth_context=_MGR_CTX,
+        )
+
+
+# ==============================================================================
+# SCENARIO 7: Reviewed Scorecard Activation -> Live/Stack Solves -> Deactivation
+# ==============================================================================
+
+
+@pytest.mark.asyncio
+async def test_e2e_scenario_7_scorecard_activation_solver_reversal_and_return_to_legacy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Scenario 7 (real isolated NullPool SQLite + scorecard_comparison + ranking_store +
+    state_persistence + schedule_manager + CP-SAT):
+    1. Off-mode (`use_scorecard_ranking_inputs=False`): legacy custom metric ranks Blair (#1)
+       above Alex (#4); live `_persist_and_sync_state(re_solve=True)` and stacked
+       `build_next_block_schedule_for_stack` both award Blair 5/wk and contested Van 101
+       with ZERO Samsara table SQL queries.
+    2. Reviewed activation (`compute_scorecard_mode_comparison` + `activate_scorecard_ranking_inputs`):
+       scorecard data ranks Alex (#1) above Blair (#4); live and stacked solves immediately
+       reverse seat/van priority so Alex wins 5/wk and contested Van 101, while matching
+       `load_rankings_bundle_db` snapshots identically.
+    3. Deactivation (`deactivate_scorecard_ranking_inputs`): returns cleanly to off-mode with
+       ZERO Samsara queries and exact legacy snapshot/priority parity restored.
+    """
+    from datetime import time as dt_time
+    from datetime import timedelta
+    from decimal import Decimal
+
+    from sqlalchemy.pool import NullPool
+
+    from src.database import (
+        DriverRankingValueORM,
+        RankingMetricDefinitionORM,
+        RankingPolicyConfigORM,
+        SamsaraDriverMappingORM,
+        SamsaraImportBatchORM,
+        SamsaraShiftRecordORM,
+    )
+    from src.models import get_hub_today
+    from src.ranking_engine import BUILTIN_METRIC_ON_TIME
+    from src.ranking_store import (
+        activate_scorecard_ranking_inputs,
+        deactivate_scorecard_ranking_inputs,
+        load_rankings_bundle_db,
+    )
+    from src.schedule_manager import (
+        _refresh_session_cache_from_db,
+        build_next_block_schedule_for_stack,
+    )
+    from src.scorecard_comparison import compute_scorecard_mode_comparison
+    from src.state_persistence import _persist_and_sync_state
+    from tests.conftest import install_thread_isolated_session_state
+
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.delenv("LOCAL_DEV_DATABASE_URL", raising=False)
+    monkeypatch.setenv("DESIGNATED_MANAGER_EMAILS", "fleet.manager@example.com")
+    monkeypatch.setenv("MANAGER_PIN", "246810")
+
+    db_file = tmp_path / "ranking_e2e_scorecard_s7.db"
+    engine = create_async_engine(
+        f"sqlite+aiosqlite:///{db_file.as_posix()}",
+        poolclass=NullPool,
+        future=True,
+    )
+
+    @event.listens_for(engine.sync_engine, "connect")
+    def _enable_fks(dbapi_conn: Any, _conn_rec: Any) -> None:
+        cur = dbapi_conn.cursor()
+        cur.execute("PRAGMA foreign_keys=ON")
+        cur.execute("PRAGMA busy_timeout=5000")
+        cur.close()
+
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+
+    factory = async_sessionmaker(
+        bind=engine,
+        class_=AsyncSession,
+        expire_on_commit=False,
+        autoflush=False,
+    )
+    reset_engine_cache()
+    db_mod.engine = engine
+    db_mod._session_factory = factory
+    db_mod._session_factory_engine = engine
+    db_mod._db_initialized = True
+
+    sql_log: list[str] = []
+
+    def _sql_listener(
+        _conn: Any,
+        _cursor: Any,
+        statement: str,
+        _params: Any,
+        _context: Any,
+        _executemany: bool,
+    ) -> None:
+        sql_log.append(statement)
+
+    event.listen(engine.sync_engine, "before_cursor_execute", _sql_listener)
+    try:
+        today = get_hub_today()
+        this_sunday = today - timedelta(days=(today.weekday() + 1) % 7)
+        primary_start = this_sunday - timedelta(days=14)
+        next_start = this_sunday + timedelta(days=7)
+
+        fleet = [_make_van("101"), _make_van("102")]
+        drivers = [
+            _make_driver(
+                "Alex",
+                preferred_vehicles=["101"],
+                available_weekdays={0, 1, 2, 3, 4},
+            ),
+            _make_driver(
+                "Blair",
+                preferred_vehicles=["101"],
+                available_weekdays={0, 1, 2, 3, 4},
+            ),
+            _make_driver(
+                "Cara",
+                preferred_vehicles=["102"],
+                available_weekdays={2, 3, 4, 5, 6},
+            ),
+            _make_driver(
+                "Dana",
+                preferred_vehicles=["102"],
+                available_weekdays={0, 1, 4, 5, 6},
+            ),
+            _make_driver(
+                "Evan",
+                shift_type="Afternoon",
+                preferred_vehicles=["101"],
+                available_weekdays={0, 1, 2, 3, 4},
+            ),
+            _make_driver(
+                "Fran",
+                shift_type="Afternoon",
+                preferred_vehicles=["101"],
+                available_weekdays={0, 1, 2, 3, 4},
+            ),
+            _make_driver(
+                "Gabe",
+                shift_type="Afternoon",
+                preferred_vehicles=["102"],
+                available_weekdays={2, 3, 4, 5, 6},
+            ),
+            _make_driver(
+                "Hana",
+                shift_type="Afternoon",
+                preferred_vehicles=["102"],
+                available_weekdays={0, 1, 4, 5, 6},
+            ),
+        ]
+        cd = CycleDateConfig(week1_start=primary_start, cycle_length_days=14)
+        cfg = SolverConfig(
+            use_rank_priority_mode=True,
+            num_search_workers=1,
+            time_limit_seconds=10.0,
+            preserve_existing_schedule=False,
+        )
+        assignments_spec: list[tuple[int, str, str, str]] = []
+        for day_idx in range(14):
+            m_pair = ("Alex", "Cara") if day_idx % 2 == 0 else ("Blair", "Dana")
+            a_pair = ("Evan", "Gabe") if day_idx % 2 == 0 else ("Fran", "Hana")
+            assignments_spec.append((day_idx, "101", "Morning", m_pair[0]))
+            assignments_spec.append((day_idx, "102", "Morning", m_pair[1]))
+            assignments_spec.append((day_idx, "101", "Afternoon", a_pair[0]))
+            assignments_spec.append((day_idx, "102", "Afternoon", a_pair[1]))
+
+        await _seed_primary_schedule_in_db(
+            factory,
+            fleet=fleet,
+            drivers=drivers,
+            assignments_spec=assignments_spec,
+            cycle_dates=cd,
+            config=cfg,
+        )
+        now_utc = datetime.now(UTC)
+        async with factory() as db:
+            db.add(
+                RankingPolicyConfigORM(
+                    id=1,
+                    enabled=True,
+                    tier1_reliability_threshold=95.0,
+                    tier2_floor_reliability_pct=70.0,
+                    tardy_weight=0.5,
+                    lookback_days=60,
+                    min_scheduled_shifts_for_tier2=5,
+                    legacy_review_acknowledged=True,
+                    use_scorecard_ranking_inputs=False,
+                    driving_target_minutes=390,
+                    min_performance_shifts=3,
+                    morning_shift_start_time=dt_time(6, 0),
+                    afternoon_shift_start_time=dt_time(14, 30),
+                    shift_midpoint_cutoff_time=dt_time(12, 0),
+                    short_shift_display_minutes=360,
+                    scorecard_drive_weight=Decimal("50.0000"),
+                    scorecard_on_time_weight=Decimal("30.0000"),
+                    scorecard_speed_weight=Decimal("20.0000"),
+                    scorecard_target_weight=Decimal("0.0000"),
+                    scorecard_incomplete_weight=Decimal("0.0000"),
+                    updated_by="fleet.manager@example.com",
+                    updated_at=now_utc,
+                )
+            )
+            db.add_all(
+                [
+                    RankingMetricDefinitionORM(
+                        metric_key="legacy_quality",
+                        display_name="Legacy Quality",
+                        is_builtin=False,
+                        is_active=True,
+                        weight=70.0,
+                        direction=DIRECTION_HIGHER_IS_BETTER,
+                        normalization_mode=NORM_MODE_PERCENT_0_100,
+                        display_order=1,
+                    ),
+                    RankingMetricDefinitionORM(
+                        metric_key=BUILTIN_METRIC_ON_TIME,
+                        display_name="On-Time Arrival %",
+                        is_builtin=True,
+                        is_active=True,
+                        weight=30.0,
+                        direction=DIRECTION_HIGHER_IS_BETTER,
+                        normalization_mode=NORM_MODE_PERCENT_0_100,
+                        display_order=2,
+                    ),
+                ]
+            )
+            await db.flush()
+            for d_name, val in (
+                ("Blair", 98.0),
+                ("Cara", 70.0),
+                ("Dana", 50.0),
+                ("Alex", 20.0),
+                ("Fran", 96.0),
+                ("Gabe", 72.0),
+                ("Hana", 52.0),
+                ("Evan", 22.0),
+            ):
+                db.add(
+                    DriverRankingValueORM(
+                        driver_name=d_name,
+                        metric_key="legacy_quality",
+                        numeric_value=val,
+                        updated_by="fleet.manager@example.com",
+                        updated_at=now_utc,
+                    )
+                )
+            batch = SamsaraImportBatchORM(
+                status="committed",
+                window_start_date=primary_start,
+                window_end_date=primary_start + timedelta(days=13),
+                source_basenames_json=["summary.csv", "shifts.csv"],
+                file_sha256_hashes_json={
+                    "summary.csv": "sha-e2e-s7-sum",
+                    "shifts.csv": "sha-e2e-s7-shf",
+                },
+                content_set_digest="digest-e2e-s7",
+                preview_digest="preview-e2e-s7",
+                inserted_shift_count=32,
+                updated_shift_count=0,
+                unchanged_shift_count=0,
+                skipped_shift_count=0,
+                actor="fleet.manager@example.com",
+                created_at=now_utc,
+                committed_at=now_utc,
+                version=1,
+            )
+            db.add(batch)
+            await db.flush()
+            for d_name, (drv_min, spd_sec) in (
+                ("Alex", (390, 20)),
+                ("Cara", (370, 200)),
+                ("Dana", (350, 400)),
+                ("Blair", (300, 800)),
+                ("Evan", (390, 20)),
+                ("Gabe", (370, 200)),
+                ("Hana", (350, 400)),
+                ("Fran", (300, 800)),
+            ):
+                db.add(
+                    SamsaraDriverMappingORM(
+                        source_key=f"name:{d_name.lower()}",
+                        source_label=d_name,
+                        scheduler_driver_name=d_name,
+                        actor="fleet.manager@example.com",
+                    )
+                )
+                for s_idx in range(4):
+                    s_date = primary_start + timedelta(days=s_idx + 1)
+                    db.add(
+                        SamsaraShiftRecordORM(
+                            canonical_driver_key=f"scheduler:{d_name.lower()}",
+                            shift_date=s_date,
+                            driving_seconds=drv_min * 60,
+                            break_seconds=30 * 60,
+                            speeding_seconds=spd_sec,
+                            on_duty_seconds=(drv_min + 60) * 60,
+                            speed_tracked_seconds=20_000,
+                            duty_record_incomplete=False,
+                            quality_codes_json=[],
+                            samsara_shift_id=f"SH-E2E-S7-{d_name.upper()}-{s_idx}",
+                            natural_shift_key=f"nat:e2e7:{d_name.lower()}:{s_date.isoformat()}:1",
+                            source_import_batch_id=batch.id,
+                            last_updated_batch_id=batch.id,
+                            version=1,
+                        )
+                    )
+            await db.commit()
+
+        state = install_thread_isolated_session_state(
+            monkeypatch,
+            {
+                SESSION_MANAGER_EMAIL_KEY: "fleet.manager@example.com",
+                "db_read_error": False,
+            },
+            fail_on_foreign_write=True,
+        )
+        _refresh_session_cache_from_db(auth_context=_MGR_CTX)
+
+        # 1. Off-mode solve: 0 Samsara SQL, Blair (#1) wins 5/wk + Van 101 over Alex (#4)
+        sql_log.clear()
+        off_stack = build_next_block_schedule_for_stack(
+            state.schedule_result,
+            next_start,
+            sync_30d_and_boosts=False,
+            solve_immediately=True,
+            auth_context=_MGR_CTX,
+        )
+        assert not any("samsara_shift_records" in s.lower() for s in sql_log)
+        assert _driver_weekly_counts(off_stack, "Blair") == (5, 5)
+        assert sum(_driver_weekly_counts(off_stack, "Blair")) > sum(
+            _driver_weekly_counts(off_stack, "Alex")
+        )
+        off_contested = [
+            t
+            for t in range(14)
+            if is_worked_driver_lookup_entry(
+                off_stack.driver_lookup.get(("Blair", t), ("OFF", "—"))
+            )
+            and is_worked_driver_lookup_entry(
+                off_stack.driver_lookup.get(("Alex", t), ("OFF", "—"))
+            )
+        ]
+        assert len(off_contested) >= 1
+        for t in off_contested:
+            assert off_stack.driver_lookup[("Blair", t)][1] == "101"
+
+        # 2. Reviewed activation -> scorecard mode reverses (Alex, Blair) priority!
+        shadow = await compute_scorecard_mode_comparison(
+            drivers, auth_context=_MGR_CTX, session_factory=factory
+        )
+        act_res = await activate_scorecard_ranking_inputs(
+            drivers,
+            reviewed_fingerprint=shadow.comparison_fingerprint,
+            auth_context=_MGR_CTX,
+            event_id="evt-e2e-s7-act",
+            session_factory=factory,
+        )
+        assert act_res.policy.use_scorecard_ranking_inputs is True
+        _, _, _, _, _, snaps_on = await load_rankings_bundle_db(
+            drivers, auth_context=_MGR_CTX, seed_defaults=False, session_factory=factory
+        )
+        assert snaps_on["Alex"].final_shift_rank == 1
+        assert snaps_on["Blair"].final_shift_rank == 4
+
+        sql_log.clear()
+        on_stack = build_next_block_schedule_for_stack(
+            state.schedule_result,
+            next_start,
+            sync_30d_and_boosts=False,
+            solve_immediately=True,
+            auth_context=_MGR_CTX,
+        )
+        assert any("samsara_shift_records" in s.lower() for s in sql_log)
+        assert _driver_weekly_counts(on_stack, "Alex") == (5, 5)
+        assert sum(_driver_weekly_counts(on_stack, "Alex")) > sum(
+            _driver_weekly_counts(on_stack, "Blair")
+        )
+        on_contested = [
+            t
+            for t in range(14)
+            if is_worked_driver_lookup_entry(
+                on_stack.driver_lookup.get(("Alex", t), ("OFF", "—"))
+            )
+            and is_worked_driver_lookup_entry(
+                on_stack.driver_lookup.get(("Blair", t), ("OFF", "—"))
+            )
+        ]
+        assert len(on_contested) >= 1
+        for t in on_contested:
+            assert on_stack.driver_lookup[("Alex", t)][1] == "101"
+
+        # Live primary solve also follows enabled-mode scorecard order
+        _persist_and_sync_state(
+            re_solve=True,
+            anchor_ref=False,
+            config_update=cfg,
+            auth_context=_MGR_CTX,
+        )
+        assert _driver_weekly_counts(state.schedule_result, "Alex") == (5, 5)
+        live_contested = [
+            t
+            for t in range(14)
+            if is_worked_driver_lookup_entry(
+                state.schedule_result.driver_lookup.get(("Alex", t), ("OFF", "—"))
+            )
+            and is_worked_driver_lookup_entry(
+                state.schedule_result.driver_lookup.get(("Blair", t), ("OFF", "—"))
+            )
+        ]
+        assert len(live_contested) >= 1
+        for t in live_contested:
+            assert state.schedule_result.driver_lookup[("Alex", t)][1] == "101"
+
+        # 3. Deactivation cleanly restores off-mode priority with 0 Samsara SQL
+        deact_res = await deactivate_scorecard_ranking_inputs(
+            auth_context=_MGR_CTX,
+            drivers=drivers,
+            event_id="evt-e2e-s7-deact",
+            session_factory=factory,
+        )
+        assert deact_res.policy.use_scorecard_ranking_inputs is False
+        sql_log.clear()
+        restored_stack = build_next_block_schedule_for_stack(
+            state.schedule_result,
+            next_start,
+            sync_30d_and_boosts=False,
+            solve_immediately=True,
+            auth_context=_MGR_CTX,
+        )
+        assert not any("samsara_shift_records" in s.lower() for s in sql_log)
+        assert _driver_weekly_counts(restored_stack, "Blair") == (5, 5)
+        restored_contested = [
+            t
+            for t in range(14)
+            if is_worked_driver_lookup_entry(
+                restored_stack.driver_lookup.get(("Blair", t), ("OFF", "—"))
+            )
+            and is_worked_driver_lookup_entry(
+                restored_stack.driver_lookup.get(("Alex", t), ("OFF", "—"))
+            )
+        ]
+        assert len(restored_contested) >= 1
+        for t in restored_contested:
+            assert restored_stack.driver_lookup[("Blair", t)][1] == "101"
+    finally:
+        event.remove(engine.sync_engine, "before_cursor_execute", _sql_listener)
+        reset_engine_cache()
+        await engine.dispose()

@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Sequence
+from datetime import UTC, date, datetime, time
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 import streamlit as st
@@ -44,11 +46,13 @@ from src.models import (
     MAX_CONSECUTIVE_DAYS_LIMIT,
     DriverProfile,
     ScheduleResult,
+    get_hub_today,
     normalize_driver_name,
 )
 from src.schedule_diff import ScheduleDiffReport
 from src.swap_routes import (
     UNEXCUSED_CALLOUT_CATEGORY,
+    AttendanceConflictError,
     SwapConflictError,
     _execute_mark_slot_called_out,
 )
@@ -61,6 +65,78 @@ from src.ui.swap_portal_tab import (
 )
 
 logger = logging.getLogger(__name__)
+_PACIFIC_TZ = ZoneInfo("America/Los_Angeles")
+
+
+def _parse_optional_non_negative_int(
+    raw_value: str | None,
+    *,
+    field_label: str,
+) -> tuple[int | None, str | None]:
+    """Parses an optional non-negative integer input (`''` -> `None`, `'0'` -> `0`)."""
+    if raw_value is None:
+        return None, None
+    cleaned = str(raw_value).strip()
+    if not cleaned:
+        return None, None
+    if cleaned.startswith("+"):
+        cleaned = cleaned[1:].strip()
+    if not cleaned.isascii() or not cleaned.isdigit():
+        return (
+            None,
+            f"{field_label} must be a whole number >= 0 (or leave blank if unknown).",
+        )
+    return int(cleaned), None
+
+
+def _parse_optional_shift_clock_time(
+    raw_value: str | None,
+    *,
+    calendar_date_iso: str,
+    field_label: str,
+) -> tuple[datetime | None, str | None]:
+    """Parses an optional HH:MM (Pacific) or tz-aware ISO datetime into UTC."""
+    if raw_value is None:
+        return None, None
+    cleaned = str(raw_value).strip()
+    if not cleaned:
+        return None, None
+    if "T" in cleaned or " " in cleaned:
+        iso_candidate = f"{cleaned[:-1]}+00:00" if cleaned.endswith("Z") else cleaned
+        try:
+            parsed_dt = datetime.fromisoformat(iso_candidate)
+        except ValueError:
+            return (
+                None,
+                f"{field_label} must be in HH:MM 24-hour format (e.g. 06:15) or leave blank.",
+            )
+        if parsed_dt.tzinfo is None or parsed_dt.utcoffset() is None:
+            return (
+                None,
+                f"{field_label} must include a timezone or use HH:MM 24-hour Pacific format.",
+            )
+        return parsed_dt.astimezone(UTC), None
+    if ":" not in cleaned:
+        return (
+            None,
+            f"{field_label} must be in HH:MM 24-hour format (e.g. 06:15) or leave blank.",
+        )
+    try:
+        parsed_time = time.fromisoformat(cleaned)
+        shift_date = date.fromisoformat(str(calendar_date_iso)[:10])
+    except ValueError:
+        return (
+            None,
+            f"{field_label} must be in HH:MM 24-hour format (e.g. 06:15) or leave blank.",
+        )
+    if parsed_time.tzinfo is not None:
+        return (
+            None,
+            f"{field_label} must be in HH:MM 24-hour format (e.g. 06:15) or leave blank.",
+        )
+    local_dt = datetime.combine(shift_date, parsed_time, tzinfo=_PACIFIC_TZ)
+    return local_dt.astimezone(UTC), None
+
 
 PENDING_PICKUP_EVENT_KEY: str = "_iboard_pending_pickup"
 PENDING_LIVE_EDIT_KEY: str = "_iboard_pending_live_edit"
@@ -184,6 +260,7 @@ def _render_open_shift_pickup_body(
     published_blocks: list[tuple[str, str, ScheduleResult, bool]] | None = None,
     key_prefix: str = "iboard",
     flash_notice_target: str | None = None,
+    today: date | None = None,
 ) -> None:
     """
     Renders the Driver PIN–gated open-shift pickup confirmation workflow (`D-009`).
@@ -216,6 +293,15 @@ def _render_open_shift_pickup_body(
         f"**Target Shift:** {day_lbl} (Week {wk_num}, `{iso_dt}`) • "
         f"**Van {slot.vehicle_id}** • `{slot.shift_key}`"
     )
+
+    active_today = today if today is not None else get_hub_today()
+    if iso_dt and iso_dt[:10] < active_today.isoformat():
+        st.session_state.pop(PENDING_PICKUP_EVENT_KEY, None)
+        st.error(
+            f"Cannot pick up past-date shift on {day_lbl} ({iso_dt[:10]}). "
+            f"Only today ({active_today.isoformat()}) or future open shifts can be claimed."
+        )
+        return
 
     session_drivers = st.session_state.get("drivers")
     active_roster = _resolve_active_roster_names(
@@ -275,6 +361,7 @@ def _render_open_shift_pickup_body(
             driver_name=selected_driver,
             auth_context=auth_ctx,
             all_blocks=published_blocks,
+            today=active_today,
         )
     except AuthorizationError as exc:
         st.error(str(exc))
@@ -365,6 +452,7 @@ def _render_open_shift_pickup_body(
                     notes=notes,
                     auth_context=auth_ctx,
                     all_blocks=published_blocks,
+                    today=active_today,
                 )
             )
         except AuthorizationError as exc:
@@ -636,11 +724,14 @@ def _render_attendance_quick_log_body(
     key_prefix: str = "iboard",
     flash_notice_target: str | None = None,
     auth_context: AuthContext | None | object = _UNSET_AUTH_CONTEXT,
+    board_mode: str = "manager_live_edit",
+    has_staged_edits: bool = False,
 ) -> None:
     """
     Renders the Manager-only Live Master Board attendance quick-log workflow (`A6`/`A9`).
-    Enforces server-side `require_manager`, `db_read_error` lockout, excused/unexcused
-    classification parity, and `D-003` redacted open-shift broadcast emails.
+    Enforces server-side `require_manager`, `db_read_error` lockout, live-only mode and
+    no-staged-edits guards, excused/unexcused classification parity, optional timing
+    validation, and `D-003` redacted open-shift broadcast emails.
     """
     if auth_context is _UNSET_AUTH_CONTEXT:
         resolved_auth: AuthContext | None = get_current_auth_context()
@@ -662,6 +753,19 @@ def _render_attendance_quick_log_body(
         st.error(
             "Database is currently in read-only degraded mode. "
             "Attendance quick-log is disabled until connectivity is restored."
+        )
+        return
+
+    if board_mode != "manager_live_edit":
+        st.error(
+            "Attendance quick-log is only available on the Live Master Schedule "
+            "(disabled in Draft and Past Schedule views)."
+        )
+        return
+
+    if has_staged_edits or bool(st.session_state.get(PENDING_LIVE_EDIT_KEY)):
+        st.error(
+            "Apply or discard staged live schedule edits before logging an attendance incident."
         )
         return
 
@@ -726,6 +830,43 @@ def _render_attendance_quick_log_body(
             )
             or ""
         )
+        with st.expander(
+            "⏱️ Optional Timing Details (Leave Blank for Fast Quick-Log)",
+            expanded=False,
+        ):
+            t_col1, t_col2 = st.columns(2)
+            with t_col1:
+                notice_raw = str(
+                    st.text_input(
+                        "Call-Out Notice (min, optional):",
+                        value="",
+                        placeholder="e.g. 45 or 0",
+                        key=f"{widget_prefix}_notice_min",
+                    )
+                    or ""
+                )
+            with t_col2:
+                co_sched_start_raw = str(
+                    st.text_input(
+                        "Scheduled Start (HH:MM PT, optional):",
+                        value="",
+                        placeholder="e.g. 06:00",
+                        key=f"{widget_prefix}_sched_start",
+                    )
+                    or ""
+                )
+            _, inline_notice_err = _parse_optional_non_negative_int(
+                notice_raw, field_label="Call-Out Notice (min)"
+            )
+            _, inline_co_sched_err = _parse_optional_shift_clock_time(
+                co_sched_start_raw,
+                calendar_date_iso=iso_dt or event.iso_date,
+                field_label="Scheduled Start",
+            )
+            if inline_notice_err:
+                st.warning(inline_notice_err)
+            if inline_co_sched_err:
+                st.warning(inline_co_sched_err)
 
         btn_col1, btn_col2 = st.columns(2)
         with btn_col1:
@@ -750,6 +891,17 @@ def _render_attendance_quick_log_body(
             return
 
         if submit_clicked:
+            parsed_notice, notice_err = _parse_optional_non_negative_int(
+                notice_raw, field_label="Call-Out Notice (min)"
+            )
+            parsed_co_sched, co_sched_err = _parse_optional_shift_clock_time(
+                co_sched_start_raw,
+                calendar_date_iso=iso_dt or event.iso_date,
+                field_label="Scheduled Start",
+            )
+            if notice_err or co_sched_err:
+                st.error(notice_err or co_sched_err or "Invalid timing input.")
+                return
             try:
                 run_async(
                     _execute_mark_slot_called_out(
@@ -762,12 +914,17 @@ def _render_attendance_quick_log_body(
                         notes=notes,
                         is_excused=is_excused,
                         incident_category=incident_category,
+                        scheduled_start_time=parsed_co_sched,
+                        notice_minutes=parsed_notice,
                         auth_context=auth_ctx,
                     )
                 )
             except AuthorizationError as exc:
                 st.error(str(exc))
                 return
+            except AttendanceConflictError as exc:
+                _sync_session_schedule_from_db(auth_context=auth_ctx)
+                st.session_state[error_key] = str(exc)
             except (LookupError, ValueError) as exc:
                 st.session_state[error_key] = str(exc)
             except (
@@ -843,16 +1000,6 @@ def _render_attendance_quick_log_body(
         is_excused_tardy, tardy_category = _TARDY_CLASSIFICATION_OPTIONS.get(
             selected_tardy_class, (False, UNEXCUSED_TARDY_CATEGORY)
         )
-        minutes_late = int(
-            st.number_input(
-                "Minutes Late (optional):",
-                min_value=0,
-                max_value=480,
-                value=10,
-                step=5,
-                key=f"{widget_prefix}_mins_late",
-            )
-        )
         notes = str(
             st.text_input(
                 "Manager Notes (internal only):",
@@ -862,15 +1009,62 @@ def _render_attendance_quick_log_body(
             )
             or ""
         )
-        clean_notes = notes.strip()
-        if minutes_late > 0:
-            combined_notes = (
-                f"{minutes_late} min late — {clean_notes}"
-                if clean_notes
-                else f"{minutes_late} min late"
+        with st.expander(
+            "⏱️ Optional Timing Details (Leave Blank for Fast Quick-Log)",
+            expanded=False,
+        ):
+            td_c1, td_c2, td_c3 = st.columns(3)
+            with td_c1:
+                td_sched_start_raw = str(
+                    st.text_input(
+                        "Scheduled Start (HH:MM PT, optional):",
+                        value="",
+                        placeholder="e.g. 06:00",
+                        key=f"{widget_prefix}_sched_start",
+                    )
+                    or ""
+                )
+            with td_c2:
+                td_actual_arrival_raw = str(
+                    st.text_input(
+                        "Actual Arrival (HH:MM PT, optional):",
+                        value="",
+                        placeholder="e.g. 06:15",
+                        key=f"{widget_prefix}_actual_arrival",
+                    )
+                    or ""
+                )
+            with td_c3:
+                td_mins_late_raw = str(
+                    st.text_input(
+                        "Minutes Late (optional):",
+                        value="",
+                        placeholder="e.g. 15 or 0",
+                        key=f"{widget_prefix}_mins_late",
+                    )
+                    or ""
+                )
+            td_inline_iso = iso_dt or event.iso_date
+            _, inline_td_sched_err = _parse_optional_shift_clock_time(
+                td_sched_start_raw,
+                calendar_date_iso=td_inline_iso,
+                field_label="Scheduled Start",
             )
-        else:
-            combined_notes = clean_notes
+            _, inline_td_arr_err = _parse_optional_shift_clock_time(
+                td_actual_arrival_raw,
+                calendar_date_iso=td_inline_iso,
+                field_label="Actual Arrival",
+            )
+            _, inline_td_min_err = _parse_optional_non_negative_int(
+                td_mins_late_raw,
+                field_label="Minutes Late",
+            )
+            if inline_td_sched_err:
+                st.warning(inline_td_sched_err)
+            if inline_td_arr_err:
+                st.warning(inline_td_arr_err)
+            if inline_td_min_err:
+                st.warning(inline_td_min_err)
 
         btn_col1, btn_col2 = st.columns(2)
         with btn_col1:
@@ -895,10 +1089,40 @@ def _render_attendance_quick_log_body(
             return
 
         if submit_clicked:
+            td_iso_date = iso_dt or event.iso_date
+            parsed_td_sched, td_sched_err = _parse_optional_shift_clock_time(
+                td_sched_start_raw,
+                calendar_date_iso=td_iso_date,
+                field_label="Scheduled Start",
+            )
+            parsed_td_arr, td_arr_err = _parse_optional_shift_clock_time(
+                td_actual_arrival_raw,
+                calendar_date_iso=td_iso_date,
+                field_label="Actual Arrival",
+            )
+            parsed_td_min, td_min_err = _parse_optional_non_negative_int(
+                td_mins_late_raw,
+                field_label="Minutes Late",
+            )
+            first_td_err = td_sched_err or td_arr_err or td_min_err
+            if first_td_err:
+                st.error(first_td_err)
+                return
+
+            clean_notes = notes.strip()
+            if parsed_td_min is not None and parsed_td_min > 0:
+                combined_notes = (
+                    f"{parsed_td_min} min late — {clean_notes}"
+                    if clean_notes
+                    else f"{parsed_td_min} min late"
+                )
+            else:
+                combined_notes = clean_notes
+
             try:
-                run_async(
+                td_saved = run_async(
                     _db_record_tardiness(
-                        calendar_date_iso=iso_dt or event.iso_date,
+                        calendar_date_iso=td_iso_date,
                         driver_name=clean_driver,
                         vehicle_id=event.slot.vehicle_id,
                         shift_key=event.slot.shift_key,
@@ -908,6 +1132,9 @@ def _render_attendance_quick_log_body(
                         notes=combined_notes,
                         is_excused=is_excused_tardy,
                         incident_category=tardy_category,
+                        scheduled_start_time=parsed_td_sched,
+                        actual_arrival_time=parsed_td_arr,
+                        minutes_late=parsed_td_min,
                         auth_context=auth_ctx,
                     )
                 )
@@ -933,7 +1160,16 @@ def _render_attendance_quick_log_body(
             else:
                 st.session_state.pop(error_key, None)
                 st.session_state.pop(PENDING_ATTENDANCE_EVENT_KEY, None)
-                late_suffix = f" ({minutes_late} min late)" if minutes_late > 0 else ""
+                saved_mins = (
+                    td_saved.get("minutesLate")
+                    if isinstance(td_saved, dict)
+                    else parsed_td_min
+                )
+                late_suffix = (
+                    f" ({saved_mins} min late)"
+                    if isinstance(saved_mins, int) and saved_mins > 0
+                    else ""
+                )
                 st.session_state[
                     board_flash_notice_key(flash_notice_target or key_prefix)
                 ] = (
@@ -1021,6 +1257,8 @@ __all__ = [
     "_attendance_error_key",
     "_live_edit_conflict_key",
     "_notify_affected_drivers_of_live_edits",
+    "_parse_optional_non_negative_int",
+    "_parse_optional_shift_clock_time",
     "_pickup_conflict_key",
     "_render_attendance_quick_log_body",
     "_render_live_edit_review_body",
