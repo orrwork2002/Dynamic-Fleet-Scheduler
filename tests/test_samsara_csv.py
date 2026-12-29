@@ -169,7 +169,7 @@ def test_header_signature_detection_ignores_filenames_and_handles_bom_reordering
         "Shifts with <4:00 driving": "0",
         "Data notes": "Note, with comma",
         "Driver ID": "DRV-01",
-        "Custom Fleet Tag": "Seattle-North",
+        "Custom Fleet Tag": "Fleet-North",
     }
     c1_bytes = _make_csv_bytes(
         c1_headers, [[c1_row_map[h] for h in c1_headers]], bom=True

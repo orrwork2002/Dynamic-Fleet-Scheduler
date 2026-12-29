@@ -6,7 +6,7 @@
 
 ## 1. Repository Baseline & Current State (Verified)
 
-- **Target Repository:** `c:\Dynamic-Fleet-Scheduler-local\Dynamic-Fleet-Scheduler-local` *(do NOT edit `c:\Seattle-Hub-Scheduler-dev`, which is an older non-git copy)*.
+- **Target Repository:** `Dynamic-Fleet-Scheduler` *(primary git repository checkout)*.
 - **Git Baseline:** `main` @ `9f24a9c` (`Merge branch 'feat/hierarchical-driver-ranking' into main`), clean working tree.
 - **Recommended Feature Branch:** `feat/driver-performance-scorecards` (cut from `main`; archive current `docs/ROADMAP.md` and `docs/HANDOFF.md` into `docs/archive/` before replacing them for this milestone, matching prior `interactive-board` waves).
 - **Alembic Baseline:** Head revision is `0004_driver_rankings_and_excused` (`alembic/versions/0004_driver_rankings_and_excused_attendance.py`). The new schema migration must be `0005_...` with `down_revision = "0004_driver_rankings_and_excused"`.
@@ -103,7 +103,7 @@ All branches below were explicitly reviewed and confirmed by the owner on **2026
 
 ### `D-014e` — Missing Samsara Duty Logs vs. Short / Incomplete Operational Shifts
 - **Clean two-concept separation (zero telemetry inference, zero double-counting, zero forced import admin):**
-  1. **Incomplete Duty / Telemetry Record (`duty_record_incomplete`):** Set when `Total on-duty duration` (or `On-duty start time` / `Off-duty time`) is missing/blank or flagged in Samsara `Data notes`. Excludes that shift **only** from `Avg on-duty duration` (reproducing `n=99` out of `104` in the Seattle fixture), keeps it in `Avg drive time` (`n=104`), displays a subtle `"Duty log incomplete"` tag + data note, and incurs **zero ranking penalty** and zero forced manager action.
+  1. **Incomplete Duty / Telemetry Record (`duty_record_incomplete`):** Set when `Total on-duty duration` (or `On-duty start time` / `Off-duty time`) is missing/blank or flagged in Samsara `Data notes`. Excludes that shift **only** from `Avg on-duty duration` (reproducing `n=99` out of `104` in the 104-shift fixture), keeps it in `Avg drive time` (`n=104`), displays a subtle `"Duty log incomplete"` tag + data note, and incurs **zero ranking penalty** and zero forced manager action.
   2. **Short / Incomplete Operational Shifts:**
      - Unexcused short shifts naturally lower **Avg Driving Duration** (no redundant separate penalty by default).
      - Legitimate interruptions (vehicle failure, weather, mandatory meeting, training, management-directed stop, safety/fatigue early return) are logged as **Excused Manual Exceptions** which exclude that shift from **Adjusted Avg Drive Time** (and Adjusted Target %), while **Raw** metrics stay visible side-by-side.

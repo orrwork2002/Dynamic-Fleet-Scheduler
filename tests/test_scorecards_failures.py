@@ -1629,7 +1629,7 @@ def test_41b_original_swarm_regression_oracles_matrix_rollback_and_two_session_q
 ) -> None:
     """Replays both original `swarm_regression.py` oracles against real `app.py` (D-014a 9-tab UI).
 
-    Note: The external `C:\\workspace\\swarm-review-dec22\\swarm_regression.py` script checks
+    Note: The external `swarm_regression.py` regression script checks
     `ranking_add_metric_key` directly on login before switching Tab 9's `perf_active_subview`
     radio from `"Hub Overview"` to `"Performance & Ranking Config"`. This test preserves both
     original behavioral oracles verbatim after navigating to `"Performance & Ranking Config"`:

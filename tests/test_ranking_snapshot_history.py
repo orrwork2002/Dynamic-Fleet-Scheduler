@@ -287,7 +287,7 @@ async def _seed_fleet_fixture(
                         on_duty_seconds=27000,
                         speed_tracked_seconds=23400,
                         duty_record_incomplete=False,
-                        data_notes_sanitized="1234 Elm St Seattle WA CANARY_ADDR_555",
+                        data_notes_sanitized="1234 Elm St Example City WA CANARY_ADDR_555",
                         source_import_batch_id=batch.id,
                         last_updated_batch_id=batch.id,
                     )
