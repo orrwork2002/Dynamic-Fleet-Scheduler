@@ -76,16 +76,16 @@ IF a caller lacks explicit Dispatch Manager authorization (`auth_context` is `No
 #### Scenario: Private notes and addresses scrubbed from outputs
 - **GIVEN** a `call_out_records` row containing sensitive medical notes and a CSV 2 row containing a street address
 - **WHEN** Check 1 emits a `YELLOW` cross-check issue and the batch is previewed or committed
-- **THEN** neither the private call-out note nor the street address appears in any `PreviewIssue`, display row, log entry, or batch `reconciliation_summary_json`
+- **THEN** neither the private call-out note nor the street address appears in any `PreviewIssue`, display row, log entry, or batch `reconciliation_json`
 
 ### R-SAMSARA-SCHEDULE-CROSSCHECK-5: Sanitized Batch Receipt Cross-Check Counts
 
-WHEN a Samsara import batch commits atomically via `src/samsara_import_service.py`, the system SHALL record sanitized aggregate cross-check counts (`driving_on_absence_count` and `missing_samsara_count`) inside `SamsaraImportBatchORM.reconciliation_summary_json` with zero database schema migrations and zero driver PII.
+WHEN a Samsara import batch commits atomically via `src/samsara_import_service.py`, the system SHALL record sanitized aggregate cross-check counts (`driving_on_absence_count` and `missing_samsara_count`) inside `SamsaraImportBatchORM.reconciliation_json` with zero database schema migrations and zero driver PII.
 
 #### Scenario: Committed batch records sanitized cross-check counters
 - **GIVEN** a reviewed preview with acknowledged cross-check issues (e.g., 1 Check 1 and 2 Check 2 warnings)
 - **WHEN** the manager commits the batch
-- **THEN** `SamsaraImportBatchORM.reconciliation_summary_json["schedule_cross_check_counts"]` stores `{"driving_on_absence_count": 1, "missing_samsara_count": 2}` with no driver names, notes, or addresses
+- **THEN** `SamsaraImportBatchORM.reconciliation_json["schedule_cross_check_counts"]` stores `{"driving_on_absence_count": 1, "missing_samsara_count": 2}` with no driver names, notes, or addresses
 - **AND** existing 104-shift fixture commit and reversal parity remains unchanged
 
 ### R-SAMSARA-SCHEDULE-CROSSCHECK-6: De-Duplicated Cross-Check Preview UI and Quick Follow-Up Shortcuts

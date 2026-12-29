@@ -76,6 +76,8 @@ from src.samsara_import_store import (
     stage_shift_records_and_revisions_in_session,
 )
 from src.samsara_preview import (
+    ISSUE_CODE_SAMSARA_ON_ABSENCE,
+    ISSUE_CODE_SCHEDULED_MISSING_SAMSARA,
     ReconciledImportProposal,
     SamsaraImportPreviewBundle,
     build_samsara_import_preview_in_session,
@@ -532,6 +534,15 @@ def _build_sanitized_reconciliation_payload(
         key = hub_item.validation_result.value
         hub_val_counts[key] = hub_val_counts.get(key, 0) + 1
 
+    driving_on_absence_count = sum(
+        1 for issue in preview.issues if issue.code == ISSUE_CODE_SAMSARA_ON_ABSENCE
+    )
+    missing_samsara_count = sum(
+        1
+        for issue in preview.issues
+        if issue.code == ISSUE_CODE_SCHEDULED_MISSING_SAMSARA
+    )
+
     return {
         "rule_version": preview.rule_version,
         "file_kinds_present": [k.value for k in preview.file_kinds_present],
@@ -547,6 +558,10 @@ def _build_sanitized_reconciliation_payload(
         "issue_codes": sorted({issue.code for issue in preview.issues}),
         "driver_validation_counts": dict(sorted(driver_val_counts.items())),
         "hub_summary_validation_counts": dict(sorted(hub_val_counts.items())),
+        "schedule_cross_check_counts": {
+            "driving_on_absence_count": driving_on_absence_count,
+            "missing_samsara_count": missing_samsara_count,
+        },
     }
 
 

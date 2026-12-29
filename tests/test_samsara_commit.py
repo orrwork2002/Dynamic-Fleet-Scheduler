@@ -52,7 +52,9 @@ from sqlalchemy.ext.asyncio import (
 from src import performance_service, samsara_import_service, samsara_import_store
 from src.auth import SESSION_MANAGER_EMAIL_KEY, AuthContext, AuthorizationError
 from src.database import (
+    AssignmentRecordORM,
     Base,
+    CallOutRecordORM,
     DriverProfileORM,
     PerformanceArchivedDriverORM,
     PerformanceExceptionORM,
@@ -65,7 +67,9 @@ from src.database import (
     SamsaraImportBatchORM,
     SamsaraShiftRecordORM,
     SamsaraShiftRevisionORM,
+    SwapRequest,
     SystemConstraintParamsORM,
+    VehicleSpecORM,
 )
 from src.performance_engine import (
     compute_covered_row_fingerprint,
@@ -4854,3 +4858,326 @@ async def test_rem02_multi_csv1_summary_for_same_driver_matches_preview_and_comm
         for s in live_snapshots.values()
     }
     assert live_by_drv == preview_by_drv
+
+
+# ==============================================================================
+# D-015 — CROSS-CHECK COMMIT REVALIDATION & BATCH RECEIPT COUNTS (WAVE 1 / TASK 2)
+# ==============================================================================
+
+
+@pytest.mark.asyncio
+async def test_crosscheck_commit_enforces_yellow_ack_and_persists_sanitized_counts(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Unacknowledged cross-check previews fail; acknowledged commits save PII-free counts."""
+    await _seed_base_db(session_factory)
+    async with session_factory() as session:
+        session.add(
+            VehicleSpecORM(
+                vehicle_id="VAN-1",
+                status="Active",
+                shifts_per_day=2,
+                display_order=0,
+            )
+        )
+        await session.flush()
+        # Avery has a Call-Out on 2026-12-10 with a private note -> Check 1 (1)
+        session.add(
+            CallOutRecordORM(
+                week_of="2026-12-07",
+                day_idx=3,
+                day_label="Thu 10th",
+                calendar_date="2026-12-10",
+                vehicle="VAN-1",
+                shift="Morning",
+                driver="Avery",
+                vacated_to_open=False,
+                is_excused=False,
+                incident_category="unexcused_callout",
+                notes="PRIVATE_CALLOUT_NOTE_CANARY",
+            )
+        )
+        # Jordan has 2 past scheduled shifts missing Samsara -> Check 2 (2)
+        session.add_all(
+            [
+                AssignmentRecordORM(
+                    day_idx=3,
+                    week_num=1,
+                    day_label="Thu 10th",
+                    calendar_date="2026-12-10",
+                    vehicle="VAN-1",
+                    shift="Afternoon",
+                    driver="Jordan",
+                ),
+                AssignmentRecordORM(
+                    day_idx=4,
+                    week_num=1,
+                    day_label="Fri 11th",
+                    calendar_date="2026-12-11",
+                    vehicle="VAN-1",
+                    shift="Afternoon",
+                    driver="Jordan",
+                ),
+            ]
+        )
+        await session.commit()
+
+    csv2 = _make_csv_bytes(
+        _CSV2_HEADERS,
+        [
+            _make_shift_row(
+                driver_name="Avery",
+                shift_date="2026-12-10",
+                driver_id="DRV-A1",
+                shift_id="SH-CC-COMMIT-1",
+            )
+        ],
+    )
+    uploads = [RawCsvUpload("cc_commit.csv", csv2)]
+    window = DateWindow(start_date=date(2026, 12, 10), end_date=date(2026, 12, 11))
+
+    async with session_factory() as session:
+        preview_bundle = await build_samsara_import_preview_in_session(
+            session,
+            uploads,
+            auth_context=_MGR_A,
+            selected_window=window,
+            as_of_date=_AS_OF,
+        )
+    preview = preview_bundle.preview
+    assert preview.red_count == 0
+    assert preview.yellow_count == 3
+
+    # 1. Unacknowledged commit must fail with SamsaraImportAcknowledgementRequiredError
+    async with session_factory() as session:
+        with pytest.raises(SamsaraImportAcknowledgementRequiredError):
+            await commit_samsara_import_in_session(
+                session,
+                uploads,
+                acknowledgement=SamsaraImportAcknowledgement(
+                    reviewed_preview_fingerprint=preview.preview_fingerprint,
+                    explicitly_acknowledged=False,
+                    acknowledged_yellow_issue_ids=(),
+                ),
+                auth_context=_MGR_A,
+                selected_window=window,
+                as_of_date=_AS_OF,
+            )
+
+    # 2. Partial Yellow IDs (missing one cross-check warning) must also fail
+    async with session_factory() as session:
+        with pytest.raises(SamsaraImportAcknowledgementRequiredError):
+            await commit_samsara_import_in_session(
+                session,
+                uploads,
+                acknowledgement=SamsaraImportAcknowledgement(
+                    reviewed_preview_fingerprint=preview.preview_fingerprint,
+                    explicitly_acknowledged=True,
+                    acknowledged_yellow_issue_ids=preview.yellow_issue_ids[:-1],
+                ),
+                auth_context=_MGR_A,
+                selected_window=window,
+                as_of_date=_AS_OF,
+            )
+
+    # 3. Full explicit acknowledgement commits atomically & saves sanitized counts
+    commit_res = await commit_samsara_import(
+        uploads,
+        acknowledgement=SamsaraImportAcknowledgement(
+            reviewed_preview_fingerprint=preview.preview_fingerprint,
+            explicitly_acknowledged=True,
+            acknowledged_yellow_issue_ids=preview.yellow_issue_ids,
+        ),
+        auth_context=_MGR_A,
+        selected_window=window,
+        as_of_date=_AS_OF,
+        session_factory=session_factory,
+    )
+    assert commit_res.committed is True
+    assert commit_res.batch_id is not None
+
+    async with session_factory() as session:
+        batch_row = await session.get(SamsaraImportBatchORM, commit_res.batch_id)
+        assert batch_row is not None
+        rec_json = dict(batch_row.reconciliation_json)
+
+    assert rec_json.get("schedule_cross_check_counts") == {
+        "driving_on_absence_count": 1,
+        "missing_samsara_count": 2,
+    }
+    assert "SAMSARA_SHIFT_ON_CALLED_OUT_OR_PTO_DAY" in rec_json.get("issue_codes", [])
+    assert "SCHEDULED_SHIFT_MISSING_SAMSARA" in rec_json.get("issue_codes", [])
+
+    # Privacy check: zero driver names, private notes, or street addresses in receipt
+    serialized_receipt = json.dumps(rec_json)
+    for forbidden in (
+        "Avery",
+        "Jordan",
+        "PRIVATE_CALLOUT_NOTE_CANARY",
+        "DROP_ORIGIN_CANARY",
+        "DROP_DESTINATION_CANARY",
+    ):
+        assert forbidden not in serialized_receipt
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mutation_kind", ["callout", "approved_pto", "schedule_slot"])
+async def test_crosscheck_commit_rejects_stale_preview_after_ledger_mutation(
+    session_factory: async_sessionmaker[AsyncSession],
+    mutation_kind: str,
+) -> None:
+    """Mutating a call-out, Approved PTO, or schedule slot in-window triggers `SamsaraImportStalePreviewError`."""
+    await _seed_base_db(session_factory)
+    async with session_factory() as session:
+        session.add(
+            VehicleSpecORM(
+                vehicle_id="VAN-1",
+                status="Active",
+                shifts_per_day=2,
+                display_order=0,
+            )
+        )
+        await session.commit()
+
+    csv2 = _make_csv_bytes(
+        _CSV2_HEADERS,
+        [
+            _make_shift_row(
+                driver_name="Avery",
+                shift_date="2026-12-10",
+                driver_id="DRV-A1",
+                shift_id=f"SH-STALE-{mutation_kind}",
+            )
+        ],
+    )
+    uploads = [RawCsvUpload(f"stale_{mutation_kind}.csv", csv2)]
+    window = DateWindow(start_date=date(2026, 12, 10), end_date=date(2026, 12, 11))
+
+    async with session_factory() as session:
+        before_bundle = await build_samsara_import_preview_in_session(
+            session,
+            uploads,
+            auth_context=_MGR_A,
+            selected_window=window,
+            as_of_date=_AS_OF,
+        )
+    old_preview = before_bundle.preview
+    assert old_preview.red_count == 0
+    assert old_preview.yellow_count == 0
+
+    # Mutate covered-window ledger between preview and commit
+    async with session_factory() as session:
+        if mutation_kind == "callout":
+            session.add(
+                CallOutRecordORM(
+                    week_of="2026-12-07",
+                    day_idx=3,
+                    day_label="Thu 10th",
+                    calendar_date="2026-12-10",
+                    vehicle="VAN-1",
+                    shift="Morning",
+                    driver="Avery",
+                    vacated_to_open=False,
+                    is_excused=False,
+                    incident_category="unexcused_callout",
+                )
+            )
+        elif mutation_kind == "approved_pto":
+            session.add(
+                SwapRequest(
+                    id="stale-pto-approved",
+                    submittedAt="2026-12-01",
+                    weekOf="2026-12-07",
+                    driver1="Avery",
+                    driver2="TIME OFF",
+                    request_kind="time_off",
+                    pto_day_indices=[3],  # 2026-12-10
+                    status="Approved",
+                )
+            )
+        else:
+            session.add(
+                AssignmentRecordORM(
+                    day_idx=4,
+                    week_num=1,
+                    day_label="Fri 11th",
+                    calendar_date="2026-12-11",
+                    vehicle="VAN-1",
+                    shift="Afternoon",
+                    driver="Jordan",
+                )
+            )
+        await session.commit()
+
+    with pytest.raises(SamsaraImportStalePreviewError) as exc_info:
+        await commit_samsara_import(
+            uploads,
+            acknowledgement=SamsaraImportAcknowledgement(
+                reviewed_preview_fingerprint=old_preview.preview_fingerprint,
+                explicitly_acknowledged=False,
+                acknowledged_yellow_issue_ids=(),
+            ),
+            auth_context=_MGR_A,
+            selected_window=window,
+            as_of_date=_AS_OF,
+            session_factory=session_factory,
+        )
+
+    fresh = exc_info.value.fresh_preview
+    assert fresh.preview_fingerprint != old_preview.preview_fingerprint
+    assert fresh.yellow_count >= 1
+    async with session_factory() as session:
+        counts = await _table_counts(session)
+    assert counts["samsara_import_batches"] == 0
+    assert counts["samsara_shift_records"] == 0
+
+
+@pytest.mark.asyncio
+async def test_crosscheck_clean_commit_records_zero_counts(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """A clean batch with zero cross-check warnings persists explicit zero counters."""
+    await _seed_base_db(session_factory)
+    csv2 = _make_csv_bytes(
+        _CSV2_HEADERS,
+        [
+            _make_shift_row(
+                driver_name="Avery",
+                shift_date="2026-12-10",
+                driver_id="DRV-A1",
+                shift_id="SH-CLEAN-ZERO",
+            )
+        ],
+    )
+    uploads = [RawCsvUpload("clean_zero.csv", csv2)]
+    window = DateWindow(start_date=date(2026, 12, 10), end_date=date(2026, 12, 10))
+    async with session_factory() as session:
+        bundle = await build_samsara_import_preview_in_session(
+            session,
+            uploads,
+            auth_context=_MGR_A,
+            selected_window=window,
+            as_of_date=_AS_OF,
+        )
+    assert bundle.preview.yellow_count == 0
+    res = await commit_samsara_import(
+        uploads,
+        acknowledgement=SamsaraImportAcknowledgement(
+            reviewed_preview_fingerprint=bundle.preview.preview_fingerprint,
+            explicitly_acknowledged=False,
+            acknowledged_yellow_issue_ids=(),
+        ),
+        auth_context=_MGR_A,
+        selected_window=window,
+        as_of_date=_AS_OF,
+        session_factory=session_factory,
+    )
+    assert res.committed is True
+    assert res.batch_id is not None
+    async with session_factory() as session:
+        batch_row = await session.get(SamsaraImportBatchORM, res.batch_id)
+        assert batch_row is not None
+        assert batch_row.reconciliation_json.get("schedule_cross_check_counts") == {
+            "driving_on_absence_count": 0,
+            "missing_samsara_count": 0,
+        }
