@@ -1783,6 +1783,51 @@ def _extract_swap_cancellations_for_window(
     return tuple(events)
 
 
+async def load_approved_time_off_dates_in_session(
+    session: AsyncSession,
+    *,
+    window: DateWindow,
+    auth_context: AuthContext | None,
+    scheduler_display_names: Mapping[str, str] | None = None,
+) -> dict[str, frozenset[date]]:
+    """Loads Approved `time_off` PT dates inside `window`, keyed by canonical scheduler key.
+
+    - Enforces `require_explicit_manager(auth_context)` BEFORE ANY SQL query.
+    - Strictly read-only (never commits, rolls back, or mutates any row).
+    - Reuses `_build_swap_cancellation_query` and `_extract_swap_cancellations_for_window`
+      so multi-day `pto_day_indices`, `vacated_slots`, `driver1DayIdx`, legacy `driver2`
+      labels, and reversed `driver1='TIME OFF'` rows stay 100% consistent.
+    - Excludes `Pending`, `Declined`, and `giveaway` requests and never reads or returns
+      free-text request notes.
+    """
+    require_explicit_manager(auth_context)
+    if not isinstance(window, DateWindow):
+        raise TypeError(f"window must be DateWindow, got {type(window).__name__}")
+
+    stmt = _build_swap_cancellation_query(window=window).where(
+        func.lower(func.trim(SwapRequest.status)) == "approved"
+    )
+    swap_rows = (await session.execute(stmt)).scalars().all()
+    events = _extract_swap_cancellations_for_window(
+        swap_rows,
+        window=window,
+        scheduler_display_names=scheduler_display_names or {},
+    )
+    dates_by_key: dict[str, set[date]] = {}
+    for ev in events:
+        if (
+            ev.source_kind == "time_off_request"
+            and ev.status.strip().lower() == "approved"
+        ):
+            dates_by_key.setdefault(ev.driver_identity.canonical_key, set()).add(
+                ev.shift_date
+            )
+    return {
+        driver_key: frozenset(sorted(dates))
+        for driver_key, dates in sorted(dates_by_key.items())
+    }
+
+
 async def load_performance_data_bundle_in_session(
     session: AsyncSession,
     *,
@@ -3208,6 +3253,7 @@ __all__ = [
     "list_review_snapshots_in_session",
     "list_unified_incidents_in_session",
     "load_all_historical_driver_identifiers_in_session",
+    "load_approved_time_off_dates_in_session",
     "load_performance_data_bundle_in_session",
     "load_scorecard_ranking_inputs_in_session",
     "parse_canonical_driver_identity",
