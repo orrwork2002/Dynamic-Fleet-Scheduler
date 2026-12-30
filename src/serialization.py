@@ -301,6 +301,7 @@ def _serialize_schedule_result(
             "weight_hard_floor_shortfall": int(res.config.weight_hard_floor_shortfall),
             "weight_soft_min_shortfall": int(res.config.weight_soft_min_shortfall),
             "weight_rank_priority_bonus": int(res.config.weight_rank_priority_bonus),
+            "enable_schedule_consistency": bool(res.config.enable_schedule_consistency),
         },
         "vehicle_crew_sizes": {
             v.vehicle_id: _get_vehicle_crew_size(
@@ -731,6 +732,11 @@ def _deserialize_schedule_result(
             cfg_raw.get("weight_rank_priority_bonus", 4000)
             if cfg_raw.get("weight_rank_priority_bonus") is not None
             else 4000
+        ),
+        enable_schedule_consistency=bool(
+            cfg_raw.get("enable_schedule_consistency", False)
+            if cfg_raw.get("enable_schedule_consistency") is not None
+            else False
         ),
     )
 
