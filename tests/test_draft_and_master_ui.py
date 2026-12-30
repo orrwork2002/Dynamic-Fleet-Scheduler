@@ -2478,3 +2478,89 @@ def test_draft_sandbox_preview_passes_cycle_dates_for_non_sunday_mid_cycle_freez
     drv_df = captured_editors["draft_drivers_editor"]
     wk_row = drv_df.loc[drv_df["Driver Name"] == "WkDrv"].iloc[0]
     assert int(wk_row["Scaled 2-Wk Target"]) == 2
+
+
+def test_consistency_shadow_comparison_ui_rbac_and_zero_publish_controls(
+    monkeypatch: pytest.MonkeyPatch,
+    isolated_session_state: Any,
+) -> None:
+    """Verifies Draft Sandbox shadow comparison enforces Manager RBAC and exposes zero publish buttons."""
+    from src.ranking_engine import evaluate_driver_rankings
+    from src.ui import draft_sandbox_tab as draft_mod
+
+    cd = CycleDateConfig(week1_start=date(2026, 11, 8))
+    fleet = [VehicleSpec(vehicle_id="101", status="Active", crew_size=1)]
+    drivers = [
+        _make_driver("Al", shift_type="Morning"),
+        _make_driver("Alex", shift_type="Morning"),
+        _make_driver("Bob", shift_type="Afternoon"),
+        _make_driver("Carl", shift_type="Afternoon"),
+    ]
+    draft_res = ScheduleResult(
+        status="DRAFT — OPTIMAL",
+        objective_value=0.0,
+        solve_time_seconds=0.1,
+        fleet=fleet,
+        system_params=SystemConstraintParams(),
+        cycle_dates=cd,
+        driver_profiles=drivers,
+        assignments=[],
+        grid_lookup={},
+        driver_lookup={},
+        config=SolverConfig(time_limit_seconds=2.0, use_rank_priority_mode=True),
+    )
+
+    monkeypatch.delenv("SCHEDULE_CONSISTENCY_ENABLED", raising=False)
+    rendered_buttons: list[str] = []
+    rendered_dfs: list[pd.DataFrame] = []
+    _install_draft_fake_widgets(monkeypatch)
+    monkeypatch.setattr(
+        st,
+        "button",
+        lambda label, *, key=None, **_kw: (
+            rendered_buttons.append(str(label))
+            or (key == "draft_consistency_run_shadow_btn")
+        ),
+    )
+    monkeypatch.setattr(st, "metric", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        st,
+        "dataframe",
+        lambda data, **_kw: rendered_dfs.append(
+            data if isinstance(data, pd.DataFrame) else pd.DataFrame(data)
+        ),
+    )
+    monkeypatch.setattr(
+        draft_mod,
+        "_load_ranking_snapshots_safe",
+        lambda drvs, **_kw: evaluate_driver_rankings(drvs),
+    )
+
+    # 1. Non-manager (Driver) cannot render or invoke shadow comparison
+    draft_mod._render_consistency_shadow_comparison_section(
+        draft_res=draft_res,
+        published_blocks=[],
+        lock_source_res=None,
+        auth_context=AuthContext.driver(passcode_version=1, driver_name="Al"),
+        db_degraded=False,
+    )
+    assert rendered_buttons == []
+    assert "draft_consistency_shadow_result" not in isolated_session_state
+
+    # 2. Manager can execute isolated-memory shadow comparison with ZERO publish/save buttons
+    draft_mod._render_consistency_shadow_comparison_section(
+        draft_res=draft_res,
+        published_blocks=[],
+        lock_source_res=None,
+        auth_context=AuthContext.manager("mgr@example.com"),
+        db_degraded=False,
+    )
+    assert len(rendered_buttons) == 1
+    assert "Shadow Comparison" in rendered_buttons[0]
+    assert not any(
+        tok in lbl.lower()
+        for lbl in rendered_buttons
+        for tok in ("publish", "promote", "stack", "activate", "save")
+    )
+    assert "draft_consistency_shadow_result" in isolated_session_state
+    assert len(rendered_dfs) >= 1

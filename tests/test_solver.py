@@ -2866,3 +2866,30 @@ def test_solver_scorecard_enabled_invariants_strict_crew_fillin_streak_and_no_ba
         assert failed.status == expected_lbl
         assert failed.assignments == []
         assert all(val == ("OFF", "—") for val in failed.driver_lookup.values())
+
+
+def test_schedule_consistency_disabled_by_default_preserves_legacy_parity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verifies `SolverConfig.enable_schedule_consistency` defaults False and preserves bit-for-bit legacy parity."""
+    _pin_deterministic_cp_sat(monkeypatch, max_deterministic_time=0.5, random_seed=42)
+    fleet = deepcopy(get_default_fleet())
+    drivers = deepcopy(get_default_drivers())
+    cd = CycleDateConfig(week1_start=date(2026, 10, 25))
+    cfg_default = SolverConfig(time_limit_seconds=5.0)
+    assert cfg_default.enable_schedule_consistency is False
+
+    res_a = solve_schedule(
+        drivers=drivers, fleet=fleet, cycle_dates=cd, config=cfg_default
+    )
+    res_b = solve_schedule(
+        drivers=drivers,
+        fleet=fleet,
+        cycle_dates=cd,
+        config=SolverConfig(time_limit_seconds=5.0, enable_schedule_consistency=False),
+        consistency_reference_blocks=[res_a],
+    )
+    assert res_a.grid_lookup == res_b.grid_lookup
+    assert res_a.driver_lookup == res_b.driver_lookup
+    assert res_a.consistency_diagnostics is None
+    assert res_b.consistency_diagnostics is None

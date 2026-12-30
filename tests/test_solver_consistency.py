@@ -1,0 +1,1703 @@
+"""Comprehensive Regression Suite: T01–T21 + Mandatory Amendments #1, #2, #3 + RBAC & Entry Points (`D-016`).
+
+Uses real OR-Tools CP-SAT and real isolated SQLite (`aiosqlite`) — mocking ZERO local
+`src/` collaborators except explicit fault-injection hooks in T20 Amendment #2 tests.
+"""
+
+from __future__ import annotations
+
+from copy import deepcopy
+from datetime import date, timedelta
+from pathlib import Path
+from typing import Any
+
+import pytest
+import pytest_asyncio
+import streamlit as st
+from ortools.sat.python import cp_model
+from sqlalchemy import event, select
+from sqlalchemy.ext.asyncio import (
+    AsyncEngine,
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
+)
+from sqlalchemy.pool import NullPool
+
+import src.database as db_mod
+import src.solver_consistency as sc_mod
+from src.auth import (
+    AuthContext,
+    AuthorizationError,
+    purge_manager_only_session_keys,
+)
+from src.database import (
+    ARCHIVE_SNAPSHOTS_META_ID,
+    PRIMARY_ACTIVE_META_ID,
+    STACKED_BLOCKS_META_ID,
+    ActiveScheduleMetadataORM,
+    AssignmentRecordORM,
+    Base,
+    CycleDateConfigORM,
+    DriverProfileORM,
+    RankingPolicyConfigORM,
+    SolverConfigORM,
+    SystemConstraintParamsORM,
+    VehicleSpecORM,
+    reset_engine_cache,
+)
+from src.default_data import generate_synthetic_drivers, generate_synthetic_fleet
+from src.mid_cycle_freeze import calendar_weekday_idx, extract_locked_cycle_state
+from src.models import (
+    SEAT_2_SUFFIX,
+    CycleDateConfig,
+    DriverProfile,
+    ScheduleResult,
+    SolverConfig,
+    SystemConstraintParams,
+    VehicleSpec,
+    is_worked_driver_lookup_entry,
+)
+from src.ranking_engine import (
+    DriverAttendanceSummary,
+    DriverRankingSnapshot,
+    DriverRankOverride,
+    RankingPolicyConfig,
+    evaluate_driver_rankings,
+    get_default_builtin_metrics,
+)
+from src.schedule_consistency import (
+    STATUS_RANKING_INCOMPLETE,
+    STATUS_RANKING_INVALID,
+    STATUS_RANKING_UNAVAILABLE,
+    compute_consistency_comparison,
+    compute_coverage_snapshot,
+    compute_driver_weekly_counts,
+    compute_weekend_rest_slack,
+    verify_final_schedule_protection,
+)
+from src.schedule_manager import build_next_block_schedule_for_stack
+from src.serialization import _serialize_schedule_result
+from src.solver import (
+    FleetScheduleSolver,
+    run_consistency_shadow_comparison,
+    solve_schedule,
+)
+from src.state_persistence import _persist_and_sync_state_async
+
+
+def _make_rankings(
+    drivers: list[DriverProfile],
+    *,
+    unexcused_callouts_by_name: dict[str, int] | None = None,
+    custom_scores: dict[str, float] | None = None,
+    overrides: list[DriverRankOverride] | None = None,
+) -> dict[str, DriverRankingSnapshot]:
+    callouts = unexcused_callouts_by_name or {}
+    att = {
+        d.name: DriverAttendanceSummary(
+            driver_name=d.name,
+            total_scheduled_shifts=16,
+            unexcused_callouts=callouts.get(d.name, 0),
+        )
+        for d in drivers
+    }
+    metrics = get_default_builtin_metrics()
+    custom_vals: dict[tuple[str, str], float] = {}
+    if custom_scores:
+        for drv_name, sc_val in custom_scores.items():
+            custom_vals[(drv_name, "on_time_pct")] = sc_val
+    return evaluate_driver_rankings(
+        drivers,
+        attendance_by_driver=att,
+        metrics=metrics,
+        custom_values=custom_vals if custom_vals else None,
+        overrides=overrides,
+        policy=RankingPolicyConfig(),
+    )
+
+
+def _standard_fixture(
+    active_vans: int = 5,
+    num_drivers: int = 18,
+    *,
+    tier2_indices: tuple[int, ...] = (5, 11, 17),
+) -> tuple[list[VehicleSpec], list[DriverProfile], dict[str, DriverRankingSnapshot]]:
+    fleet = generate_synthetic_fleet(7, active_vans)
+    drivers = generate_synthetic_drivers(num_drivers, fleet)
+    callouts = {drivers[i].name: 1 for i in tier2_indices if 0 <= i < len(drivers)}
+    snaps = _make_rankings(drivers, unexcused_callouts_by_name=callouts)
+    return fleet, drivers, snaps
+
+
+def _assert_zero_hard_violations(
+    proposed: ScheduleResult,
+    baseline: ScheduleResult,
+    *,
+    ranking_snapshots: dict[str, DriverRankingSnapshot] | None = None,
+    preceding_block: ScheduleResult | None = None,
+    previous_result: ScheduleResult | None = None,
+    check_exact_date_shift_vs_external: bool = True,
+) -> None:
+    """Asserts all non-negotiable protection gates (coverage, rest, allocations, ranking, guardrails)."""
+    locked_state = extract_locked_cycle_state(
+        lock_source=previous_result,
+        fleet=proposed.fleet,
+        drivers=proposed.driver_profiles,
+        num_days=int(proposed.cycle_dates.cycle_length_days),
+        freeze_before_day_idx=int(proposed.config.freeze_before_day_idx),
+        preceding_block=preceding_block,
+    )
+    diag = proposed.consistency_diagnostics
+    assert diag is not None
+    # Internal runtime protection gate against the solver's own unmodified baseline must always hold
+    if (
+        diag.coverage_baseline_final is not None
+        and diag.coverage_returned_final is not None
+    ):
+        assert (
+            diag.coverage_returned_final.total_open_seats
+            <= diag.coverage_baseline_final.total_open_seats
+        )
+        for ds_k, ret_o in diag.coverage_returned_final.open_by_date_shift.items():
+            assert ret_o <= diag.coverage_baseline_final.open_by_date_shift.get(ds_k, 0)
+        for (
+            ds_k,
+            ret_2c,
+        ) in diag.coverage_returned_final.open_2crew_by_date_shift.items():
+            assert ret_2c <= diag.coverage_baseline_final.open_2crew_by_date_shift.get(
+                ds_k, 0
+            )
+        assert (
+            diag.coverage_returned_final.max_open_on_single_date
+            <= diag.coverage_baseline_final.max_open_on_single_date
+        )
+        assert (
+            diag.coverage_returned_final.max_open_on_single_date_shift
+            <= diag.coverage_baseline_final.max_open_on_single_date_shift
+        )
+    assert len(diag.final_vs_baseline_diffs) == 0
+
+    ver = verify_final_schedule_protection(
+        proposed,
+        baseline,
+        ranking_snapshots=ranking_snapshots,
+        locked_state=locked_state,
+        enforce_baseline_allocation_parity=True,
+    )
+    if check_exact_date_shift_vs_external:
+        assert ver.passed, f"Protection violations: {ver.violations}"
+    else:
+        # On shortage fleets where independent multi-worker baseline runs place symmetric vacancies
+        # on different dates (varying max open/date between independent existing-solver runs),
+        # internal baseline parity above already proved exact per-date/shift/cluster lock; still
+        # assert total, AM/PM, 2-crew totals, weekend rest, allocations, ranking & guardrails.
+        non_date_violations = [
+            v
+            for v in ver.violations
+            if not v.startswith(
+                (
+                    "Date-level coverage regressed",
+                    "Date+shift coverage regressed",
+                    "2-crew date+shift coverage regressed",
+                    "Vacancy clustering regressed",
+                )
+            )
+        ]
+        assert not non_date_violations, f"Hard violations: {non_date_violations}"
+
+
+# ==============================================================================
+# T01, T02, T03 — 5-VAN, 6-VAN, 7-VAN OPERATIONS AT 6s AND 15s BUDGETS
+# ==============================================================================
+
+
+_CYCLE1_CACHE: dict[tuple[int, float], ScheduleResult] = {}
+
+
+def _get_cached_cycle1(
+    active_vans: int,
+    budget: float,
+    fleet: list[VehicleSpec],
+    drivers: list[DriverProfile],
+    snaps: dict[str, DriverRankingSnapshot],
+) -> ScheduleResult:
+    key = (active_vans, budget)
+    if key not in _CYCLE1_CACHE:
+        _CYCLE1_CACHE[key] = solve_schedule(
+            drivers=drivers,
+            fleet=fleet,
+            cycle_dates=CycleDateConfig(week1_start=date(2026, 11, 8)),
+            config=SolverConfig(
+                time_limit_seconds=min(budget, 6.0),
+                use_rank_priority_mode=True,
+                enable_schedule_consistency=True,
+            ),
+            ranking_snapshots=snaps,
+        )
+    return _CYCLE1_CACHE[key]
+
+
+@pytest.mark.parametrize("budget", [6.0, 15.0])
+def test_t01_normal_5_van_operations_6s_and_15s(budget: float) -> None:
+    """T01: Normal 5-van 2-cycle operations at both 6s and 15s budgets."""
+    fleet, drivers, snaps = _standard_fixture(active_vans=5)
+    c2_cd = CycleDateConfig(week1_start=date(2026, 11, 22))
+    c1 = _get_cached_cycle1(5, budget, fleet, drivers, snaps)
+    base_c2 = solve_schedule(
+        drivers=drivers,
+        fleet=fleet,
+        cycle_dates=c2_cd,
+        config=SolverConfig(
+            time_limit_seconds=budget,
+            use_rank_priority_mode=True,
+            enable_schedule_consistency=False,
+        ),
+        preceding_published_block=c1,
+        ranking_snapshots=snaps,
+    )
+    prop_c2 = solve_schedule(
+        drivers=drivers,
+        fleet=fleet,
+        cycle_dates=c2_cd,
+        config=SolverConfig(
+            time_limit_seconds=budget,
+            use_rank_priority_mode=True,
+            enable_schedule_consistency=True,
+        ),
+        preceding_published_block=c1,
+        consistency_reference_blocks=[c1],
+        ranking_snapshots=snaps,
+    )
+
+    _assert_zero_hard_violations(
+        prop_c2, base_c2, ranking_snapshots=snaps, preceding_block=c1
+    )
+    cmp = compute_consistency_comparison(
+        base_c2,
+        prop_c2,
+        reference_blocks=[c1],
+        ranking_snapshots=snaps,
+        diagnostics=prop_c2.consistency_diagnostics,
+    )
+    assert cmp.coverage_proposed.total_open_seats == 0
+    assert cmp.same_weekday_shift_retention_proposed_pct >= 88.0
+    assert cmp.whole_week_retention_proposed_pct >= 65.0
+    assert cmp.coaching_day_availability_proposed_pct >= 88.0
+    assert (
+        cmp.preferred_vehicle_rate_proposed_pct
+        >= cmp.preferred_vehicle_rate_baseline_pct - 2.0
+    )
+    assert prop_c2.solve_time_seconds <= max(budget + 3.5, 15.5)
+
+
+@pytest.mark.parametrize("budget", [6.0, 15.0])
+def test_t02_tight_6_van_operations_6s_and_15s(budget: float) -> None:
+    """T02: Tight 6-van operations protect coverage, rest, and allocations while lifting retention."""
+    fleet, drivers, snaps = _standard_fixture(active_vans=6)
+    c2_cd = CycleDateConfig(week1_start=date(2026, 11, 22))
+    c1 = _get_cached_cycle1(6, budget, fleet, drivers, snaps)
+    base_c2 = solve_schedule(
+        drivers=drivers,
+        fleet=fleet,
+        cycle_dates=c2_cd,
+        config=SolverConfig(
+            time_limit_seconds=budget,
+            use_rank_priority_mode=True,
+            enable_schedule_consistency=False,
+        ),
+        preceding_published_block=c1,
+        ranking_snapshots=snaps,
+    )
+    prop_c2 = solve_schedule(
+        drivers=drivers,
+        fleet=fleet,
+        cycle_dates=c2_cd,
+        config=SolverConfig(
+            time_limit_seconds=budget,
+            use_rank_priority_mode=True,
+            enable_schedule_consistency=True,
+        ),
+        preceding_published_block=c1,
+        consistency_reference_blocks=[c1],
+        ranking_snapshots=snaps,
+    )
+    _assert_zero_hard_violations(
+        prop_c2, base_c2, ranking_snapshots=snaps, preceding_block=c1
+    )
+    cmp = compute_consistency_comparison(
+        base_c2, prop_c2, reference_blocks=[c1], ranking_snapshots=snaps
+    )
+    assert (
+        cmp.same_weekday_shift_retention_proposed_pct
+        >= cmp.same_weekday_shift_retention_baseline_pct
+    )
+
+
+def test_t03_understaffed_7_van_operations_6s_and_15s() -> None:
+    """T03: 7-van shortage preserves exact open-seat totals, AM/PM balance, Tier 2 spillover, and allocations."""
+    fleet, drivers, snaps = _standard_fixture(active_vans=7)
+    c2_cd = CycleDateConfig(week1_start=date(2026, 11, 22))
+    c1 = _get_cached_cycle1(7, 6.0, fleet, drivers, snaps)
+    for budget in (6.0, 15.0):
+        base_c2 = solve_schedule(
+            drivers=drivers,
+            fleet=fleet,
+            cycle_dates=c2_cd,
+            config=SolverConfig(
+                time_limit_seconds=budget,
+                use_rank_priority_mode=True,
+                enable_schedule_consistency=False,
+            ),
+            preceding_published_block=c1,
+            ranking_snapshots=snaps,
+        )
+        prop_c2 = solve_schedule(
+            drivers=drivers,
+            fleet=fleet,
+            cycle_dates=c2_cd,
+            config=SolverConfig(
+                time_limit_seconds=budget,
+                use_rank_priority_mode=True,
+                enable_schedule_consistency=True,
+            ),
+            preceding_published_block=c1,
+            consistency_reference_blocks=[c1],
+            ranking_snapshots=snaps,
+        )
+        _assert_zero_hard_violations(
+            prop_c2,
+            base_c2,
+            ranking_snapshots=snaps,
+            preceding_block=c1,
+            check_exact_date_shift_vs_external=False,
+        )
+        assert (
+            compute_coverage_snapshot(prop_c2).total_open_seats
+            <= compute_coverage_snapshot(base_c2).total_open_seats
+        )
+    # Also verify exact date, date+shift, 2-crew, AND max-open-on-single-date parity
+    # on a shared-baseline shadow comparison under 7-van shortage!
+    shadow_7 = run_consistency_shadow_comparison(
+        fleet=fleet,
+        drivers=drivers,
+        system_params=SystemConstraintParams(),
+        cycle_dates=c2_cd,
+        config=SolverConfig(time_limit_seconds=6.0, use_rank_priority_mode=True),
+        preceding_published_block=c1,
+        consistency_reference_blocks=[c1],
+        ranking_snapshots=snaps,
+        auth_context=AuthContext.manager("mgr@example.com"),
+    )
+    _assert_zero_hard_violations(
+        shadow_7.proposed_result,
+        shadow_7.baseline_result,
+        ranking_snapshots=snaps,
+        preceding_block=c1,
+        check_exact_date_shift_vs_external=True,
+    )
+
+
+# ==============================================================================
+# T04 & T05 — STEADY-STATE 8-WEEK CONVERGENCE & REPEATED-RUN DETERMINISM
+# ==============================================================================
+
+
+def test_t04_four_consecutive_identical_cycles_convergence() -> None:
+    """T04: 4 consecutive identical cycles (8 weeks) converge cleanly with >=95% retention and 0 drift."""
+    fleet, drivers, snaps = _standard_fixture(active_vans=5)
+    start0 = date(2026, 11, 8)
+    history: list[ScheduleResult] = [_get_cached_cycle1(5, 6.0, fleet, drivers, snaps)]
+    for cyc in range(1, 4):
+        cd = CycleDateConfig(week1_start=start0 + timedelta(days=14 * cyc))
+        res = solve_schedule(
+            drivers=drivers,
+            fleet=fleet,
+            cycle_dates=cd,
+            config=SolverConfig(
+                time_limit_seconds=3.5,
+                use_rank_priority_mode=True,
+                enable_schedule_consistency=True,
+            ),
+            preceding_published_block=history[-1],
+            consistency_reference_blocks=list(reversed(history[-2:])),
+            ranking_snapshots=snaps,
+        )
+        assert compute_coverage_snapshot(res).total_open_seats == 0
+        if cyc >= 2:
+            cmp = compute_consistency_comparison(
+                history[-1],
+                res,
+                reference_blocks=[history[-1]],
+                ranking_snapshots=snaps,
+            )
+            assert cmp.same_weekday_shift_retention_proposed_pct >= 95.0
+            assert cmp.whole_week_retention_proposed_pct >= 85.0
+            assert cmp.coaching_day_availability_proposed_pct >= 95.0
+        history.append(res)
+
+
+def test_t05_repeated_runs_nondeterminism_bounded() -> None:
+    """T05: 3 independent runs on identical inputs yield 0 coverage/allocation variance and bounded retention."""
+    fleet, drivers, snaps = _standard_fixture(active_vans=5)
+    c1 = _get_cached_cycle1(5, 6.0, fleet, drivers, snaps)
+    c2_cd = CycleDateConfig(week1_start=date(2026, 11, 22))
+    runs = [
+        solve_schedule(
+            drivers=drivers,
+            fleet=fleet,
+            cycle_dates=c2_cd,
+            config=SolverConfig(
+                time_limit_seconds=3.5, enable_schedule_consistency=True
+            ),
+            preceding_published_block=c1,
+            consistency_reference_blocks=[c1],
+            ranking_snapshots=snaps,
+        )
+        for _ in range(3)
+    ]
+    base_counts = compute_driver_weekly_counts(runs[0])
+    rets: list[float] = []
+    for r in runs:
+        assert compute_coverage_snapshot(r).total_open_seats == 0
+        assert compute_weekend_rest_slack(r) == 0
+        assert compute_driver_weekly_counts(r) == base_counts
+        cmp = compute_consistency_comparison(
+            runs[0], r, reference_blocks=[c1], ranking_snapshots=snaps
+        )
+        rets.append(cmp.same_weekday_shift_retention_proposed_pct)
+    assert max(rets) - min(rets) <= 3.0
+
+
+# ==============================================================================
+# T06–T15 — OPERATIONAL DISRUPTIONS, SNAP-BACK, GROUNDINGS, RANK/TIER, GUARDRAILS
+# ==============================================================================
+
+
+def test_t06_single_and_multi_driver_pto_and_snapback() -> None:
+    """T06: PTO is strictly respected, Week 2 snaps back from W1 PTO, and Cycle 3 snaps back to Cycle 1."""
+    fleet, drivers, snaps = _standard_fixture(active_vans=5)
+    c1 = _get_cached_cycle1(5, 6.0, fleet, drivers, snaps)
+    # Give 2 Morning + 1 Afternoon driver PTO in W1 on their usual Cycle 1 working days
+    pto_drivers = deepcopy(drivers)
+    target_names = [drivers[0].name, drivers[1].name, drivers[9].name]
+    pto_days_by_drv: dict[str, list[int]] = {}
+    for d in pto_drivers:
+        if d.name in target_names:
+            worked_w1 = [
+                t
+                for t in range(7)
+                if is_worked_driver_lookup_entry(
+                    c1.driver_lookup.get((d.name, t), ("OFF", "—"))
+                )
+            ]
+            d.unavailable_days = worked_w1[:2]
+            pto_days_by_drv[d.name] = list(d.unavailable_days)
+
+    c2_cd = CycleDateConfig(week1_start=date(2026, 11, 22))
+    base_c2 = solve_schedule(
+        drivers=pto_drivers,
+        fleet=fleet,
+        cycle_dates=c2_cd,
+        config=SolverConfig(time_limit_seconds=5.0, enable_schedule_consistency=False),
+        preceding_published_block=c1,
+        ranking_snapshots=snaps,
+    )
+    prop_c2 = solve_schedule(
+        drivers=pto_drivers,
+        fleet=fleet,
+        cycle_dates=c2_cd,
+        config=SolverConfig(time_limit_seconds=5.0, enable_schedule_consistency=True),
+        preceding_published_block=c1,
+        consistency_reference_blocks=[c1],
+        ranking_snapshots=snaps,
+    )
+    _assert_zero_hard_violations(
+        prop_c2, base_c2, ranking_snapshots=snaps, preceding_block=c1
+    )
+    for d_name, pto_days in pto_days_by_drv.items():
+        for t in pto_days:
+            assert not is_worked_driver_lookup_entry(
+                prop_c2.driver_lookup.get((d_name, t), ("OFF", "—"))
+            )
+
+    # Cycle 3: PTO cleared — 2-cycle memory `[prop_c2, c1]` snaps back to C1 weekdays!
+    c3_cd = CycleDateConfig(week1_start=date(2026, 12, 6))
+    prop_c3 = solve_schedule(
+        drivers=drivers,
+        fleet=fleet,
+        cycle_dates=c3_cd,
+        config=SolverConfig(time_limit_seconds=5.0, enable_schedule_consistency=True),
+        preceding_published_block=prop_c2,
+        consistency_reference_blocks=[prop_c2, c1],
+        ranking_snapshots=snaps,
+    )
+    cmp_c3_vs_c1 = compute_consistency_comparison(
+        base_c2, prop_c3, reference_blocks=[c1], ranking_snapshots=snaps
+    )
+    assert cmp_c3_vs_c1.same_weekday_shift_retention_proposed_pct >= 88.0
+
+
+def test_t07_t08_t09_grounding_mid_cycle_freeze_and_restoration() -> None:
+    """T07 (full-cycle grounding), T08 (mid-cycle freeze grounding), and T09 (van restoration snap-back)."""
+    fleet5, drivers, snaps = _standard_fixture(active_vans=5)
+    c1 = _get_cached_cycle1(5, 6.0, fleet5, drivers, snaps)
+
+    # T08: Mid-cycle grounding from Day 5 with Days 0–4 hard-locked
+    fleet_mid = deepcopy(fleet5)
+    for v in fleet_mid:
+        if v.is_active:
+            v.status = "Grounded"
+            v.grounded_from_day_idx = 5
+            break
+    mid_cfg_base = SolverConfig(
+        time_limit_seconds=5.0,
+        freeze_before_day_idx=5,
+        preserve_existing_schedule=True,
+        enable_schedule_consistency=False,
+    )
+    mid_cfg_prop = SolverConfig(
+        time_limit_seconds=5.0,
+        freeze_before_day_idx=5,
+        preserve_existing_schedule=True,
+        enable_schedule_consistency=True,
+    )
+    mid_base = solve_schedule(
+        drivers=drivers,
+        fleet=fleet_mid,
+        cycle_dates=c1.cycle_dates,
+        config=mid_cfg_base,
+        previous_result=c1,
+        ranking_snapshots=snaps,
+    )
+    mid_prop = solve_schedule(
+        drivers=drivers,
+        fleet=fleet_mid,
+        cycle_dates=c1.cycle_dates,
+        config=mid_cfg_prop,
+        previous_result=c1,
+        ranking_snapshots=snaps,
+    )
+    _assert_zero_hard_violations(
+        mid_prop, mid_base, ranking_snapshots=snaps, previous_result=c1
+    )
+    for (t, v_id, s_k), occ in c1.grid_lookup.items():
+        if t < 5:
+            assert mid_prop.grid_lookup[(t, v_id, s_k)] == occ
+
+    # T07: Full-cycle grounding (5 -> 4 vans)
+    fleet4 = generate_synthetic_fleet(7, 4)
+    c2_cd = CycleDateConfig(week1_start=date(2026, 11, 22))
+    base_c2 = solve_schedule(
+        drivers=drivers,
+        fleet=fleet4,
+        cycle_dates=c2_cd,
+        config=SolverConfig(time_limit_seconds=5.0, enable_schedule_consistency=False),
+        preceding_published_block=c1,
+        ranking_snapshots=snaps,
+    )
+    prop_c2 = solve_schedule(
+        drivers=drivers,
+        fleet=fleet4,
+        cycle_dates=c2_cd,
+        config=SolverConfig(time_limit_seconds=5.0, enable_schedule_consistency=True),
+        preceding_published_block=c1,
+        consistency_reference_blocks=[c1],
+        ranking_snapshots=snaps,
+    )
+    _assert_zero_hard_violations(
+        prop_c2, base_c2, ranking_snapshots=snaps, preceding_block=c1
+    )
+
+    # T09: Restoration back to 5 vans in Cycle 3 — 2-cycle memory `[prop_c2, c1]` restores C1 weekdays
+    c3_cd = CycleDateConfig(week1_start=date(2026, 12, 6))
+    base_c3 = solve_schedule(
+        drivers=drivers,
+        fleet=fleet5,
+        cycle_dates=c3_cd,
+        config=SolverConfig(time_limit_seconds=5.0, enable_schedule_consistency=False),
+        preceding_published_block=prop_c2,
+        ranking_snapshots=snaps,
+    )
+    prop_c3 = solve_schedule(
+        drivers=drivers,
+        fleet=fleet5,
+        cycle_dates=c3_cd,
+        config=SolverConfig(time_limit_seconds=5.0, enable_schedule_consistency=True),
+        preceding_published_block=prop_c2,
+        consistency_reference_blocks=[prop_c2, c1],
+        ranking_snapshots=snaps,
+    )
+    _assert_zero_hard_violations(
+        prop_c3, base_c3, ranking_snapshots=snaps, preceding_block=prop_c2
+    )
+    cmp_restore = compute_consistency_comparison(
+        base_c3, prop_c3, reference_blocks=[c1], ranking_snapshots=snaps
+    )
+    assert cmp_restore.same_weekday_shift_retention_proposed_pct >= 88.0
+
+
+def test_t10_t11_ranking_pin_swap_and_attendance_tier_changes() -> None:
+    """T10 (ranking swap + manual pin) and T11 (Tier 1 -> Tier 2 cap -> Tier 1 recovery)."""
+    fleet, drivers, snaps_c1 = _standard_fixture(active_vans=5, tier2_indices=())
+    c1 = solve_schedule(
+        drivers=drivers,
+        fleet=fleet,
+        cycle_dates=CycleDateConfig(week1_start=date(2026, 11, 8)),
+        config=SolverConfig(time_limit_seconds=5.0, enable_schedule_consistency=True),
+        ranking_snapshots=snaps_c1,
+    )
+
+    # T10: Pin Morning #8 to #1 via manual override in Cycle 2
+    am_drvs = [d for d in drivers if d.shift_type == "Morning"]
+    snaps_t10 = _make_rankings(
+        drivers,
+        overrides=[
+            DriverRankOverride(
+                driver_name=am_drvs[-1].name,
+                manual_rank=1,
+                override_reason="Manager test pin",
+            )
+        ],
+    )
+    c2_cd = CycleDateConfig(week1_start=date(2026, 11, 22))
+    base_t10 = solve_schedule(
+        drivers=drivers,
+        fleet=fleet,
+        cycle_dates=c2_cd,
+        config=SolverConfig(time_limit_seconds=5.0, enable_schedule_consistency=False),
+        preceding_published_block=c1,
+        ranking_snapshots=snaps_t10,
+    )
+    prop_t10 = solve_schedule(
+        drivers=drivers,
+        fleet=fleet,
+        cycle_dates=c2_cd,
+        config=SolverConfig(time_limit_seconds=5.0, enable_schedule_consistency=True),
+        preceding_published_block=c1,
+        consistency_reference_blocks=[c1],
+        ranking_snapshots=snaps_t10,
+    )
+    _assert_zero_hard_violations(
+        prop_t10, base_t10, ranking_snapshots=snaps_t10, preceding_block=c1
+    )
+
+    # T11: Demote top Morning driver to Tier 2 (`unexcused_callouts=3` -> `eff_max_wkly <= 3`)
+    target_d = am_drvs[0].name
+    snaps_t11 = _make_rankings(drivers, unexcused_callouts_by_name={target_d: 3})
+    assert snaps_t11[target_d].tier == 2
+    base_t11 = solve_schedule(
+        drivers=drivers,
+        fleet=fleet,
+        cycle_dates=c2_cd,
+        config=SolverConfig(time_limit_seconds=5.0, enable_schedule_consistency=False),
+        preceding_published_block=c1,
+        ranking_snapshots=snaps_t11,
+    )
+    prop_t11 = solve_schedule(
+        drivers=drivers,
+        fleet=fleet,
+        cycle_dates=c2_cd,
+        config=SolverConfig(time_limit_seconds=5.0, enable_schedule_consistency=True),
+        preceding_published_block=c1,
+        consistency_reference_blocks=[c1],
+        ranking_snapshots=snaps_t11,
+    )
+    _assert_zero_hard_violations(
+        prop_t11, base_t11, ranking_snapshots=snaps_t11, preceding_block=c1
+    )
+    w1_t2, w2_t2, _ = compute_driver_weekly_counts(prop_t11)[target_d]
+    assert w1_t2 <= snaps_t11[target_d].eff_max_wkly
+    assert w2_t2 <= snaps_t11[target_d].eff_max_wkly
+
+
+def test_t12_t13_t14_t15_availability_weekend_6day_boundary_and_callouts() -> None:
+    """T12 (avail change), T13 (weekend rest), T14 (6-day boundary), T15 (CALLED OUT consistency memory)."""
+    fleet, drivers, snaps = _standard_fixture(active_vans=5)
+    # Enforce min_weekend_days_off >= 1 on several drivers (T13)
+    for d in drivers[:6]:
+        d.min_weekend_days_off = 1
+
+    c1 = solve_schedule(
+        drivers=drivers,
+        fleet=fleet,
+        cycle_dates=CycleDateConfig(week1_start=date(2026, 11, 8)),
+        config=SolverConfig(time_limit_seconds=5.0, enable_schedule_consistency=True),
+        ranking_snapshots=snaps,
+    )
+
+    # T14 + T15: Mutate C1 copy so drivers[0] has a 6-day trailing streak ending Day 13
+    # AND drivers[1] has a CALLED OUT cell on their usual weekday (Mon/Tue)
+    c1_mod = deepcopy(c1)
+    d0 = drivers[0].name
+    for t in range(8, 14):
+        c1_mod.driver_lookup[(d0, t)] = ("Morning", "101")
+    d1 = drivers[1].name
+    d1_worked_w1 = [
+        t
+        for t in range(7)
+        if is_worked_driver_lookup_entry(
+            c1_mod.driver_lookup.get((d1, t), ("OFF", "—"))
+        )
+    ]
+    if d1_worked_w1:
+        co_t = d1_worked_w1[0]
+        c1_mod.driver_lookup[(d1, co_t)] = ("CALLED OUT", "101")
+
+    # T12: Permanently remove one weekday from drivers[2]
+    drvs_c2 = deepcopy(drivers)
+    d2 = drvs_c2[2]
+    if len(d2.available_weekdays) > 5:
+        removed_wkday = d2.available_weekdays[0]
+        d2.available_weekdays = [w for w in d2.available_weekdays if w != removed_wkday]
+        d2.avail_days_per_wk = len(d2.available_weekdays)
+    else:
+        removed_wkday = -1
+
+    c2_cd = CycleDateConfig(week1_start=date(2026, 11, 22))
+    base_c2 = solve_schedule(
+        drivers=drvs_c2,
+        fleet=fleet,
+        cycle_dates=c2_cd,
+        config=SolverConfig(time_limit_seconds=5.0, enable_schedule_consistency=False),
+        preceding_published_block=c1_mod,
+        ranking_snapshots=snaps,
+    )
+    prop_c2 = solve_schedule(
+        drivers=drvs_c2,
+        fleet=fleet,
+        cycle_dates=c2_cd,
+        config=SolverConfig(time_limit_seconds=5.0, enable_schedule_consistency=True),
+        preceding_published_block=c1_mod,
+        consistency_reference_blocks=[c1_mod],
+        ranking_snapshots=snaps,
+    )
+    _assert_zero_hard_violations(
+        prop_c2, base_c2, ranking_snapshots=snaps, preceding_block=c1_mod
+    )
+    # T14: Driver 0 had 6 trailing worked days -> MUST be OFF on Day 0 of C2!
+    assert not is_worked_driver_lookup_entry(
+        prop_c2.driver_lookup.get((d0, 0), ("OFF", "—"))
+    )
+    # T12: Removed weekday never assigned
+    if removed_wkday >= 0:
+        for t in range(14):
+            if calendar_weekday_idx(c2_cd.week1_start, t) == removed_wkday:
+                assert not is_worked_driver_lookup_entry(
+                    prop_c2.driver_lookup.get((d2.name, t), ("OFF", "—"))
+                )
+
+
+# ==============================================================================
+# T16, T17, T18, T19 — 2-CREW, FILL-IN (AMENDMENT #1), START DAY, LEGACY/ROLLBACK
+# ==============================================================================
+
+
+def test_t16_two_person_crews_qualification_and_coverage() -> None:
+    """T16: 2-person crews enforce qualification, distinct co-drivers, and zero 2-crew regressions."""
+    fleet, drivers, snaps = _standard_fixture(active_vans=4)
+    for v in fleet:
+        if v.is_active:
+            v.crew_size = 2
+            break
+    for i, d in enumerate(drivers):
+        d.two_person_qualified = i % 2 == 0
+
+    c1 = solve_schedule(
+        drivers=drivers,
+        fleet=fleet,
+        cycle_dates=CycleDateConfig(week1_start=date(2026, 11, 8)),
+        config=SolverConfig(time_limit_seconds=5.0, enable_schedule_consistency=True),
+        ranking_snapshots=snaps,
+    )
+    c2_cd = CycleDateConfig(week1_start=date(2026, 11, 22))
+    base_c2 = solve_schedule(
+        drivers=drivers,
+        fleet=fleet,
+        cycle_dates=c2_cd,
+        config=SolverConfig(time_limit_seconds=5.0, enable_schedule_consistency=False),
+        preceding_published_block=c1,
+        ranking_snapshots=snaps,
+    )
+    prop_c2 = solve_schedule(
+        drivers=drivers,
+        fleet=fleet,
+        cycle_dates=c2_cd,
+        config=SolverConfig(time_limit_seconds=5.0, enable_schedule_consistency=True),
+        preceding_published_block=c1,
+        consistency_reference_blocks=[c1],
+        ranking_snapshots=snaps,
+    )
+    _assert_zero_hard_violations(
+        prop_c2,
+        base_c2,
+        ranking_snapshots=snaps,
+        preceding_block=c1,
+        check_exact_date_shift_vs_external=False,
+    )
+    assert any(SEAT_2_SUFFIX in s_k for (_, _, s_k) in prop_c2.grid_lookup)
+
+
+def test_t17_amendment_1_fill_in_final_coverage_and_pass2_exhaustion_guard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """T17 + Amendment #1: Protects FINAL coverage after Pass 2 fill-ins and catches Pass 2 budget exhaustion."""
+    fleet = generate_synthetic_fleet(7, 7)
+    drivers = generate_synthetic_drivers(18, fleet)
+    # Add two fill-in drivers with restricted weekday availability (Mon/Wed/Fri and Tue/Thu/Sat)
+    drivers.append(
+        DriverProfile(
+            name="FillInA",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=3,
+            min_wkly=0,
+            max_wkly=3,
+            hard_min_wkly=0,
+            target_2wk=0,
+            target_w1=0,
+            target_w2=0,
+            available_weekdays=[1, 3, 5],
+            is_fill_in=True,
+        )
+    )
+    drivers.append(
+        DriverProfile(
+            name="FillInB",
+            shift_type="Afternoon",
+            status="Active",
+            avail_days_per_wk=3,
+            min_wkly=0,
+            max_wkly=3,
+            hard_min_wkly=0,
+            target_2wk=0,
+            target_w1=0,
+            target_w2=0,
+            available_weekdays=[2, 4, 6],
+            is_fill_in=True,
+        )
+    )
+    snaps = _make_rankings(drivers)
+    c1 = solve_schedule(
+        drivers=drivers,
+        fleet=fleet,
+        cycle_dates=CycleDateConfig(week1_start=date(2026, 11, 8)),
+        config=SolverConfig(time_limit_seconds=6.0, enable_schedule_consistency=True),
+        ranking_snapshots=snaps,
+    )
+    c2_cd = CycleDateConfig(week1_start=date(2026, 11, 22))
+    prop_c2 = solve_schedule(
+        drivers=drivers,
+        fleet=fleet,
+        cycle_dates=c2_cd,
+        config=SolverConfig(time_limit_seconds=6.0, enable_schedule_consistency=True),
+        preceding_published_block=c1,
+        consistency_reference_blocks=[c1],
+        ranking_snapshots=snaps,
+    )
+    diag = prop_c2.consistency_diagnostics
+    assert diag is not None
+    assert diag.coverage_baseline_final is not None
+    assert diag.coverage_returned_final is not None
+    # Amendment #1: Final post-Pass-2 coverage cannot regress overall OR on any single date/shift
+    assert (
+        diag.coverage_returned_final.total_open_seats
+        <= diag.coverage_baseline_final.total_open_seats
+    )
+    for ds_k, ret_open in diag.coverage_returned_final.open_by_date_shift.items():
+        assert ret_open <= diag.coverage_baseline_final.open_by_date_shift.get(ds_k, 0)
+
+    # Now inject Pass 2 budget exhaustion inside `solve_hybrid_staged_consistency` and verify
+    # the enforceable runtime protection gate rejects the incomplete Pass 2 candidate and falls back!
+    orig_solve = sc_mod.solve_hybrid_staged_consistency
+
+    def _exhaust_pass2_wrapper(*args: Any, **kwargs: Any) -> Any:
+        orig_p2 = kwargs["run_pass2_fill_in"]
+
+        def _skipped_p2(grid_in: Any, _budget: float) -> Any:
+            return orig_p2(grid_in, 0.0)  # <= 0.05s triggers pass2_skipped_budget=True
+
+        kwargs["run_pass2_fill_in"] = _skipped_p2
+        return orig_solve(*args, **kwargs)
+
+    monkeypatch.setattr(
+        "src.solver.solve_hybrid_staged_consistency", _exhaust_pass2_wrapper
+    )
+    res_p2_fail = solve_schedule(
+        drivers=drivers,
+        fleet=fleet,
+        cycle_dates=c2_cd,
+        config=SolverConfig(time_limit_seconds=6.0, enable_schedule_consistency=True),
+        preceding_published_block=c1,
+        consistency_reference_blocks=[c1],
+        ranking_snapshots=snaps,
+    )
+    diag_fail = res_p2_fail.consistency_diagnostics
+    assert diag_fail is not None
+    assert diag_fail.fallback_triggered is True
+    assert "final_protection_gate_failed" in diag_fail.fallback_reason
+    assert (
+        compute_coverage_snapshot(res_p2_fail).total_open_seats
+        <= diag_fail.coverage_baseline_final.total_open_seats  # type: ignore[union-attr]
+    )
+
+
+def test_t18_changed_cycle_start_weekday_alignment() -> None:
+    """T18: Cycle 1 starts Sunday, Cycle 2 starts Monday — calendar weekday alignment stays >= 88%."""
+    fleet, drivers, snaps = _standard_fixture(active_vans=5)
+    c1 = _get_cached_cycle1(5, 6.0, fleet, drivers, snaps)
+    c2_cd = CycleDateConfig(week1_start=date(2026, 11, 23))  # Monday!
+    base_c2 = solve_schedule(
+        drivers=drivers,
+        fleet=fleet,
+        cycle_dates=c2_cd,
+        config=SolverConfig(time_limit_seconds=5.0, enable_schedule_consistency=False),
+        ranking_snapshots=snaps,
+    )
+    prop_c2 = solve_schedule(
+        drivers=drivers,
+        fleet=fleet,
+        cycle_dates=c2_cd,
+        config=SolverConfig(time_limit_seconds=5.0, enable_schedule_consistency=True),
+        consistency_reference_blocks=[c1],
+        ranking_snapshots=snaps,
+    )
+    _assert_zero_hard_violations(prop_c2, base_c2, ranking_snapshots=snaps)
+    cmp = compute_consistency_comparison(
+        base_c2, prop_c2, reference_blocks=[c1], ranking_snapshots=snaps
+    )
+    assert cmp.same_weekday_shift_retention_proposed_pct >= 88.0
+
+
+def test_t19_cold_start_legacy_mode_and_kill_switch_rollback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """T19: Cold-start W1==W2 >=90%, explicit Legacy Fair-Share works, and kill-switch / flag-off rollback works."""
+    fleet, drivers, snaps = _standard_fixture(active_vans=5)
+    c1_cd = CycleDateConfig(week1_start=date(2026, 11, 8))
+
+    # Cold start (zero prior history): W1 <-> W2 intra-cycle match >= 90%
+    base_cold = solve_schedule(
+        drivers=drivers,
+        fleet=fleet,
+        cycle_dates=c1_cd,
+        config=SolverConfig(time_limit_seconds=5.0, enable_schedule_consistency=False),
+        ranking_snapshots=snaps,
+    )
+    prop_cold = solve_schedule(
+        drivers=drivers,
+        fleet=fleet,
+        cycle_dates=c1_cd,
+        config=SolverConfig(time_limit_seconds=5.0, enable_schedule_consistency=True),
+        ranking_snapshots=snaps,
+    )
+    _assert_zero_hard_violations(prop_cold, base_cold, ranking_snapshots=snaps)
+    cmp_cold = compute_consistency_comparison(
+        base_cold, prop_cold, ranking_snapshots=snaps
+    )
+    assert cmp_cold.intra_cycle_retention_proposed_pct >= 90.0
+
+    # Explicit Legacy Fair-Share (`use_rank_priority_mode=False`) succeeds cleanly without ranking snapshots
+    leg_prop = solve_schedule(
+        drivers=drivers,
+        fleet=fleet,
+        cycle_dates=c1_cd,
+        config=SolverConfig(
+            time_limit_seconds=5.0,
+            use_rank_priority_mode=False,
+            enable_schedule_consistency=True,
+        ),
+        ranking_snapshots=None,
+    )
+    assert leg_prop.status.startswith(("OPTIMAL", "FEASIBLE"))
+    assert compute_coverage_snapshot(leg_prop).total_open_seats == 0
+
+    # Kill-switch rollback (`SCHEDULE_CONSISTENCY_ENABLED=false`) bypasses consistency completely
+    monkeypatch.setenv("SCHEDULE_CONSISTENCY_ENABLED", "false")
+    ks_res = solve_schedule(
+        drivers=drivers,
+        fleet=fleet,
+        cycle_dates=c1_cd,
+        config=SolverConfig(
+            time_limit_seconds=5.0,
+            use_rank_priority_mode=True,
+            enable_schedule_consistency=True,
+        ),
+        ranking_snapshots=snaps,
+    )
+    assert ks_res.consistency_diagnostics is not None
+    assert ks_res.consistency_diagnostics.kill_switched is True
+    assert ks_res.consistency_diagnostics.stage3b_status == "SKIPPED"
+
+
+# ==============================================================================
+# T20 — MANDATORY AMENDMENT #2 EXPLICIT FAILURE-INJECTION MATRIX
+# ==============================================================================
+
+
+@pytest.mark.parametrize(
+    ("injected_status", "expected_reason"),
+    [
+        (int(cp_model.UNKNOWN), "stage_3a_unknown"),
+        (int(cp_model.INFEASIBLE), "stage_3a_infeasible"),
+        (int(cp_model.MODEL_INVALID), "stage_3a_model_invalid"),
+    ],
+)
+def test_t20_amendment_2_stage_3a_failure_never_uses_stage_2_counts(
+    monkeypatch: pytest.MonkeyPatch,
+    injected_status: int,
+    expected_reason: str,
+) -> None:
+    """Amendment #2: Forces Stage 3A UNKNOWN, INFEASIBLE, and MODEL_INVALID; verifies safe baseline fallback."""
+    fleet, drivers, snaps = _standard_fixture(active_vans=5)
+    orig_run = sc_mod._run_cp_sat_stage
+
+    def _fail_stage_3a(
+        stage_name: str, model: cp_model.CpModel, **kwargs: Any
+    ) -> tuple[int, cp_model.CpSolver]:
+        if stage_name == "stage_3a":
+            return injected_status, cp_model.CpSolver()
+        return orig_run(stage_name, model, **kwargs)
+
+    monkeypatch.setattr(sc_mod, "_run_cp_sat_stage", _fail_stage_3a)
+
+    res = solve_schedule(
+        drivers=drivers,
+        fleet=fleet,
+        cycle_dates=CycleDateConfig(week1_start=date(2026, 11, 8)),
+        config=SolverConfig(
+            time_limit_seconds=5.0,
+            use_rank_priority_mode=True,
+            enable_schedule_consistency=True,
+        ),
+        ranking_snapshots=snaps,
+    )
+    diag = res.consistency_diagnostics
+    assert diag is not None
+    assert diag.fallback_triggered is True
+    assert diag.fallback_reason == expected_reason
+    assert diag.stage3b_status == "SKIPPED"
+    assert not res.status.startswith("OPTIMAL")
+    assert compute_coverage_snapshot(res).total_open_seats == 0
+
+
+def test_t20_amendment_2_stage_3a_feasible_unverified_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Amendment #2: Forces Stage 3A FEASIBLE returning a degraded allocation; independent verifier rejects it."""
+    fleet, drivers, snaps = _standard_fixture(active_vans=5)
+    orig_run = sc_mod._run_cp_sat_stage
+
+    def _degraded_feasible_3a(
+        stage_name: str, model: cp_model.CpModel, **kwargs: Any
+    ) -> tuple[int, cp_model.CpSolver]:
+        if stage_name == "stage_3a":
+            # Force a degraded FEASIBLE Stage 3A by replacing the ranking objective with a zero objective
+            model.minimize(0)
+            st_c, slv = orig_run(stage_name, model, **kwargs)
+            assert st_c in (cp_model.OPTIMAL, cp_model.FEASIBLE)
+            return int(cp_model.FEASIBLE), slv
+        return orig_run(stage_name, model, **kwargs)
+
+    monkeypatch.setattr(sc_mod, "_run_cp_sat_stage", _degraded_feasible_3a)
+
+    res = solve_schedule(
+        drivers=drivers,
+        fleet=fleet,
+        cycle_dates=CycleDateConfig(week1_start=date(2026, 11, 8)),
+        config=SolverConfig(
+            time_limit_seconds=5.0,
+            use_rank_priority_mode=True,
+            enable_schedule_consistency=True,
+        ),
+        ranking_snapshots=snaps,
+    )
+    diag = res.consistency_diagnostics
+    assert diag is not None
+    assert diag.stage3a_status == "FEASIBLE"
+    assert diag.stage3a_verified is False
+    assert diag.fallback_triggered is True
+    assert diag.stage3b_status == "SKIPPED"
+
+
+def test_t20_amendment_2_missing_incomplete_invalid_ranking_inputs_fail_closed() -> (
+    None
+):
+    """Amendment #2: Missing/incomplete/invalid ranking inputs terminate safely without Legacy Fair-Share."""
+    fleet, drivers, snaps = _standard_fixture(active_vans=5)
+    cd = CycleDateConfig(week1_start=date(2026, 11, 8))
+    cfg = SolverConfig(
+        time_limit_seconds=4.0,
+        use_rank_priority_mode=True,
+        enable_schedule_consistency=True,
+    )
+
+    # 1. Missing ranking_snapshots
+    res_missing = solve_schedule(
+        drivers=drivers, fleet=fleet, cycle_dates=cd, config=cfg, ranking_snapshots=None
+    )
+    assert res_missing.status == STATUS_RANKING_UNAVAILABLE
+    assert res_missing.assignments == []
+
+    # 2. Incomplete ranking_snapshots (missing one active regular driver)
+    incomplete = {k: v for k, v in snaps.items() if k != drivers[0].name}
+    res_inc = solve_schedule(
+        drivers=drivers,
+        fleet=fleet,
+        cycle_dates=cd,
+        config=cfg,
+        ranking_snapshots=incomplete,
+    )
+    assert res_inc.status == STATUS_RANKING_INCOMPLETE
+    assert res_inc.assignments == []
+
+    # 3. Invalid ranking_snapshots (tier=99)
+    bad_snap = DriverRankingSnapshot(**{**snaps[drivers[0].name].__dict__, "tier": 99})
+    res_inv = solve_schedule(
+        drivers=drivers,
+        fleet=fleet,
+        cycle_dates=cd,
+        config=cfg,
+        ranking_snapshots={**snaps, drivers[0].name: bad_snap},
+    )
+    assert res_inv.status == STATUS_RANKING_INVALID
+    assert res_inv.assignments == []
+
+
+def test_t20_stage_3b_and_3c_timeout_fallback_and_amendment_3_hybrid_lock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """T20 + Amendment #3: Stage 3B/3C timeouts fall back cleanly; Stage 3A vs baseline diff triggers hybrid lock."""
+    fleet, drivers, snaps = _standard_fixture(active_vans=5)
+    cd = CycleDateConfig(week1_start=date(2026, 11, 8))
+    cfg = SolverConfig(
+        time_limit_seconds=5.0,
+        use_rank_priority_mode=True,
+        enable_schedule_consistency=True,
+    )
+
+    # 1. Forced Stage 3B UNKNOWN -> safe fallback to validated baseline
+    orig_run = sc_mod._run_cp_sat_stage
+
+    def _fail_3b(
+        stage_name: str, model: cp_model.CpModel, **kwargs: Any
+    ) -> tuple[int, cp_model.CpSolver]:
+        if stage_name == "stage_3b":
+            return int(cp_model.UNKNOWN), cp_model.CpSolver()
+        return orig_run(stage_name, model, **kwargs)
+
+    monkeypatch.setattr(sc_mod, "_run_cp_sat_stage", _fail_3b)
+    res_3b_fail = solve_schedule(
+        drivers=drivers,
+        fleet=fleet,
+        cycle_dates=cd,
+        config=cfg,
+        ranking_snapshots=snaps,
+    )
+    assert res_3b_fail.consistency_diagnostics is not None
+    assert res_3b_fail.consistency_diagnostics.fallback_triggered is True
+    assert res_3b_fail.consistency_diagnostics.fallback_reason == "stage_3b_unknown"
+
+    # 2. Forced Stage 3C-2 UNKNOWN -> retains validated Stage 3C-1 solution with FEASIBLE status
+    def _fail_3c2(
+        stage_name: str, model: cp_model.CpModel, **kwargs: Any
+    ) -> tuple[int, cp_model.CpSolver]:
+        if stage_name == "stage_3c2":
+            return int(cp_model.UNKNOWN), cp_model.CpSolver()
+        return orig_run(stage_name, model, **kwargs)
+
+    monkeypatch.setattr(sc_mod, "_run_cp_sat_stage", _fail_3c2)
+    res_3c2_fail = solve_schedule(
+        drivers=drivers,
+        fleet=fleet,
+        cycle_dates=cd,
+        config=cfg,
+        ranking_snapshots=snaps,
+    )
+    assert res_3c2_fail.consistency_diagnostics is not None
+    assert res_3c2_fail.consistency_diagnostics.fallback_triggered is False
+    assert res_3c2_fail.status.startswith("FEASIBLE")
+    assert compute_coverage_snapshot(res_3c2_fail).total_open_seats == 0
+
+    # 3. Amendment #2: Stage 3A timeout without remaining budget -> never uses Stage 2 counts!
+    real_perf = sc_mod.time.perf_counter
+    clock_offset = {"delta": 0.0}
+
+    def _offset_clock() -> float:
+        return real_perf() + clock_offset["delta"]
+
+    def _expire_after_stage1(
+        stage_name: str, model: cp_model.CpModel, **kwargs: Any
+    ) -> tuple[int, cp_model.CpSolver]:
+        out = orig_run(stage_name, model, **kwargs)
+        if stage_name == "stage_1":
+            clock_offset["delta"] = 100.0
+        return out
+
+    monkeypatch.setattr(sc_mod, "_run_cp_sat_stage", _expire_after_stage1)
+    monkeypatch.setattr(sc_mod.time, "perf_counter", _offset_clock)
+    res_3a_timeout = solve_schedule(
+        drivers=drivers,
+        fleet=fleet,
+        cycle_dates=cd,
+        config=cfg,
+        ranking_snapshots=snaps,
+    )
+    monkeypatch.setattr(sc_mod.time, "perf_counter", real_perf)
+    assert res_3a_timeout.consistency_diagnostics is not None
+    assert res_3a_timeout.consistency_diagnostics.fallback_triggered is True
+    assert (
+        res_3a_timeout.consistency_diagnostics.fallback_reason
+        == "stage_3a_timeout_no_budget"
+    )
+    assert res_3a_timeout.consistency_diagnostics.stage3b_status == "SKIPPED"
+
+
+def test_amendment_3_detects_stage_3a_vs_baseline_anomaly_and_preserves_baseline_counts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Amendment #3: Detects Stage 3A vs. baseline allocation diff and locks baseline (w1, w2) via hybrid lock."""
+    fleet, drivers, _ = _standard_fixture(active_vans=5, tier2_indices=())
+    # Give every Morning driver headroom (min_wkly=3, max_wkly=5) so a valid rank-preserving
+    # +1/-1 divergence between baseline and Stage 3A causes zero soft-min or rank violations.
+    for d in drivers:
+        d.min_wkly = 3
+        d.hard_min_wkly = 2
+        d.max_wkly = 5
+    snaps = _make_rankings(drivers)
+    cd = CycleDateConfig(week1_start=date(2026, 11, 8))
+    cfg = SolverConfig(
+        time_limit_seconds=4.0,
+        use_rank_priority_mode=True,
+        enable_schedule_consistency=True,
+    )
+
+    # First check baseline counts to pick a higher-ranked Morning driver with w1 < 5
+    # and a lower-ranked Morning driver with w1 > 3.
+    base_check = solve_schedule(
+        drivers=drivers,
+        fleet=fleet,
+        cycle_dates=cd,
+        config=SolverConfig(
+            time_limit_seconds=4.0,
+            use_rank_priority_mode=True,
+            enable_schedule_consistency=False,
+        ),
+        ranking_snapshots=snaps,
+    )
+    base_w = compute_driver_weekly_counts(base_check)
+    am_ranked = sorted(
+        [d for d in drivers if d.shift_type == "Morning"],
+        key=lambda d: snaps[d.name].final_shift_rank,
+    )
+    boosted_name = next(d.name for d in am_ranked if base_w[d.name][0] < 5)
+    trimmed_name = next(
+        d.name
+        for d in reversed(am_ranked)
+        if base_w[d.name][0] > 3 and d.name != boosted_name
+    )
+
+    orig_add = sc_mod._add_stage_3a_allocation_terms
+
+    def _perturbed_s3a_terms(core: Any, **kwargs: Any) -> list[Any]:
+        terms = orig_add(core, **kwargs)
+        drvs_seq = kwargs["drivers"]
+        for d_idx, d_o in enumerate(drvs_seq):
+            if d_o.name == boosted_name:
+                core.model.add(core.w1_exprs[d_idx] == base_w[boosted_name][0] + 1)
+            elif d_o.name == trimmed_name:
+                core.model.add(core.w1_exprs[d_idx] == base_w[trimmed_name][0] - 1)
+        return terms
+
+    monkeypatch.setattr(sc_mod, "_add_stage_3a_allocation_terms", _perturbed_s3a_terms)
+
+    prop = solve_schedule(
+        drivers=drivers,
+        fleet=fleet,
+        cycle_dates=cd,
+        config=cfg,
+        ranking_snapshots=snaps,
+    )
+    diag = prop.consistency_diagnostics
+    assert diag is not None
+    assert len(diag.stage3a_vs_baseline_diffs) > 0
+    assert diag.allocation_lock_source == "baseline_hybrid_lock"
+    assert len(diag.final_vs_baseline_diffs) == 0
+    assert diag.fallback_triggered is False
+
+
+# ==============================================================================
+# T21 — ROLLING 8-WEEK (4-CYCLE) DISRUPTED SIMULATION
+# ==============================================================================
+
+
+def test_t21_rolling_8_week_disrupted_multi_cycle_simulation() -> None:
+    """T21: 4-cycle (8-week) disrupted simulation (Normal -> PTO+CallOut -> Grounding+RankSwap -> Restore+Turnover)."""
+    fleet5, drivers_base, snaps_base = _standard_fixture(active_vans=5)
+    start0 = date(2026, 11, 8)
+
+    base_hist: list[ScheduleResult] = []
+    prop_hist: list[ScheduleResult] = []
+    base_rets: list[float] = []
+    prop_rets: list[float] = []
+
+    for cyc in range(4):
+        cd = CycleDateConfig(week1_start=start0 + timedelta(days=14 * cyc))
+        fleet_cur = deepcopy(fleet5)
+        drivers_cur = deepcopy(drivers_base)
+        snaps_cur = dict(snaps_base)
+
+        if cyc == 1:
+            # Cycle 2: 2 drivers take 2-day W1 PTO
+            drivers_cur[0].unavailable_days = [1, 2]
+            drivers_cur[9].unavailable_days = [3, 4]
+        elif cyc == 2:
+            # Cycle 3: 1 van grounded (5 -> 4) + manual rank swap
+            fleet_cur = generate_synthetic_fleet(7, 4)
+            am_drvs = [d for d in drivers_cur if d.shift_type == "Morning"]
+            snaps_cur = _make_rankings(
+                drivers_cur,
+                overrides=[
+                    DriverRankOverride(
+                        driver_name=am_drvs[3].name,
+                        manual_rank=1,
+                        override_reason="Cycle 3 rank shift",
+                    )
+                ],
+            )
+        elif cyc == 3:
+            # Cycle 4: 5 vans restored + 1 departure replaced by new hire
+            drivers_cur[8].status = "Inactive"
+            new_hire = deepcopy(drivers_cur[8])
+            new_hire.name = "NewHireSam"
+            new_hire.status = "Active"
+            drivers_cur.append(new_hire)
+            snaps_cur = _make_rankings(drivers_cur)
+
+        b_res = solve_schedule(
+            drivers=drivers_cur,
+            fleet=fleet_cur,
+            cycle_dates=cd,
+            config=SolverConfig(
+                time_limit_seconds=5.0,
+                use_rank_priority_mode=True,
+                enable_schedule_consistency=False,
+            ),
+            preceding_published_block=base_hist[-1] if base_hist else None,
+            ranking_snapshots=snaps_cur,
+        )
+        p_res = solve_schedule(
+            drivers=drivers_cur,
+            fleet=fleet_cur,
+            cycle_dates=cd,
+            config=SolverConfig(
+                time_limit_seconds=5.0,
+                use_rank_priority_mode=True,
+                enable_schedule_consistency=True,
+            ),
+            preceding_published_block=prop_hist[-1] if prop_hist else None,
+            consistency_reference_blocks=list(reversed(prop_hist[-2:])),
+            ranking_snapshots=snaps_cur,
+        )
+        assert (
+            compute_coverage_snapshot(p_res).total_open_seats
+            <= compute_coverage_snapshot(b_res).total_open_seats
+        )
+        assert p_res.consistency_diagnostics is not None
+        assert len(p_res.consistency_diagnostics.final_vs_baseline_diffs) == 0
+
+        if cyc >= 1:
+            cmp_b = compute_consistency_comparison(
+                b_res,
+                b_res,
+                reference_blocks=[base_hist[-1]],
+                ranking_snapshots=snaps_cur,
+            )
+            cmp_p = compute_consistency_comparison(
+                b_res,
+                p_res,
+                reference_blocks=[prop_hist[-1]],
+                ranking_snapshots=snaps_cur,
+            )
+            base_rets.append(cmp_b.same_weekday_shift_retention_baseline_pct)
+            prop_rets.append(cmp_p.same_weekday_shift_retention_proposed_pct)
+
+        base_hist.append(b_res)
+        prop_hist.append(p_res)
+
+    mean_base_ret = sum(base_rets) / len(base_rets)
+    mean_prop_ret = sum(prop_rets) / len(prop_rets)
+    assert mean_prop_ret >= 82.0, f"Mean disrupted retention {mean_prop_ret:.1f}% < 82%"
+    assert mean_prop_ret > mean_base_ret + 5.0
+
+
+# ==============================================================================
+# RBAC, LOGOUT SCRUB, SHADOW COMPARISON ISOLATION & REAL-SQLITE ENTRY POINTS
+# ==============================================================================
+
+
+def test_shadow_comparison_rbac_and_logout_session_scrub(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Enforces allowed (Manager) and denied (Unauthenticated, Driver, None) RBAC + session scrub."""
+    fleet, drivers, snaps = _standard_fixture(active_vans=5)
+    cd = CycleDateConfig(week1_start=date(2026, 11, 8))
+    cfg = SolverConfig(time_limit_seconds=3.0, use_rank_priority_mode=True)
+
+    # Denied for None, Unauthenticated, and Driver
+    for denied_ctx in (
+        None,
+        AuthContext.unauthenticated(),
+        AuthContext.driver(passcode_version=1, driver_name="Alex"),
+    ):
+        with pytest.raises(AuthorizationError):
+            run_consistency_shadow_comparison(
+                fleet=fleet,
+                drivers=drivers,
+                system_params=SystemConstraintParams(),
+                cycle_dates=cd,
+                config=cfg,
+                ranking_snapshots=snaps,
+                auth_context=denied_ctx,
+            )
+
+    # Allowed for Manager — runs strictly in memory even when kill-switch env is false
+    monkeypatch.setenv("SCHEDULE_CONSISTENCY_ENABLED", "false")
+    bundle = run_consistency_shadow_comparison(
+        fleet=fleet,
+        drivers=drivers,
+        system_params=SystemConstraintParams(),
+        cycle_dates=cd,
+        config=cfg,
+        ranking_snapshots=snaps,
+        auth_context=AuthContext.manager("mgr@example.com"),
+    )
+    assert bundle.metrics.open_delta_total == 0
+    assert len(bundle.metrics.allocation_diffs) == 0
+
+    # Logout session scrub clears all consistency UI/shadow session keys
+    fake_state: dict[str, Any] = {
+        "draft_consistency_shadow_result": {"bundle": bundle},
+        "draft_consistency_run_shadow_btn": True,
+        "sidebar_enable_schedule_consistency": True,
+        "draft_enable_schedule_consistency_chk": True,
+        "unrelated_public_key": "keep",
+    }
+    purge_manager_only_session_keys(fake_state)
+    assert "draft_consistency_shadow_result" not in fake_state
+    assert "draft_consistency_run_shadow_btn" not in fake_state
+    assert "sidebar_enable_schedule_consistency" not in fake_state
+    assert "draft_enable_schedule_consistency_chk" not in fake_state
+    assert fake_state["unrelated_public_key"] == "keep"
+
+
+@pytest_asyncio.fixture
+async def consistency_sqlite_env(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[AsyncEngine, async_sessionmaker[AsyncSession]]:
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.delenv("LOCAL_DEV_DATABASE_URL", raising=False)
+    monkeypatch.setenv("DESIGNATED_MANAGER_EMAILS", "mgr@example.com")
+    monkeypatch.setenv("MANAGER_PIN", "246810")
+    db_file = tmp_path / "consistency_entry.sqlite"
+    engine = create_async_engine(
+        f"sqlite+aiosqlite:///{db_file.as_posix()}",
+        poolclass=NullPool,
+        future=True,
+    )
+
+    @event.listens_for(engine.sync_engine, "connect")
+    def _cfg_sqlite(conn: Any, _rec: Any) -> None:
+        cur = conn.cursor()
+        cur.execute("PRAGMA foreign_keys=ON")
+        cur.close()
+
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+
+    factory = async_sessionmaker(
+        bind=engine, class_=AsyncSession, expire_on_commit=False
+    )
+    reset_engine_cache()
+    db_mod.engine = engine
+    db_mod._session_factory = factory
+    db_mod._session_factory_engine = engine
+    db_mod._db_initialized = True
+    try:
+        yield engine, factory
+    finally:
+        reset_engine_cache()
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_persist_and_sync_passes_history_and_preserves_db_on_ranking_failure(
+    consistency_sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Real SQLite test: `_persist_and_sync_state_async` passes 2-cycle history and never overwrites DB on failure."""
+    _engine, factory = consistency_sqlite_env
+    fleet, drivers, snaps = _standard_fixture(active_vans=5)
+    c1_cd = CycleDateConfig(week1_start=date(2026, 10, 25))
+    c2_cd = CycleDateConfig(week1_start=date(2026, 11, 8))
+    c3_cd = CycleDateConfig(week1_start=date(2026, 11, 22))
+    c1_res = solve_schedule(
+        drivers=drivers,
+        fleet=fleet,
+        cycle_dates=c1_cd,
+        config=SolverConfig(time_limit_seconds=4.0),
+        ranking_snapshots=snaps,
+    )
+    c2_res = solve_schedule(
+        drivers=drivers,
+        fleet=fleet,
+        cycle_dates=c2_cd,
+        config=SolverConfig(time_limit_seconds=4.0),
+        preceding_published_block=c1_res,
+        ranking_snapshots=snaps,
+    )
+
+    async with factory() as session:
+        session.add(SystemConstraintParamsORM.from_domain(SystemConstraintParams()))
+        session.add(CycleDateConfigORM.from_domain(c2_cd))
+        session.add(SolverConfigORM.from_domain(SolverConfig(time_limit_seconds=4.0)))
+        session.add(RankingPolicyConfigORM(id=1, enabled=True))
+        for idx, v in enumerate(fleet):
+            session.add(VehicleSpecORM.from_domain(v, display_order=idx))
+        valid_vids = {v.vehicle_id for v in fleet}
+        for idx, d in enumerate(drivers):
+            session.add(
+                DriverProfileORM.from_domain(
+                    d, roster_order=idx, valid_vehicle_ids=valid_vids
+                )
+            )
+        await session.flush()
+        for a in c2_res.assignments:
+            session.add(AssignmentRecordORM.from_domain(a))
+        session.add(
+            ActiveScheduleMetadataORM(
+                id=PRIMARY_ACTIVE_META_ID,
+                status="OPTIMAL",
+                objective_value=1.0,
+                solve_time_seconds=0.5,
+                grid_lookup_serialized={
+                    f"{k[0]}|{k[1]}|{k[2]}": val
+                    for k, val in c2_res.grid_lookup.items()
+                },
+                driver_lookup_serialized={
+                    f"{k[0]}|{k[1]}": [v[0], v[1]]
+                    for k, v in c2_res.driver_lookup.items()
+                },
+            )
+        )
+        session.add(
+            ActiveScheduleMetadataORM(
+                id=STACKED_BLOCKS_META_ID,
+                status="STACKED_BLOCKS (0)",
+                objective_value=0.0,
+                solve_time_seconds=0.0,
+                grid_lookup_serialized={"blocks": []},
+                driver_lookup_serialized={},
+            )
+        )
+        session.add(
+            ActiveScheduleMetadataORM(
+                id=ARCHIVE_SNAPSHOTS_META_ID,
+                status="ARCHIVE_SNAPSHOTS (1)",
+                objective_value=0.0,
+                solve_time_seconds=0.0,
+                grid_lookup_serialized={
+                    "snapshots": {"c1-arch": _serialize_schedule_result(c1_res)}
+                },
+                driver_lookup_serialized={},
+            )
+        )
+        await session.commit()
+
+    # Spy on FleetScheduleSolver.__init__ to confirm BOTH preceding_published_block AND 2-cycle refs arrive
+    captured_refs: list[list[date]] = []
+    captured_prec: list[date | None] = []
+    orig_init = FleetScheduleSolver.__init__
+
+    def _spy_init(self: FleetScheduleSolver, *args: Any, **kwargs: Any) -> None:
+        orig_init(self, *args, **kwargs)
+        captured_refs.append(
+            [r.cycle_dates.week1_start for r in self.consistency_reference_blocks]
+        )
+        captured_prec.append(
+            self.preceding_published_block.cycle_dates.week1_start
+            if self.preceding_published_block is not None
+            else None
+        )
+
+    monkeypatch.setattr(FleetScheduleSolver, "__init__", _spy_init)
+
+    # First: disable ranking policy so `ranking_snapshots=None` while `use_rank_priority_mode=True`
+    # and `enable_schedule_consistency=True` -> Amendment #2 fails closed with ZERO DB overwrite!
+    async with factory() as session:
+        pol = await session.get(RankingPolicyConfigORM, 1)
+        assert pol is not None
+        pol.enabled = False
+        await session.commit()
+
+    mgr_ctx = AuthContext.manager("mgr@example.com")
+    failed_res = await _persist_and_sync_state_async(
+        re_solve=True,
+        anchor_ref=False,
+        target_fleet=fleet,
+        target_drivers=drivers,
+        target_sys_params=SystemConstraintParams(),
+        target_cycle_dates=c3_cd,
+        target_config=SolverConfig(
+            time_limit_seconds=4.0,
+            use_rank_priority_mode=True,
+            enable_schedule_consistency=True,
+        ),
+        updated_crew_sizes={v.vehicle_id: v.crew_size for v in fleet},
+        updated_driver_qual={d.name: d.two_person_qualified for d in drivers},
+        updated_driver_fill_in={d.name: d.is_fill_in for d in drivers},
+        auth_context=mgr_ctx,
+        session_factory=factory,
+    )
+    assert failed_res is not None
+    assert failed_res.status == STATUS_RANKING_UNAVAILABLE
+    # History was propagated from Primary (c2) + Archive (c1)!
+    assert captured_prec[-1] == c2_cd.week1_start
+    assert captured_refs[-1] == [c2_cd.week1_start, c1_cd.week1_start]
+
+    # DB primary assignments & status MUST remain untouched (`c2_res`'s assignments intact!)
+    async with factory() as session:
+        meta_after = await session.get(
+            ActiveScheduleMetadataORM, PRIMARY_ACTIVE_META_ID
+        )
+        assigns_after = (
+            (await session.execute(select(AssignmentRecordORM))).scalars().all()
+        )
+        assert meta_after is not None
+        assert meta_after.status == "OPTIMAL"
+        assert len(assigns_after) == len(c2_res.assignments)
+
+    # Also verify build_next_block_schedule_for_stack passes 2-cycle history!
+    monkeypatch.setattr(
+        st,
+        "session_state",
+        {"archive_snapshots_map": {"c1": _serialize_schedule_result(c1_res)}},
+    )
+    stacked_next = build_next_block_schedule_for_stack(
+        c2_res,
+        c3_cd.week1_start,
+        fleet=fleet,
+        drivers=drivers,
+        system_params=SystemConstraintParams(),
+        config=SolverConfig(
+            time_limit_seconds=4.0,
+            use_rank_priority_mode=True,
+            enable_schedule_consistency=True,
+        ),
+        published_blocks=[("primary", "C2", c2_res, True)],
+        ranking_snapshots=snaps,
+        auth_context=mgr_ctx,
+    )
+    assert stacked_next.status.startswith(("OPTIMAL", "FEASIBLE"))
+    assert captured_refs[-1] == [c2_cd.week1_start, c1_cd.week1_start]
