@@ -34,4 +34,4 @@
   - **Nit 1 (Doc column name typo):** Replaced `reconciliation_summary_json` with `reconciliation_json` across `docs/DECISIONS.md`, `docs/INVARIANTS.md`, `docs/ROADMAP.md`, and `docs/HANDOFF.md`.
   - **Nit 2 (Fingerprint set hoisting):** Hoisted `active_pto_keys` out of the per-driver loop inside `_compute_import_preview_fingerprint` (`src/samsara_preview.py`).
   - **Nit 3 (Canonical PT half-day helper):** Exported `classify_pt_shift_half_day` in `src/performance_engine.py`, reused it from both `_shift_start_pt_class` and `src/samsara_preview.py`, and added unit tests in `tests/test_performance_engine.py`.
-- **Next Authorized Step:** Owner walks through `A1`–`A5` in a live Streamlit browser (`streamlit run app.py`) and optional Neon dev branch, then logs `Owner sign-off: <date> — A1–A5 pass` before merging to `main` or porting to `seattle/main`.
+- **Owner Sign-Off:** `Owner sign-off: 2026-12-29` — owner authorized final Stage 2 verification, local merge into `main`, and downstream hub port branch preparation (stopping before remote pushes).

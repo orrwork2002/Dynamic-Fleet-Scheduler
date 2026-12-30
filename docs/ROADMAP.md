@@ -1,6 +1,6 @@
 # Samsara Import ↔ Schedule & Call-Out Cross-Check · Execution Roadmap
 
-**Branch:** `feat/samsara-schedule-crosscheck` from sanitized `main` (`aa64437`), ready to port to `seattle/main` after owner sign-off. **ADR:** `D-015` (Draft in [docs/DECISIONS.md](DECISIONS.md)) · **Capability Spec:** [docs/specs/samsara-schedule-crosscheck.md](specs/samsara-schedule-crosscheck.md) · **Prior Roadmap:** [docs/archive/ROADMAP-scorecards-aa64437.md](archive/ROADMAP-scorecards-aa64437.md) · **Prior Handoff:** [docs/archive/HANDOFF-scorecards-aa64437.md](archive/HANDOFF-scorecards-aa64437.md).
+**Branch:** `feat/samsara-schedule-crosscheck` from sanitized `main` (`aa64437`), ready for release after owner sign-off. **ADR:** `D-015` (Accepted in [docs/DECISIONS.md](DECISIONS.md)) · **Capability Spec:** [docs/specs/samsara-schedule-crosscheck.md](specs/samsara-schedule-crosscheck.md) · **Prior Roadmap:** [docs/archive/ROADMAP-scorecards-aa64437.md](archive/ROADMAP-scorecards-aa64437.md) · **Prior Handoff:** [docs/archive/HANDOFF-scorecards-aa64437.md](archive/HANDOFF-scorecards-aa64437.md).
 
 ## Spec Changes
 
@@ -46,7 +46,7 @@ Run Stage 1 and commit each concern. At handoff, run Stage 2 (`--full-suite`) an
 
 ### Task 1: Shared Approved-PTO Loader & Preview Cross-Check Engine with D-014h Binding
 - **Model:** Gemini 4 Neon (Medium) — delicate auth/DB read seam and `D-014h` SHA-256 preview-fingerprint contract across `performance_store.py`, `schedule_ledger_store.py`, and `samsara_preview.py`.
-- **Files:** [docs/specs/samsara-schedule-crosscheck.md](file:///c:/Dynamic-Fleet-Scheduler-local/Dynamic-Fleet-Scheduler-local/docs/specs/samsara-schedule-crosscheck.md) *(edit — R-1..R-4 scenarios)*, [src/performance_store.py](file:///c:/Dynamic-Fleet-Scheduler-local/Dynamic-Fleet-Scheduler-local/src/performance_store.py) *(edit — approved-PTO reader)*, [src/samsara_preview.py](file:///c:/Dynamic-Fleet-Scheduler-local/Dynamic-Fleet-Scheduler-local/src/samsara_preview.py) *(edit — cross-check engine & fingerprint)*, [tests/test_samsara_preview.py](file:///c:/Dynamic-Fleet-Scheduler-local/Dynamic-Fleet-Scheduler-local/tests/test_samsara_preview.py) *(edit — cross-check preview tests)*
+- **Files:** `docs/specs/samsara-schedule-crosscheck.md` *(edit — R-1..R-4 scenarios)*, `src/performance_store.py` *(edit — approved-PTO reader)*, `src/samsara_preview.py` *(edit — cross-check engine & fingerprint)*, `tests/test_samsara_preview.py` *(edit — cross-check preview tests)*
 - **Closes:** D-015-Check1, D-015-Check2, D-015-Binding
 - **Serves:** A1, A2, A3
 - **Outcome & Guardrails:** Read-only preview emits `YELLOW` Check 1 and past-only date-level Check 2 issues via canonical schedule/call-out/PTO loaders and binds issues plus sanitized ledger facts into `preview_fingerprint`; follows `docs/INVARIANTS.md`.
@@ -54,7 +54,7 @@ Run Stage 1 and commit each concern. At handoff, run Stage 2 (`--full-suite`) an
 
 ### Task 2: Commit Revalidation Parity & Sanitized Batch Receipt Cross-Check Counts
 - **Model:** Gemini 4 Hydrogen (High) — spec-driven service payload addition and async SQLite commit/stale-preview tests following the existing `samsara_import_service.py` pattern.
-- **Files:** [docs/specs/samsara-schedule-crosscheck.md](file:///c:/Dynamic-Fleet-Scheduler-local/Dynamic-Fleet-Scheduler-local/docs/specs/samsara-schedule-crosscheck.md) *(edit — R-3, R-5 scenarios)*, [src/samsara_import_service.py](file:///c:/Dynamic-Fleet-Scheduler-local/Dynamic-Fleet-Scheduler-local/src/samsara_import_service.py) *(edit — batch receipt counts)*, [tests/test_samsara_commit.py](file:///c:/Dynamic-Fleet-Scheduler-local/Dynamic-Fleet-Scheduler-local/tests/test_samsara_commit.py) *(edit — commit & stale-preview tests)*
+- **Files:** `docs/specs/samsara-schedule-crosscheck.md` *(edit — R-3, R-5 scenarios)*, `src/samsara_import_service.py` *(edit — batch receipt counts)*, `tests/test_samsara_commit.py` *(edit — commit & stale-preview tests)*
 - **Closes:** D-015-Commit, D-015-Receipt
 - **Serves:** A3, A4
 - **Outcome & Guardrails:** Committed batches persist PII-free `schedule_cross_check_counts` (`driving_on_absence_count`, `missing_samsara_count`) in `reconciliation_json` while `prepare_guarded_import_commit_in_session` rejects unacknowledged or stale cross-check previews under `D-008` lock order; follows `docs/INVARIANTS.md`.
@@ -62,7 +62,7 @@ Run Stage 1 and commit each concern. At handoff, run Stage 2 (`--full-suite`) an
 
 ### Task 3: De-Duplicated Cross-Check Preview Section & Quick Follow-Up Shortcuts UI
 - **Model:** Gemini 4 Hydrogen (High) — spec-driven Streamlit preview UI extension following existing `samsara_import_view.py` and `request_performance_navigation` patterns.
-- **Files:** [docs/specs/samsara-schedule-crosscheck.md](file:///c:/Dynamic-Fleet-Scheduler-local/Dynamic-Fleet-Scheduler-local/docs/specs/samsara-schedule-crosscheck.md) *(edit — R-6 scenarios)*, [src/ui/samsara_import_view.py](file:///c:/Dynamic-Fleet-Scheduler-local/Dynamic-Fleet-Scheduler-local/src/ui/samsara_import_view.py) *(edit — Cross-Check section & shortcuts)*, [tests/test_samsara_import_view.py](file:///c:/Dynamic-Fleet-Scheduler-local/Dynamic-Fleet-Scheduler-local/tests/test_samsara_import_view.py) *(edit — preview UI & key-purge tests)*
+- **Files:** `docs/specs/samsara-schedule-crosscheck.md` *(edit — R-6 scenarios)*, `src/ui/samsara_import_view.py` *(edit — Cross-Check section & shortcuts)*, `tests/test_samsara_import_view.py` *(edit — preview UI & key-purge tests)*
 - **Closes:** D-015-UI
 - **Serves:** A5
 - **Outcome & Guardrails:** Import Impact Preview renders cross-check warnings exclusively in a grouped "Schedule & Call-Out Cross-Check" section (keeping `yellow_count` and consent checkbox inclusive), with a compact Quick Follow-Up bar, per-driver shortcut toggle, and `samsara_*` widget keys; follows `docs/INVARIANTS.md`.
@@ -80,12 +80,12 @@ Run read-only adversarial-code-review on commits main..HEAD using only @docs/ROA
 
 ### Task 4: Read-Only Adversarial Code Review & Final Stage 2 Proof
 - **Model:** Gemini 4 Neon (High) — required independent read-only final review tier (`rank >= Neon (High)`) verifying RBAC, privacy, `D-014h` consent binding, and spec compliance.
-- **Files:** [docs/ROADMAP.md](file:///c:/Dynamic-Fleet-Scheduler-local/Dynamic-Fleet-Scheduler-local/docs/ROADMAP.md) *(read — acceptance & spec map)*, [docs/INVARIANTS.md](file:///c:/Dynamic-Fleet-Scheduler-local/Dynamic-Fleet-Scheduler-local/docs/INVARIANTS.md) *(read — invariants)*, [docs/specs/samsara-schedule-crosscheck.md](file:///c:/Dynamic-Fleet-Scheduler-local/Dynamic-Fleet-Scheduler-local/docs/specs/samsara-schedule-crosscheck.md) *(read — EARS requirements)*
+- **Files:** `docs/ROADMAP.md` *(read — acceptance & spec map)*, `docs/INVARIANTS.md` *(read — invariants)*, `docs/specs/samsara-schedule-crosscheck.md` *(read — EARS requirements)*
 - **Closes:** D-015-Review
 - **Serves:** A1, A2, A3, A4, A5
 - **Outcome & Guardrails:** Independent blind-diff audit confirms zero DB writes in preview, fail-closed 0-SQL RBAC, zero PII/address leaks, `D-014h` fingerprint/commit integrity, and full EARS spec parity before owner `A1`–`A5` walkthrough; follows `docs/INVARIANTS.md`.
 - **Verification:** Run `spec_check.py --roadmap docs/ROADMAP.md --base main`, `python -B "$HOME/repos/agy-config/dev-kit/skills/verify-python-build/scripts/run_checks.py" --full-suite --security --format-check src/performance_store.py src/samsara_preview.py src/samsara_import_service.py src/ui/samsara_import_view.py tests/test_samsara_preview.py tests/test_samsara_commit.py tests/test_samsara_import_view.py` (no `--reuse-stage2`), and `python -B "$HOME/repos/agy-config/dev-kit/hooks/_evidence.py" check`; emit Ship/Block verdict (stop before merging to `main` or pushing).
-- **Handoff:** Advisory `Ship` verdict recorded; owner verifies `A1`–`A5` and logs `Owner sign-off: <date> — A1–A5 pass` in `docs/HANDOFF.md` before merging to `main` or porting to `seattle/main`.
+- **Handoff:** Advisory `Ship` verdict recorded; owner verifies `A1`–`A5` and logs `Owner sign-off: <date> — A1–A5 pass` in `docs/HANDOFF.md` before merging to `main` or porting downstream.
 
 ## Wave Execution & Fresh-Chat Map
 
