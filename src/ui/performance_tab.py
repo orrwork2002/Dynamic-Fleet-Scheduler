@@ -64,6 +64,12 @@ _SCORECARD_WINDOW_RESET_KEYS: tuple[str, ...] = (
     "scorecard_custom_end",
 )
 
+_EXCEPTIONS_WINDOW_RESET_KEYS: tuple[str, ...] = (
+    "perf_exc_date_mode",
+    "perf_exc_custom_start",
+    "perf_exc_custom_end",
+)
+
 
 @dataclass(frozen=True)
 class PerformanceNavigationTarget:
@@ -362,6 +368,12 @@ def consume_pending_performance_navigation(
         if target.window is not None:
             for key in _SCORECARD_WINDOW_RESET_KEYS:
                 session_state.pop(key, None)
+    elif target.subview == SUBVIEW_PERFORMANCE_EXCEPTIONS:
+        if target.driver_key is not None:
+            session_state.pop("perf_exc_last_requested_driver_key", None)
+        if target.window is not None:
+            for key in _EXCEPTIONS_WINDOW_RESET_KEYS:
+                session_state.pop(key, None)
 
     return target
 
@@ -487,7 +499,21 @@ def render_performance_tab(
                 )
             render_manager_callout_stats_return_cue(auth_context=ctx)
         elif active_subview == SUBVIEW_PERFORMANCE_EXCEPTIONS:
+            target_driver_key = (
+                consumed_target.driver_key
+                if consumed_target is not None
+                and consumed_target.subview == SUBVIEW_PERFORMANCE_EXCEPTIONS
+                else None
+            )
+            target_window = (
+                consumed_target.window
+                if consumed_target is not None
+                and consumed_target.subview == SUBVIEW_PERFORMANCE_EXCEPTIONS
+                else None
+            )
             child_result = render_performance_exceptions_view(
+                selected_driver_key=target_driver_key,
+                initial_window=target_window,
                 auth_context=ctx,
                 session_factory=session_factory,
                 as_of_date=as_of_date,

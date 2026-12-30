@@ -40,9 +40,9 @@ from src.auth import AuthContext, format_manager_actor, require_explicit_manager
 from src.database import DriverProfileORM, PerformanceExceptionORM
 from src.models import DriverProfile, get_hub_today, normalize_driver_name
 from src.performance_engine import (
-    PT_TZ,
     SPEEDING_UNAVAILABLE_LABEL,
     build_scorecard_metric_inputs,
+    classify_pt_shift_half_day,
     compare_driver_summary,
     compare_hub_summaries,
     filter_shifts_in_window,
@@ -1795,18 +1795,6 @@ def _source_name_relates_to_active_driver(
     )
 
 
-def _shift_row_pt_half_day(
-    row: ParsedShiftRow,
-    policy: PerformancePolicyConfig,
-) -> str | None:
-    """Classifies a CSV 2 shift row as Morning or Afternoon in PT against policy cutoff."""
-    anchor_utc = row.on_duty_start_utc or row.first_drive_departure_utc
-    if anchor_utc is None:
-        return None
-    local_time = anchor_utc.astimezone(PT_TZ).time()
-    return "Morning" if local_time < policy.shift_midpoint_cutoff_time else "Afternoon"
-
-
 def _format_sanitized_callout_label(event: ResolvedAttendanceEvent) -> str:
     """Formats a call-out event without ever exposing private notes or raw categories."""
     if event.record_id is None:
@@ -1908,7 +1896,11 @@ def _evaluate_schedule_cross_checks(
             attendance_parts.append("Approved Time-Off (PTO)")
         attendance_summary = " + ".join(attendance_parts)
 
-        samsara_half_day = _shift_row_pt_half_day(sh, perf_policy)
+        samsara_half_day = classify_pt_shift_half_day(
+            sh.on_duty_start_utc,
+            sh.first_drive_departure_utc,
+            perf_policy,
+        )
         callout_shifts = tuple(dict.fromkeys(ev.base_shift for ev in callouts))
         if callouts and samsara_half_day in ("Morning", "Afternoon"):
             if samsara_half_day in callout_shifts:
@@ -2174,6 +2166,15 @@ def _compute_import_preview_fingerprint(
         impact_entries=ranking_impact,
     )
 
+    active_pto_keys: frozenset[str] | None = (
+        frozenset(
+            CanonicalDriverIdentity.for_scheduler(name).canonical_key
+            for name in active_driver_names_by_lower.values()
+        )
+        if active_driver_names_by_lower is not None
+        else None
+    )
+
     payload: dict[str, object] = {
         "rule_version": rule_version,
         "actor": actor,
@@ -2433,12 +2434,7 @@ def _compute_import_preview_fingerprint(
                 [
                     [d_key, sorted(dt.isoformat() for dt in dates)]
                     for d_key, dates in sorted(approved_pto_by_driver_key.items())
-                    if active_driver_names_by_lower is None
-                    or d_key
-                    in {
-                        CanonicalDriverIdentity.for_scheduler(name).canonical_key
-                        for name in active_driver_names_by_lower.values()
-                    }
+                    if active_pto_keys is None or d_key in active_pto_keys
                 ]
                 if approved_pto_by_driver_key is not None
                 else []

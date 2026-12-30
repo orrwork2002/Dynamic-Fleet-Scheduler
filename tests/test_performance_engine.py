@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import ast
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -13,6 +14,7 @@ from src.performance_engine import (
     SECONDS_6H,
     SECONDS_6H30_FIXED,
     SECONDS_7H,
+    classify_pt_shift_half_day,
     format_seconds_hm,
     reduce_productivity,
 )
@@ -431,3 +433,20 @@ def test_zero_shift_empty_window_returns_safe_nones() -> None:
     assert res.adjusted_target_attainment_pct is None
     assert res.raw_short_shift_rate_pct is None
     assert res.adjusted_short_shift_rate_pct is None
+
+
+def test_classify_pt_shift_half_day_boundary_fallback_and_none() -> None:
+    """`classify_pt_shift_half_day` enforces strict `<` midpoint cutoff in PT with departure fallback."""
+    pt_tz = ZoneInfo("America/Los_Angeles")
+    morning_utc = datetime(2026, 12, 10, 11, 59, tzinfo=pt_tz).astimezone(UTC)
+    noon_utc = datetime(2026, 12, 10, 12, 0, tzinfo=pt_tz).astimezone(UTC)
+    afternoon_utc = datetime(2026, 12, 10, 14, 30, tzinfo=pt_tz).astimezone(UTC)
+
+    assert classify_pt_shift_half_day(morning_utc, afternoon_utc) == "Morning"
+    assert classify_pt_shift_half_day(noon_utc, None) == "Afternoon"
+    assert classify_pt_shift_half_day(None, morning_utc) == "Morning"
+    assert classify_pt_shift_half_day(None, afternoon_utc) == "Afternoon"
+    assert classify_pt_shift_half_day(None, None) is None
+
+    custom_policy = PerformancePolicyConfig(shift_midpoint_cutoff_time=time(13, 0))
+    assert classify_pt_shift_half_day(noon_utc, None, custom_policy) == "Morning"

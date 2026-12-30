@@ -9,7 +9,7 @@
   - Check 1 evaluates all resolved active-driver shifts in the current upload's in-window CSV 2 rows (inserts, updates, and overlapping unchanged rows) and always reports AM/PM half-day context (`12:00 PT` cutoff) without opposite-half-day suppression.
   - Check 2 evaluates date-level presence across dates strictly inside the uploaded CSV 2 reporting window and strictly `< effective_as_of` PT (`get_hub_today()`), considering both uploaded accepted shifts and already-committed DB shifts, and notes skipped rows or unresolved mappings.
   - Preview UI (`src/ui/samsara_import_view.py`) uses **Option A (Dedicated Section Only)**: cross-check warnings count toward `yellow_count` and the Yellow consent checkbox, render exclusively in the grouped "Schedule & Call-Out Cross-Check" section (no duplicate rows in the generic Yellow table), and default to a compact Quick Follow-Up bar with a toggle for per-driver 1-click Scorecard/Exceptions shortcuts (`samsara_*` keys only).
-  - Batch commits save sanitized `schedule_cross_check_counts` (`driving_on_absence_count`, `missing_samsara_count`) in `SamsaraImportBatchORM.reconciliation_summary_json` with zero PII and zero Alembic migrations.
+  - Batch commits save sanitized `schedule_cross_check_counts` (`driving_on_absence_count`, `missing_samsara_count`) in `SamsaraImportBatchORM.reconciliation_json` with zero PII and zero Alembic migrations.
 - **Files Prepared:** `docs/specs/samsara-schedule-crosscheck.md`, `docs/ROADMAP.md`, `docs/INVARIANTS.md`, `docs/DECISIONS.md`, `docs/HANDOFF.md`, and archived prior `ROADMAP.md`/`HANDOFF.md`.
 - **Plan-Time Preflight:** `ruff format --check` clean on all 8 existing target `.py` files (0 format prep commits needed); `validate_roadmap.py` and `spec_check.py` run before commit.
 
@@ -26,4 +26,12 @@
   - `_receipt.py check --scoped`: **PASS** (clean working tree, all branch changes verified).
   - `spec_check.py --roadmap docs/ROADMAP.md --base main`: **PASS** (`1 spec file(s), 6 requirement(s)`).
 - **Not Checked Yet:** Live Streamlit browser click-through (`A1`–`A5`) and real Neon PostgreSQL run (reserved for owner walkthrough after Wave 2 adversarial review).
-- **Next Authorized Step:** Start a fresh chat on `feat/samsara-schedule-crosscheck` using the **Wave 2** launcher in `docs/ROADMAP.md` (Task 4 read-only `adversarial-code-review` + fresh Stage 2 without `--reuse-stage2`, `Gemini 4 Neon (High)`). Stop before merging to `main`, pushing to any remote, or touching production Neon.
+
+## Wave 2: Adversarial Code Review & Remediation Pass (Complete)
+- **Independent Review (`7277e7234c33`):** Read-only blind-diff adversarial audit + fresh Stage 2 (`1644 passed, 26 skipped`, `_evidence.py check`, `_receipt.py check --scoped`, `spec_check.py`) returned advisory **Ship** (`0 Blocking`, `0 High`, `1 Medium`, `3 Nits`).
+- **Remediations Applied:**
+  - **Medium 1 (Exceptions navigation pre-filter):** Extended `render_performance_exceptions_view` (`src/ui/performance_exceptions_view.py`) with optional `selected_driver_key` and `initial_window` pre-seeding (matching `render_driver_scorecard_view`), wired `consume_pending_performance_navigation` and `render_performance_tab` (`src/ui/performance_tab.py`) to reset and forward Exceptions targets, and added unit + real Streamlit `AppTest` coverage (`tests/test_performance_exceptions_view.py`, `tests/test_performance_tab.py`).
+  - **Nit 1 (Doc column name typo):** Replaced `reconciliation_summary_json` with `reconciliation_json` across `docs/DECISIONS.md`, `docs/INVARIANTS.md`, `docs/ROADMAP.md`, and `docs/HANDOFF.md`.
+  - **Nit 2 (Fingerprint set hoisting):** Hoisted `active_pto_keys` out of the per-driver loop inside `_compute_import_preview_fingerprint` (`src/samsara_preview.py`).
+  - **Nit 3 (Canonical PT half-day helper):** Exported `classify_pt_shift_half_day` in `src/performance_engine.py`, reused it from both `_shift_start_pt_class` and `src/samsara_preview.py`, and added unit tests in `tests/test_performance_engine.py`.
+- **Next Authorized Step:** Owner walks through `A1`–`A5` in a live Streamlit browser (`streamlit run app.py`) and optional Neon dev branch, then logs `Owner sign-off: <date> — A1–A5 pass` before merging to `main` or porting to `seattle/main`.
