@@ -33,6 +33,10 @@ from src.models import (
     is_worked_driver_lookup_entry,
 )
 from src.ranking_engine import DriverRankingSnapshot
+from src.schedule_consistency import (
+    is_solution_status,
+    resolve_consistency_reference_blocks,
+)
 from src.schedule_manager import (
     _add_or_update_stacked_schedule_block,
     _find_stack_window_conflict,
@@ -487,6 +491,11 @@ def _render_control_panel_tab(
                 preceding_block = find_immediately_preceding_published_block(
                     stack_cd, published_now
                 )
+                stack_consistency_refs = resolve_consistency_reference_blocks(
+                    stack_cd,
+                    published_now,
+                    archive_snapshots_map=st.session_state.get("archive_snapshots_map"),
+                )
                 stack_ranking_snapshots = (
                     _load_ranking_snapshots_safe(
                         new_drivers,
@@ -506,22 +515,34 @@ def _render_control_panel_tab(
                     previous_result=None,
                     preceding_published_block=preceding_block,
                     ranking_snapshots=stack_ranking_snapshots,
+                    consistency_reference_blocks=stack_consistency_refs,
                 )
                 solved_stk = stack_solver.solve(anchor_to_reference=anchor_ref)
-                stacked_out = _add_or_update_stacked_schedule_block(
-                    solved_stk,
-                    block_label=f"Cycle: {stack_cd.window_summary}",
-                    notes="Solved & stacked from Control Panel",
-                    auth_context=auth_ctx,
-                )
-                st.success(
-                    f"Solved & stacked **{stacked_out.cycle_dates.window_summary}** on top of your schedule! Both 2-week blocks are now live."
-                )
-                st.rerun()
+                if not is_solution_status(solved_stk.status):
+                    st.error(
+                        f"Schedule solve did not produce a verified solution ({solved_stk.status}); "
+                        "live stacked schedules were not modified."
+                    )
+                else:
+                    stacked_out = _add_or_update_stacked_schedule_block(
+                        solved_stk,
+                        block_label=f"Cycle: {stack_cd.window_summary}",
+                        notes="Solved & stacked from Control Panel",
+                        auth_context=auth_ctx,
+                    )
+                    st.success(
+                        f"Solved & stacked **{stacked_out.cycle_dates.window_summary}** on top of your schedule! Both 2-week blocks are now live."
+                    )
+                    st.rerun()
             elif solve_cp_to_draft:
                 published_now = _get_published_schedule_blocks()
                 preceding_block = find_immediately_preceding_published_block(
                     new_cycle_dates, published_now
+                )
+                draft_consistency_refs = resolve_consistency_reference_blocks(
+                    new_cycle_dates,
+                    published_now,
+                    archive_snapshots_map=st.session_state.get("archive_snapshots_map"),
                 )
                 draft_ranking_snapshots = (
                     _load_ranking_snapshots_safe(
@@ -542,24 +563,31 @@ def _render_control_panel_tab(
                     previous_result=None,
                     preceding_published_block=preceding_block,
                     ranking_snapshots=draft_ranking_snapshots,
+                    consistency_reference_blocks=draft_consistency_refs,
                 )
                 solved_d = draft_solver.solve(anchor_to_reference=anchor_ref)
-                solved_d.status = f"DRAFT — {solved_d.status}"
-                run_async(
-                    _save_draft_bundle_to_db(
-                        _serialize_schedule_result(
-                            solved_d,
-                            block_label=f"Draft: {new_cycle_dates.window_summary}",
-                            notes="Solved from Control Panel into Draft Sandbox",
-                        ),
-                        auth_context=auth_ctx,
+                if not is_solution_status(solved_d.status):
+                    st.error(
+                        f"Schedule solve did not produce a verified solution ({solved_d.status}); "
+                        "Draft Sandbox was not overwritten."
                     )
-                )
-                _refresh_session_cache_from_db(auth_context=auth_ctx)
-                st.success(
-                    f"Solved **{new_cycle_dates.window_summary}** into the **🧪 Draft Schedule Sandbox** without modifying the live schedule!"
-                )
-                st.rerun()
+                else:
+                    solved_d.status = f"DRAFT — {solved_d.status}"
+                    run_async(
+                        _save_draft_bundle_to_db(
+                            _serialize_schedule_result(
+                                solved_d,
+                                block_label=f"Draft: {new_cycle_dates.window_summary}",
+                                notes="Solved from Control Panel into Draft Sandbox",
+                            ),
+                            auth_context=auth_ctx,
+                        )
+                    )
+                    _refresh_session_cache_from_db(auth_context=auth_ctx)
+                    st.success(
+                        f"Solved **{new_cycle_dates.window_summary}** into the **🧪 Draft Schedule Sandbox** without modifying the live schedule!"
+                    )
+                    st.rerun()
             else:
                 _persist_and_sync_state(
                     re_solve=save_cp_and_solve,

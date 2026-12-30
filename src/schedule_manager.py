@@ -90,6 +90,13 @@ from src.schedule_block_windows import (
     find_overlapping_block_windows,
     format_primary_overlap_error,
 )
+from src.schedule_consistency import (
+    STATUS_CONSISTENCY_ABORTED,
+    STATUS_RANKING_INCOMPLETE,
+    STATUS_RANKING_INVALID,
+    STATUS_RANKING_UNAVAILABLE,
+    resolve_consistency_reference_blocks,
+)
 from src.serialization import (
     _deserialize_schedule_result,
     _rebuild_assignments_and_lookups_from_grid,
@@ -588,6 +595,8 @@ def build_next_block_schedule_for_stack(
     config: SolverConfig | None = None,
     history_records: Sequence[HistoricalCycleRecord] | None = None,
     published_blocks: Sequence[tuple[str, str, ScheduleResult, bool]] | None = None,
+    archive_snapshots_map: Mapping[str, Any] | None = None,
+    consistency_reference_blocks: Sequence[ScheduleResult] | None = None,
     sync_30d_and_boosts: bool = True,
     solve_immediately: bool = True,
     ranking_snapshots: Mapping[str, DriverRankingSnapshot] | None = None,
@@ -688,6 +697,27 @@ def build_next_block_schedule_for_stack(
         if published_blocks is not None
         else latest_res
     )
+    if consistency_reference_blocks is not None:
+        resolved_consistency_refs = list(consistency_reference_blocks)
+    else:
+        src_archives = (
+            archive_snapshots_map
+            if archive_snapshots_map is not None
+            else st.session_state.get("archive_snapshots_map")
+        )
+        src_published_for_refs: Sequence[Any] = (
+            published_blocks if published_blocks is not None else [latest_res]
+        )
+        resolved_consistency_refs = resolve_consistency_reference_blocks(
+            draft_cd,
+            src_published_for_refs,
+            archive_snapshots_map=src_archives
+            if isinstance(src_archives, Mapping)
+            else None,
+        )
+        if not resolved_consistency_refs and preceding_block is not None:
+            resolved_consistency_refs = [preceding_block]
+
     resolved_ranking_snapshots: dict[str, DriverRankingSnapshot] | None = None
     if bool(src_cfg.use_rank_priority_mode):
         if ranking_snapshots is not None:
@@ -701,7 +731,7 @@ def build_next_block_schedule_for_stack(
                 )
             except (SQLAlchemyError, DatabaseConfigurationError) as exc:
                 logger.warning(
-                    "Unable to load live DB ranking snapshots for stack solve; falling back to Legacy Fair-Share: %s",
+                    "Unable to load live DB ranking snapshots for stack solve: %s",
                     exc,
                 )
                 resolved_ranking_snapshots = None
@@ -715,6 +745,7 @@ def build_next_block_schedule_for_stack(
         previous_result=None,
         preceding_published_block=preceding_block,
         ranking_snapshots=resolved_ranking_snapshots,
+        consistency_reference_blocks=resolved_consistency_refs,
     )
     return solver.solve(anchor_to_reference=False)
 
@@ -754,6 +785,22 @@ def _add_or_update_stacked_schedule_block(
     if _is_summary_only_schedule_result(new_block_res):
         raise ValueError(
             "Cannot stack a summary-only archive or schedule without a fleet/grid snapshot."
+        )
+    status_up = str(new_block_res.status or "").strip().upper()
+    if any(
+        status_up.startswith(tok)
+        for tok in (
+            "INFEASIBLE",
+            "TIMEOUT",
+            "MODEL_INVALID",
+            STATUS_RANKING_UNAVAILABLE,
+            STATUS_RANKING_INCOMPLETE,
+            STATUS_RANKING_INVALID,
+            STATUS_CONSISTENCY_ABORTED,
+        )
+    ):
+        raise ValueError(
+            f"Cannot stack an unverified or failed schedule solve ({new_block_res.status})."
         )
 
     primary_res: ScheduleResult = st.session_state.schedule_result

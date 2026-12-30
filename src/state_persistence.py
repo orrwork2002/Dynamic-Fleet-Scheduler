@@ -42,6 +42,7 @@ from src.database import (
     init_db,
 )
 from src.history_store import run_async
+from src.mid_cycle_freeze import find_immediately_preceding_published_block
 from src.models import (
     ALL_VEHICLES,
     DRIVER_EMAILS,
@@ -71,7 +72,12 @@ from src.schedule_block_windows import (
     find_overlapping_block_windows,
     format_primary_overlap_error,
 )
+from src.schedule_consistency import (
+    is_solution_status,
+    resolve_consistency_reference_blocks,
+)
 from src.serialization import (
+    _deserialize_schedule_result,
     _rebuild_assignments_and_lookups_from_grid,
     _serialize_schedule_result,
 )
@@ -1122,10 +1128,19 @@ async def _persist_and_sync_state_async(
     solved_res: ScheduleResult | None = None
     if re_solve:
         ranking_snapshots: dict[str, DriverRankingSnapshot] | None = None
-        # Short read-only session to snapshot prior assignments/metadata, then CLOSE before solve
+        preceding_published_block: ScheduleResult | None = None
+        consistency_reference_blocks: list[ScheduleResult] = []
+        # Short read-only session to snapshot prior assignments/metadata/history, then CLOSE before solve
         async with _persist_session_scope(session_factory) as read_session:
             prev_meta = await read_session.get(
                 ActiveScheduleMetadataORM, PRIMARY_ACTIVE_META_ID
+            )
+            prev_cd_orm = await read_session.get(CycleDateConfigORM, 1)
+            stacked_meta = await read_session.get(
+                ActiveScheduleMetadataORM, STACKED_BLOCKS_META_ID
+            )
+            archive_meta = await read_session.get(
+                ActiveScheduleMetadataORM, ARCHIVE_SNAPSHOTS_META_ID
             )
             prev_assigns = (
                 (
@@ -1144,6 +1159,102 @@ async def _persist_and_sync_state_async(
                 read_session.expunge(prev_meta)
             for row in prev_assigns:
                 read_session.expunge(row)
+
+            # Reconstruct published & archived schedule blocks for cross-cycle fatigue & consistency
+            published_candidates: list[tuple[str, str, ScheduleResult, bool]] = []
+            if (
+                prev_meta is not None
+                and prev_cd_orm is not None
+                and prev_meta.grid_lookup_serialized
+                and prev_cd_orm.week1_start < target_cycle_dates.week1_start
+            ):
+                prev_cd_dom = prev_cd_orm.to_domain()
+                prev_grid_tuples = _parse_grid_serialized_to_tuples(
+                    dict(prev_meta.grid_lookup_serialized)
+                )
+                prev_drv_tuples = _parse_driver_serialized_to_tuples(
+                    dict(prev_meta.driver_lookup_serialized or {})
+                )
+                p_assigns, p_clean_grid, p_drv_lookup = (
+                    _rebuild_assignments_and_lookups_from_grid(
+                        prev_grid_tuples,
+                        list(target_fleet),
+                        list(target_drivers),
+                        prev_cd_dom,
+                        vehicle_crew_sizes=updated_crew_sizes,
+                        existing_driver_lookup=prev_drv_tuples,
+                    )
+                )
+                published_candidates.append(
+                    (
+                        "primary",
+                        f"Primary ({prev_cd_dom.window_summary})",
+                        ScheduleResult(
+                            status=str(prev_meta.status or "OPTIMAL"),
+                            objective_value=float(prev_meta.objective_value or 0.0),
+                            solve_time_seconds=float(
+                                prev_meta.solve_time_seconds or 0.0
+                            ),
+                            fleet=list(target_fleet),
+                            system_params=target_sys_params,
+                            cycle_dates=prev_cd_dom,
+                            driver_profiles=list(target_drivers),
+                            assignments=p_assigns,
+                            grid_lookup=p_clean_grid,
+                            driver_lookup=p_drv_lookup,
+                            config=target_config,
+                        ),
+                        True,
+                    )
+                )
+
+            def _unpack_meta_payload(
+                meta_row: ActiveScheduleMetadataORM | None,
+            ) -> dict[str, Any]:
+                if meta_row is None or not meta_row.grid_lookup_serialized:
+                    return {}
+                raw_m = dict(meta_row.grid_lookup_serialized)
+                if PAYLOAD_JSON_KEY in raw_m:
+                    try:
+                        decoded = json.loads(raw_m[PAYLOAD_JSON_KEY])
+                        return decoded if isinstance(decoded, dict) else {}
+                    except (TypeError, json.JSONDecodeError):
+                        return {}
+                return raw_m
+
+            stk_payload = _unpack_meta_payload(stacked_meta)
+            raw_stk_blocks = stk_payload.get("blocks")
+            if isinstance(raw_stk_blocks, list):
+                for b_idx, raw_blk in enumerate(raw_stk_blocks):
+                    if not isinstance(raw_blk, dict):
+                        continue
+                    try:
+                        blk_res = _deserialize_schedule_result(raw_blk)
+                        published_candidates.append(
+                            (
+                                str(raw_blk.get("block_id") or f"stacked-{b_idx}"),
+                                str(raw_blk.get("block_label") or "Stacked Block"),
+                                blk_res,
+                                False,
+                            )
+                        )
+                    except (ValueError, TypeError, KeyError):
+                        continue
+
+            arch_payload = _unpack_meta_payload(archive_meta)
+            raw_arch_snaps = arch_payload.get("snapshots")
+            arch_map: dict[str, Any] = (
+                dict(raw_arch_snaps) if isinstance(raw_arch_snaps, dict) else {}
+            )
+
+            preceding_published_block = find_immediately_preceding_published_block(
+                target_cycle_dates, published_candidates
+            )
+            consistency_reference_blocks = resolve_consistency_reference_blocks(
+                target_cycle_dates,
+                published_candidates,
+                archive_snapshots_map=arch_map,
+            )
 
             if bool(target_config.use_rank_priority_mode):
                 ranking_policy = await _execute_get_ranking_policy(
@@ -1167,7 +1278,9 @@ async def _persist_and_sync_state_async(
             previous_result=previous_result,
             previous_assignments=prev_assigns if prev_assigns else None,
             previous_metadata=prev_meta,
+            preceding_published_block=preceding_published_block,
             ranking_snapshots=ranking_snapshots,
+            consistency_reference_blocks=consistency_reference_blocks,
         )
         solved_res = await asyncio.to_thread(
             solver.solve, anchor_to_reference=anchor_ref
@@ -1489,7 +1602,7 @@ async def _persist_and_sync_state_async(
         freeze_cutoff = max(0, int(target_config.freeze_before_day_idx))
 
         if re_solve and solved_res is not None:
-            if solved_res.status.startswith(("OPTIMAL", "FEASIBLE")):
+            if is_solution_status(solved_res.status):
                 await session.execute(delete(AssignmentRecordORM))
                 await session.flush()
 

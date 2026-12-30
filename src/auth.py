@@ -94,11 +94,16 @@ MANAGER_RANKING_SESSION_KEYS: tuple[str, ...] = (
     "btn_reclassify_excused_toggle",
     "sidebar_use_rank_priority_mode",
     "draft_use_rank_priority_chk",
+    "sidebar_enable_schedule_consistency",
+    "draft_enable_schedule_consistency_chk",
+    "draft_consistency_shadow_result",
 )
 
 MANAGER_RANKING_SESSION_KEY_PREFIXES: tuple[str, ...] = (
     "ranking_",
     "_ranking_",
+    "draft_consistency_",
+    "_draft_consistency_",
     "_iboard_pending_attendance",
     "_iboard_attendance_",
     "quick_log_",
