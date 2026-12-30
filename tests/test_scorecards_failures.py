@@ -597,7 +597,12 @@ async def test_41b_two_manager_stale_consent_and_version_conflicts_across_all_wo
         session_factory=factory,
     )
     assert prev_a.preview.red_count == 0
-    assert prev_a.preview.yellow_count == 0
+    # Under D-015, Alpha (4 unworked past days 12/06-12/09) and Beta (6 past days
+    # 12/06-12/11) inside 12/06-12/19 trigger 10 SCHEDULED_SHIFT_MISSING_SAMSARA warnings.
+    assert prev_a.preview.yellow_count == 10
+    assert {i.code for i in prev_a.preview.issues} == {
+        "SCHEDULED_SHIFT_MISSING_SAMSARA"
+    }
 
     # Cross-manager replay: Manager B attempts to commit Manager A's preview fingerprint -> rejected!
     epoch_before = get_samsara_import_cache_epoch()
@@ -607,8 +612,8 @@ async def test_41b_two_manager_stale_consent_and_version_conflicts_across_all_wo
             upload_a,
             acknowledgement=SamsaraImportAcknowledgement(
                 reviewed_preview_fingerprint=prev_a.preview.preview_fingerprint,
-                explicitly_acknowledged=False,
-                acknowledged_yellow_issue_ids=(),
+                explicitly_acknowledged=True,
+                acknowledged_yellow_issue_ids=prev_a.preview.yellow_issue_ids,
             ),
             auth_context=_MGR_B,
             selected_window=win,
@@ -635,8 +640,8 @@ async def test_41b_two_manager_stale_consent_and_version_conflicts_across_all_wo
             upload_a,
             acknowledgement=SamsaraImportAcknowledgement(
                 reviewed_preview_fingerprint=prev_a.preview.preview_fingerprint,
-                explicitly_acknowledged=False,
-                acknowledged_yellow_issue_ids=(),
+                explicitly_acknowledged=True,
+                acknowledged_yellow_issue_ids=prev_a.preview.yellow_issue_ids,
             ),
             auth_context=_MGR_A,
             selected_window=win,
@@ -661,8 +666,8 @@ async def test_41b_two_manager_stale_consent_and_version_conflicts_across_all_wo
         upload_a,
         acknowledgement=SamsaraImportAcknowledgement(
             reviewed_preview_fingerprint=fresh_prev_a.preview.preview_fingerprint,
-            explicitly_acknowledged=False,
-            acknowledged_yellow_issue_ids=(),
+            explicitly_acknowledged=True,
+            acknowledged_yellow_issue_ids=fresh_prev_a.preview.yellow_issue_ids,
         ),
         auth_context=_MGR_A,
         selected_window=win,

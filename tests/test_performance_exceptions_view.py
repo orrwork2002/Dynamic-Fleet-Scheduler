@@ -2038,3 +2038,56 @@ def test_task2b_apptest_future_date_tardiness_guard(
         "future" in str(w.value).lower() and "2026-12-26" in str(w.value)
         for w in at.warning
     )
+
+
+def test_d015_exceptions_navigation_prefilters_driver_window_and_purges_keys(
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`render_performance_exceptions_view` honors `selected_driver_key` & `initial_window` cleanly."""
+    _engine, factory = sqlite_env
+    asyncio.run(_seed_incidents_fixture(factory))
+
+    # 1. Custom covered window + valid driver pre-filters both filter and create driver
+    recorded = _install_fake_widgets(monkeypatch)
+    custom_win = DateWindow(start_date=date(2026, 12, 14), end_date=date(2026, 12, 19))
+    res = exc_mod.render_performance_exceptions_view(
+        selected_driver_key="scheduler:alex",
+        initial_window=custom_win,
+        auth_context=_MGR,
+        session_factory=factory,
+        as_of_date=_TODAY,
+    )
+    assert res is not None
+    assert res.date_mode == "Custom Range"
+    assert res.window == custom_win
+    assert res.driver_filter == "scheduler:alex"
+    assert st.session_state["perf_exc_create_driver_key"] == "scheduler:alex"
+    assert res.visible_incidents
+    assert all(
+        item.driver_identity.canonical_key == "scheduler:alex"
+        for item in res.visible_incidents
+    )
+    assert all(k.startswith("perf_exc_") for k in recorded["widget_keys"])
+
+    # 2. Preset 14-day window ending today selects "14 days" and unknown driver falls back safely
+    st.session_state.clear()
+    st.session_state["db_read_error"] = False
+    _install_fake_widgets(monkeypatch)
+    preset_win = DateWindow(start_date=_TODAY - timedelta(days=13), end_date=_TODAY)
+    res_preset = exc_mod.render_performance_exceptions_view(
+        selected_driver_key="scheduler:nonexistent",
+        initial_window=preset_win,
+        auth_context=_MGR,
+        session_factory=factory,
+        as_of_date=_TODAY,
+    )
+    assert res_preset is not None
+    assert res_preset.date_mode == "14 days"
+    assert res_preset.window == preset_win
+    assert res_preset.driver_filter == exc_mod.ALL_DRIVERS_OPTION
+
+    # 3. Logout purges all perf_exc_* keys including perf_exc_last_requested_driver_key
+    logout_manager(session_state=st.session_state)
+    remaining = [k for k in st.session_state if str(k).startswith("perf_exc_")]
+    assert remaining == []

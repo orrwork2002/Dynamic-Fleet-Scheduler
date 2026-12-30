@@ -1423,16 +1423,29 @@ class DailyTrendPointDTO:
     speeding_provenance: SpeedingProvenance
 
 
+def classify_pt_shift_half_day(
+    on_duty_start_utc: datetime | None,
+    first_drive_departure_utc: datetime | None,
+    policy: PerformancePolicyConfig = _DEFAULT_POLICY,
+) -> str | None:
+    """Classifies a shift as `'Morning'` or `'Afternoon'` from its actual PT start vs cutoff."""
+    anchor_utc = on_duty_start_utc or first_drive_departure_utc
+    if anchor_utc is None:
+        return None
+    local_time = anchor_utc.astimezone(PT_TZ).time()
+    return "Morning" if local_time < policy.shift_midpoint_cutoff_time else "Afternoon"
+
+
 def _shift_start_pt_class(
     shift: SamsaraShiftRecordDTO,
     policy: PerformancePolicyConfig,
 ) -> str | None:
     """Classifies a shift as `'Morning'` or `'Afternoon'` from its actual PT start vs cutoff."""
-    anchor_utc = shift.on_duty_start_utc or shift.first_drive_departure_utc
-    if anchor_utc is None:
-        return None
-    local_time = anchor_utc.astimezone(PT_TZ).time()
-    return "Morning" if local_time < policy.shift_midpoint_cutoff_time else "Afternoon"
+    return classify_pt_shift_half_day(
+        shift.on_duty_start_utc,
+        shift.first_drive_departure_utc,
+        policy,
+    )
 
 
 def evaluate_shift_departure_delays(
@@ -2626,6 +2639,7 @@ __all__ = [
     "build_hub_overview",
     "build_scorecard_metric_inputs",
     "classify_driver_shift_type",
+    "classify_pt_shift_half_day",
     "compare_driver_summary",
     "compare_hub_summaries",
     "compute_covered_row_fingerprint",

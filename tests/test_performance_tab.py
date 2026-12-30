@@ -1405,3 +1405,131 @@ def test_36b_apptest_driver_sidebar_purge_preserves_login_widgets_and_swap_reque
     assert list(at.exception) == []
     assert at.session_state[SESSION_MANAGER_EMAIL_KEY] == "fleet.manager@example.com"
     assert any("Manager Mode Unlocked" in s.value for s in at.success)
+
+
+def _run_exceptions_nav_apptest_script(
+    *,
+    db_url_arg: str,
+    today_iso: str,
+) -> None:
+    import asyncio
+    from datetime import date
+
+    import streamlit as st
+    from sqlalchemy import event
+    from sqlalchemy.ext.asyncio import (
+        AsyncSession,
+        async_sessionmaker,
+        create_async_engine,
+    )
+
+    from src.auth import AuthContext
+    from src.performance_models import DateWindow
+    from src.ui import rankings_tab as rt_mod
+    from src.ui.performance_tab import (
+        SUBVIEW_PERFORMANCE_EXCEPTIONS,
+        render_performance_tab,
+        request_performance_navigation,
+    )
+
+    mgr = AuthContext.manager("fleet.manager@example.com", passcode_version=1)
+    eng = create_async_engine(db_url_arg)
+
+    @event.listens_for(eng.sync_engine, "connect")
+    def _on_connect(dbapi_connection: object, _conn_record: object) -> None:
+        cursor = dbapi_connection.cursor()  # type: ignore[attr-defined]
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.close()
+
+    sf = async_sessionmaker(
+        bind=eng, class_=AsyncSession, expire_on_commit=False, autoflush=False
+    )
+
+    def _run(coro: object) -> object:
+        return asyncio.run(coro)  # type: ignore[arg-type]
+
+    orig_rt_run = rt_mod.run_async
+    rt_mod.run_async = _run  # type: ignore[assignment]
+    try:
+        pending_spec = st.session_state.pop("_test_queue_exc_nav", None)
+        if isinstance(pending_spec, dict):
+            win_start = date.fromisoformat(str(pending_spec["window_start"]))
+            win_end = date.fromisoformat(str(pending_spec["window_end"]))
+            request_performance_navigation(
+                st.session_state,
+                subview=SUBVIEW_PERFORMANCE_EXCEPTIONS,
+                driver_key=str(pending_spec["driver_key"]),
+                window=DateWindow(start_date=win_start, end_date=win_end),
+                source="Samsara Imports & History",
+                auth_context=mgr,
+            )
+
+        render_performance_tab(
+            auth_context=mgr,
+            db_degraded=False,
+            session_factory=sf,
+            as_of_date=date.fromisoformat(today_iso),
+            async_runner=_run,
+        )
+    finally:
+        rt_mod.run_async = orig_rt_run
+        asyncio.run(eng.dispose())
+
+
+def test_d015_apptest_navigation_to_performance_exceptions_prefilters_driver_and_window(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """
+    Real Streamlit AppTest: navigating from Samsara Imports & History to
+    Performance Exceptions pre-filters driver and window, respects subsequent manual
+    changes, and re-applies cleanly on a second navigation.
+    """
+    monkeypatch.setenv("DESIGNATED_MANAGER_EMAILS", "fleet.manager@example.com")
+    monkeypatch.setenv("MANAGER_PIN", "987654")
+    monkeypatch.setenv("DEV_DEMO_AUTH", "false")
+
+    db_url = _setup_apptest_db(tmp_path, "apptest_d015_exc_nav.db")
+    at = AppTest.from_function(
+        _run_exceptions_nav_apptest_script,
+        kwargs={"db_url_arg": db_url, "today_iso": _TODAY.isoformat()},
+    )
+    at.session_state["perf_active_subview"] = "Samsara Imports & History"
+    at.session_state["perf_exc_date_mode"] = "60 days (Rolling)"
+    at.session_state["perf_exc_driver_filter"] = "__all__"
+    at.run(timeout=20)
+    assert list(at.exception) == []
+
+    # 1. Navigate to Performance Exceptions for Alex with a custom window
+    at.session_state["_test_queue_exc_nav"] = {
+        "driver_key": "scheduler:alex",
+        "window_start": "2026-12-13",
+        "window_end": "2026-12-18",
+    }
+    at.run(timeout=20)
+    assert list(at.exception) == []
+    assert at.session_state["perf_active_subview"] == "Performance Exceptions"
+    assert "perf_pending_nav_target" not in at.session_state
+    assert at.session_state["perf_exc_date_mode"] == "Custom Range"
+    assert at.session_state["perf_exc_custom_start"] == date(2026, 12, 13)
+    assert at.session_state["perf_exc_custom_end"] == date(2026, 12, 18)
+    assert at.session_state["perf_exc_driver_filter"] == "scheduler:alex"
+    assert at.session_state["perf_exc_create_driver_key"] == "scheduler:alex"
+    assert at.selectbox(key="perf_exc_driver_filter").value == "scheduler:alex"
+
+    # 2. Manual filter change persists on plain rerun (not overwritten)
+    at.selectbox(key="perf_exc_driver_filter").set_value("__all__").run(timeout=20)
+    assert list(at.exception) == []
+    assert at.session_state["perf_exc_driver_filter"] == "__all__"
+
+    # 3. Re-navigating to Blake with 14-day preset window resets and applies cleanly
+    at.session_state["_test_queue_exc_nav"] = {
+        "driver_key": "scheduler:blake",
+        "window_start": (_TODAY - timedelta(days=13)).isoformat(),
+        "window_end": _TODAY.isoformat(),
+    }
+    at.run(timeout=20)
+    assert list(at.exception) == []
+    assert at.session_state["perf_exc_date_mode"] == "14 days"
+    assert at.session_state["perf_exc_driver_filter"] == "scheduler:blake"
+    assert at.selectbox(key="perf_exc_driver_filter").value == "scheduler:blake"

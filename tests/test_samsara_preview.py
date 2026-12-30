@@ -39,10 +39,14 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 
+from src import performance_store
 from src.auth import SESSION_MANAGER_EMAIL_KEY, AuthContext, AuthorizationError
 from src.database import (
+    ActiveScheduleMetadataORM,
+    AssignmentRecordORM,
     Base,
     CallOutRecordORM,
+    CycleDateConfigORM,
     DriverCoachingRecordORM,
     DriverProfileORM,
     PerformanceArchivedDriverORM,
@@ -53,7 +57,9 @@ from src.database import (
     SamsaraDriverMappingORM,
     SamsaraImportBatchORM,
     SamsaraShiftRecordORM,
+    SwapRequest,
     TardinessRecordORM,
+    VehicleSpecORM,
 )
 from src.performance_engine import format_seconds_hm, round_half_up_pct
 from src.performance_models import (
@@ -3935,3 +3941,1013 @@ async def test_rem02_preview_after_scorecard_bridge_matches_post_commit_store(
     post_commit_bridged = await _rem02_post_commit_d01_is_bridged(session_factory)
     assert post_commit_bridged is expect_bridge
     assert preview_bridged is post_commit_bridged
+
+
+# ==============================================================================
+# D-015 — ADVISORY SCHEDULE & CALL-OUT CROSS-CHECK PREVIEW TESTS (WAVE 1 / TASK 1)
+# ==============================================================================
+
+
+def _d015_shift_row(
+    *,
+    driver_name: str,
+    shift_date: str,
+    driver_id: str,
+    shift_id: str,
+    on_duty_start: str = "06:00",
+    departure: str = "06:10",
+    ret: str = "12:40",
+    off_duty: str = "13:34",
+    drive_hm: str = "06:30",
+    duty_hm: str = "07:34",
+    break_hm: str = "01:04",
+    speed_hm: str = "00:02",
+    speed_pct: str = "0.51%",
+    target_met: str = "Yes",
+    tracked_hm: str = "06:30",
+    origin_addr: str = "100 DROP_ORIGIN_CANARY St",
+    dest_addr: str = "200 DROP_DESTINATION_CANARY Blvd",
+) -> list[str]:
+    return [
+        driver_name,
+        shift_date,
+        on_duty_start,
+        departure,
+        ret,
+        off_duty,
+        drive_hm,
+        duty_hm,
+        break_hm,
+        speed_hm,
+        speed_pct,
+        target_met,
+        origin_addr,
+        dest_addr,
+        "",
+        driver_id,
+        shift_id,
+        tracked_hm,
+    ]
+
+
+async def _d015_all_table_counts(session: AsyncSession) -> dict[str, int]:
+    base = await _table_counts(session)
+    extra_models = (
+        ("call_out_records", CallOutRecordORM),
+        ("tardiness_records", TardinessRecordORM),
+        ("performance_exceptions", PerformanceExceptionORM),
+        ("assignment_records", AssignmentRecordORM),
+        ("swap_requests", SwapRequest),
+    )
+    for label, orm_cls in extra_models:
+        cnt = await session.scalar(select(func.count()).select_from(orm_cls))
+        base[label] = int(cnt or 0)
+    return base
+
+
+@pytest.mark.asyncio
+async def test_load_approved_time_off_dates_in_session_rbac_and_filtering(
+    db_engine: AsyncEngine,
+    session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`load_approved_time_off_dates_in_session` fails closed before SQL and returns only Approved PTO."""
+    loader = getattr(performance_store, "load_approved_time_off_dates_in_session", None)
+    assert callable(loader), (
+        "load_approved_time_off_dates_in_session must be exported on src.performance_store"
+    )
+
+    # Ambient manager state must NEVER authorize a non-manager or None caller.
+    monkeypatch.setattr(
+        st,
+        "session_state",
+        AttrDict({SESSION_MANAGER_EMAIL_KEY: "fleet.manager@example.com"}),
+    )
+
+    window = DateWindow(start_date=date(2026, 12, 8), end_date=date(2026, 12, 14))
+    denied_contexts: list[AuthContext | None] = [
+        None,
+        AuthContext.unauthenticated(),
+        AuthContext.driver(passcode_version=1),
+        AuthContext.driver(
+            passcode_version=1,
+            driver_name="Fixture Driver 01",
+            driver_pin_verified=True,
+            driver_pin_version=1,
+        ),
+    ]
+    for bad_ctx in denied_contexts:
+        statements, listener = _attach_sql_recorder(db_engine)
+        try:
+            async with session_factory() as session:
+                with pytest.raises(AuthorizationError):
+                    await loader(session, window=window, auth_context=bad_ctx)
+            assert statements == [], f"Expected 0 SQL for denied auth {bad_ctx!r}"
+        finally:
+            event.remove(db_engine.sync_engine, "before_cursor_execute", listener)
+
+    # Seed Approved, Pending, Declined time_off, Approved giveaway, and out-of-window Approved PTO.
+    async with session_factory() as session:
+        session.add_all(
+            [
+                SwapRequest(
+                    id="pto-approved-multi",
+                    submittedAt="2026-12-01",
+                    weekOf="2026-12-07",
+                    driver1="Fixture Driver 01",
+                    driver2="TIME OFF",
+                    request_kind="time_off",
+                    pto_day_indices=[3, 4],  # 2026-12-10, 2026-12-11
+                    notes="PRIVATE_PTO_NOTE_SHOULD_NOT_LEAK",
+                    status="Approved",
+                ),
+                SwapRequest(
+                    id="pto-pending",
+                    submittedAt="2026-12-01",
+                    weekOf="2026-12-07",
+                    driver1="Fixture Driver 02",
+                    driver2="TIME OFF",
+                    request_kind="time_off",
+                    pto_day_indices=[4],  # 2026-12-11
+                    notes="PENDING_NOTE",
+                    status="Pending",
+                ),
+                SwapRequest(
+                    id="pto-declined",
+                    submittedAt="2026-12-01",
+                    weekOf="2026-12-07",
+                    driver1="Fixture Driver 03",
+                    driver2="TIME OFF",
+                    request_kind="time_off",
+                    pto_day_indices=[4],  # 2026-12-11
+                    notes="DECLINED_NOTE",
+                    status="Declined",
+                ),
+                SwapRequest(
+                    id="giveaway-approved",
+                    submittedAt="2026-12-01",
+                    weekOf="2026-12-07",
+                    driver1="Fixture Driver 04",
+                    driver2="Fixture Driver 05",
+                    driver1DayIdx=4,
+                    request_kind="giveaway",
+                    openShiftRequestMode="giveaway",
+                    notes="GIVEAWAY_NOTE",
+                    status="Approved",
+                ),
+                SwapRequest(
+                    id="pto-out-of-window",
+                    submittedAt="2026-12-01",
+                    weekOf="2026-12-21",
+                    driver1="Fixture Driver 05",
+                    driver2="TIME OFF",
+                    request_kind="time_off",
+                    pto_day_indices=[0],  # 2026-12-21 (outside window)
+                    status="Approved",
+                ),
+            ]
+        )
+        await session.commit()
+
+    statements, listener = _attach_sql_recorder(db_engine)
+    try:
+        async with session_factory() as session:
+            approved = await loader(
+                session,
+                window=window,
+                auth_context=_MGR,
+                scheduler_display_names={
+                    "fixture driver 01": "Fixture Driver 01",
+                },
+            )
+        _assert_no_write_sql(statements)
+    finally:
+        event.remove(db_engine.sync_engine, "before_cursor_execute", listener)
+
+    d01_key = CanonicalDriverIdentity.for_scheduler("Fixture Driver 01").canonical_key
+    assert approved == {d01_key: frozenset({date(2026, 12, 10), date(2026, 12, 11)})}
+    all_text = " ".join(_walk_strings(approved))
+    assert "PRIVATE_PTO_NOTE_SHOULD_NOT_LEAK" not in all_text
+
+
+@pytest.mark.asyncio
+async def test_crosscheck1_driving_on_callout_grid_callout_pto_and_half_day_context(
+    db_engine: AsyncEngine,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Check 1 flags DB call-outs (same/opposite half-day, unexcused/excused), grid call-outs, and Approved PTO without DB writes or PII leaks."""
+    async with session_factory() as session:
+        await _seed_fixture_roster(session)
+        # D01: unexcused DB Morning call-out on 2026-12-10 with private medical note
+        session.add(
+            CallOutRecordORM(
+                week_of="2026-12-07",
+                day_idx=3,
+                day_label="Thu 10th",
+                calendar_date="2026-12-10",
+                vehicle="VAN-1",
+                shift="Morning",
+                driver="Fixture Driver 01",
+                vacated_to_open=False,
+                is_excused=False,
+                incident_category="unexcused_callout",
+                notes="SECRET_MEDICAL_NOTE_CANARY",
+            )
+        )
+        # D02: excused DB Morning call-out on 2026-12-10 (will drive Afternoon -> opposite half-day)
+        session.add(
+            CallOutRecordORM(
+                week_of="2026-12-07",
+                day_idx=3,
+                day_label="Thu 10th",
+                calendar_date="2026-12-10",
+                vehicle="VAN-2",
+                shift="Morning",
+                driver="Fixture Driver 02",
+                vacated_to_open=False,
+                is_excused=True,
+                incident_category="excused_sick",
+                notes="SECRET_EXCUSED_NOTE_CANARY",
+            )
+        )
+        # D03: grid-only CALLED OUT slot on 2026-12-11 (day_idx=4 from week1_start=2026-12-07)
+        session.add(
+            CycleDateConfigORM(
+                id=1,
+                week1_start=date(2026, 12, 7),
+                cycle_length_days=14,
+            )
+        )
+        session.add(
+            ActiveScheduleMetadataORM(
+                id=1,
+                status="OPTIMAL",
+                objective_value=100.0,
+                solve_time_seconds=0.5,
+                grid_lookup_serialized={
+                    "4|VAN-3|Morning": "CALLED OUT: Fixture Driver 03",
+                },
+                driver_lookup_serialized={},
+            )
+        )
+        # D04: Approved PTO on 2026-12-11 with private note
+        session.add(
+            SwapRequest(
+                id="d04-pto-approved",
+                submittedAt="2026-12-01",
+                weekOf="2026-12-07",
+                driver1="Fixture Driver 04",
+                driver2="TIME OFF",
+                request_kind="time_off",
+                pto_day_indices=[4],  # 2026-12-11
+                notes="SECRET_PTO_NOTE_CANARY",
+                status="Approved",
+            )
+        )
+        # D05: Pending and Declined PTO on 2026-12-11 (must NOT trigger Check 1)
+        session.add_all(
+            [
+                SwapRequest(
+                    id="d05-pto-pending",
+                    submittedAt="2026-12-01",
+                    weekOf="2026-12-07",
+                    driver1="Fixture Driver 05",
+                    driver2="TIME OFF",
+                    request_kind="time_off",
+                    pto_day_indices=[4],
+                    status="Pending",
+                ),
+                SwapRequest(
+                    id="d05-pto-declined",
+                    submittedAt="2026-12-01",
+                    weekOf="2026-12-07",
+                    driver1="Fixture Driver 05",
+                    driver2="TIME OFF",
+                    request_kind="time_off",
+                    pto_day_indices=[4],
+                    status="Declined",
+                ),
+            ]
+        )
+        await session.commit()
+        counts_before = await _d015_all_table_counts(session)
+
+    csv2_bytes = _make_csv_bytes(
+        _CSV2_HEADERS,
+        [
+            # D01 drives Morning on 2026-12-10 (same half-day as Morning unexcused call-out)
+            _d015_shift_row(
+                driver_name="Fixture Driver 01",
+                shift_date="2026-12-10",
+                driver_id="D01",
+                shift_id="SH-CC1-D01",
+                on_duty_start="06:00",
+                departure="06:10",
+                ret="12:40",
+                off_duty="13:34",
+                drive_hm="06:30",
+            ),
+            # D02 drives Afternoon on 2026-12-10 (opposite half-day vs Morning excused call-out)
+            _d015_shift_row(
+                driver_name="Fixture Driver 02",
+                shift_date="2026-12-10",
+                driver_id="D02",
+                shift_id="SH-CC1-D02",
+                on_duty_start="14:30",
+                departure="14:40",
+                ret="21:10",
+                off_duty="22:04",
+                drive_hm="06:30",
+            ),
+            # D03 drives Morning on 2026-12-11 (grid-only call-out)
+            _d015_shift_row(
+                driver_name="Fixture Driver 03",
+                shift_date="2026-12-11",
+                driver_id="D03",
+                shift_id="SH-CC1-D03",
+                on_duty_start="06:15",
+                departure="06:25",
+                ret="12:55",
+                off_duty="13:45",
+                drive_hm="06:30",
+            ),
+            # D04 drives Afternoon on 2026-12-11 (Approved PTO)
+            _d015_shift_row(
+                driver_name="Fixture Driver 04",
+                shift_date="2026-12-11",
+                driver_id="D04",
+                shift_id="SH-CC1-D04",
+                on_duty_start="14:30",
+                departure="14:40",
+                ret="21:10",
+                off_duty="22:04",
+                drive_hm="06:30",
+            ),
+            # D05 drives Morning on 2026-12-11 (Pending/Declined PTO -> clean)
+            _d015_shift_row(
+                driver_name="Fixture Driver 05",
+                shift_date="2026-12-11",
+                driver_id="D05",
+                shift_id="SH-CC1-D05",
+                on_duty_start="06:00",
+                departure="06:10",
+                ret="12:40",
+                off_duty="13:34",
+                drive_hm="06:30",
+            ),
+        ],
+    )
+    uploads = [RawCsvUpload("shifts_cc1.csv", csv2_bytes)]
+    window = DateWindow(start_date=date(2026, 12, 10), end_date=date(2026, 12, 11))
+
+    statements, listener = _attach_sql_recorder(db_engine)
+    try:
+        bundle = await build_samsara_import_preview(
+            uploads,
+            auth_context=_MGR,
+            selected_window=window,
+            as_of_date=date(2026, 12, 15),
+            session_factory=session_factory,
+        )
+        _assert_no_write_sql(statements)
+    finally:
+        event.remove(db_engine.sync_engine, "before_cursor_execute", listener)
+
+    async with session_factory() as session:
+        counts_after = await _d015_all_table_counts(session)
+    assert counts_after == counts_before
+
+    cc1_issues = [
+        i
+        for i in bundle.preview.issues
+        if i.code == "SAMSARA_SHIFT_ON_CALLED_OUT_OR_PTO_DAY"
+    ]
+    assert len(cc1_issues) == 4
+    assert all(i.severity is PreviewSeverity.YELLOW for i in cc1_issues)
+    assert bundle.preview.yellow_count >= 4
+
+    by_driver = {i.driver_or_shift_alias: i for i in cc1_issues}
+    assert set(by_driver.keys()) == {
+        "Fixture Driver 01",
+        "Fixture Driver 02",
+        "Fixture Driver 03",
+        "Fixture Driver 04",
+    }
+    assert "Fixture Driver 05" not in by_driver
+
+    # D01: unexcused Morning call-out + Morning shift -> same half-day
+    i1 = by_driver["Fixture Driver 01"]
+    assert "2026-12-10" in i1.reason
+    assert "6h 30m" in i1.reason or "06:30" in i1.reason
+    assert "Unexcused" in i1.reason
+    assert "Morning" in i1.reason
+    assert "same half-day" in i1.reason.lower()
+
+    # D02: excused Morning call-out + Afternoon shift -> opposite half-day
+    i2 = by_driver["Fixture Driver 02"]
+    assert "2026-12-10" in i2.reason
+    assert "Excused" in i2.reason
+    assert "Morning" in i2.reason and "Afternoon" in i2.reason
+    assert "opposite half-day" in i2.reason.lower()
+
+    # D03: grid-only call-out
+    i3 = by_driver["Fixture Driver 03"]
+    assert "2026-12-11" in i3.reason
+    assert "grid" in i3.reason.lower()
+
+    # D04: Approved PTO
+    i4 = by_driver["Fixture Driver 04"]
+    assert "2026-12-11" in i4.reason
+    assert "approved" in i4.reason.lower() and "pto" in i4.reason.lower()
+
+    # Privacy check: zero notes or street addresses leaked anywhere in preview bundle
+    bundle_text = " ".join(_walk_strings(bundle))
+    for secret in (
+        "SECRET_MEDICAL_NOTE_CANARY",
+        "SECRET_EXCUSED_NOTE_CANARY",
+        "SECRET_PTO_NOTE_CANARY",
+        "DROP_ORIGIN_CANARY",
+        "DROP_DESTINATION_CANARY",
+    ):
+        assert secret not in bundle_text
+
+
+@pytest.mark.asyncio
+async def test_crosscheck1_scoped_to_current_upload_in_window_rows(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Check 1 ignores unrelated prior-batch DB shifts, but flags overlapping unchanged CSV 2 rows."""
+    async with session_factory() as session:
+        await _seed_fixture_roster(session)
+        # Seed a committed historical shift for D01 on 2026-12-09 AND a Call-Out on 2026-12-09.
+        batch = SamsaraImportBatchORM(
+            window_start_date=date(2026, 12, 8),
+            window_end_date=date(2026, 12, 12),
+            status="committed",
+            source_basenames_json=["prior.csv"],
+            file_sha256_hashes_json={"prior.csv": "b" * 64},
+            content_set_digest="b" * 64,
+            preview_digest="b" * 64,
+            actor="fleet.manager@example.com",
+            committed_at=datetime(2026, 12, 12, 20, 0, tzinfo=UTC),
+            version=1,
+        )
+        session.add(batch)
+        await session.flush()
+        d01_ident = CanonicalDriverIdentity.for_scheduler("Fixture Driver 01")
+        nat_key = compute_natural_shift_key(
+            driver_identity=d01_ident,
+            shift_date=date(2026, 12, 9),
+            on_duty_start_utc=datetime(2026, 12, 9, 14, 0, tzinfo=UTC),
+            first_drive_departure_utc=datetime(2026, 12, 9, 14, 10, tzinfo=UTC),
+            last_drive_return_utc=datetime(2026, 12, 9, 20, 40, tzinfo=UTC),
+            off_duty_utc=datetime(2026, 12, 9, 21, 34, tzinfo=UTC),
+            samsara_shift_id="SH-PRIOR-D01",
+        )
+        session.add(
+            SamsaraShiftRecordORM(
+                canonical_driver_key=d01_ident.canonical_key,
+                shift_date=date(2026, 12, 9),
+                natural_shift_key=nat_key,
+                samsara_shift_id="SH-PRIOR-D01",
+                on_duty_start_at=datetime(2026, 12, 9, 14, 0, tzinfo=UTC),
+                first_drive_departure_at=datetime(2026, 12, 9, 14, 10, tzinfo=UTC),
+                last_drive_return_at=datetime(2026, 12, 9, 20, 40, tzinfo=UTC),
+                off_duty_at=datetime(2026, 12, 9, 21, 34, tzinfo=UTC),
+                driving_seconds=23400,
+                on_duty_seconds=27240,
+                break_seconds=3840,
+                speeding_seconds=120,
+                speed_tracked_seconds=23400,
+                duty_record_incomplete=False,
+                quality_codes_json=[],
+                source_import_batch_id=batch.id,
+                last_updated_batch_id=batch.id,
+                version=1,
+            )
+        )
+        session.add(
+            CallOutRecordORM(
+                week_of="2026-12-07",
+                day_idx=2,
+                day_label="Wed 9th",
+                calendar_date="2026-12-09",
+                vehicle="VAN-1",
+                shift="Morning",
+                driver="Fixture Driver 01",
+                vacated_to_open=False,
+                is_excused=False,
+                incident_category="unexcused_callout",
+            )
+        )
+        await session.commit()
+
+    window = DateWindow(start_date=date(2026, 12, 8), end_date=date(2026, 12, 12))
+
+    # Upload 1: only Driver 02's shift -> prior-batch D01 DB shift MUST NOT be flagged by Check 1.
+    only_d02_csv = _make_csv_bytes(
+        _CSV2_HEADERS,
+        [
+            _d015_shift_row(
+                driver_name="Fixture Driver 02",
+                shift_date="2026-12-10",
+                driver_id="D02",
+                shift_id="SH-NEW-D02",
+            )
+        ],
+    )
+    bundle_1 = await build_samsara_import_preview(
+        [RawCsvUpload("only_d02.csv", only_d02_csv)],
+        auth_context=_MGR,
+        selected_window=window,
+        as_of_date=date(2026, 12, 15),
+        session_factory=session_factory,
+    )
+    cc1_1 = [
+        i
+        for i in bundle_1.preview.issues
+        if i.code == "SAMSARA_SHIFT_ON_CALLED_OUT_OR_PTO_DAY"
+    ]
+    assert cc1_1 == []
+
+    # Upload 2: re-includes D01's identical 2026-12-09 shift (UNCHANGED vs DB) -> Check 1 FLAGS it.
+    overlap_csv = _make_csv_bytes(
+        _CSV2_HEADERS,
+        [
+            _d015_shift_row(
+                driver_name="Fixture Driver 01",
+                shift_date="2026-12-09",
+                driver_id="D01",
+                shift_id="SH-PRIOR-D01",
+                on_duty_start="06:00",
+                departure="06:10",
+                ret="12:40",
+                off_duty="13:34",
+                drive_hm="06:30",
+            ),
+            _d015_shift_row(
+                driver_name="Fixture Driver 02",
+                shift_date="2026-12-10",
+                driver_id="D02",
+                shift_id="SH-NEW-D02",
+            ),
+        ],
+    )
+    bundle_2 = await build_samsara_import_preview(
+        [RawCsvUpload("overlap.csv", overlap_csv)],
+        auth_context=_MGR,
+        selected_window=window,
+        as_of_date=date(2026, 12, 15),
+        session_factory=session_factory,
+    )
+    cc1_2 = [
+        i
+        for i in bundle_2.preview.issues
+        if i.code == "SAMSARA_SHIFT_ON_CALLED_OUT_OR_PTO_DAY"
+    ]
+    assert len(cc1_2) == 1
+    assert cc1_2[0].driver_or_shift_alias == "Fixture Driver 01"
+    assert "2026-12-09" in cc1_2[0].reason
+
+
+@pytest.mark.asyncio
+async def test_crosscheck2_past_scheduled_shift_missing_samsara_and_suppressions(
+    db_engine: AsyncEngine,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Check 2 flags past scheduled shifts missing Samsara/Call-Out/Approved PTO and suppresses valid exceptions."""
+    async with session_factory() as session:
+        await _seed_fixture_roster(session, include_inactive=True)
+        session.add_all(
+            [
+                VehicleSpecORM(
+                    vehicle_id=f"VAN-{i}",
+                    status="Active",
+                    shifts_per_day=2,
+                    display_order=i,
+                )
+                for i in range(1, 10)
+            ]
+        )
+        await session.flush()
+        # Seed scheduled shifts across drivers & dates
+        session.add_all(
+            [
+                # D01: past (2026-12-10), no Samsara, no Call-Out, no PTO -> FLAGGED
+                AssignmentRecordORM(
+                    day_idx=3,
+                    week_num=1,
+                    day_label="Thu 10th",
+                    calendar_date="2026-12-10",
+                    vehicle="VAN-1",
+                    shift="Morning",
+                    driver="Fixture Driver 01",
+                ),
+                # D02: past (2026-12-10), has logged DB Call-Out -> SUPPRESSED
+                AssignmentRecordORM(
+                    day_idx=3,
+                    week_num=1,
+                    day_label="Thu 10th",
+                    calendar_date="2026-12-10",
+                    vehicle="VAN-2",
+                    shift="Morning",
+                    driver="Fixture Driver 02",
+                ),
+                # D03: past (2026-12-10), has Approved PTO -> SUPPRESSED
+                AssignmentRecordORM(
+                    day_idx=3,
+                    week_num=1,
+                    day_label="Thu 10th",
+                    calendar_date="2026-12-10",
+                    vehicle="VAN-3",
+                    shift="Morning",
+                    driver="Fixture Driver 03",
+                ),
+                # D04: past (2026-12-10), has already-committed DB shift -> SUPPRESSED
+                AssignmentRecordORM(
+                    day_idx=3,
+                    week_num=1,
+                    day_label="Thu 10th",
+                    calendar_date="2026-12-10",
+                    vehicle="VAN-4",
+                    shift="Morning",
+                    driver="Fixture Driver 04",
+                ),
+                # D05: past (2026-12-10), has uploaded accepted shift -> SUPPRESSED
+                AssignmentRecordORM(
+                    day_idx=3,
+                    week_num=1,
+                    day_label="Thu 10th",
+                    calendar_date="2026-12-10",
+                    vehicle="VAN-5",
+                    shift="Morning",
+                    driver="Fixture Driver 05",
+                ),
+                # D06: today (2026-12-15 == as_of_date) -> SUPPRESSED
+                AssignmentRecordORM(
+                    day_idx=8,
+                    week_num=2,
+                    day_label="Tue 15th",
+                    calendar_date="2026-12-15",
+                    vehicle="VAN-6",
+                    shift="Morning",
+                    driver="Fixture Driver 06",
+                ),
+                # D07: future (2026-12-16 > as_of_date) -> SUPPRESSED
+                AssignmentRecordORM(
+                    day_idx=9,
+                    week_num=2,
+                    day_label="Wed 16th",
+                    calendar_date="2026-12-16",
+                    vehicle="VAN-7",
+                    shift="Morning",
+                    driver="Fixture Driver 07",
+                ),
+                # Inactive Roster Driver: past (2026-12-10) -> SUPPRESSED
+                AssignmentRecordORM(
+                    day_idx=3,
+                    week_num=1,
+                    day_label="Thu 10th",
+                    calendar_date="2026-12-10",
+                    vehicle="VAN-8",
+                    shift="Morning",
+                    driver="Inactive Roster Driver",
+                ),
+                # D08: past (2026-12-10), has ONLY Pending PTO -> FLAGGED
+                AssignmentRecordORM(
+                    day_idx=3,
+                    week_num=1,
+                    day_label="Thu 10th",
+                    calendar_date="2026-12-10",
+                    vehicle="VAN-9",
+                    shift="Afternoon",
+                    driver="Fixture Driver 08",
+                ),
+            ]
+        )
+        # D02 Call-Out
+        session.add(
+            CallOutRecordORM(
+                week_of="2026-12-07",
+                day_idx=3,
+                day_label="Thu 10th",
+                calendar_date="2026-12-10",
+                vehicle="VAN-2",
+                shift="Morning",
+                driver="Fixture Driver 02",
+                vacated_to_open=False,
+                is_excused=False,
+                incident_category="unexcused_callout",
+            )
+        )
+        # D03 Approved PTO, D08 Pending PTO
+        session.add_all(
+            [
+                SwapRequest(
+                    id="cc2-d03-approved",
+                    submittedAt="2026-12-01",
+                    weekOf="2026-12-07",
+                    driver1="Fixture Driver 03",
+                    driver2="TIME OFF",
+                    request_kind="time_off",
+                    pto_day_indices=[3],  # 2026-12-10
+                    status="Approved",
+                ),
+                SwapRequest(
+                    id="cc2-d08-pending",
+                    submittedAt="2026-12-01",
+                    weekOf="2026-12-07",
+                    driver1="Fixture Driver 08",
+                    driver2="TIME OFF",
+                    request_kind="time_off",
+                    pto_day_indices=[3],  # 2026-12-10
+                    status="Pending",
+                ),
+            ]
+        )
+        # D04 committed DB shift on 2026-12-10
+        batch = SamsaraImportBatchORM(
+            window_start_date=date(2026, 12, 8),
+            window_end_date=date(2026, 12, 16),
+            status="committed",
+            source_basenames_json=["d04.csv"],
+            file_sha256_hashes_json={"d04.csv": "c" * 64},
+            content_set_digest="c" * 64,
+            preview_digest="c" * 64,
+            actor="fleet.manager@example.com",
+            committed_at=datetime(2026, 12, 11, 20, 0, tzinfo=UTC),
+            version=1,
+        )
+        session.add(batch)
+        await session.flush()
+        d04_ident = CanonicalDriverIdentity.for_scheduler("Fixture Driver 04")
+        session.add(
+            SamsaraShiftRecordORM(
+                canonical_driver_key=d04_ident.canonical_key,
+                shift_date=date(2026, 12, 10),
+                natural_shift_key="nat-d04-2026-12-10",
+                samsara_shift_id="SH-DB-D04",
+                on_duty_start_at=datetime(2026, 12, 10, 14, 0, tzinfo=UTC),
+                first_drive_departure_at=datetime(2026, 12, 10, 14, 10, tzinfo=UTC),
+                last_drive_return_at=datetime(2026, 12, 10, 20, 40, tzinfo=UTC),
+                off_duty_at=datetime(2026, 12, 10, 21, 34, tzinfo=UTC),
+                driving_seconds=23400,
+                on_duty_seconds=27240,
+                break_seconds=3840,
+                speeding_seconds=60,
+                speed_tracked_seconds=23400,
+                duty_record_incomplete=False,
+                quality_codes_json=[],
+                source_import_batch_id=batch.id,
+                last_updated_batch_id=batch.id,
+                version=1,
+            )
+        )
+        await session.commit()
+
+    csv2_bytes = _make_csv_bytes(
+        _CSV2_HEADERS,
+        [
+            _d015_shift_row(
+                driver_name="Fixture Driver 05",
+                shift_date="2026-12-10",
+                driver_id="D05",
+                shift_id="SH-UP-D05",
+            )
+        ],
+    )
+    window = DateWindow(start_date=date(2026, 12, 8), end_date=date(2026, 12, 16))
+    statements, listener = _attach_sql_recorder(db_engine)
+    try:
+        bundle = await build_samsara_import_preview(
+            [RawCsvUpload("cc2.csv", csv2_bytes)],
+            auth_context=_MGR,
+            selected_window=window,
+            as_of_date=date(2026, 12, 15),
+            session_factory=session_factory,
+        )
+        _assert_no_write_sql(statements)
+    finally:
+        event.remove(db_engine.sync_engine, "before_cursor_execute", listener)
+
+    cc2_issues = [
+        i for i in bundle.preview.issues if i.code == "SCHEDULED_SHIFT_MISSING_SAMSARA"
+    ]
+    assert len(cc2_issues) == 2
+    assert all(i.severity is PreviewSeverity.YELLOW for i in cc2_issues)
+    flagged_drivers = {i.driver_or_shift_alias for i in cc2_issues}
+    assert flagged_drivers == {"Fixture Driver 01", "Fixture Driver 08"}
+    for issue in cc2_issues:
+        assert "2026-12-10" in issue.reason
+
+
+@pytest.mark.asyncio
+async def test_crosscheck2_includes_skipped_row_and_unresolved_mapping_hints(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Check 2 notes skipped CSV rows or unresolved mapping candidates matching the driver."""
+    async with session_factory() as session:
+        await _seed_fixture_roster(session)
+        session.add_all(
+            [
+                VehicleSpecORM(
+                    vehicle_id="VAN-1",
+                    status="Active",
+                    shifts_per_day=2,
+                    display_order=1,
+                ),
+                VehicleSpecORM(
+                    vehicle_id="VAN-2",
+                    status="Active",
+                    shifts_per_day=2,
+                    display_order=2,
+                ),
+            ]
+        )
+        await session.flush()
+        session.add_all(
+            [
+                AssignmentRecordORM(
+                    day_idx=3,
+                    week_num=1,
+                    day_label="Thu 10th",
+                    calendar_date="2026-12-10",
+                    vehicle="VAN-1",
+                    shift="Morning",
+                    driver="Fixture Driver 01",
+                ),
+                AssignmentRecordORM(
+                    day_idx=3,
+                    week_num=1,
+                    day_label="Thu 10th",
+                    calendar_date="2026-12-10",
+                    vehicle="VAN-2",
+                    shift="Afternoon",
+                    driver="Fixture Driver 02",
+                ),
+            ]
+        )
+        await session.commit()
+
+    csv2_bytes = _make_csv_bytes(
+        _CSV2_HEADERS,
+        [
+            # D01 explicitly skipped via identity_decisions
+            _d015_shift_row(
+                driver_name="Fixture Driver 01",
+                shift_date="2026-12-10",
+                driver_id="D01",
+                shift_id="SH-SKIP-D01",
+            ),
+            # Unresolved variant matching D02
+            _d015_shift_row(
+                driver_name="Fixture Driver 02 (Samsara)",
+                shift_date="2026-12-10",
+                driver_id="D02-ALT",
+                shift_id="SH-UNRES-D02",
+            ),
+        ],
+    )
+    window = DateWindow(start_date=date(2026, 12, 10), end_date=date(2026, 12, 10))
+    bundle = await build_samsara_import_preview(
+        [RawCsvUpload("hints.csv", csv2_bytes)],
+        auth_context=_MGR,
+        selected_window=window,
+        identity_decisions=(
+            IdentityDecision(
+                source_identity_key="id:D01",
+                action=IdentityResolutionAction.SKIP,
+                external_samsara_id="D01",
+            ),
+        ),
+        as_of_date=date(2026, 12, 15),
+        session_factory=session_factory,
+    )
+    cc2_by_driver = {
+        i.driver_or_shift_alias: i
+        for i in bundle.preview.issues
+        if i.code == "SCHEDULED_SHIFT_MISSING_SAMSARA"
+    }
+    assert set(cc2_by_driver.keys()) == {"Fixture Driver 01", "Fixture Driver 02"}
+    assert "skipped" in cc2_by_driver["Fixture Driver 01"].reason.lower()
+    assert "unresolved" in cc2_by_driver["Fixture Driver 02"].reason.lower()
+
+
+@pytest.mark.asyncio
+async def test_crosscheck_binds_ledger_state_into_fingerprint_and_ignores_private_notes(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Covered-window schedule, call-out, and Approved PTO mutations invalidate `preview_fingerprint`, while private note edits do not."""
+    async with session_factory() as session:
+        await _seed_fixture_roster(session)
+        await session.commit()
+
+    csv2_bytes = _make_csv_bytes(
+        _CSV2_HEADERS,
+        [
+            _d015_shift_row(
+                driver_name="Fixture Driver 01",
+                shift_date="2026-12-10",
+                driver_id="D01",
+                shift_id="SH-FP-D01",
+            )
+        ],
+    )
+    uploads = [RawCsvUpload("fp.csv", csv2_bytes)]
+    window = DateWindow(start_date=date(2026, 12, 10), end_date=date(2026, 12, 11))
+
+    async def _preview_fp() -> str:
+        res = await build_samsara_import_preview(
+            uploads,
+            auth_context=_MGR,
+            selected_window=window,
+            as_of_date=date(2026, 12, 15),
+            session_factory=session_factory,
+        )
+        return res.preview.preview_fingerprint
+
+    fp_base = await _preview_fp()
+
+    # 1. Add a Call-Out in covered window -> fingerprint changes
+    async with session_factory() as session:
+        co = CallOutRecordORM(
+            week_of="2026-12-07",
+            day_idx=3,
+            day_label="Thu 10th",
+            calendar_date="2026-12-10",
+            vehicle="VAN-1",
+            shift="Morning",
+            driver="Fixture Driver 01",
+            vacated_to_open=False,
+            is_excused=False,
+            incident_category="unexcused_callout",
+            notes="INITIAL_PRIVATE_NOTE",
+        )
+        session.add(co)
+        await session.commit()
+        co_id = int(co.id)
+    fp_after_co = await _preview_fp()
+    assert fp_after_co != fp_base
+
+    # 2. Mutate ONLY private call-out notes -> fingerprint stays unchanged (notes excluded)
+    async with session_factory() as session:
+        co_row = await session.get(CallOutRecordORM, co_id)
+        assert co_row is not None
+        co_row.notes = "UPDATED_PRIVATE_NOTE_CANARY"
+        await session.commit()
+    fp_after_note_only = await _preview_fp()
+    assert fp_after_note_only == fp_after_co
+
+    # 3. Toggle Call-Out excused state -> fingerprint changes
+    async with session_factory() as session:
+        co_row = await session.get(CallOutRecordORM, co_id)
+        assert co_row is not None
+        co_row.is_excused = True
+        co_row.incident_category = "excused_sick"
+        await session.commit()
+    fp_after_excused = await _preview_fp()
+    assert fp_after_excused != fp_after_co
+
+    # 4. Add Approved PTO in covered window -> fingerprint changes
+    async with session_factory() as session:
+        session.add(
+            SwapRequest(
+                id="fp-approved-pto",
+                submittedAt="2026-12-01",
+                weekOf="2026-12-07",
+                driver1="Fixture Driver 02",
+                driver2="TIME OFF",
+                request_kind="time_off",
+                pto_day_indices=[4],  # 2026-12-11
+                status="Approved",
+            )
+        )
+        await session.commit()
+    fp_after_pto = await _preview_fp()
+    assert fp_after_pto != fp_after_excused
+
+    # 5. Add a scheduled AssignmentRecordORM in covered window -> fingerprint changes
+    async with session_factory() as session:
+        session.add(
+            VehicleSpecORM(
+                vehicle_id="VAN-3",
+                status="Active",
+                shifts_per_day=2,
+                display_order=3,
+            )
+        )
+        await session.flush()
+        session.add(
+            AssignmentRecordORM(
+                day_idx=4,
+                week_num=1,
+                day_label="Fri 11th",
+                calendar_date="2026-12-11",
+                vehicle="VAN-3",
+                shift="Morning",
+                driver="Fixture Driver 03",
+            )
+        )
+        await session.commit()
+    fp_after_sched = await _preview_fp()
+    assert fp_after_sched != fp_after_pto

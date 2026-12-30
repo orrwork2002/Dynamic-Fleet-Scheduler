@@ -75,6 +75,9 @@ from src.samsara_import_service import (
     commit_samsara_import,
 )
 from src.samsara_preview import (
+    CROSS_CHECK_ISSUE_CODES,
+    ISSUE_CODE_SAMSARA_ON_ABSENCE,
+    ISSUE_CODE_SCHEDULED_MISSING_SAMSARA,
     ImportProposal,
     SamsaraImportPreviewBundle,
     build_samsara_import_preview,
@@ -104,6 +107,12 @@ SAMSARA_PENDING_ACK_RESET_KEY: str = "samsara_pending_ack_reset"
 SAMSARA_COMMIT_BUTTON_KEY: str = "samsara_commit_btn"
 SAMSARA_COMMITTED_FINGERPRINT_KEY: str = "samsara_committed_fingerprint"
 SAMSARA_LAST_COMMIT_SUMMARY_KEY: str = "samsara_last_commit_summary"
+SAMSARA_CROSSCHECK_DRIVER_SELECT_KEY: str = "samsara_crosscheck_followup_driver"
+SAMSARA_CROSSCHECK_SCORECARD_BTN_KEY: str = "samsara_crosscheck_open_scorecard_btn"
+SAMSARA_CROSSCHECK_EXCEPTIONS_BTN_KEY: str = "samsara_crosscheck_open_exceptions_btn"
+SAMSARA_CROSSCHECK_PER_DRIVER_TOGGLE_KEY: str = (
+    "samsara_crosscheck_per_driver_shortcuts"
+)
 
 SAMSARA_CONSENT_STATE_KEYS: tuple[str, ...] = (
     SAMSARA_YELLOW_ACK_KEY,
@@ -135,6 +144,7 @@ SAMSARA_DERIVED_STATE_PREFIXES: tuple[str, ...] = (
     "samsara_id_archive_",
     "samsara_shift_decision_",
     "samsara_shift_match_",
+    "samsara_crosscheck_",
 )
 
 CSV_FILE_KIND_LABELS: dict[CsvFileKind | None, str] = {
@@ -331,6 +341,20 @@ class SamsaraPreviewDisplayModel:
     driver_validation_rows: tuple[DriverValidationDisplayRow, ...]
     hub_summary_rows: tuple[HubSummaryDisplayRow, ...]
     ranking_impact_rows: tuple[RankingImpactDisplayRow, ...]
+    generic_yellow_issues: tuple[PreviewIssueDisplayRow, ...] = ()
+    cross_check_driving_on_absence_issues: tuple[PreviewIssueDisplayRow, ...] = ()
+    cross_check_missing_samsara_issues: tuple[PreviewIssueDisplayRow, ...] = ()
+    cross_check_flagged_drivers: tuple[str, ...] = ()
+
+    @property
+    def cross_check_count(self) -> int:
+        return len(self.cross_check_driving_on_absence_issues) + len(
+            self.cross_check_missing_samsara_issues
+        )
+
+    @property
+    def has_cross_check_issues(self) -> bool:
+        return self.cross_check_count > 0
 
 
 @dataclass(frozen=True)
@@ -982,6 +1006,24 @@ def build_samsara_preview_display_model(
         for i in preview.issues
         if i.severity is PreviewSeverity.YELLOW
     )
+    generic_yellow_rows = tuple(
+        r for r in yellow_rows if r.code not in CROSS_CHECK_ISSUE_CODES
+    )
+    cross_check_driving_rows = tuple(
+        r for r in yellow_rows if r.code == ISSUE_CODE_SAMSARA_ON_ABSENCE
+    )
+    cross_check_missing_rows = tuple(
+        r for r in yellow_rows if r.code == ISSUE_CODE_SCHEDULED_MISSING_SAMSARA
+    )
+    cross_check_flagged_drivers = tuple(
+        sorted(
+            {
+                r.driver_or_shift_alias
+                for r in (*cross_check_driving_rows, *cross_check_missing_rows)
+                if r.driver_or_shift_alias and r.driver_or_shift_alias != "—"
+            }
+        )
+    )
     green_blue_rows = tuple(
         _to_preview_issue_display_row(i)
         for i in preview.issues
@@ -1261,6 +1303,10 @@ def build_samsara_preview_display_model(
         driver_validation_rows=tuple(driver_val_rows),
         hub_summary_rows=hub_rows,
         ranking_impact_rows=tuple(ranking_rows),
+        generic_yellow_issues=generic_yellow_rows,
+        cross_check_driving_on_absence_issues=cross_check_driving_rows,
+        cross_check_missing_samsara_issues=cross_check_missing_rows,
+        cross_check_flagged_drivers=cross_check_flagged_drivers,
     )
 
 
@@ -1299,6 +1345,34 @@ def build_preview_issues_df(
             "Computed",
             "Delta",
             "Unit",
+            "Remedy",
+        ],
+    )
+
+
+def build_cross_check_issues_df(
+    rows: Sequence[PreviewIssueDisplayRow],
+) -> pd.DataFrame:
+    """Builds a sanitized DataFrame for grouped Schedule & Call-Out Cross-Check warnings."""
+    records = [
+        {
+            "Driver": r.driver_or_shift_alias,
+            "Shift Date (PT)": r.delta_value,
+            "Attendance / Schedule": r.expected_value,
+            "Samsara Activity": r.computed_value,
+            "Details": r.reason,
+            "Remedy": r.remedy,
+        }
+        for r in rows
+    ]
+    return pd.DataFrame(
+        records,
+        columns=[
+            "Driver",
+            "Shift Date (PT)",
+            "Attendance / Schedule",
+            "Samsara Activity",
+            "Details",
             "Remedy",
         ],
     )
@@ -1566,10 +1640,194 @@ def _render_shift_match_resolution_section(
     return new_decisions
 
 
+def _queue_cross_check_navigation(
+    session_map: MutableMapping[str, Any],
+    *,
+    subview: str,
+    driver_name: str,
+    window: DateWindow | None,
+    auth_context: AuthContext | None,
+) -> bool:
+    """Queues a validated Manager-only Tab 9 navigation target and triggers rerun."""
+    from src.ui.performance_tab import (
+        request_performance_navigation,
+        resolve_scheduler_scorecard_driver_key,
+    )
+
+    canonical_key = resolve_scheduler_scorecard_driver_key(driver_name)
+    if canonical_key is None:
+        st.info("Unable to open performance view for this driver selection.")
+        return False
+    try:
+        request_performance_navigation(
+            session_map,
+            subview=subview,
+            driver_key=canonical_key,
+            window=window,
+            source="Samsara Imports & History",
+            auth_context=auth_context,
+        )
+    except AuthorizationError:
+        st.error(
+            "Dispatch Manager authorization is required to view Performance & Rankings."
+        )
+        return False
+    except ValueError:
+        st.info("Unable to open performance view for this driver selection.")
+        return False
+    st.success(f"Opened {subview} for **{driver_name}**.")
+    st.rerun()
+    return True
+
+
+def _render_schedule_cross_check_section(
+    display: SamsaraPreviewDisplayModel,
+    *,
+    auth_context: AuthContext | None = None,
+    session_map: MutableMapping[str, Any] | None = None,
+    db_degraded: bool = False,
+) -> None:
+    """Renders the dedicated grouped Schedule & Call-Out Cross-Check section (`D-015`)."""
+    if not display.has_cross_check_issues:
+        return
+
+    st.markdown(f"### 📋 Schedule & Call-Out Cross-Check ({display.cross_check_count})")
+    st.caption(
+        "Read-only advisory cross-check against scheduled shifts, call-outs, and "
+        "Approved PTO inside the covered window. Previewing or committing never "
+        "auto-creates or modifies call-outs, tardies, exceptions, or schedule slots."
+    )
+
+    if display.cross_check_driving_on_absence_issues:
+        st.markdown(
+            "#### Samsara Shift on Called-Out / PTO Day "
+            f"({len(display.cross_check_driving_on_absence_issues)})"
+        )
+        st.dataframe(
+            build_cross_check_issues_df(display.cross_check_driving_on_absence_issues),
+            width="stretch",
+            hide_index=True,
+        )
+
+    if display.cross_check_missing_samsara_issues:
+        st.markdown(
+            "#### Scheduled Shift Missing Samsara Data "
+            f"({len(display.cross_check_missing_samsara_issues)})"
+        )
+        st.dataframe(
+            build_cross_check_issues_df(display.cross_check_missing_samsara_issues),
+            width="stretch",
+            hide_index=True,
+        )
+
+    if (
+        not display.cross_check_flagged_drivers
+        or auth_context is None
+        or session_map is None
+    ):
+        return
+
+    from src.ui.performance_tab import (
+        SUBVIEW_DRIVER_SCORECARDS,
+        SUBVIEW_PERFORMANCE_EXCEPTIONS,
+    )
+
+    st.markdown("#### Quick Follow-Up")
+    show_per_driver = bool(
+        st.checkbox(
+            "Show 1-click shortcuts per flagged driver",
+            value=False,
+            key=SAMSARA_CROSSCHECK_PER_DRIVER_TOGGLE_KEY,
+            disabled=db_degraded,
+        )
+    )
+
+    if not show_per_driver:
+        prior_sel = session_map.get(SAMSARA_CROSSCHECK_DRIVER_SELECT_KEY)
+        if (
+            prior_sel is not None
+            and prior_sel not in display.cross_check_flagged_drivers
+        ):
+            session_map.pop(SAMSARA_CROSSCHECK_DRIVER_SELECT_KEY, None)
+        col_drv, col_sc, col_ex = st.columns([2.0, 1.3, 1.4])
+        with col_drv:
+            selected_driver = str(
+                st.selectbox(
+                    "Flagged Driver",
+                    options=list(display.cross_check_flagged_drivers),
+                    key=SAMSARA_CROSSCHECK_DRIVER_SELECT_KEY,
+                    disabled=db_degraded,
+                )
+            )
+        with col_sc:
+            if st.button(
+                "📈 Open Driver Scorecard",
+                key=SAMSARA_CROSSCHECK_SCORECARD_BTN_KEY,
+                disabled=db_degraded,
+            ):
+                _queue_cross_check_navigation(
+                    session_map,
+                    subview=SUBVIEW_DRIVER_SCORECARDS,
+                    driver_name=selected_driver,
+                    window=display.covered_window,
+                    auth_context=auth_context,
+                )
+        with col_ex:
+            if st.button(
+                "🚨 Open Performance Exceptions",
+                key=SAMSARA_CROSSCHECK_EXCEPTIONS_BTN_KEY,
+                disabled=db_degraded,
+            ):
+                _queue_cross_check_navigation(
+                    session_map,
+                    subview=SUBVIEW_PERFORMANCE_EXCEPTIONS,
+                    driver_name=selected_driver,
+                    window=display.covered_window,
+                    auth_context=auth_context,
+                )
+        return
+
+    for driver_name in display.cross_check_flagged_drivers:
+        token = identity_widget_key_token(driver_name)
+        col_name, col_sc, col_ex = st.columns([2.0, 1.3, 1.4])
+        with col_name:
+            st.markdown(f"**{driver_name}**")
+        with col_sc:
+            if st.button(
+                f"📈 Scorecard ({driver_name})",
+                key=f"samsara_crosscheck_drv_scorecard_{token}",
+                disabled=db_degraded,
+            ):
+                _queue_cross_check_navigation(
+                    session_map,
+                    subview=SUBVIEW_DRIVER_SCORECARDS,
+                    driver_name=driver_name,
+                    window=display.covered_window,
+                    auth_context=auth_context,
+                )
+        with col_ex:
+            if st.button(
+                f"🚨 Exceptions ({driver_name})",
+                key=f"samsara_crosscheck_drv_exceptions_{token}",
+                disabled=db_degraded,
+            ):
+                _queue_cross_check_navigation(
+                    session_map,
+                    subview=SUBVIEW_PERFORMANCE_EXCEPTIONS,
+                    driver_name=driver_name,
+                    window=display.covered_window,
+                    auth_context=auth_context,
+                )
+
+
 def _render_three_tier_preview_section(
     display: SamsaraPreviewDisplayModel,
+    *,
+    auth_context: AuthContext | None = None,
+    session_map: MutableMapping[str, Any] | None = None,
+    db_degraded: bool = False,
 ) -> None:
-    """Renders the full read-only Three-Tier Preview Contract (Row 33a)."""
+    """Renders the full read-only Three-Tier Preview Contract (Row 33a + D-015)."""
     st.divider()
     st.subheader("🔍 Import Impact Preview (Read-Only)")
 
@@ -1617,10 +1875,31 @@ def _render_three_tier_preview_section(
         st.markdown(
             f"### {PREVIEW_SEVERITY_LABELS[PreviewSeverity.YELLOW]} ({display.yellow_count})"
         )
-        st.dataframe(
-            build_preview_issues_df(display.yellow_issues),
-            width="stretch",
-            hide_index=True,
+        if display.generic_yellow_issues:
+            if display.has_cross_check_issues:
+                st.caption(
+                    f"Showing {len(display.generic_yellow_issues)} CSV / shift "
+                    f"reconciliation warning(s) below; {display.cross_check_count} "
+                    "Schedule & Call-Out Cross-Check warning(s) are grouped in "
+                    "the dedicated section below."
+                )
+            st.dataframe(
+                build_preview_issues_df(display.generic_yellow_issues),
+                width="stretch",
+                hide_index=True,
+            )
+        elif display.has_cross_check_issues:
+            st.caption(
+                f"All {display.cross_check_count} Yellow warning(s) are "
+                "Schedule & Call-Out Cross-Check items grouped below."
+            )
+
+    if display.has_cross_check_issues:
+        _render_schedule_cross_check_section(
+            display,
+            auth_context=auth_context,
+            session_map=session_map,
+            db_degraded=db_degraded,
         )
 
     if display.shift_before_after_rows:
@@ -2127,7 +2406,12 @@ def render_samsara_import_view(
         )
 
     preview_display = build_samsara_preview_display_model(preview_bundle)
-    _render_three_tier_preview_section(preview_display)
+    _render_three_tier_preview_section(
+        preview_display,
+        auth_context=ctx,
+        session_map=session_map,
+        db_degraded=db_degraded,
+    )
 
     (
         yellow_acknowledged,
@@ -2330,6 +2614,10 @@ __all__ = [
     "SAMSARA_COMMITTED_FINGERPRINT_KEY",
     "SAMSARA_COMMIT_BUTTON_KEY",
     "SAMSARA_CONSENT_STATE_KEYS",
+    "SAMSARA_CROSSCHECK_DRIVER_SELECT_KEY",
+    "SAMSARA_CROSSCHECK_EXCEPTIONS_BTN_KEY",
+    "SAMSARA_CROSSCHECK_PER_DRIVER_TOGGLE_KEY",
+    "SAMSARA_CROSSCHECK_SCORECARD_BTN_KEY",
     "SAMSARA_DERIVED_STATE_KEYS",
     "SAMSARA_DERIVED_STATE_PREFIXES",
     "SAMSARA_EXPORT_PROMPT_PATH",
@@ -2355,6 +2643,7 @@ __all__ = [
     "SamsaraPreviewDisplayModel",
     "SamsaraUploadViewResult",
     "ShiftBeforeAfterDisplayRow",
+    "build_cross_check_issues_df",
     "build_detected_upload_summaries",
     "build_driver_validation_df",
     "build_hub_reconciliation_df",

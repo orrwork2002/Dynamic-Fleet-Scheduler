@@ -38,7 +38,9 @@ from src.auth import (
     logout_manager,
 )
 from src.database import (
+    AssignmentRecordORM,
     Base,
+    CallOutRecordORM,
     DriverCoachingRecordORM,
     DriverProfileORM,
     PerformanceArchivedDriverORM,
@@ -47,6 +49,7 @@ from src.database import (
     SamsaraDriverMappingORM,
     SamsaraImportBatchORM,
     SamsaraShiftRecordORM,
+    VehicleSpecORM,
 )
 from src.performance_models import (
     CanonicalDriverIdentity,
@@ -3941,3 +3944,322 @@ def test_33c_real_streamlit_apptest_undo_confirmation_and_post_undo_rerun(
     assert not any(b.key == f"samsara_undo_btn_{batch_id}" for b in at.button)
     assert asyncio.run(_final_counts()) == (0, 2, "rolled_back")
     assert st.file_uploader is orig_file_uploader
+
+
+# ==============================================================================
+# D-015 — CROSS-CHECK PREVIEW UI & QUICK FOLLOW-UP SHORTCUTS (WAVE 1 / TASK 3)
+# ==============================================================================
+
+
+def _make_d015_ui_csv2() -> bytes:
+    headers = [
+        "Driver name",
+        "Shift date (PT, date shift began)",
+        "On-duty start time",
+        "Garage departure time (first drive segment start)",
+        "Garage return time (last drive segment end)",
+        "Off-duty time",
+        "Total driving duration (HH:MM)",
+        "Total on-duty duration (HH:MM)",
+        "Total break duration (HH:MM)",
+        "Total speeding duration (HH:MM)",
+        "Speeding percentage",
+        "6h30m driving target achieved",
+        "First trip departed from (address)",
+        "Last trip arrived at (address)",
+        "Data notes",
+        "Samsara driver ID",
+        "Shift ID",
+        "Speed-tracked driving duration (HH:MM)",
+    ]
+    buf = io.StringIO(newline="")
+    writer = csv.writer(buf, lineterminator="\n")
+    writer.writerow(headers)
+    # D01 shift on 2026-12-10 with missing speed-tracked duration ->
+    # 1 generic Yellow (MISSING_SPEED_TRACKED_DENOMINATOR_UNAVAILABLE) +
+    # 1 Check 1 Yellow (SAMSARA_SHIFT_ON_CALLED_OUT_OR_PTO_DAY).
+    writer.writerow(
+        [
+            "Fixture Driver 01",
+            "2026-12-10",
+            "06:00",
+            "06:10",
+            "12:40",
+            "13:34",
+            "06:30",
+            "07:34",
+            "01:04",
+            "00:02",
+            "0.51%",
+            "Yes",
+            "123 DROP_ORIGIN_CANARY Rd",
+            "456 DROP_DESTINATION_CANARY Ave",
+            "",
+            "D01",
+            "SH-UI-CC-1",
+            "",
+        ]
+    )
+    return buf.getvalue().encode("utf-8")
+
+
+async def _seed_d015_ui_scenario(
+    sf: async_sessionmaker[AsyncSession],
+) -> None:
+    await _seed_roster(sf)
+    async with sf() as db:
+        db.add(
+            VehicleSpecORM(
+                vehicle_id="VAN-1",
+                status="Active",
+                shifts_per_day=2,
+                display_order=0,
+            )
+        )
+        await db.flush()
+        # D01 called out Morning on 2026-12-10 with sensitive note
+        db.add(
+            CallOutRecordORM(
+                week_of="2026-12-07",
+                day_idx=3,
+                day_label="Thu 10th",
+                calendar_date="2026-12-10",
+                vehicle="VAN-1",
+                shift="Morning",
+                driver="Fixture Driver 01",
+                vacated_to_open=False,
+                is_excused=False,
+                incident_category="unexcused_callout",
+                notes="SECRET_UI_CALLOUT_NOTE_CANARY",
+            )
+        )
+        # D02 scheduled on 2026-12-10 with no Samsara / Call-Out / PTO -> Check 2
+        db.add(
+            AssignmentRecordORM(
+                day_idx=3,
+                week_num=1,
+                day_label="Thu 10th",
+                calendar_date="2026-12-10",
+                vehicle="VAN-1",
+                shift="Afternoon",
+                driver="Fixture Driver 02",
+            )
+        )
+        await db.commit()
+
+
+def test_crosscheck_preview_deduplicates_generic_yellow_and_groups_sections(
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cross-check warnings count in yellow_count & consent, never duplicate in generic Yellow table, and render grouped."""
+    _engine, sf = sqlite_env
+    asyncio.run(_seed_d015_ui_scenario(sf))
+
+    csv2_file = _FakeUploadedFile("shifts_cc_ui.csv", _make_d015_ui_csv2())
+    recorded = _install_fake_widgets(
+        monkeypatch,
+        uploaded_files=[csv2_file],
+        inputs={
+            "samsara_use_explicit_window": True,
+            "samsara_window_start": date(2026, 12, 10),
+            "samsara_window_end": date(2026, 12, 11),
+        },
+    )
+
+    res = imp_mod.render_samsara_import_view(
+        auth_context=_MGR,
+        session_factory=sf,
+        as_of_date=_TODAY,
+    )
+    assert res is not None
+    assert res.preview_result is not None
+    assert res.preview_display is not None
+
+    disp = res.preview_display
+    assert res.preview_result.yellow_count == 3
+    assert disp.yellow_count == 3
+    assert disp.requires_yellow_ack is True
+
+    # Consent checkbox must reflect all 3 Yellow warnings
+    ack_cb = recorded["checkboxes"].get(imp_mod.SAMSARA_YELLOW_ACK_KEY)
+    assert ack_cb is not None
+    assert "3 Yellow" in ack_cb["label"]
+
+    # Display model separates generic Yellow (1) from Cross-Check Check 1 (1) & Check 2 (1)
+    assert hasattr(disp, "generic_yellow_issues")
+    assert hasattr(disp, "cross_check_driving_on_absence_issues")
+    assert hasattr(disp, "cross_check_missing_samsara_issues")
+    assert len(disp.generic_yellow_issues) == 1
+    assert len(disp.cross_check_driving_on_absence_issues) == 1
+    assert len(disp.cross_check_missing_samsara_issues) == 1
+
+    # Generic Yellow DataFrame must have ONLY the 1 non-cross-check row (0 duplication)
+    generic_issue_dfs = [
+        df
+        for df in recorded["dataframes"]
+        if list(df.columns)
+        == [
+            "Severity",
+            "File",
+            "Row",
+            "Field",
+            "Driver / Shift",
+            "Source",
+            "Reason",
+            "Expected",
+            "Computed",
+            "Delta",
+            "Unit",
+            "Remedy",
+        ]
+        and not df.empty
+        and all("Yellow" in str(v) for v in df["Severity"])
+    ]
+    assert len(generic_issue_dfs) == 1
+    assert len(generic_issue_dfs[0]) == 1
+    generic_text = generic_issue_dfs[0].to_string()
+    assert "speed-tracked" in generic_text.lower()
+    assert "despite" not in generic_text.lower()
+    assert "was scheduled" not in generic_text.lower()
+
+    # Caption references the 2 cross-check warnings below, and dedicated grouped section renders
+    rendered_text = _collect_all_rendered_text(recorded)
+    assert "Schedule & Call-Out Cross-Check" in rendered_text
+    assert "Samsara Shift on Called-Out / PTO Day" in rendered_text
+    assert "Scheduled Shift Missing Samsara Data" in rendered_text
+    assert any(
+        "2" in cap and "cross-check" in cap.lower() for cap in recorded["captions"]
+    )
+
+    # Privacy: private call-out note and street address canaries must NEVER render
+    for forbidden in (
+        "SECRET_UI_CALLOUT_NOTE_CANARY",
+        "DROP_ORIGIN_CANARY",
+        "DROP_DESTINATION_CANARY",
+    ):
+        assert forbidden not in rendered_text
+
+
+def test_crosscheck_quick_followup_bar_per_driver_toggle_and_logout_purge(
+    sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Default compact Quick Follow-Up bar and toggled per-driver shortcuts queue Manager navigation under `samsara_*` keys."""
+    _engine, sf = sqlite_env
+    asyncio.run(_seed_d015_ui_scenario(sf))
+    csv2_file = _FakeUploadedFile("shifts_cc_nav.csv", _make_d015_ui_csv2())
+
+    # 1. Compact Quick Follow-Up bar (default) -> click Driver Scorecard for Driver 02
+    reruns = {"count": 0}
+    monkeypatch.setattr(
+        st, "rerun", lambda: reruns.__setitem__("count", reruns["count"] + 1)
+    )
+    recorded_bar_sc = _install_fake_widgets(
+        monkeypatch,
+        uploaded_files=[csv2_file],
+        inputs={
+            "samsara_use_explicit_window": True,
+            "samsara_window_start": date(2026, 12, 10),
+            "samsara_window_end": date(2026, 12, 11),
+            "samsara_crosscheck_per_driver_shortcuts": False,
+            "samsara_crosscheck_followup_driver": "Fixture Driver 02",
+            "samsara_crosscheck_open_scorecard_btn": True,
+        },
+    )
+    res_bar = imp_mod.render_samsara_import_view(
+        auth_context=_MGR,
+        session_factory=sf,
+        as_of_date=_TODAY,
+    )
+    assert res_bar is not None
+    assert "samsara_crosscheck_followup_driver" in recorded_bar_sc["selectboxes"]
+    assert recorded_bar_sc["selectboxes"]["samsara_crosscheck_followup_driver"][
+        "options"
+    ] == ["Fixture Driver 01", "Fixture Driver 02"]
+    nav_target = st.session_state.get("perf_pending_nav_target")
+    assert nav_target == {
+        "subview": "Driver Scorecards",
+        "driver_key": "scheduler:fixture driver 02",
+        "window_start": "2026-12-10",
+        "window_end": "2026-12-11",
+        "source": "Samsara Imports & History",
+    }
+    assert reruns["count"] == 1
+
+    # 2. Compact Quick Follow-Up bar -> click Performance Exceptions for Driver 01
+    st.session_state.clear()
+    st.session_state["db_read_error"] = False
+    _install_fake_widgets(
+        monkeypatch,
+        uploaded_files=[csv2_file],
+        inputs={
+            "samsara_use_explicit_window": True,
+            "samsara_window_start": date(2026, 12, 10),
+            "samsara_window_end": date(2026, 12, 11),
+            "samsara_crosscheck_per_driver_shortcuts": False,
+            "samsara_crosscheck_followup_driver": "Fixture Driver 01",
+            "samsara_crosscheck_open_exceptions_btn": True,
+        },
+    )
+    imp_mod.render_samsara_import_view(
+        auth_context=_MGR,
+        session_factory=sf,
+        as_of_date=_TODAY,
+    )
+    assert st.session_state.get("perf_pending_nav_target") == {
+        "subview": "Performance Exceptions",
+        "driver_key": "scheduler:fixture driver 01",
+        "window_start": "2026-12-10",
+        "window_end": "2026-12-11",
+        "source": "Samsara Imports & History",
+    }
+
+    # 3. Toggled per-driver 1-click shortcut view
+    st.session_state.clear()
+    st.session_state["db_read_error"] = False
+    d01_tok = imp_mod.identity_widget_key_token("Fixture Driver 01")
+    d02_tok = imp_mod.identity_widget_key_token("Fixture Driver 02")
+    recorded_per_drv = _install_fake_widgets(
+        monkeypatch,
+        uploaded_files=[csv2_file],
+        inputs={
+            "samsara_use_explicit_window": True,
+            "samsara_window_start": date(2026, 12, 10),
+            "samsara_window_end": date(2026, 12, 11),
+            "samsara_crosscheck_per_driver_shortcuts": True,
+            f"samsara_crosscheck_drv_scorecard_{d01_tok}": True,
+        },
+    )
+    imp_mod.render_samsara_import_view(
+        auth_context=_MGR,
+        session_factory=sf,
+        as_of_date=_TODAY,
+    )
+    assert (
+        f"samsara_crosscheck_drv_scorecard_{d01_tok}"
+        in recorded_per_drv["buttons_by_key"]
+    )
+    assert (
+        f"samsara_crosscheck_drv_exceptions_{d02_tok}"
+        in recorded_per_drv["buttons_by_key"]
+    )
+    assert st.session_state.get("perf_pending_nav_target") == {
+        "subview": "Driver Scorecards",
+        "driver_key": "scheduler:fixture driver 01",
+        "window_start": "2026-12-10",
+        "window_end": "2026-12-11",
+        "source": "Samsara Imports & History",
+    }
+
+    # 4. Every widget key written by samsara_import_view starts with `samsara_`
+    for key in recorded_per_drv["session_keys_written"]:
+        assert key.startswith("samsara_"), f"Non-samsara_ widget key written: {key!r}"
+
+    # 5. Logout purges all `samsara_*` and `perf_*` keys cleanly
+    st.session_state.clear_locked_widget_keys()
+    logout_manager(session_state=st.session_state)
+    remaining_samsara = [
+        k for k in st.session_state if str(k).startswith(("samsara_", "perf_"))
+    ]
+    assert remaining_samsara == []

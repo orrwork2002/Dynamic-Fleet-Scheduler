@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -41,6 +42,7 @@ from src.models import DriverProfile, get_hub_today, normalize_driver_name
 from src.performance_engine import (
     SPEEDING_UNAVAILABLE_LABEL,
     build_scorecard_metric_inputs,
+    classify_pt_shift_half_day,
     compare_driver_summary,
     compare_hub_summaries,
     filter_shifts_in_window,
@@ -58,6 +60,7 @@ from src.performance_models import (
     DriverProductivitySummaryDTO,
     DriverSafetySummaryDTO,
     DriverValidationStatus,
+    IdentityCandidate,
     IdentityDecision,
     IdentityResolutionAction,
     ImportPreviewResult,
@@ -78,6 +81,7 @@ from src.performance_models import (
 from src.performance_store import (
     PerformanceDataBundle,
     get_performance_policy_in_session,
+    load_approved_time_off_dates_in_session,
     load_performance_data_bundle_in_session,
 )
 from src.ranking_engine import DriverRankingSnapshot, evaluate_driver_rankings
@@ -105,12 +109,20 @@ from src.samsara_import_store import (
     load_import_reference_state_in_session,
     run_import_read_session,
 )
+from src.schedule_ledger_store import (
+    ResolvedAttendanceEvent,
+    ScheduleAttendanceLedgerSnapshot,
+    load_schedule_and_attendance_in_session,
+)
 from src.scorecard_comparison import (
     build_ranking_consent_binding_payload,
     build_ranking_impact_entries,
 )
 
 __all__ = [
+    "CROSS_CHECK_ISSUE_CODES",
+    "ISSUE_CODE_SAMSARA_ON_ABSENCE",
+    "ISSUE_CODE_SCHEDULED_MISSING_SAMSARA",
     "SAMSARA_PREVIEW_RULE_VERSION",
     "ImportProposal",
     "ReconciledImportProposal",
@@ -125,6 +137,15 @@ __all__ = [
 ]
 
 SAMSARA_PREVIEW_RULE_VERSION: str = "samsara_import_preview.v1"
+ISSUE_CODE_SAMSARA_ON_ABSENCE: str = "SAMSARA_SHIFT_ON_CALLED_OUT_OR_PTO_DAY"
+ISSUE_CODE_SCHEDULED_MISSING_SAMSARA: str = "SCHEDULED_SHIFT_MISSING_SAMSARA"
+CROSS_CHECK_ISSUE_CODES: frozenset[str] = frozenset(
+    {
+        ISSUE_CODE_SAMSARA_ON_ABSENCE,
+        ISSUE_CODE_SCHEDULED_MISSING_SAMSARA,
+    }
+)
+_NAME_TOKEN_RE: re.Pattern[str] = re.compile(r"[a-z0-9]+")
 
 
 def _make_proposal_issue_id(
@@ -1727,6 +1748,388 @@ def _serialize_shift_diff_for_fingerprint(diff: ShiftDiffRecord) -> dict[str, ob
     }
 
 
+def _name_tokens(raw_name: str) -> tuple[str, ...]:
+    normalized = normalize_driver_name(raw_name).strip().lower()
+    return tuple(_NAME_TOKEN_RE.findall(normalized))
+
+
+def _source_name_relates_to_active_driver(
+    source_name: str,
+    *,
+    active_name: str,
+    active_lower: str,
+    canonical_key: str,
+    candidate: IdentityCandidate | None = None,
+) -> bool:
+    """Returns True if an upload row/candidate clearly corresponds to `active_name`."""
+    if normalize_driver_name(source_name).strip().lower() == active_lower:
+        return True
+    if candidate is not None:
+        if (
+            candidate.suggested_identity is not None
+            and candidate.suggested_identity.canonical_key == canonical_key
+        ):
+            return True
+        if any(
+            c.canonical_key == canonical_key for c in candidate.candidate_identities
+        ):
+            return True
+    active_tokens = _name_tokens(active_name)
+    src_tokens = _name_tokens(source_name)
+    if not active_tokens or not src_tokens:
+        return False
+    if (
+        len(src_tokens) >= len(active_tokens)
+        and src_tokens[: len(active_tokens)] == active_tokens
+    ):
+        return True
+    return (
+        len(active_tokens) == len(src_tokens)
+        and len(active_tokens) >= 2
+        and len(active_tokens[0]) >= 3
+        and src_tokens[0] == active_tokens[0]
+        and all(
+            a_tok.startswith(s_tok) or s_tok.startswith(a_tok)
+            for a_tok, s_tok in zip(active_tokens[1:], src_tokens[1:], strict=True)
+        )
+    )
+
+
+def _format_sanitized_callout_label(event: ResolvedAttendanceEvent) -> str:
+    """Formats a call-out event without ever exposing private notes or raw categories."""
+    if event.record_id is None:
+        return f"{event.base_shift} Grid Call-Out (Unexcused)"
+    status_word = "Excused" if event.is_excused else "Unexcused"
+    return f"{event.base_shift} Call-Out ({status_word})"
+
+
+def _shift_order_key(shift_name: str) -> tuple[int, str]:
+    lower = shift_name.strip().lower()
+    if lower == "morning":
+        return (0, shift_name)
+    if lower == "afternoon":
+        return (1, shift_name)
+    return (2, shift_name)
+
+
+def _evaluate_schedule_cross_checks(
+    *,
+    reconciled: ReconciledImportProposal,
+    covered_ledger: ScheduleAttendanceLedgerSnapshot | None,
+    approved_pto_by_driver_key: Mapping[str, frozenset[date]],
+    active_driver_names_by_lower: Mapping[str, str],
+    perf_policy: PerformancePolicyConfig,
+    effective_as_of: date,
+) -> tuple[PreviewIssue, ...]:
+    """Evaluates read-only advisory D-015 Check 1 and Check 2 cross-check warnings.
+
+    Strictly read-only and privacy-sanitized (never reads or emits attendance notes,
+    coaching notes, street addresses, or unrelated drivers' PII).
+    """
+    proposal = reconciled.proposal
+    covered_window = proposal.covered_window
+    if (
+        covered_ledger is None
+        or covered_window is None
+        or CsvFileKind.SHIFT_RECORDS not in proposal.file_kinds_present
+        or not active_driver_names_by_lower
+    ):
+        return ()
+
+    active_canonical_by_lower: dict[str, str] = {
+        drv_lower: CanonicalDriverIdentity.for_scheduler(display_name).canonical_key
+        for drv_lower, display_name in active_driver_names_by_lower.items()
+    }
+    active_canonical_keys: frozenset[str] = frozenset(
+        active_canonical_by_lower.values()
+    )
+
+    # Index active drivers' call-outs by `(shift_date, drv_lower)` (Morning before Afternoon).
+    callouts_by_date_driver: dict[tuple[date, str], list[ResolvedAttendanceEvent]] = (
+        defaultdict(list)
+    )
+    for (cal_iso, drv_lower, _base_shift), ev in sorted(
+        covered_ledger.callout_events_by_slot.items()
+    ):
+        if drv_lower not in active_driver_names_by_lower:
+            continue
+        callouts_by_date_driver[(date.fromisoformat(cal_iso), drv_lower)].append(ev)
+    for ev_list in callouts_by_date_driver.values():
+        ev_list.sort(key=lambda e: (_shift_order_key(e.base_shift), e.record_id or 0))
+
+    skipped_keys = proposal.identity_classification.skipped_source_keys
+    resolved_map = proposal.resolved_identities_by_source_key
+    candidates_by_source_key: dict[str, IdentityCandidate] = {
+        c.source_identity_key: c for c in proposal.identity_classification.candidates
+    }
+
+    # --- Check 1: Samsara driving activity on a called-out or Approved PTO day ---
+    check1_issues: list[PreviewIssue] = []
+    sorted_in_window_rows = sorted(
+        proposal.in_window_shift_rows,
+        key=lambda r: (r.shift_date, r.source_filename, r.physical_row),
+    )
+    for sh in sorted_in_window_rows:
+        skey = sh.source_identity_key
+        if skey in skipped_keys:
+            continue
+        ident = resolved_map.get(skey)
+        if (
+            ident is None
+            or ident.kind is not DriverIdentityKind.SCHEDULER
+            or ident.canonical_key not in active_canonical_keys
+        ):
+            continue
+        drv_lower = normalize_driver_name(ident.display_label).strip().lower()
+        driver_display = active_driver_names_by_lower.get(
+            drv_lower, ident.display_label
+        )
+        callouts = callouts_by_date_driver.get((sh.shift_date, drv_lower), [])
+        has_pto = sh.shift_date in approved_pto_by_driver_key.get(
+            ident.canonical_key, frozenset()
+        )
+        if not callouts and not has_pto:
+            continue
+
+        attendance_parts = [_format_sanitized_callout_label(ev) for ev in callouts]
+        if has_pto:
+            attendance_parts.append("Approved Time-Off (PTO)")
+        attendance_summary = " + ".join(attendance_parts)
+
+        samsara_half_day = classify_pt_shift_half_day(
+            sh.on_duty_start_utc,
+            sh.first_drive_departure_utc,
+            perf_policy,
+        )
+        callout_shifts = tuple(dict.fromkeys(ev.base_shift for ev in callouts))
+        if callouts and samsara_half_day in ("Morning", "Afternoon"):
+            if samsara_half_day in callout_shifts:
+                half_day_context = (
+                    f"same half-day ({samsara_half_day} call-out vs. "
+                    f"{samsara_half_day} Samsara shift)"
+                )
+            else:
+                half_day_context = (
+                    f"opposite half-day (called out {'/'.join(callout_shifts)}, "
+                    f"drove {samsara_half_day})"
+                )
+        elif has_pto:
+            shift_prefix = (
+                f"{samsara_half_day} Samsara shift"
+                if samsara_half_day is not None
+                else "Samsara shift"
+            )
+            half_day_context = f"{shift_prefix} on Approved PTO day"
+        else:
+            half_day_context = (
+                f"shift start time unavailable vs. {'/'.join(callout_shifts)} call-out"
+            )
+
+        drive_hm = format_seconds_hm(sh.driving_seconds)
+        shift_desc = (
+            f"{samsara_half_day} shift"
+            if samsara_half_day is not None
+            else "Samsara shift"
+        )
+        reason = (
+            f"{driver_display} has a {shift_desc} ({drive_hm} driving) on "
+            f"{sh.shift_date.isoformat()} despite {attendance_summary} — "
+            f"{half_day_context}."
+        )
+        check1_issues.append(
+            PreviewIssue(
+                issue_id=_make_proposal_issue_id(
+                    PreviewSeverity.YELLOW,
+                    ISSUE_CODE_SAMSARA_ON_ABSENCE,
+                    sh.source_filename,
+                    sh.physical_row,
+                    f"{ident.canonical_key}:{sh.shift_date.isoformat()}:{sh.samsara_shift_id or ''}",
+                ),
+                severity=PreviewSeverity.YELLOW,
+                code=ISSUE_CODE_SAMSARA_ON_ABSENCE,
+                filename=sh.source_filename,
+                physical_row=sh.physical_row,
+                field_name="Shift date (PT)",
+                driver_or_shift_alias=driver_display,
+                reason=reason,
+                expected_value=attendance_summary,
+                computed_value=f"{shift_desc} ({drive_hm} driving)",
+                delta_value=sh.shift_date.isoformat(),
+                unit="shift",
+                source=CsvFileKind.SHIFT_RECORDS,
+                remedy=(
+                    "Verify the attendance ledger and shift record in Driver Scorecards "
+                    "or Performance Exceptions before acknowledging (read-only advisory)."
+                ),
+            )
+        )
+
+    # --- Check 2: Past scheduled shift inside window missing Samsara activity ---
+    accepted_driver_dates: set[tuple[str, date]] = {
+        (sh.driver_identity.canonical_key, sh.shift_date)
+        for sh in reconciled.accepted_shifts_in_window
+    }
+
+    skipped_rows = [
+        sh
+        for sh in proposal.in_window_shift_rows
+        if sh.source_identity_key in skipped_keys
+    ]
+    unresolved_candidates = [
+        cand
+        for cand in proposal.identity_classification.candidates
+        if cand.source_identity_key not in resolved_map
+        and cand.source_identity_key not in skipped_keys
+        and cand.shift_count > 0
+    ]
+
+    scheduled_shifts_by_date_driver: dict[tuple[date, str], list[str]] = defaultdict(
+        list
+    )
+    for cal_iso, drv_lower, base_shift in sorted(covered_ledger.scheduled_slots.keys()):
+        if drv_lower not in active_driver_names_by_lower:
+            continue
+        cal_dt = date.fromisoformat(cal_iso)
+        if not covered_window.contains(cal_dt) or cal_dt >= effective_as_of:
+            continue
+        shift_list = scheduled_shifts_by_date_driver[(cal_dt, drv_lower)]
+        if base_shift not in shift_list:
+            shift_list.append(base_shift)
+
+    check2_issues: list[PreviewIssue] = []
+    for (cal_dt, drv_lower), raw_shifts in sorted(
+        scheduled_shifts_by_date_driver.items()
+    ):
+        driver_display = active_driver_names_by_lower[drv_lower]
+        canonical_key = active_canonical_by_lower[drv_lower]
+
+        if (canonical_key, cal_dt) in accepted_driver_dates:
+            continue
+        if (cal_dt, drv_lower) in callouts_by_date_driver:
+            continue
+        if cal_dt in approved_pto_by_driver_key.get(canonical_key, frozenset()):
+            continue
+
+        shifts_sorted = sorted(raw_shifts, key=_shift_order_key)
+        shifts_label = "/".join(shifts_sorted)
+
+        has_skipped_rows = any(
+            _source_name_relates_to_active_driver(
+                sh.source_driver_name,
+                active_name=driver_display,
+                active_lower=drv_lower,
+                canonical_key=canonical_key,
+                candidate=candidates_by_source_key.get(sh.source_identity_key),
+            )
+            for sh in skipped_rows
+        )
+        has_unresolved_mapping = any(
+            _source_name_relates_to_active_driver(
+                cand.source_driver_name,
+                active_name=driver_display,
+                active_lower=drv_lower,
+                canonical_key=canonical_key,
+                candidate=cand,
+            )
+            for cand in unresolved_candidates
+        )
+
+        hint_sentences: list[str] = []
+        if has_skipped_rows:
+            hint_sentences.append(
+                "Note: current upload contains skipped CSV row(s) for this driver."
+            )
+        if has_unresolved_mapping:
+            hint_sentences.append(
+                "Note: current upload contains an unresolved driver mapping candidate matching this driver."
+            )
+
+        reason_base = (
+            f"{driver_display} was scheduled ({shifts_label}) on {cal_dt.isoformat()} "
+            "with no accepted Samsara shift, Call-Out, or Approved PTO."
+        )
+        reason = (
+            f"{reason_base} {' '.join(hint_sentences)}"
+            if hint_sentences
+            else reason_base
+        )
+
+        if has_unresolved_mapping:
+            remedy = (
+                "Resolve the unmatched driver mapping above or verify attendance in "
+                "Driver Scorecards / Performance Exceptions before acknowledging "
+                "(read-only advisory)."
+            )
+        elif has_skipped_rows:
+            remedy = (
+                "Review skipped CSV rows or verify attendance in Driver Scorecards / "
+                "Performance Exceptions before acknowledging (read-only advisory)."
+            )
+        else:
+            remedy = (
+                "Verify whether the driver missed the shift, drove under an unmapped "
+                "profile, or needs a call-out / exception entry before acknowledging "
+                "(read-only advisory)."
+            )
+
+        check2_issues.append(
+            PreviewIssue(
+                issue_id=_make_proposal_issue_id(
+                    PreviewSeverity.YELLOW,
+                    ISSUE_CODE_SCHEDULED_MISSING_SAMSARA,
+                    "(batch)",
+                    None,
+                    f"{canonical_key}:{cal_dt.isoformat()}",
+                ),
+                severity=PreviewSeverity.YELLOW,
+                code=ISSUE_CODE_SCHEDULED_MISSING_SAMSARA,
+                filename="(batch)",
+                physical_row=None,
+                field_name="Shift date (PT)",
+                driver_or_shift_alias=driver_display,
+                reason=reason,
+                expected_value=f"Scheduled ({shifts_label}) on {cal_dt.isoformat()}",
+                computed_value="0 accepted Samsara shifts (no Call-Out / Approved PTO)",
+                delta_value=cal_dt.isoformat(),
+                unit="shift",
+                source=CsvFileKind.SHIFT_RECORDS,
+                remedy=remedy,
+            )
+        )
+
+    return tuple(check1_issues) + tuple(check2_issues)
+
+
+def _with_additional_preview_issues(
+    reconciled: ReconciledImportProposal,
+    extra_issues: Sequence[PreviewIssue],
+) -> ReconciledImportProposal:
+    """Returns a `ReconciledImportProposal` merging `extra_issues` with recomputed counts."""
+    if not extra_issues:
+        return reconciled
+    merged = _dedup_issues((*reconciled.issues, *extra_issues))
+    red_count = sum(1 for i in merged if i.severity is PreviewSeverity.RED)
+    yellow_count = sum(1 for i in merged if i.severity is PreviewSeverity.YELLOW)
+    green_blue_count = sum(
+        1 for i in merged if i.severity is PreviewSeverity.GREEN_BLUE
+    )
+    highest: PreviewSeverity | None = None
+    if red_count > 0:
+        highest = PreviewSeverity.RED
+    elif yellow_count > 0:
+        highest = PreviewSeverity.YELLOW
+    elif green_blue_count > 0:
+        highest = PreviewSeverity.GREEN_BLUE
+    return replace(
+        reconciled,
+        issues=merged,
+        red_count=red_count,
+        yellow_count=yellow_count,
+        green_blue_count=green_blue_count,
+        highest_severity=highest,
+    )
+
+
 def _compute_import_preview_fingerprint(
     *,
     rule_version: str,
@@ -1737,6 +2140,9 @@ def _compute_import_preview_fingerprint(
     perf_bundle: PerformanceDataBundle,
     exception_state_rows: Sequence[tuple[object, ...]],
     ranking_impact: Sequence[RankingImpactEntry],
+    covered_ledger: ScheduleAttendanceLedgerSnapshot | None = None,
+    approved_pto_by_driver_key: Mapping[str, frozenset[date]] | None = None,
+    active_driver_names_by_lower: Mapping[str, str] | None = None,
 ) -> str:
     """Computes the deterministic D-014h SHA-256 preview fingerprint (zero PII/notes/addresses)."""
     proposal = reconciled.proposal
@@ -1758,6 +2164,15 @@ def _compute_import_preview_fingerprint(
         drivers=drivers,
         attendance_by_driver=ranking_inputs.attendance_by_driver,
         impact_entries=ranking_impact,
+    )
+
+    active_pto_keys: frozenset[str] | None = (
+        frozenset(
+            CanonicalDriverIdentity.for_scheduler(name).canonical_key
+            for name in active_driver_names_by_lower.values()
+        )
+        if active_driver_names_by_lower is not None
+        else None
     )
 
     payload: dict[str, object] = {
@@ -1969,6 +2384,67 @@ def _compute_import_preview_fingerprint(
             ]
             for h in reconciled.hub_summaries
         ],
+        "schedule_cross_check_state": {
+            "scheduled_slots": (
+                sorted(
+                    [
+                        [cal_iso, drv_lower, base_shift]
+                        for (
+                            cal_iso,
+                            drv_lower,
+                            base_shift,
+                        ) in covered_ledger.scheduled_slots
+                        if active_driver_names_by_lower is None
+                        or drv_lower in active_driver_names_by_lower
+                    ]
+                )
+                if covered_ledger is not None
+                else []
+            ),
+            "callout_events": (
+                sorted(
+                    [
+                        [
+                            cal_iso,
+                            drv_lower,
+                            base_shift,
+                            ev.record_id,
+                            ev.is_excused,
+                            ev.incident_category,
+                        ]
+                        for (
+                            cal_iso,
+                            drv_lower,
+                            base_shift,
+                        ), ev in covered_ledger.callout_events_by_slot.items()
+                        if active_driver_names_by_lower is None
+                        or drv_lower in active_driver_names_by_lower
+                    ],
+                    key=lambda item: (
+                        str(item[0]),
+                        str(item[1]),
+                        str(item[2]),
+                        item[3] if isinstance(item[3], int) else -1,
+                    ),
+                )
+                if covered_ledger is not None
+                else []
+            ),
+            "approved_pto_dates": (
+                [
+                    [d_key, sorted(dt.isoformat() for dt in dates)]
+                    for d_key, dates in sorted(approved_pto_by_driver_key.items())
+                    if active_pto_keys is None or d_key in active_pto_keys
+                ]
+                if approved_pto_by_driver_key is not None
+                else []
+            ),
+            "cross_check_issue_ids": [
+                i.issue_id
+                for i in reconciled.issues
+                if i.code in CROSS_CHECK_ISSUE_CODES
+            ],
+        },
     }
     encoded = json.dumps(
         payload,
@@ -2054,6 +2530,42 @@ async def build_samsara_import_preview_in_session(
         extra_aliases=extra_aliases,
     )
     reconciled = reconcile_import_proposal(proposal, policy=perf_policy)
+
+    # 3b. Read-only D-015 schedule, call-out & Approved PTO cross-check over covered window.
+    active_driver_names_by_lower: dict[str, str] = {}
+    for drv in driver_list:
+        if str(drv.status or "").strip().lower() == "active":
+            norm_name = normalize_driver_name(drv.name).strip()
+            if norm_name:
+                active_driver_names_by_lower[norm_name.lower()] = norm_name
+
+    covered_ledger: ScheduleAttendanceLedgerSnapshot | None = None
+    approved_pto_by_driver_key: Mapping[str, frozenset[date]] = {}
+    if (
+        proposal.covered_window is not None
+        and CsvFileKind.SHIFT_RECORDS in proposal.file_kinds_present
+    ):
+        covered_ledger = await load_schedule_and_attendance_in_session(
+            session,
+            start_date=proposal.covered_window.start_date,
+            end_date=proposal.covered_window.end_date,
+            auth_context=ctx,
+        )
+        approved_pto_by_driver_key = await load_approved_time_off_dates_in_session(
+            session,
+            window=proposal.covered_window,
+            auth_context=ctx,
+            scheduler_display_names=active_driver_names_by_lower,
+        )
+        cross_check_issues = _evaluate_schedule_cross_checks(
+            reconciled=reconciled,
+            covered_ledger=covered_ledger,
+            approved_pto_by_driver_key=approved_pto_by_driver_key,
+            active_driver_names_by_lower=active_driver_names_by_lower,
+            perf_policy=perf_policy,
+            effective_as_of=effective_as_of,
+        )
+        reconciled = _with_additional_preview_issues(reconciled, cross_check_issues)
 
     # 4. Load performance bundle for ranking_window (schedules, attendance, active exceptions,
     #    committed CSV 1 summaries, and all saved mappings with versions — strictly read-only).
@@ -2143,6 +2655,9 @@ async def build_samsara_import_preview_in_session(
         perf_bundle=perf_bundle,
         exception_state_rows=exception_state_rows,
         ranking_impact=ranking_impact,
+        covered_ledger=covered_ledger,
+        approved_pto_by_driver_key=approved_pto_by_driver_key,
+        active_driver_names_by_lower=active_driver_names_by_lower,
     )
 
     preview = ImportPreviewResult(

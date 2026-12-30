@@ -11,7 +11,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any, Literal
 
 import pandas as pd
@@ -72,6 +72,13 @@ _DATE_MODE_TO_OVERVIEW_PRESET: dict[str, str] = {
     "60 days (Rolling)": "60",
     "90 days": "90",
     "Custom Range": "custom",
+}
+
+_EXC_PRESET_DAYS_TO_MODE: dict[int, str] = {
+    14: "14 days",
+    30: "30 days",
+    60: "60 days (Rolling)",
+    90: "90 days",
 }
 
 EXC_SOURCE_OPTIONS: tuple[str, ...] = (
@@ -1390,8 +1397,31 @@ def _render_attendance_reclassification_section(
     return None, None
 
 
+def _seed_initial_exceptions_window_state(
+    initial_window: DateWindow | None,
+    *,
+    ref_today: date,
+) -> None:
+    """Seeds `perf_exc_date_mode` (and custom dates) before widget creation when navigated."""
+    if initial_window is None or "perf_exc_date_mode" in st.session_state:
+        return
+    if (
+        initial_window.end_date == ref_today
+        and initial_window.num_days in _EXC_PRESET_DAYS_TO_MODE
+    ):
+        st.session_state["perf_exc_date_mode"] = _EXC_PRESET_DAYS_TO_MODE[
+            initial_window.num_days
+        ]
+    else:
+        st.session_state["perf_exc_date_mode"] = "Custom Range"
+        st.session_state["perf_exc_custom_start"] = initial_window.start_date
+        st.session_state["perf_exc_custom_end"] = initial_window.end_date
+
+
 def render_performance_exceptions_view(
     *,
+    selected_driver_key: str | None = None,
+    initial_window: DateWindow | None = None,
     auth_context: AuthContext | None = None,
     session_factory: SessionFactory | None = None,
     as_of_date: date | None = None,
@@ -1428,6 +1458,9 @@ def render_performance_exceptions_view(
         st.warning(flash_warning)
 
     ref_today = as_of_date if as_of_date is not None else get_hub_today()
+    _seed_initial_exceptions_window_state(initial_window, ref_today=ref_today)
+    if st.session_state.get("perf_exc_date_mode") not in EXC_DATE_MODE_OPTIONS:
+        st.session_state["perf_exc_date_mode"] = DEFAULT_EXC_DATE_MODE
 
     top_col1, top_col2 = st.columns([2.0, 1.5])
     with top_col1:
@@ -1435,7 +1468,6 @@ def render_performance_exceptions_view(
             st.selectbox(
                 "Date Range",
                 options=list(EXC_DATE_MODE_OPTIONS),
-                index=EXC_DATE_MODE_OPTIONS.index(DEFAULT_EXC_DATE_MODE),
                 key="perf_exc_date_mode",
             )
         )
@@ -1451,17 +1483,29 @@ def render_performance_exceptions_view(
     custom_start: date | None = None
     custom_end: date | None = None
     if date_mode == "Custom Range":
+        raw_start = st.session_state.get("perf_exc_custom_start")
+        default_start = (
+            raw_start
+            if isinstance(raw_start, date) and not isinstance(raw_start, datetime)
+            else ref_today - timedelta(days=59)
+        )
+        raw_end = st.session_state.get("perf_exc_custom_end")
+        default_end = (
+            raw_end
+            if isinstance(raw_end, date) and not isinstance(raw_end, datetime)
+            else ref_today
+        )
         d_col1, d_col2 = st.columns(2)
         with d_col1:
             custom_start = st.date_input(
                 "Start Date (PT)",
-                value=ref_today - timedelta(days=59),
+                value=default_start,
                 key="perf_exc_custom_start",
             )
         with d_col2:
             custom_end = st.date_input(
                 "End Date (PT)",
-                value=ref_today,
+                value=default_end,
                 key="perf_exc_custom_end",
             )
 
@@ -1509,8 +1553,21 @@ def render_performance_exceptions_view(
     )
     category_options = _build_category_filter_options(raw_incidents)
 
-    if st.session_state.get("perf_exc_driver_filter") not in driver_options:
+    requested_driver_key = (
+        selected_driver_key.strip()
+        if isinstance(selected_driver_key, str) and selected_driver_key.strip()
+        else None
+    )
+    last_requested_driver = st.session_state.get("perf_exc_last_requested_driver_key")
+    apply_requested_driver = (
+        requested_driver_key is not None
+        and requested_driver_key != last_requested_driver
+    )
+    if apply_requested_driver and requested_driver_key in driver_options:
+        st.session_state["perf_exc_driver_filter"] = requested_driver_key
+    elif st.session_state.get("perf_exc_driver_filter") not in driver_options:
         st.session_state["perf_exc_driver_filter"] = ALL_DRIVERS_OPTION
+    st.session_state["perf_exc_last_requested_driver_key"] = requested_driver_key
     if st.session_state.get("perf_exc_source_filter") not in EXC_SOURCE_OPTIONS:
         st.session_state["perf_exc_source_filter"] = "All"
     if st.session_state.get("perf_exc_category_filter") not in category_options:
@@ -1644,6 +1701,12 @@ def render_performance_exceptions_view(
     last_saved_id: int | None = None
 
     create_driver_keys = [k for k in driver_options if k != ALL_DRIVERS_OPTION]
+    if (
+        apply_requested_driver
+        and requested_driver_key is not None
+        and requested_driver_key in create_driver_keys
+    ):
+        st.session_state["perf_exc_create_driver_key"] = requested_driver_key
     c_status, c_msg, c_id = _render_create_exception_section(
         driver_keys=create_driver_keys,
         driver_labels=driver_labels,
