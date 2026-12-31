@@ -1175,13 +1175,51 @@ async def _persist_and_sync_state_async(
                 prev_drv_tuples = _parse_driver_serialized_to_tuples(
                     dict(prev_meta.driver_lookup_serialized or {})
                 )
+                prev_inferred_crew_sizes: dict[str, int] = dict(updated_crew_sizes)
+                prev_active_vids: set[str] = set()
+                for (_t_k, v_k, s_k), occ_val in prev_grid_tuples.items():
+                    occ_clean = str(occ_val or "").strip().upper()
+                    if occ_clean not in ("", "GROUNDED", "—"):
+                        prev_active_vids.add(v_k)
+                        if str(s_k).endswith(SEAT_2_SUFFIX):
+                            prev_inferred_crew_sizes[v_k] = 2
+
+                known_vids = {v.vehicle_id for v in target_fleet}
+                prev_fleet: list[VehicleSpec] = [
+                    VehicleSpec(
+                        vehicle_id=v.vehicle_id,
+                        status=(
+                            "Active" if v.vehicle_id in prev_active_vids else v.status
+                        ),
+                        shifts_per_day=v.shifts_per_day,
+                        grounded_from_day_idx=(
+                            None
+                            if v.vehicle_id in prev_active_vids
+                            else v.grounded_from_day_idx
+                        ),
+                        crew_size=prev_inferred_crew_sizes.get(
+                            v.vehicle_id, v.crew_size
+                        ),
+                    )
+                    for v in target_fleet
+                ]
+                for extra_vid in sorted(prev_active_vids - known_vids):
+                    prev_fleet.append(
+                        VehicleSpec(
+                            vehicle_id=extra_vid,
+                            status="Active",
+                            shifts_per_day=2,
+                            crew_size=prev_inferred_crew_sizes.get(extra_vid, 1),
+                        )
+                    )
+
                 p_assigns, p_clean_grid, p_drv_lookup = (
                     _rebuild_assignments_and_lookups_from_grid(
                         prev_grid_tuples,
-                        list(target_fleet),
+                        prev_fleet,
                         list(target_drivers),
                         prev_cd_dom,
-                        vehicle_crew_sizes=updated_crew_sizes,
+                        vehicle_crew_sizes=prev_inferred_crew_sizes,
                         existing_driver_lookup=prev_drv_tuples,
                     )
                 )
@@ -1195,7 +1233,7 @@ async def _persist_and_sync_state_async(
                             solve_time_seconds=float(
                                 prev_meta.solve_time_seconds or 0.0
                             ),
-                            fleet=list(target_fleet),
+                            fleet=prev_fleet,
                             system_params=target_sys_params,
                             cycle_dates=prev_cd_dom,
                             driver_profiles=list(target_drivers),
@@ -1269,15 +1307,33 @@ async def _persist_and_sync_state_async(
                     )
 
         # DB session is now CLOSED; execute CPU-bound CP-SAT solve off the async event loop
+        is_roll_forward = (
+            prev_cd_orm is not None
+            and prev_cd_orm.week1_start != target_cycle_dates.week1_start
+        )
+        effective_previous_result = (
+            None
+            if (
+                is_roll_forward
+                or (
+                    previous_result is not None
+                    and previous_result.cycle_dates.week1_start
+                    != target_cycle_dates.week1_start
+                )
+            )
+            else previous_result
+        )
         solver = FleetScheduleSolver(
             fleet=list(target_fleet),
             drivers=list(target_drivers),
             system_params=target_sys_params,
             cycle_dates=target_cycle_dates,
             config=target_config,
-            previous_result=previous_result,
-            previous_assignments=prev_assigns if prev_assigns else None,
-            previous_metadata=prev_meta,
+            previous_result=effective_previous_result,
+            previous_assignments=(
+                None if is_roll_forward else (prev_assigns if prev_assigns else None)
+            ),
+            previous_metadata=None if is_roll_forward else prev_meta,
             preceding_published_block=preceding_published_block,
             ranking_snapshots=ranking_snapshots,
             consistency_reference_blocks=consistency_reference_blocks,

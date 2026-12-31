@@ -2069,3 +2069,340 @@ def test_f02_control_panel_and_sidebar_surface_error_on_failed_live_resolve(
         "Solved" in msg or "saved" in msg.lower() for msg in fake_sb_st.successes
     )
     assert fake_sb_st.reruns == 0
+
+
+@pytest.mark.asyncio
+async def test_f05_roll_forward_preserves_grounded_and_removed_2crew_van_history(
+    async_db_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Task 3 (F-05 / A2): Rolling forward Primary from C2 to C3 while grounding a 2-crew van
+    and removing another active van must:
+      1. Reconstruct the outgoing C2 block with historically active vans & seat-2 keys intact
+         (preserving worked shifts for 6-day fatigue and Stage 3B memory).
+      2. Omit same-cycle `previous_result`, `previous_assignments`, and `previous_metadata`
+         on roll-forward so `has_previous_state` is False even with `preserve_existing_schedule=True`.
+    """
+    from src.models import AssignmentRecord
+    from src.state_persistence import _persist_and_sync_state_async
+
+    factory = async_sessionmaker(
+        async_db_engine, class_=AsyncSession, expire_on_commit=False
+    )
+    c2_cd = CycleDateConfig(week1_start=date(2026, 11, 8))
+    c3_cd = CycleDateConfig(week1_start=date(2026, 11, 22))
+    fleet_c2 = [
+        VehicleSpec("101", "Active", 2, crew_size=2),
+        VehicleSpec("102", "Active", 2, crew_size=1),
+        VehicleSpec("199", "Active", 2, crew_size=1),
+    ]
+    drivers = generate_synthetic_drivers(10, fleet_c2)
+    for d in drivers[:4]:
+        d.two_person_qualified = True
+
+    # Seed C2 Primary with worked shifts on Van 101 (Seat 1 + Seat 2) and Van 199 on trailing days
+    c2_grid: dict[str, str] = {
+        "13|101|Morning": drivers[0].name,
+        f"13|101|Morning{SEAT_2_SUFFIX}": drivers[1].name,
+        "13|199|Morning": drivers[2].name,
+        "13|102|Morning": drivers[3].name,
+    }
+    c2_drv_lookup: dict[str, list[str]] = {
+        f"{drivers[0].name}|13": ["Morning", "101"],
+        f"{drivers[1].name}|13": [f"Morning{SEAT_2_SUFFIX}", "101"],
+        f"{drivers[2].name}|13": ["Morning", "199"],
+        f"{drivers[3].name}|13": ["Morning", "102"],
+    }
+    day13_lbl, day13_date, day13_wk = c2_cd.day_labels[13][1:]
+    c2_assigns = [
+        AssignmentRecord(
+            13, day13_lbl, day13_date, day13_wk, "101", "Morning", drivers[0].name
+        ),
+        AssignmentRecord(
+            13,
+            day13_lbl,
+            day13_date,
+            day13_wk,
+            "101",
+            f"Morning{SEAT_2_SUFFIX}",
+            drivers[1].name,
+        ),
+        AssignmentRecord(
+            13, day13_lbl, day13_date, day13_wk, "199", "Morning", drivers[2].name
+        ),
+        AssignmentRecord(
+            13, day13_lbl, day13_date, day13_wk, "102", "Morning", drivers[3].name
+        ),
+    ]
+    c2_res = ScheduleResult(
+        status="OPTIMAL",
+        objective_value=1.0,
+        solve_time_seconds=0.1,
+        fleet=fleet_c2,
+        system_params=SystemConstraintParams(),
+        cycle_dates=c2_cd,
+        driver_profiles=drivers,
+        assignments=c2_assigns,
+        grid_lookup={
+            (13, "101", "Morning"): drivers[0].name,
+            (13, "101", f"Morning{SEAT_2_SUFFIX}"): drivers[1].name,
+            (13, "199", "Morning"): drivers[2].name,
+            (13, "102", "Morning"): drivers[3].name,
+        },
+        driver_lookup={
+            (drivers[0].name, 13): ("Morning", "101"),
+            (drivers[1].name, 13): (f"Morning{SEAT_2_SUFFIX}", "101"),
+            (drivers[2].name, 13): ("Morning", "199"),
+            (drivers[3].name, 13): ("Morning", "102"),
+        },
+        config=SolverConfig(time_limit_seconds=3.0, use_rank_priority_mode=False),
+    )
+
+    async with factory() as session:
+        session.add(SystemConstraintParamsORM.from_domain(SystemConstraintParams()))
+        session.add(CycleDateConfigORM.from_domain(c2_cd))
+        session.add(SolverConfigORM.from_domain(c2_res.config))
+        for idx, v in enumerate(fleet_c2):
+            session.add(VehicleSpecORM.from_domain(v, display_order=idx))
+        await session.flush()
+        valid_ids = {v.vehicle_id for v in fleet_c2}
+        for idx, d in enumerate(drivers):
+            session.add(
+                DriverProfileORM.from_domain(
+                    d, roster_order=idx, valid_vehicle_ids=valid_ids
+                )
+            )
+        await session.flush()
+        for a in c2_assigns:
+            session.add(AssignmentRecordORM.from_domain(a))
+        session.add(
+            ActiveScheduleMetadataORM(
+                id=PRIMARY_ACTIVE_META_ID,
+                status="OPTIMAL",
+                objective_value=1.0,
+                solve_time_seconds=0.1,
+                grid_lookup_serialized=c2_grid,
+                driver_lookup_serialized=c2_drv_lookup,
+            )
+        )
+        await session.commit()
+
+    # Roll forward to C3: ground Van 101 (and shrink crew_size to 1), remove Van 199
+    fleet_c3 = [
+        VehicleSpec("101", "Grounded", 2, crew_size=1),
+        VehicleSpec("102", "Active", 2, crew_size=1),
+    ]
+    captured: dict[str, Any] = {}
+    orig_init = FleetScheduleSolver.__init__
+
+    def _spy_init(self: FleetScheduleSolver, *args: Any, **kwargs: Any) -> None:
+        orig_init(self, *args, **kwargs)
+        captured["preceding"] = self.preceding_published_block
+        captured["refs"] = list(self.consistency_reference_blocks)
+        captured["has_prev"] = self.has_previous_state
+        captured["prev_res"] = self.previous_result
+
+    monkeypatch.setattr(FleetScheduleSolver, "__init__", _spy_init)
+    monkeypatch.setattr(
+        cp_model.CpSolver, "Solve", lambda _self, _model: cp_model.INFEASIBLE
+    )
+
+    await _persist_and_sync_state_async(
+        re_solve=True,
+        anchor_ref=False,
+        target_fleet=fleet_c3,
+        target_drivers=drivers,
+        target_sys_params=SystemConstraintParams(),
+        target_cycle_dates=c3_cd,
+        target_config=SolverConfig(
+            time_limit_seconds=3.0,
+            use_rank_priority_mode=False,
+            preserve_existing_schedule=True,
+        ),
+        updated_crew_sizes={"101": 1, "102": 1},
+        updated_driver_qual={d.name: d.two_person_qualified for d in drivers},
+        updated_driver_fill_in={d.name: d.is_fill_in for d in drivers},
+        previous_result=c2_res,
+        auth_context=AuthContext.manager("mgr@example.com"),
+        session_factory=factory,
+    )
+
+    prec: ScheduleResult | None = captured.get("preceding")
+    assert prec is not None
+    # Grounded 2-crew Van 101 (Seat 1 + Seat 2) AND removed Van 199 must survive in C2 history
+    assert prec.grid_lookup.get((13, "101", "Morning")) == drivers[0].name
+    assert (
+        prec.grid_lookup.get((13, "101", f"Morning{SEAT_2_SUFFIX}")) == drivers[1].name
+    )
+    assert prec.grid_lookup.get((13, "199", "Morning")) == drivers[2].name
+    assert (drivers[0].name, 13) in prec.driver_lookup
+    assert (drivers[1].name, 13) in prec.driver_lookup
+    assert (drivers[2].name, 13) in prec.driver_lookup
+
+    # Roll-forward must NOT pass C2 as same-cycle previous_result/previous_metadata
+    assert captured["has_prev"] is False
+    assert captured["prev_res"] is None
+
+
+def test_f10_sidebar_draft_solve_retains_base_for_draft_when_freeze_active_and_preserve_false(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Task 3 (F-10 / A2): Sidebar Draft solve with `freeze_before_day_idx > 0` and
+    `preserve_existing_schedule=False` must pass `base_for_draft` as `previous_result`
+    instead of `None` (which would otherwise fall back to live Primary).
+    """
+    import src.ui.sidebar as sb_mod
+    from tests.test_stacking_and_control_panel import _build_fixture_state
+
+    mgr_ctx = AuthContext.manager("mgr@example.com", passcode_version=1)
+    sb_state, prim_res = _build_fixture_state(week1_start=date(2026, 11, 8))
+    draft_cd = CycleDateConfig(week1_start=date(2026, 11, 22))
+    draft_res = ScheduleResult(
+        status="DRAFT — OPTIMAL",
+        objective_value=1.0,
+        solve_time_seconds=0.1,
+        fleet=list(prim_res.fleet),
+        system_params=prim_res.system_params,
+        cycle_dates=draft_cd,
+        driver_profiles=list(prim_res.driver_profiles),
+        assignments=[],
+        grid_lookup={(0, "101", "Morning"): "Alice"},
+        driver_lookup={("Alice", 0): ("Morning", "101")},
+        config=SolverConfig(
+            time_limit_seconds=3.0,
+            use_rank_priority_mode=False,
+            freeze_before_day_idx=7,
+            preserve_existing_schedule=False,
+        ),
+    )
+    sb_state["authenticated_manager_email"] = "mgr@example.com"
+    sb_state["draft_payload"] = _serialize_schedule_result(
+        draft_res, block_label="Draft: Nov 22"
+    )
+    sb_state["config"] = draft_res.config
+
+    class _Ctx:
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+    class _FakeSidebarDraftSt:
+        def __init__(self, sess: Any) -> None:
+            self.session_state = sess
+            self.errors: list[str] = []
+            self.successes: list[str] = []
+            self.sidebar = _Ctx()
+
+        def header(self, *_a: Any, **_k: Any) -> None:
+            pass
+
+        def subheader(self, *_a: Any, **_k: Any) -> None:
+            pass
+
+        def caption(self, *_a: Any, **_k: Any) -> None:
+            pass
+
+        def markdown(self, *_a: Any, **_k: Any) -> None:
+            pass
+
+        def divider(self, *_a: Any, **_k: Any) -> None:
+            pass
+
+        def info(self, *_a: Any, **_k: Any) -> None:
+            pass
+
+        def warning(self, *_a: Any, **_k: Any) -> None:
+            pass
+
+        def error(self, msg: Any) -> None:
+            self.errors.append(str(msg))
+
+        def success(self, msg: Any) -> None:
+            self.successes.append(str(msg))
+
+        def rerun(self) -> None:
+            pass
+
+        def spinner(self, *_a: Any, **_k: Any) -> _Ctx:
+            return _Ctx()
+
+        def expander(self, *_a: Any, **_k: Any) -> _Ctx:
+            return _Ctx()
+
+        def form(self, *_a: Any, **_k: Any) -> _Ctx:
+            return _Ctx()
+
+        def columns(self, spec: Any, **_k: Any) -> list[_Ctx]:
+            n = spec if isinstance(spec, int) else len(spec)
+            return [_Ctx() for _ in range(n)]
+
+        def checkbox(self, _label: str, value: bool = False, **_k: Any) -> bool:
+            if "Minimize Changes" in _label:
+                return False
+            return value
+
+        def toggle(self, _label: str, value: bool = False, **_k: Any) -> bool:
+            return value
+
+        def slider(self, *_a: Any, value: Any = None, **_k: Any) -> Any:
+            if value is not None:
+                return value
+            return _a[3] if len(_a) > 3 else 5
+
+        def number_input(self, _label: str, value: Any = 0, **_k: Any) -> Any:
+            return value
+
+        def selectbox(
+            self, _label: str, options: Any, index: int = 0, **_k: Any
+        ) -> Any:
+            opts = list(options)
+            if "Freeze" in _label and 7 in opts:
+                return 7
+            return opts[index] if opts else None
+
+        def radio(self, _label: str, options: Any, index: int = 0, **_k: Any) -> Any:
+            opts = list(options)
+            if "draft" in opts:
+                return "draft"
+            return opts[index] if opts else None
+
+        def text_input(self, _label: str, value: str = "", **_k: Any) -> str:
+            return value
+
+        def file_uploader(self, *_a: Any, **_k: Any) -> None:
+            return None
+
+        def download_button(self, *_a: Any, **_k: Any) -> bool:
+            return False
+
+        def form_submit_button(self, *_a: Any, **_k: Any) -> bool:
+            return False
+
+        def button(self, label: str, **_k: Any) -> bool:
+            return "Solve" in label and "Schedule" in label
+
+    captured_prev: list[ScheduleResult | None] = []
+    orig_init = FleetScheduleSolver.__init__
+
+    def _spy_init(self: FleetScheduleSolver, *args: Any, **kwargs: Any) -> None:
+        captured_prev.append(kwargs.get("previous_result"))
+        orig_init(self, *args, **kwargs)
+
+    fake_sb = _FakeSidebarDraftSt(sb_state)
+    monkeypatch.setattr(sb_mod, "st", fake_sb)
+    monkeypatch.setattr(sb_mod, "get_current_auth_context", lambda: mgr_ctx)
+    monkeypatch.setattr(sb_mod, "_is_manager_authenticated", lambda _c: True)
+    monkeypatch.setattr(FleetScheduleSolver, "__init__", _spy_init)
+    monkeypatch.setattr(
+        cp_model.CpSolver, "Solve", lambda _self, _model: cp_model.INFEASIBLE
+    )
+
+    sb_mod.render_sidebar(
+        cd=prim_res.cycle_dates,
+        published_blocks=[("primary", "Primary", prim_res, True)],
+    )
+    assert len(captured_prev) == 1
+    assert captured_prev[0] is not None
+    assert captured_prev[0].cycle_dates.week1_start == draft_cd.week1_start

@@ -561,10 +561,10 @@ def render_sidebar(
                             prev_ref_for_draft = (
                                 base_for_draft
                                 if (
-                                    preserve_existing
-                                    and (
-                                        int(updated_cfg.freeze_before_day_idx) > 0
-                                        or is_valid_historical_reference_schedule(
+                                    int(updated_cfg.freeze_before_day_idx) > 0
+                                    or (
+                                        preserve_existing
+                                        and is_valid_historical_reference_schedule(
                                             base_for_draft
                                         )
                                     )
