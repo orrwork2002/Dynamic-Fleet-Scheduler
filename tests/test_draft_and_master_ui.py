@@ -2567,17 +2567,62 @@ def test_consistency_shadow_comparison_ui_rbac_and_zero_publish_controls(
 
 
 def test_f03_initialize_new_draft_rejects_failed_immediate_solve(
+    async_db_engine: Any,
     monkeypatch: pytest.MonkeyPatch,
     isolated_session_state: Any,
 ) -> None:
     """Task 2 (F-03 / A1): `_initialize_new_draft_result(mode='next_block', solve_immediately=True)`
-    must raise `ValueError` on non-solution status (`RANKING_UNAVAILABLE` / `INFEASIBLE`)
-    before any DB save, while keeping `solve_immediately=False` and `mode='clone_active'` intact.
+    running through real SQLite `async_db_engine` (zero `src/` service mocks) must raise
+    `ValueError` on non-solution status (`RANKING_UNAVAILABLE` / `INFEASIBLE`), preserving
+    any existing `ActiveScheduleMetadataORM(id=2)` draft payload, while keeping
+    `solve_immediately=False` and `mode='clone_active'` intact.
     """
-    from ortools.sat.python import cp_model
+    import asyncio
+    from contextlib import asynccontextmanager
 
+    from ortools.sat.python import cp_model
+    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+    import src.schedule_manager as sm_mod
+    import src.state_persistence as sp_mod
     import src.ui.draft_sandbox_tab as draft_mod
+    from src.database import (
+        DRAFT_SANDBOX_META_ID,
+        ActiveScheduleMetadataORM,
+        RankingPolicyConfigORM,
+    )
     from src.schedule_consistency import STATUS_RANKING_UNAVAILABLE
+
+    factory = async_sessionmaker(
+        async_db_engine, class_=AsyncSession, expire_on_commit=False
+    )
+
+    @asynccontextmanager
+    async def _db_ctx() -> Any:
+        async with factory() as sess:
+            yield sess
+
+    async def _noop_init() -> None:
+        return None
+
+    existing_draft_marker = {"preserved_draft": "VALID_EXISTING_DRAFT"}
+
+    async def _seed_db() -> None:
+        async with factory() as sess:
+            sess.add(RankingPolicyConfigORM(id=1, enabled=False))
+            sess.add(
+                ActiveScheduleMetadataORM(
+                    id=DRAFT_SANDBOX_META_ID,
+                    status="DRAFT — OPTIMAL",
+                    objective_value=5.0,
+                    solve_time_seconds=0.1,
+                    grid_lookup_serialized=dict(existing_draft_marker),
+                    driver_lookup_serialized={},
+                )
+            )
+            await sess.commit()
+
+    asyncio.run(_seed_db())
 
     fleet = [VehicleSpec("101", "Active", 2)]
     drivers = [
@@ -2634,18 +2679,14 @@ def test_f03_initialize_new_draft_rejects_failed_immediate_solve(
 
     mgr_ctx = AuthContext.manager("mgr@example.com")
     monkeypatch.setenv("SCHEDULE_CONSISTENCY_ENABLED", "true")
-    monkeypatch.setattr(
-        draft_mod,
-        "_get_published_schedule_blocks",
-        lambda: [("primary", "Primary", prim_res, True)],
-    )
-    # 1. Missing rankings with consistency enabled -> RANKING_UNAVAILABLE -> ValueError
-    monkeypatch.setattr(
-        "src.schedule_manager._load_live_ranking_snapshots_for_solve_async",
-        lambda *_a, **_k: None,
-    )
-    monkeypatch.setattr("src.schedule_manager.run_async", lambda val: val)
+    monkeypatch.setattr(sm_mod, "get_db_session", _db_ctx)
+    monkeypatch.setattr(sm_mod, "init_db", _noop_init)
+    monkeypatch.setattr(sm_mod, "run_async", lambda coro: asyncio.run(coro))
+    monkeypatch.setattr(sp_mod, "get_db_session", _db_ctx)
+    monkeypatch.setattr(sp_mod, "init_db", _noop_init)
+    monkeypatch.setattr(sp_mod, "run_async", lambda coro: asyncio.run(coro))
 
+    # 1. Real SQLite DB ranking policy disabled -> RANKING_UNAVAILABLE -> ValueError; id=2 draft preserved
     with pytest.raises(ValueError, match=STATUS_RANKING_UNAVAILABLE):
         draft_mod._initialize_new_draft_result(
             mode="next_block",
@@ -2654,7 +2695,15 @@ def test_f03_initialize_new_draft_rejects_failed_immediate_solve(
             auth_context=mgr_ctx,
         )
 
-    # 2. CP-SAT INFEASIBLE -> ValueError
+    async def _read_draft_row() -> ActiveScheduleMetadataORM | None:
+        async with factory() as sess:
+            return await sess.get(ActiveScheduleMetadataORM, DRAFT_SANDBOX_META_ID)
+
+    draft_after_rank_fail = asyncio.run(_read_draft_row())
+    assert draft_after_rank_fail is not None
+    assert draft_after_rank_fail.grid_lookup_serialized == existing_draft_marker
+
+    # 2. CP-SAT INFEASIBLE -> ValueError; id=2 draft still preserved
     prim_res.config = SolverConfig(
         time_limit_seconds=2.0,
         use_rank_priority_mode=False,
@@ -2671,6 +2720,9 @@ def test_f03_initialize_new_draft_rejects_failed_immediate_solve(
             solve_immediately=True,
             auth_context=mgr_ctx,
         )
+    draft_after_infeas = asyncio.run(_read_draft_row())
+    assert draft_after_infeas is not None
+    assert draft_after_infeas.grid_lookup_serialized == existing_draft_marker
 
     # 3. solve_immediately=False and mode="clone_active" still work cleanly
     baseline_draft, _, _ = draft_mod._initialize_new_draft_result(

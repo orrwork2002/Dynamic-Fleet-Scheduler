@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from datetime import UTC, date, datetime, timedelta
@@ -765,17 +766,12 @@ def _reject_non_solution_schedule_status(status: str | None, *, action: str) -> 
     Control-Panel-baseline OPTIMAL, imported, restored, cloned, and manual schedules.
     """
     clean = str(status or "").strip().upper()
-    for prefix in ("DRAFT — ", "DRAFT - ", "DRAFT "):
-        if clean.startswith(prefix):
-            clean = clean[len(prefix) :].strip()
-            break
-    if not clean or clean in ("DRAFT", "DRAFT —", "DRAFT -"):
+    clean = re.sub(r"^DRAFT(?:\s*[—–\-:]\s*|\s+|$)", "", clean).strip()
+    if not clean:
         raise ValueError(
             f"Cannot {action} an unverified or failed schedule solve ({status})."
         )
-    inner = (
-        clean[1:-1].strip() if clean.startswith("(") and clean.endswith(")") else clean
-    )
+    inner = clean.lstrip("(").strip()
     unambiguous_fail_tokens = (
         "INFEASIBLE",
         "TIMEOUT",
