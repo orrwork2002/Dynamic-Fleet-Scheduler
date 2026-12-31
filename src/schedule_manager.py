@@ -759,6 +759,46 @@ def _is_summary_only_schedule_result(res: ScheduleResult) -> bool:
     )
 
 
+def _reject_non_solution_schedule_status(status: str | None, *, action: str) -> None:
+    """Rejects failed, aborted, empty, bare-DRAFT, or unsolved-baseline schedule statuses
+    before stacking or activating as Primary Active, while allowing valid solved,
+    Control-Panel-baseline OPTIMAL, imported, restored, cloned, and manual schedules.
+    """
+    clean = str(status or "").strip().upper()
+    for prefix in ("DRAFT — ", "DRAFT - ", "DRAFT "):
+        if clean.startswith(prefix):
+            clean = clean[len(prefix) :].strip()
+            break
+    if not clean or clean in ("DRAFT", "DRAFT —", "DRAFT -"):
+        raise ValueError(
+            f"Cannot {action} an unverified or failed schedule solve ({status})."
+        )
+    inner = (
+        clean[1:-1].strip() if clean.startswith("(") and clean.endswith(")") else clean
+    )
+    unambiguous_fail_tokens = (
+        "INFEASIBLE",
+        "TIMEOUT",
+        "MODEL_INVALID",
+        "SUMMARY ONLY",
+        STATUS_RANKING_UNAVAILABLE,
+        STATUS_RANKING_INCOMPLETE,
+        STATUS_RANKING_INVALID,
+        STATUS_CONSISTENCY_ABORTED,
+    )
+    prefix_fail_tokens = ("UNKNOWN", "UNASSIGNED", "BASELINE")
+    if (
+        any(tok in clean for tok in unambiguous_fail_tokens)
+        or any(
+            clean.startswith(tok) or inner.startswith(tok) for tok in prefix_fail_tokens
+        )
+        or "CLICK SOLVE" in clean
+    ):
+        raise ValueError(
+            f"Cannot {action} an unverified or failed schedule solve ({status})."
+        )
+
+
 def _add_or_update_stacked_schedule_block(
     new_block_res: ScheduleResult,
     block_label: str = "",
@@ -786,22 +826,7 @@ def _add_or_update_stacked_schedule_block(
         raise ValueError(
             "Cannot stack a summary-only archive or schedule without a fleet/grid snapshot."
         )
-    status_up = str(new_block_res.status or "").strip().upper()
-    if any(
-        status_up.startswith(tok)
-        for tok in (
-            "INFEASIBLE",
-            "TIMEOUT",
-            "MODEL_INVALID",
-            STATUS_RANKING_UNAVAILABLE,
-            STATUS_RANKING_INCOMPLETE,
-            STATUS_RANKING_INVALID,
-            STATUS_CONSISTENCY_ABORTED,
-        )
-    ):
-        raise ValueError(
-            f"Cannot stack an unverified or failed schedule solve ({new_block_res.status})."
-        )
+    _reject_non_solution_schedule_status(new_block_res.status, action="stack")
 
     primary_res: ScheduleResult = st.session_state.schedule_result
     published = _get_published_schedule_blocks()
@@ -1037,6 +1062,7 @@ def _activate_schedule_result_as_primary(
         raise ValueError(
             "Cannot activate a summary-only archive or schedule without a fleet/grid snapshot."
         )
+    _reject_non_solution_schedule_status(target_res.status, action="activate")
 
     outgoing_res: ScheduleResult | None = st.session_state.get("schedule_result")
     active_roster_snapshot: list[DriverProfile] = list(

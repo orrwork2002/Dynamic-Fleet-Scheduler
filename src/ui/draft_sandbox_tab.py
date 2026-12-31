@@ -507,6 +507,11 @@ def _initialize_new_draft_result(
         auth_context=auth_context,
     )
     if solve_immediately:
+        if not is_solution_status(draft_res.status):
+            raise ValueError(
+                f"Draft solve did not produce a verified solution ({draft_res.status}); "
+                "existing Draft Sandbox was preserved."
+            )
         draft_res.status = f"DRAFT — {draft_res.status}"
     else:
         draft_res.status = "DRAFT (Baseline — Click Solve to Optimize)"

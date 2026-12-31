@@ -2564,3 +2564,125 @@ def test_consistency_shadow_comparison_ui_rbac_and_zero_publish_controls(
     )
     assert "draft_consistency_shadow_result" in isolated_session_state
     assert len(rendered_dfs) >= 1
+
+
+def test_f03_initialize_new_draft_rejects_failed_immediate_solve(
+    monkeypatch: pytest.MonkeyPatch,
+    isolated_session_state: Any,
+) -> None:
+    """Task 2 (F-03 / A1): `_initialize_new_draft_result(mode='next_block', solve_immediately=True)`
+    must raise `ValueError` on non-solution status (`RANKING_UNAVAILABLE` / `INFEASIBLE`)
+    before any DB save, while keeping `solve_immediately=False` and `mode='clone_active'` intact.
+    """
+    from ortools.sat.python import cp_model
+
+    import src.ui.draft_sandbox_tab as draft_mod
+    from src.schedule_consistency import STATUS_RANKING_UNAVAILABLE
+
+    fleet = [VehicleSpec("101", "Active", 2)]
+    drivers = [
+        DriverProfile(
+            name="Al",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=5,
+            min_wkly=4,
+            max_wkly=5,
+            target_2wk=8,
+            target_w1=4,
+            target_w2=4,
+            available_weekdays=[0, 1, 2, 3, 4],
+        ),
+        DriverProfile(
+            name="Bo",
+            shift_type="Afternoon",
+            status="Active",
+            avail_days_per_wk=5,
+            min_wkly=4,
+            max_wkly=5,
+            target_2wk=8,
+            target_w1=4,
+            target_w2=4,
+            available_weekdays=[0, 1, 2, 3, 4],
+        ),
+    ]
+    c1_cd = CycleDateConfig(week1_start=date(2026, 11, 8))
+    prim_res = ScheduleResult(
+        status="OPTIMAL",
+        objective_value=1.0,
+        solve_time_seconds=0.1,
+        fleet=fleet,
+        system_params=SystemConstraintParams(),
+        cycle_dates=c1_cd,
+        driver_profiles=drivers,
+        assignments=[],
+        grid_lookup={(0, "101", "Morning"): "Al", (0, "101", "Afternoon"): "Bo"},
+        driver_lookup={("Al", 0): ("Morning", "101"), ("Bo", 0): ("Afternoon", "101")},
+        config=SolverConfig(
+            time_limit_seconds=2.0,
+            use_rank_priority_mode=True,
+            enable_schedule_consistency=True,
+        ),
+    )
+    isolated_session_state["schedule_result"] = prim_res
+    isolated_session_state["fleet"] = fleet
+    isolated_session_state["drivers"] = drivers
+    isolated_session_state["system_params"] = SystemConstraintParams()
+    isolated_session_state["cycle_dates"] = c1_cd
+    isolated_session_state["config"] = prim_res.config
+    isolated_session_state["stacked_blocks"] = []
+
+    mgr_ctx = AuthContext.manager("mgr@example.com")
+    monkeypatch.setenv("SCHEDULE_CONSISTENCY_ENABLED", "true")
+    monkeypatch.setattr(
+        draft_mod,
+        "_get_published_schedule_blocks",
+        lambda: [("primary", "Primary", prim_res, True)],
+    )
+    # 1. Missing rankings with consistency enabled -> RANKING_UNAVAILABLE -> ValueError
+    monkeypatch.setattr(
+        "src.schedule_manager._load_live_ranking_snapshots_for_solve_async",
+        lambda *_a, **_k: None,
+    )
+    monkeypatch.setattr("src.schedule_manager.run_async", lambda val: val)
+
+    with pytest.raises(ValueError, match=STATUS_RANKING_UNAVAILABLE):
+        draft_mod._initialize_new_draft_result(
+            mode="next_block",
+            custom_start_date=date(2026, 11, 22),
+            solve_immediately=True,
+            auth_context=mgr_ctx,
+        )
+
+    # 2. CP-SAT INFEASIBLE -> ValueError
+    prim_res.config = SolverConfig(
+        time_limit_seconds=2.0,
+        use_rank_priority_mode=False,
+        enable_schedule_consistency=False,
+    )
+    isolated_session_state["config"] = prim_res.config
+    monkeypatch.setattr(
+        cp_model.CpSolver, "Solve", lambda _self, _model: cp_model.INFEASIBLE
+    )
+    with pytest.raises(ValueError, match="INFEASIBLE"):
+        draft_mod._initialize_new_draft_result(
+            mode="next_block",
+            custom_start_date=date(2026, 11, 22),
+            solve_immediately=True,
+            auth_context=mgr_ctx,
+        )
+
+    # 3. solve_immediately=False and mode="clone_active" still work cleanly
+    baseline_draft, _, _ = draft_mod._initialize_new_draft_result(
+        mode="next_block",
+        custom_start_date=date(2026, 11, 22),
+        solve_immediately=False,
+        auth_context=mgr_ctx,
+    )
+    assert baseline_draft.status == "DRAFT (Baseline — Click Solve to Optimize)"
+
+    cloned_draft, _, _ = draft_mod._initialize_new_draft_result(
+        mode="clone_active",
+        auth_context=mgr_ctx,
+    )
+    assert cloned_draft.status.startswith("DRAFT (Cloned from")

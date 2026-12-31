@@ -31,6 +31,7 @@ from src.ranking_engine import (
     get_default_builtin_metrics,
 )
 from src.schedule_consistency import (
+    STATUS_CONSISTENCY_ABORTED,
     STATUS_RANKING_INCOMPLETE,
     STATUS_RANKING_INVALID,
     STATUS_RANKING_UNAVAILABLE,
@@ -844,3 +845,142 @@ def test_control_panel_consistency_refs_and_non_solution_guard(
 
     assert stack_writes == []
     assert draft_writes == []
+
+
+@pytest.mark.parametrize(
+    "bad_status",
+    [
+        "INFEASIBLE",
+        "TIMEOUT",
+        "MODEL_INVALID",
+        "UNKNOWN",
+        "BASELINE",
+        "UNASSIGNED",
+        "SUMMARY ONLY",
+        STATUS_RANKING_UNAVAILABLE,
+        STATUS_RANKING_INCOMPLETE,
+        STATUS_RANKING_INVALID,
+        STATUS_CONSISTENCY_ABORTED,
+        "",
+        "DRAFT",
+        f"DRAFT — {STATUS_RANKING_UNAVAILABLE}",
+        "DRAFT — INFEASIBLE",
+        "DRAFT - TIMEOUT",
+        "DRAFT UNKNOWN",
+        f"DRAFT — {STATUS_CONSISTENCY_ABORTED}",
+        "DRAFT (Baseline — Click Solve to Optimize)",
+        "(Baseline — Click Solve to Optimize)",
+    ],
+)
+def test_f03_stack_and_primary_activation_reject_non_solution_statuses(
+    monkeypatch: pytest.MonkeyPatch,
+    bad_status: str,
+) -> None:
+    """Task 2 (F-03 / A1): Both `_add_or_update_stacked_schedule_block` and
+    `_activate_schedule_result_as_primary` must reject all non-solution, empty,
+    bare-DRAFT, unsolved-baseline, and DRAFT-prefixed failed statuses with `ValueError`.
+    """
+    import streamlit as st
+
+    import src.schedule_manager as sm_mod
+    from src.auth import AuthContext
+
+    mgr_ctx = AuthContext.manager("mgr@example.com")
+    fleet = [VehicleSpec("101", "Active", 2)]
+    drivers = [
+        DriverProfile(
+            name="Alice",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=5,
+            min_wkly=4,
+            max_wkly=5,
+            target_2wk=8,
+            target_w1=4,
+            target_w2=4,
+            available_weekdays=[0, 1, 2, 3, 4],
+        )
+    ]
+    cd = CycleDateConfig(week1_start=date(2026, 11, 22))
+    bad_res = ScheduleResult(
+        status=bad_status,
+        objective_value=0.0,
+        solve_time_seconds=0.0,
+        fleet=fleet,
+        system_params=SystemConstraintParams(),
+        cycle_dates=cd,
+        driver_profiles=drivers,
+        assignments=[],
+        grid_lookup={(0, "101", "Morning"): "OPEN (Unfilled)"},
+        driver_lookup={},
+        config=SolverConfig(),
+    )
+    prim_res = ScheduleResult(
+        status="OPTIMAL",
+        objective_value=1.0,
+        solve_time_seconds=0.1,
+        fleet=fleet,
+        system_params=SystemConstraintParams(),
+        cycle_dates=CycleDateConfig(week1_start=date(2026, 11, 8)),
+        driver_profiles=drivers,
+        assignments=[],
+        grid_lookup={(0, "101", "Morning"): "Alice"},
+        driver_lookup={("Alice", 0): ("Morning", "101")},
+        config=SolverConfig(),
+    )
+    monkeypatch.setattr(
+        st,
+        "session_state",
+        {"schedule_result": prim_res, "drivers": drivers, "stacked_blocks": []},
+    )
+    # Fail loudly if DB init is ever reached past the status guard
+    monkeypatch.setattr(
+        sm_mod,
+        "init_db",
+        lambda *_a, **_k: (_ for _ in ()).throw(
+            AssertionError("DB must not be touched for rejected status")
+        ),
+    )
+
+    with pytest.raises(ValueError, match="Cannot stack"):
+        sm_mod._add_or_update_stacked_schedule_block(bad_res, auth_context=mgr_ctx)
+
+    with pytest.raises(ValueError, match="Cannot activate"):
+        sm_mod._activate_schedule_result_as_primary(bad_res, auth_context=mgr_ctx)
+
+
+@pytest.mark.parametrize(
+    "valid_status",
+    [
+        "OPTIMAL",
+        "FEASIBLE",
+        "OPTIMAL (20 Open Seats)",
+        "OPTIMAL (Control Panel Baseline)",
+        "DRAFT — OPTIMAL",
+        "DRAFT — FEASIBLE",
+        "IMPORTED",
+        "IMPORTED (.xlsx)",
+        "(Imported from Excel)",
+        "RESTORED",
+        "ACTIVE (Restored from Archive)",
+        "MANUAL",
+        "(Manually Fine-Tuned)",
+        "DRAFT (Cloned from Nov 8)",
+        "(Cloned from Nov 8)",
+        "ARCHIVED (2026-11-08)",
+        "UPDATED_STK",
+        "LIVE_PRIMARY",
+    ],
+)
+def test_f03_status_guard_allows_valid_solved_imported_restored_and_manual_statuses(
+    valid_status: str,
+) -> None:
+    """Task 2 (F-03 / A1): Canonical status guard must allow valid solved,
+    Control-Panel-baseline OPTIMAL, imported, restored, cloned, and manually edited schedules.
+    """
+    import src.schedule_manager as sm_mod
+
+    guard = getattr(sm_mod, "_reject_non_solution_schedule_status", None)
+    assert guard is not None, "_reject_non_solution_schedule_status helper must exist"
+    guard(valid_status, action="stack")
+    guard(valid_status, action="activate")
