@@ -3582,3 +3582,113 @@ def test_r7_decision1_coverage_beats_rank_and_equal_coverage_applies_rank_and_ti
         for t in range(5)
         if is_worked_driver_lookup_entry(res_eq.driver_lookup[("TopRank1", t)])
     ] == [1, 2]
+
+
+def test_stage1_zero_unfilled_early_exit_and_surplus_waterfall_fast_convergence() -> (
+    None
+):
+    """Stage 1 halts immediately upon reaching global lower bound `0` unfilled seats (recording
+    `stage1_optimal_out=[True]` instead of burning 30% of budget at `bound=-24.0`), and single-worker
+    ranked surplus waterfall converges to `M_Rank1 == (5, 5)` well within a tight `2.0s` budget.
+    """
+    fleet = [
+        VehicleSpec(vehicle_id="101", status="Active", shifts_per_day=2, crew_size=1),
+        VehicleSpec(vehicle_id="102", status="Active", shifts_per_day=2, crew_size=1),
+    ]
+    morning_drivers = [
+        DriverProfile(
+            name="M_Rank1",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=7,
+            min_wkly=3,
+            max_wkly=5,
+            hard_min_wkly=2,
+            target_2wk=7,
+            target_w1=3,
+            target_w2=4,
+        ),
+        DriverProfile(
+            name="M_Rank2",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=7,
+            min_wkly=2,
+            max_wkly=5,
+            hard_min_wkly=2,
+            target_2wk=7,
+            target_w1=4,
+            target_w2=3,
+        ),
+        DriverProfile(
+            name="M_Rank3",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=7,
+            min_wkly=3,
+            max_wkly=5,
+            hard_min_wkly=2,
+            target_2wk=8,
+            target_w1=4,
+            target_w2=4,
+        ),
+        DriverProfile(
+            name="M_Rank4_Floor3",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=7,
+            min_wkly=3,
+            max_wkly=5,
+            hard_min_wkly=3,
+            target_2wk=8,
+            target_w1=4,
+            target_w2=4,
+            priority_boost=True,
+            last_30_days_shifts=8,
+        ),
+    ]
+    afternoon_drivers = [
+        DriverProfile(
+            name=f"A_{i}",
+            shift_type="Afternoon",
+            status="Active",
+            avail_days_per_wk=7,
+            min_wkly=3,
+            max_wkly=5,
+            hard_min_wkly=2,
+            target_2wk=7,
+            target_w1=4 if i % 2 == 0 else 3,
+            target_w2=3 if i % 2 == 0 else 4,
+        )
+        for i in range(1, 5)
+    ]
+    drivers = morning_drivers + afternoon_drivers
+    snapshots = _build_ranked_snapshots(
+        drivers,
+        custom_scores_by_driver={
+            "M_Rank1": 100.0,
+            "M_Rank2": 80.0,
+            "M_Rank3": 60.0,
+            "M_Rank4_Floor3": 20.0,
+        },
+    )
+    cd = CycleDateConfig(week1_start=date(2026, 10, 25), cycle_length_days=14)
+    solver = FleetScheduleSolver(
+        fleet=fleet,
+        drivers=drivers,
+        cycle_dates=cd,
+        config=SolverConfig(
+            time_limit_seconds=2.0, num_search_workers=1, use_rank_priority_mode=True
+        ),
+        ranking_snapshots=snapshots,
+    )
+    res = solver.solve()
+    assert res.status.startswith(("OPTIMAL", "FEASIBLE"))
+    assert getattr(solver, "_last_existing_stage1_optimal", False) is True
+    assert _count_worked_in_range(res, "M_Rank1", range(7)) == 5
+    assert _count_worked_in_range(res, "M_Rank1", range(7, 14)) == 5
+    assert _count_worked_in_range(res, "M_Rank2", range(7)) == 3
+    assert _count_worked_in_range(res, "M_Rank2", range(7, 14)) == 3
+    assert _count_worked_in_range(res, "M_Rank3", range(7)) == 3
+    assert _count_worked_in_range(res, "M_Rank4_Floor3", range(7)) >= 3
+    assert _count_worked_in_range(res, "M_Rank4_Floor3", range(7, 14)) >= 3

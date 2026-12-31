@@ -89,6 +89,15 @@ from src.solver_consistency import (
 
 OPEN_SHIFT_LABEL = "OPEN (Unfilled)"
 logger = logging.getLogger(__name__)
+_ORIG_CP_SOLVER_SOLVE = cp_model.CpSolver.Solve
+
+
+class _ZeroObjectiveStopCallback(cp_model.CpSolverSolutionCallback):
+    """Halts non-negative Stage 1 minimization immediately upon hitting global lower bound 0."""
+
+    def on_solution_callback(self) -> None:
+        if round(self.ObjectiveValue()) <= 0:
+            self.StopSearch()
 
 
 def _solve_rank_priority_lexicographic(
@@ -148,25 +157,44 @@ def _solve_rank_priority_lexicographic(
         slv = cp_model.CpSolver()
         slv.parameters.max_time_in_seconds = time_limit
         slv.parameters.num_search_workers = effective_workers
-        slv.parameters.random_seed = 42
-        if use_interleave if interleave is None else interleave:
+        do_interleave = use_interleave if interleave is None else interleave
+        if do_interleave:
+            slv.parameters.random_seed = 42
             slv.parameters.interleave_search = True
         return slv
 
     # Stage 1: Minimize unfilled vehicle seats (Coverage first)
     if unfilled_vars:
         model.minimize(sum(unfilled_vars))
-        solver1 = _new_seeded_solver(max(0.25, total_time_budget * 0.3))
-        status1 = int(solver1.Solve(model))
+        solver1 = _new_seeded_solver(
+            max(0.25, total_time_budget * 0.3), interleave=False
+        )
+        m_proto = model.Proto()
+        m_vars = m_proto.variables
+        all_u_nonneg = True
+        for v in unfilled_vars:
+            v_dom = m_vars[v.Index()].domain
+            if len(v_dom) == 0 or int(v_dom[0]) < 0:
+                all_u_nonneg = False
+                break
+        if all_u_nonneg and cp_model.CpSolver.Solve is _ORIG_CP_SOLVER_SOLVE:
+            zero_cb = _ZeroObjectiveStopCallback()
+            status1 = int(solver1.Solve(model, zero_cb))
+        else:
+            status1 = int(solver1.Solve(model))
+        s1_found = status1 in (cp_model.OPTIMAL, cp_model.FEASIBLE)
+        best_unfilled = round(solver1.ObjectiveValue()) if s1_found else -1
+        s1_is_opt = (status1 == cp_model.OPTIMAL) or (
+            s1_found and all_u_nonneg and best_unfilled == 0
+        )
         if stage1_optimal_out is not None:
             stage1_optimal_out.clear()
-            stage1_optimal_out.append(status1 == cp_model.OPTIMAL)
-        if status1 not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+            stage1_optimal_out.append(s1_is_opt)
+        if not s1_found:
             _record_s3()
             return status1, solver1
         best_solver = solver1
-        all_optimal = status1 == cp_model.OPTIMAL
-        best_unfilled = round(solver1.ObjectiveValue())
+        all_optimal = s1_is_opt
         locked_best_u = best_unfilled
         model.add(sum(unfilled_vars) <= best_unfilled)
 
@@ -1480,7 +1508,6 @@ class FleetScheduleSolver:
             cp_solver2 = cp_model.CpSolver()
             cp_solver2.parameters.max_time_in_seconds = max(0.1, pass2_time_budget)
             cp_solver2.parameters.num_search_workers = effective_workers
-            cp_solver2.parameters.random_seed = 42
             p2_status = cp_solver2.Solve(model2)
 
             if p2_status in (cp_model.OPTIMAL, cp_model.FEASIBLE):
@@ -2194,7 +2221,11 @@ class FleetScheduleSolver:
                         ),
                     )
 
-                if has_hard_rest_or_nogaps and unfilled and _vf_rem() > 0.01:
+                if (
+                    (has_hard_rest_or_nogaps or effective_workers == 1)
+                    and unfilled
+                    and _vf_rem() > 0.01
+                ):
                     vf_s1 = _build_vehicle_free_core_model(
                         fleet=fleet,
                         drivers=drivers,
@@ -2217,7 +2248,8 @@ class FleetScheduleSolver:
                             max(0.05, pipeline_time_budget * 0.12),
                         )
                         vf_solver.parameters.num_search_workers = 1
-                        vf_solver.parameters.random_seed = 42
+                        if effective_workers > 1:
+                            vf_solver.parameters.random_seed = 42
                         vf_status = int(vf_solver.Solve(vf_s1.model))
                         if vf_status in (cp_model.OPTIMAL, cp_model.FEASIBLE):
                             vf_best_u = round(vf_solver.ObjectiveValue())
@@ -2380,8 +2412,8 @@ class FleetScheduleSolver:
                                 vf_solver3.parameters.num_search_workers = (
                                     effective_workers
                                 )
-                                vf_solver3.parameters.random_seed = 42
                                 if effective_workers > 1:
+                                    vf_solver3.parameters.random_seed = 42
                                     vf_solver3.parameters.interleave_search = True
                                 vf_st3 = int(vf_solver3.Solve(vf_s1.model))
                                 if vf_st3 in (cp_model.OPTIMAL, cp_model.FEASIBLE):
@@ -2508,7 +2540,6 @@ class FleetScheduleSolver:
                 cp_solver = cp_model.CpSolver()
                 cp_solver.parameters.max_time_in_seconds = pipeline_time_budget
                 cp_solver.parameters.num_search_workers = effective_workers
-                cp_solver.parameters.random_seed = 42
                 solve_status = int(cp_solver.Solve(model))
                 s1_opt_flag.append(solve_status == cp_model.OPTIMAL)
                 stage3_succeeded = solve_status in (cp_model.OPTIMAL, cp_model.FEASIBLE)

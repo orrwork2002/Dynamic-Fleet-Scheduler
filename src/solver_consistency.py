@@ -1738,10 +1738,12 @@ def _is_amendment3_tier1_preference_tiebreak(
     result: ScheduleResult,
     snap_lookup: Mapping[str, DriverRankingSnapshot],
     scaled_targets: Mapping[str, tuple[int, int, int]] | None = None,
+    locked_state: LockedCycleState | None = None,
 ) -> bool:
-    """Returns True ONLY for a 1-shift Tier-1-vs-Tier-1 preference/consecutive-day/scaled-target tie-break
-    in a completed Stage 3 solve where the higher-ranked driver already met their effective
-    scaled weekly target (or `eff_tgt - 1` on grounded supply-shortage weeks) and hard floor (`D-016` Amendment #3).
+    """Returns True ONLY for a 1-shift zero-spillover preference/consecutive-day/scaled-target tie-break
+    in a completed Stage 3 solve where the lower-ranked driver has ZERO Tier 2 soft-cap spillover
+    and the higher-ranked driver already met their effective scaled weekly target (or `eff_tgt - 1`
+    on grounded supply-shortage weeks) and hard floor (`D-016` Amendment #3).
     Never excuses unranked Stage 1/2 fallbacks, Tier 2 spillover, below-hard-floor inversions,
     or multi-shift inversions (`F-22`, `F-11`).
     """
@@ -1762,7 +1764,18 @@ def _is_amendment3_tier1_preference_tiebreak(
     ) or snap_lookup.get(l_drv.name.strip().lower())
     if h_snap is None or l_snap is None:
         return False
-    if h_snap.tier != 1 or l_snap.tier != 1:
+    l_locked = (
+        int(
+            (
+                locked_state.locked_w1_counts
+                if inv.week_num == 1
+                else locked_state.locked_w2_counts
+            ).get(l_drv.name, 0)
+        )
+        if locked_state is not None
+        else 0
+    )
+    if l_snap.tier == 2 and inv.lower_shifts > max(int(l_snap.eff_max_wkly), l_locked):
         return False
     if inv.higher_shifts < int(h_snap.hard_min_wkly):
         return False
@@ -2046,7 +2059,7 @@ def solve_hybrid_staged_consistency(
                 and base_rank_audit.hard_ceiling_violations == 0
                 and all(
                     _is_amendment3_tier1_preference_tiebreak(
-                        inv, baseline_res, snap_lookup, scaled_targets
+                        inv, baseline_res, snap_lookup, scaled_targets, locked_state
                     )
                     for inv in base_rank_audit.illegitimate_inversions
                 )
