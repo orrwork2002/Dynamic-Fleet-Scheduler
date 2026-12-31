@@ -4,7 +4,7 @@ import html
 import logging
 import time
 from collections.abc import Mapping
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Any, Literal
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
@@ -603,15 +603,23 @@ def _evaluate_queue_request_eligibility(
     blocks_list: list[tuple[str, str, ScheduleResult, bool]],
     *,
     hub_today: date,
+    session_drivers: list[DriverProfile] | None = None,
 ) -> tuple[bool, bool, str]:
     """
     Evaluates a queued request's live block presence, shift date freshness, duplicate status,
-    and live slot ownership.
+    live slot ownership, and (for Pending pickups) server-aligned safety gates (2-crew
+    qualification, >6 consecutive working days, approved PTO/blackout, active vehicle/Seat-2,
+    same-day conflict, and active driver status).
     Returns `(is_live_block, can_approve, status_summary)`.
     """
     target_res = _resolve_target_block_for_request(req.weekOf, blocks_list)
     if target_res is None:
         return (False, False, "📦 Archived / Not Live Block")
+
+    is_primary_target = any(
+        b_res is target_res and is_prim for _b_id, _b_lbl, b_res, is_prim in blocks_list
+    )
+    is_pickup = (req.requestKind == "pickup") or (req.openShiftRequestMode == "pickup")
 
     iso_by_day: dict[int, str] = {
         int(d_idx): str(iso_dt)[:10]
@@ -627,7 +635,7 @@ def _evaluate_queue_request_eligibility(
         d1_idx = _resolve_req_day_idx(req.driver1DayIdx, req.driver1Day, target_res)
         if d1_idx is not None:
             ref_day_indices.append(d1_idx)
-    elif req.openShiftRequestMode == "pickup":
+    elif is_pickup:
         vacated_map = {}
         d2_idx = _resolve_req_day_idx(req.driver2DayIdx, req.driver2Day, target_res)
         if d2_idx is not None:
@@ -681,6 +689,7 @@ def _evaluate_queue_request_eligibility(
     d1_norm = normalize_driver_name(req.driver1).strip().lower()
     d2_norm = normalize_driver_name(req.driver2).strip().lower()
     ownership_mismatch = False
+    pickup_safety_blocked = False
     if _is_time_off_request(req):
         for v_day_idx, (v_shf, v_vid) in vacated_map.items():
             occ = _grid_slot_occupant(target_res, v_day_idx, v_vid, v_shf)
@@ -694,13 +703,142 @@ def _evaluate_queue_request_eligibility(
             occ = _grid_slot_occupant(target_res, d1_idx, v1, req.driver1Shift)
             if normalize_driver_name(occ).strip().lower() != d1_norm:
                 ownership_mismatch = True
-    elif req.openShiftRequestMode == "pickup":
+    elif is_pickup:
         d2_idx = _resolve_req_day_idx(req.driver2DayIdx, req.driver2Day, target_res)
         v2 = str(req.driver2Vehicle or "").strip()
         if d2_idx is not None and v2:
+            if target_res.fleet:
+                matched_v = next(
+                    (v for v in target_res.fleet if v.vehicle_id == v2), None
+                )
+                if matched_v is None or not matched_v.is_active_on_day(d2_idx):
+                    ownership_mismatch = True
+            base_shf, seat_num = _parse_shift_and_seat(req.driver2Shift)
+            s_key = _shift_key_for_seat(base_shf, seat_num)
+            c_size = _get_vehicle_crew_size(v2, result=target_res)
+            if (
+                seat_num == 2
+                and c_size != 2
+                and (d2_idx, v2, s_key) not in target_res.grid_lookup
+            ):
+                ownership_mismatch = True
             occ = _grid_slot_occupant(target_res, d2_idx, v2, req.driver2Shift)
             if not _is_open_or_unassigned_cell(occ):
                 ownership_mismatch = True
+
+        # Server-aligned safety gates for Pending pickups (`R-8` / Gap E);
+        # normal weekday-off & shift-window warnings remain advisory and approvable.
+        d2_iso = iso_by_day.get(d2_idx) if d2_idx is not None else None
+        if (
+            d2_iso
+            and _find_driver_worked_entry_on_iso_date(req.driver1, d2_iso, blocks_list)
+            is not None
+        ):
+            issues.append("🚫 Same-Day Shift Conflict")
+            pickup_safety_blocked = True
+
+        q_flag = _check_swap_request_qualification_flag(req, blocks_list)
+        if q_flag:
+            issues.append(q_flag)
+            pickup_safety_blocked = True
+
+        c_flag = _check_swap_request_consecutive_flag(req, blocks_list)
+        if c_flag:
+            issues.append(f"🚨 >6 Consecutive Days ({c_flag})")
+            pickup_safety_blocked = True
+
+        # Approved PTO / specific-date blackout check (real ISO dates across blocks)
+        sess_list = (
+            session_drivers
+            if session_drivers is not None
+            else list(st.session_state.get("drivers") or [])
+        )
+        sess_prof = next(
+            (
+                d
+                for d in sess_list
+                if normalize_driver_name(d.name).strip().lower() == d1_norm
+            ),
+            None,
+        )
+        blk_prof = next(
+            (
+                d
+                for d in target_res.driver_profiles
+                if normalize_driver_name(d.name).strip().lower() == d1_norm
+            ),
+            None,
+        )
+        active_check_prof = sess_prof if (is_primary_target and sess_prof) else blk_prof
+        if (
+            active_check_prof is not None
+            and str(active_check_prof.status or "").strip().lower() != "active"
+        ):
+            issues.append(f"🚫 Inactive Driver ({active_check_prof.status})")
+            pickup_safety_blocked = True
+
+        if d2_idx is not None and d2_iso:
+            blackout_isos: set[str] = set()
+            for other in all_requests:
+                if other.status != "Approved" or not _is_time_off_request(other):
+                    continue
+                o_drv = (
+                    other.driver2
+                    if _is_time_off_request(other.driver1)
+                    else other.driver1
+                )
+                if normalize_driver_name(o_drv).strip().lower() != d1_norm:
+                    continue
+                o_days, _ = _extract_pto_days_and_slots(other)
+                if not o_days and other.driver1DayIdx is not None:
+                    o_days = [int(other.driver1DayIdx)]
+                o_wk_start: date | None
+                try:
+                    o_wk_start = date.fromisoformat(
+                        str(other.weekOf or "").strip()[:10]
+                    )
+                except ValueError:
+                    o_wk_start = None
+                for o_day in o_days:
+                    if o_wk_start is not None:
+                        blackout_isos.add(
+                            (o_wk_start + timedelta(days=int(o_day))).isoformat()
+                        )
+                    elif (
+                        str(other.weekOf or "").strip() == str(req.weekOf or "").strip()
+                    ):
+                        o_iso = iso_by_day.get(int(o_day))
+                        if o_iso:
+                            blackout_isos.add(o_iso)
+
+            for _b_id, _b_lbl, b_res, is_prim in blocks_list:
+                b_iso_by_day = {
+                    int(d_i): str(d_iso)[:10]
+                    for d_i, _wk, _lbl, d_iso in b_res.cycle_dates.day_labels
+                    if d_iso
+                }
+                b_prof = next(
+                    (
+                        d
+                        for d in b_res.driver_profiles
+                        if normalize_driver_name(d.name).strip().lower() == d1_norm
+                    ),
+                    None,
+                )
+                if b_prof is not None:
+                    for u_day in b_prof.unavailable_days:
+                        u_iso = b_iso_by_day.get(int(u_day))
+                        if u_iso:
+                            blackout_isos.add(u_iso)
+                if is_prim and sess_prof is not None:
+                    for u_day in sess_prof.unavailable_days:
+                        u_iso = b_iso_by_day.get(int(u_day))
+                        if u_iso:
+                            blackout_isos.add(u_iso)
+
+            if d2_iso in blackout_isos:
+                issues.append("🚫 Approved PTO / Blackout Day")
+                pickup_safety_blocked = True
     else:
         d1_idx = _resolve_req_day_idx(req.driver1DayIdx, req.driver1Day, target_res)
         d2_idx = _resolve_req_day_idx(req.driver2DayIdx, req.driver2Day, target_res)
@@ -721,7 +859,9 @@ def _evaluate_queue_request_eligibility(
     if ownership_mismatch:
         issues.append("⚠️ Slot Ownership Changed / No Longer Live")
 
-    can_approve = not (past_dates or stale_duplicate or ownership_mismatch)
+    can_approve = not (
+        past_dates or stale_duplicate or ownership_mismatch or pickup_safety_blocked
+    )
     summary = " • ".join(issues) if issues else "✅ Live & Eligible"
     return (True, can_approve, summary)
 
@@ -3361,7 +3501,11 @@ def _render_shift_swap_portal_tab(
         )
         cycle_disp = block_label_by_week_of.get(r.weekOf, f"Cycle {r.weekOf}")
         is_live_blk, can_approve_req, elig_label = _evaluate_queue_request_eligibility(
-            r, swap_list, blocks_list, hub_today=queue_hub_today
+            r,
+            swap_list,
+            blocks_list,
+            hub_today=queue_hub_today,
+            session_drivers=queue_session_roster,
         )
         can_approve_by_id[r.id] = can_approve_req
         elig_summary_by_id[r.id] = elig_label
