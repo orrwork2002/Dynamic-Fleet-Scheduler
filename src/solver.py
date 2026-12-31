@@ -74,9 +74,15 @@ from src.schedule_consistency import (
     ConsistencyComparisonMetrics,
     ConsistencySolveDiagnostics,
     compute_consistency_comparison,
+    compute_requirement_limited_shortfalls,
 )
 from src.serialization import _rebuild_assignments_and_lookups_from_grid
-from src.solver_consistency import solve_hybrid_staged_consistency
+from src.solver_consistency import (
+    _build_vehicle_free_core_model,
+    _map_work_s_to_vehicles_deterministic,
+    add_hard_driver_weekend_and_no_gaps_constraints,
+    solve_hybrid_staged_consistency,
+)
 
 OPEN_SHIFT_LABEL = "OPEN (Unfilled)"
 logger = logging.getLogger(__name__)
@@ -983,6 +989,9 @@ class FleetScheduleSolver:
         preceding_block: ScheduleResult | None = getattr(
             self, "preceding_published_block", None
         )
+        ref_blocks_for_lock: list[ScheduleResult] = list(
+            getattr(self, "consistency_reference_blocks", []) or []
+        )
         locked_state = extract_locked_cycle_state(
             lock_source=prev_result,
             fleet=fleet,
@@ -990,6 +999,8 @@ class FleetScheduleSolver:
             num_days=num_days,
             freeze_before_day_idx=requested_freeze,
             preceding_block=preceding_block,
+            cycle_dates=cycle_dates,
+            reference_blocks=ref_blocks_for_lock,
         )
         freeze_cutoff = locked_state.freeze_cutoff
         shifts_tuple = ("Morning", "Afternoon")
@@ -1272,44 +1283,14 @@ class FleetScheduleSolver:
                 if num_days > 7:
                     model2.add(w2_sum <= min(num_days - 7, eff_max_w2))
 
-                wknd_off_req = max(0, min(2, int(drv.min_weekend_days_off)))
-                if wknd_off_req > 0:
-                    max_wknd_work = 2 - wknd_off_req
-                    w1_wknd_days = [
-                        t
-                        for t in range(min(7, num_days))
-                        if calendar_weekday_idx(cycle_dates.week1_start, t) in (0, 6)
-                    ]
-                    if len(w1_wknd_days) > max_wknd_work and any(
-                        t >= freeze_cutoff for t in w1_wknd_days
-                    ):
-                        w1_wknd_slk = model2.new_int_var(
-                            0, len(w1_wknd_days), f"p2_wknd_slk_w1_f{f_idx}"
-                        )
-                        model2.add(
-                            sum(work2[(f_idx, t)] for t in w1_wknd_days) - max_wknd_work
-                            <= w1_wknd_slk
-                        )
-                        obj2_terms.append(w1_wknd_slk * (-250_000))
-                    if num_days > 7:
-                        w2_wknd_days = [
-                            t
-                            for t in range(7, min(14, num_days))
-                            if calendar_weekday_idx(cycle_dates.week1_start, t)
-                            in (0, 6)
-                        ]
-                        if len(w2_wknd_days) > max_wknd_work and any(
-                            t >= freeze_cutoff for t in w2_wknd_days
-                        ):
-                            w2_wknd_slk = model2.new_int_var(
-                                0, len(w2_wknd_days), f"p2_wknd_slk_w2_f{f_idx}"
-                            )
-                            model2.add(
-                                sum(work2[(f_idx, t)] for t in w2_wknd_days)
-                                - max_wknd_work
-                                <= w2_wknd_slk
-                            )
-                            obj2_terms.append(w2_wknd_slk * (-250_000))
+                add_hard_driver_weekend_and_no_gaps_constraints(
+                    model2,
+                    work_by_day={t: work2[(f_idx, t)] for t in range(num_days)},
+                    drv=drv,
+                    cycle_dates=cycle_dates,
+                    locked_state=locked_state,
+                    var_prefix=f"p2_f{f_idx}",
+                )
 
                 consec_cap = max(
                     1,
@@ -1743,50 +1724,14 @@ class FleetScheduleSolver:
                         model.add(short_w2 >= eff_min_w2 - w2_sum)
                         obj_terms.append(short_w2 * (-35_000))
 
-                wknd_off_req = max(0, min(2, int(drv.min_weekend_days_off)))
-                if wknd_off_req > 0:
-                    max_wknd_work = 2 - wknd_off_req
-                    w1_wknd_days = [
-                        t
-                        for t in range(min(7, num_days))
-                        if calendar_weekday_idx(cycle_dates.week1_start, t) in (0, 6)
-                    ]
-                    if len(w1_wknd_days) > max_wknd_work and any(
-                        t >= freeze_cutoff for t in w1_wknd_days
-                    ):
-                        w1_wknd_slk = model.new_int_var(
-                            0, len(w1_wknd_days), f"wknd_slk_w1_d{d_idx}"
-                        )
-                        model.add(
-                            sum(work[(d_idx, t)] for t in w1_wknd_days) - max_wknd_work
-                            <= w1_wknd_slk
-                        )
-                        if rank_mode_active:
-                            wknd_slack_vars.append(w1_wknd_slk)
-                        else:
-                            obj_terms.append(w1_wknd_slk * (-250_000))
-                    if num_days > 7:
-                        w2_wknd_days = [
-                            t
-                            for t in range(7, min(14, num_days))
-                            if calendar_weekday_idx(cycle_dates.week1_start, t)
-                            in (0, 6)
-                        ]
-                        if len(w2_wknd_days) > max_wknd_work and any(
-                            t >= freeze_cutoff for t in w2_wknd_days
-                        ):
-                            w2_wknd_slk = model.new_int_var(
-                                0, len(w2_wknd_days), f"wknd_slk_w2_d{d_idx}"
-                            )
-                            model.add(
-                                sum(work[(d_idx, t)] for t in w2_wknd_days)
-                                - max_wknd_work
-                                <= w2_wknd_slk
-                            )
-                            if rank_mode_active:
-                                wknd_slack_vars.append(w2_wknd_slk)
-                            else:
-                                obj_terms.append(w2_wknd_slk * (-250_000))
+                add_hard_driver_weekend_and_no_gaps_constraints(
+                    model,
+                    work_by_day={t: work[(d_idx, t)] for t in range(num_days)},
+                    drv=drv,
+                    cycle_dates=cycle_dates,
+                    locked_state=locked_state,
+                    var_prefix=f"p1_d{d_idx}",
+                )
 
                 consec_cap = max(
                     1,
@@ -2058,6 +2003,82 @@ class FleetScheduleSolver:
 
             s1_opt_flag: list[bool] = []
             if rank_mode_active:
+                has_hard_rest_or_nogaps = any(
+                    d.status.strip().lower() == "active"
+                    and not drv_fill_in.get(d.name, False)
+                    and (
+                        int(d.min_weekend_days_off) > 0
+                        or bool(d.require_consecutive_days)
+                    )
+                    for d in drivers
+                )
+                if has_hard_rest_or_nogaps and unfilled:
+                    vf_s1 = _build_vehicle_free_core_model(
+                        fleet=fleet,
+                        drivers=drivers,
+                        cycle_dates=cycle_dates,
+                        config=config,
+                        locked_state=locked_state,
+                        veh_crew_sizes=veh_crew_sizes,
+                        drv_qualified=drv_qualified,
+                        drv_fill_in=drv_fill_in,
+                        scaled_targets=scaled_targets,
+                        rank_mode_active=rank_mode_active,
+                        include_weekend_slack=False,
+                    )
+                    if vf_s1.unfilled_all:
+                        vf_s1.model.minimize(sum(vf_s1.unfilled_all))
+                        vf_solver = cp_model.CpSolver()
+                        vf_solver.parameters.max_time_in_seconds = min(
+                            0.50, max(0.15, pipeline_time_budget * 0.15)
+                        )
+                        vf_solver.parameters.num_search_workers = effective_workers
+                        vf_status = int(vf_solver.Solve(vf_s1.model))
+                        if vf_status in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+                            if vf_status == cp_model.OPTIMAL:
+                                vf_best_u = round(vf_solver.ObjectiveValue())
+                                if vf_best_u > 0:
+                                    model.add(sum(unfilled.values()) >= vf_best_u)
+                            vf_work_s = {
+                                k: int(vf_solver.Value(v))
+                                for k, v in vf_s1.work_s.items()
+                            }
+                            vf_grid = _map_work_s_to_vehicles_deterministic(
+                                vf_work_s,
+                                fleet=fleet,
+                                drivers=drivers,
+                                cycle_dates=cycle_dates,
+                                freeze_cutoff=freeze_cutoff,
+                                locked_state=locked_state,
+                                prev_result=prev_result,
+                                seats_by_veh_day=seats_by_veh_day,
+                                veh_crew_sizes=veh_crew_sizes,
+                                drv_qualified=drv_qualified,
+                            )
+                            for d_idx, drv in enumerate(drivers):
+                                for t in range(num_days):
+                                    w_val = int(vf_solver.Value(vf_s1.work[(d_idx, t)]))
+                                    model.add_hint(work[(d_idx, t)], w_val)
+                            for v_idx, v_spec in enumerate(fleet):
+                                v_id = v_spec.vehicle_id
+                                for t in range(num_days):
+                                    for s in shifts_tuple:
+                                        for seat in seats_by_veh_day[(v_idx, t)]:
+                                            s_key = _shift_key_for_seat(s, seat)
+                                            occ = vf_grid.get(
+                                                (t, v_id, s_key), OPEN_SHIFT_LABEL
+                                            )
+                                            for d_idx, drv in enumerate(drivers):
+                                                model.add_hint(
+                                                    x[(d_idx, v_idx, t, s, seat)],
+                                                    1 if occ == drv.name else 0,
+                                                )
+                                            if (v_idx, t, s, seat) in unfilled:
+                                                model.add_hint(
+                                                    unfilled[(v_idx, t, s, seat)],
+                                                    1 if occ == OPEN_SHIFT_LABEL else 0,
+                                                )
+
                 hint_vars = [
                     *x.values(),
                     *work.values(),
@@ -2070,7 +2091,10 @@ class FleetScheduleSolver:
                     wknd_slack_vars=wknd_slack_vars,
                     lower_terms=obj_terms,
                     hint_vars=hint_vars,
-                    total_time_budget=pipeline_time_budget,
+                    total_time_budget=max(
+                        0.25,
+                        pipeline_time_budget - (time.perf_counter() - t_pipe_start),
+                    ),
                     effective_workers=effective_workers,
                     stage1_optimal_out=s1_opt_flag,
                 )
@@ -2224,20 +2248,26 @@ class FleetScheduleSolver:
                     f"{'s' if unfilled_count != 1 else ''})"
                 )
 
+            solved_out = ScheduleResult(
+                status=status_str,
+                objective_value=final_objective,
+                solve_time_seconds=float(elapsed),
+                fleet=fleet,
+                system_params=sys_params,
+                cycle_dates=cycle_dates,
+                driver_profiles=drivers,
+                assignments=assignments,
+                grid_lookup=clean_grid,
+                driver_lookup=driver_lookup,
+                config=config,
+            )
+            solved_out.requirement_shortfall_notes = (
+                compute_requirement_limited_shortfalls(
+                    solved_out, locked_state=locked_state
+                )
+            )
             return (
-                ScheduleResult(
-                    status=status_str,
-                    objective_value=final_objective,
-                    solve_time_seconds=float(elapsed),
-                    fleet=fleet,
-                    system_params=sys_params,
-                    cycle_dates=cycle_dates,
-                    driver_profiles=drivers,
-                    assignments=assignments,
-                    grid_lookup=clean_grid,
-                    driver_lookup=driver_lookup,
-                    config=config,
-                ),
+                solved_out,
                 pass1_grid_snapshot,
                 stage1_proven_opt,
             )
@@ -2262,6 +2292,7 @@ class FleetScheduleSolver:
                     total_runtime_seconds=round(float(base_res.solve_time_seconds), 4),
                     fallback_triggered=False,
                     fallback_reason="kill_switched",
+                    requirement_shortfall_notes=base_res.requirement_shortfall_notes,
                 )
                 self.last_consistency_diagnostics = ks_diag
                 base_res.consistency_diagnostics = ks_diag
@@ -2437,6 +2468,8 @@ def run_consistency_shadow_comparison(
         num_days=int(cycle_dates.cycle_length_days),
         freeze_before_day_idx=int(config.freeze_before_day_idx),
         preceding_block=preceding_published_block,
+        cycle_dates=cycle_dates,
+        reference_blocks=ref_list,
     )
     metrics = compute_consistency_comparison(
         baseline_res,

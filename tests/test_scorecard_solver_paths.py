@@ -1914,13 +1914,27 @@ async def test_shortage_and_manual_pins_tier_grace_waterfall_both_modes(
         ranking_snapshots=snaps_d_short,
     ).solve()
     _assert_schedule_invariants(res_driver_shortage)
-    assert _count_open_slots(res_driver_shortage, shift="Morning") == 0
+    # Decision 1 / R-7: Each of the 3 Morning drivers requires min_weekend_days_off=1 (max 1 weekend shift/wk),
+    # so across 4 Morning weekend seats/wk (2 vans x Sat/Sun) at most 3 weekend seats/wk can be filled (1 open/wk = 2 over 14d).
+    assert _count_open_slots(res_driver_shortage, shift="Morning") == 2
     assert _weekly_worked_counts(res_driver_shortage, "Tier1Top") == (5, 5)
     assert _weekly_worked_counts(res_driver_shortage, "GraceNew") == (5, 5)
     t2_w1, t2_w2 = _weekly_worked_counts(res_driver_shortage, "Tier2Low")
     assert (
-        t2_w1 == 4 and t2_w2 == 4
-    )  # spilled above eff_max_wkly=2 up to base_max_wkly=5 to fill fleet
+        t2_w1 == 3 and t2_w2 == 3
+    )  # spilled above eff_max_wkly=2 up to max weekend-compliant capacity (3/wk)
+    for m_name in ("Tier1Top", "GraceNew", "Tier2Low"):
+        for wk_wknds in ((0, 6), (7, 13)):
+            assert (
+                sum(
+                    1
+                    for t in wk_wknds
+                    if is_worked_driver_lookup_entry(
+                        res_driver_shortage.driver_lookup.get((m_name, t), ("OFF", "—"))
+                    )
+                )
+                <= 1
+            )
 
     # --- Part C: Manual Pin Override (`Tier2Low` pinned to #1) via real trigger paths ---
     # Give Tier2Low hard_min_wkly=3 (eff_max_wkly=3 < base_max_wkly=5) so with Tier1Top
@@ -2445,7 +2459,7 @@ async def test_40b_weekend_rest_d013a_hierarchy_with_scorecard_inputs(
         assert res_rest.grid_lookup[(sat_day, "101", "Morning")] == "CM"
         assert res_rest.grid_lookup[(sat_day, "101", "Afternoon")] == "CA"
 
-    # Case B: C unavailable Saturday -> Coverage strictly beats Weekend Rest so A covers Saturday
+    # Case B: C unavailable Saturday -> Decision 1 / R-7 enforces A's min_weekend_days_off=2 before coverage, leaving 4 Saturday seats OPEN
     drivers_no_sat = _build_cohort(c_can_work_sat=False)
     _, _, _, _, _, snaps_no_sat = await load_rankings_bundle_db(
         drivers_no_sat,
@@ -2465,12 +2479,14 @@ async def test_40b_weekend_rest_d013a_hierarchy_with_scorecard_inputs(
         config=cfg,
         ranking_snapshots=snaps_no_sat,
     )
-    assert res_cov.status == "OPTIMAL"
-    assert len(res_cov.assignments) == 28
-    assert _count_open_slots(res_cov) == 0
+    assert res_cov.status == "OPTIMAL (4 Open Seats)"
+    assert len(res_cov.assignments) == 24
+    assert _count_open_slots(res_cov) == 4
     for sat_day in (5, 12):
-        assert res_cov.grid_lookup[(sat_day, "101", "Morning")] == "AM"
-        assert res_cov.grid_lookup[(sat_day, "101", "Afternoon")] == "AA"
+        assert res_cov.grid_lookup[(sat_day, "101", "Morning")] == OPEN_SHIFT_LABEL
+        assert res_cov.grid_lookup[(sat_day, "101", "Afternoon")] == OPEN_SHIFT_LABEL
+        assert not is_worked_driver_lookup_entry(res_cov.driver_lookup[("AM", sat_day)])
+        assert not is_worked_driver_lookup_entry(res_cov.driver_lookup[("AA", sat_day)])
 
 
 @pytest.mark.asyncio
@@ -2482,7 +2498,7 @@ async def test_40b_two_person_crew_six_day_streak_and_fill_in_with_scorecard_inp
     from src.solver import solve_schedule
 
     _engine, factory = isolated_sqlite_env
-    primary_start, next_start = _recent_cycle_starts()
+    primary_start, _ = _recent_cycle_starts()
     now_utc = datetime.now(UTC)
 
     fleet_crew = [
@@ -2679,7 +2695,9 @@ async def test_40b_two_person_crew_six_day_streak_and_fill_in_with_scorecard_inp
     ]
 
     cd_prev = CycleDateConfig(week1_start=primary_start, cycle_length_days=14)
-    cd_next = CycleDateConfig(week1_start=next_start, cycle_length_days=14)
+    cd_next = CycleDateConfig(
+        week1_start=primary_start + timedelta(days=14), cycle_length_days=14
+    )
 
     async with factory() as db:
         db.add(

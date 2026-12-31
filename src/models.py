@@ -415,6 +415,7 @@ class ScheduleResult:
     driver_lookup: dict[tuple[str, int], tuple[str, str]]
     config: SolverConfig
     consistency_diagnostics: Any | None = None
+    requirement_shortfall_notes: tuple[str, ...] = ()
 
     @property
     def active_vehicle_ids(self) -> list[str]:

@@ -3932,3 +3932,175 @@ def test_f09_d013c_ui_sites_3_to_6_and_shadow_policy_off_vs_db_error(
             return row.grid_lookup_serialized if row is not None else None
 
     assert asyncio.run(_check_draft_sentinel()) == {"preserved": "SENTINEL_DRAFT"}
+
+
+@pytest.mark.parametrize("rank_mode", [True, False], ids=["ranked", "fair_share"])
+def test_r7_consistency_on_and_kill_switched_enforces_hard_weekend_and_no_gaps_all_stages(
+    monkeypatch: pytest.MonkeyPatch,
+    rank_mode: bool,
+) -> None:
+    """Task 7 (R-7 / A8): Staged consistency solver (core1, Stage 3B, Stage 3C-2, Pass 2) enforces hard weekend rest & No Gaps with real-date carry-in."""
+    monkeypatch.setenv("SCHEDULE_CONSISTENCY_ENABLED", "true")
+    fleet = [
+        VehicleSpec(vehicle_id="101", status="Active", shifts_per_day=2, crew_size=1)
+    ]
+    drivers = [
+        # WedBlackout: available Tue(2), Wed(3), Fri(5) (Thu blackout!) with No Gaps & 4-shift target -> max 2 shifts/wk ([2, 3])!
+        DriverProfile(
+            name="WedBlackout",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=3,
+            min_wkly=4,
+            max_wkly=5,
+            hard_min_wkly=2,
+            target_2wk=8,
+            target_w1=4,
+            target_w2=4,
+            available_weekdays=[2, 3, 5],
+            min_weekend_days_off=2,
+            require_consecutive_days=True,
+        ),
+        # FriMonRepeat: Sun, Mon, Fri, Sat with No Gaps (min_weekend_days_off=0)
+        DriverProfile(
+            name="FriMonRepeat",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=4,
+            min_wkly=4,
+            max_wkly=4,
+            hard_min_wkly=2,
+            target_2wk=8,
+            target_w1=4,
+            target_w2=4,
+            available_weekdays=[0, 1, 5, 6],
+            min_weekend_days_off=0,
+            require_consecutive_days=True,
+        ),
+        # Restricted fill-in (min_weekend_days_off=2 -> cannot work Sun/Sat, can cover weekday open seats)
+        DriverProfile(
+            name="FillWeekdayOnly",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=7,
+            min_wkly=0,
+            max_wkly=3,
+            hard_min_wkly=0,
+            target_2wk=0,
+            target_w1=0,
+            target_w2=0,
+            available_weekdays=[0, 1, 2, 3, 4, 5, 6],
+            min_weekend_days_off=2,
+            require_consecutive_days=True,
+            is_fill_in=True,
+        ),
+        DriverProfile(
+            name="Pm1",
+            shift_type="Afternoon",
+            status="Active",
+            avail_days_per_wk=7,
+            min_wkly=4,
+            max_wkly=4,
+            hard_min_wkly=2,
+            target_2wk=8,
+            target_w1=4,
+            target_w2=4,
+        ),
+        DriverProfile(
+            name="Pm2",
+            shift_type="Afternoon",
+            status="Active",
+            avail_days_per_wk=7,
+            min_wkly=3,
+            max_wkly=3,
+            hard_min_wkly=2,
+            target_2wk=6,
+            target_w1=3,
+            target_w2=3,
+        ),
+    ]
+    snaps = _make_rankings(drivers) if rank_mode else None
+    c1_cd = CycleDateConfig(week1_start=date(2026, 11, 8), cycle_length_days=14)
+    c2_cd = CycleDateConfig(week1_start=date(2026, 11, 22), cycle_length_days=14)
+    cfg = SolverConfig(
+        time_limit_seconds=4.0,
+        num_search_workers=1,
+        use_rank_priority_mode=rank_mode,
+        enable_schedule_consistency=True,
+    )
+
+    c1 = solve_schedule(
+        drivers=drivers,
+        fleet=fleet,
+        cycle_dates=c1_cd,
+        config=cfg,
+        ranking_snapshots=snaps,
+    )
+    assert is_solution_status(c1.status)
+    assert c1.consistency_diagnostics is not None
+    assert c1.consistency_diagnostics.fallback_triggered is False
+    assert c1.consistency_diagnostics.stage3b_status in ("OPTIMAL", "FEASIBLE")
+
+    # In cold-start C1 (no carry-in), FriMonRepeat works [5,6] in W1 (no wraparound [0,1]!) and [7,8,12,13] in W2!
+    c1_frimon_w1 = [
+        t
+        for t in range(7)
+        if is_worked_driver_lookup_entry(c1.driver_lookup[("FriMonRepeat", t)])
+    ]
+    assert c1_frimon_w1 == [5, 6]
+    # Restricted fill-in (min_weekend_days_off=2) NEVER covers the open Sun (day 0) seat!
+    assert not is_worked_driver_lookup_entry(c1.driver_lookup[("FillWeekdayOnly", 0)])
+    assert not is_worked_driver_lookup_entry(c1.driver_lookup[("FillWeekdayOnly", 6)])
+    # WedBlackout worked <= 2 contiguous shifts in W1 and W2, and shortfall note is recorded!
+    for wk_rng in (range(7), range(7, 14)):
+        wb_days = sorted(
+            t
+            for t in wk_rng
+            if is_worked_driver_lookup_entry(c1.driver_lookup[("WedBlackout", t)])
+        )
+        assert len(wb_days) <= 2
+        if len(wb_days) == 2:
+            assert wb_days[1] - wb_days[0] == 1
+    assert any("WedBlackout" in n for n in c1.requirement_shortfall_notes)
+    assert any(
+        "WedBlackout" in n
+        for n in c1.consistency_diagnostics.requirement_shortfall_notes
+    )
+
+    # In adjacent C2 (FriMonRepeat worked days 12, 13 in C1 -> real-date carry-in!):
+    # FriMonRepeat lawfully works [0, 1, 5, 6, 7, 8, 12, 13] across W1->W2!
+    c2 = solve_schedule(
+        drivers=drivers,
+        fleet=fleet,
+        cycle_dates=c2_cd,
+        config=cfg,
+        preceding_published_block=c1,
+        consistency_reference_blocks=[c1],
+        ranking_snapshots=snaps,
+    )
+    assert is_solution_status(c2.status)
+    assert c2.consistency_diagnostics is not None
+    assert c2.consistency_diagnostics.fallback_triggered is False
+    c2_frimon = [
+        t
+        for t in range(14)
+        if is_worked_driver_lookup_entry(c2.driver_lookup[("FriMonRepeat", t)])
+    ]
+    assert c2_frimon == [0, 1, 5, 6, 7, 8, 12, 13]
+
+    # Turning SCHEDULE_CONSISTENCY_ENABLED=false disables consistency ONLY while keeping hard R-7 rules!
+    monkeypatch.setenv("SCHEDULE_CONSISTENCY_ENABLED", "false")
+    c1_ks = solve_schedule(
+        drivers=drivers,
+        fleet=fleet,
+        cycle_dates=c1_cd,
+        config=cfg,
+        ranking_snapshots=snaps,
+    )
+    assert c1_ks.consistency_diagnostics is not None
+    assert c1_ks.consistency_diagnostics.kill_switched is True
+    assert [
+        t
+        for t in range(7)
+        if is_worked_driver_lookup_entry(c1_ks.driver_lookup[("FriMonRepeat", t)])
+    ] == [5, 6]

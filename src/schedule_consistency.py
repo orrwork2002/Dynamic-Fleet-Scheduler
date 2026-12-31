@@ -15,7 +15,9 @@ from typing import Any
 from src.mid_cycle_freeze import (
     LockedCycleState,
     _build_ranking_snapshot_lookup,
+    _compute_weekly_usable_unlocked_days,
     calendar_weekday_idx,
+    extract_locked_cycle_state,
 )
 from src.models import (
     MAX_CONSECUTIVE_DAYS_LIMIT,
@@ -243,6 +245,7 @@ class ConsistencySolveDiagnostics:
     coverage_baseline_final: CoverageSnapshot | None = None
     coverage_returned_final: CoverageSnapshot | None = None
     protection_violations: tuple[str, ...] = ()
+    requirement_shortfall_notes: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -844,6 +847,178 @@ def compute_weekend_rest_slack(
     return total_slack
 
 
+def audit_per_driver_weekly_weekend_slack(
+    result: ScheduleResult,
+    *,
+    locked_state: LockedCycleState | None = None,
+    regular_only: bool = False,
+) -> dict[tuple[str, int], tuple[int, int]]:
+    """Returns `{(driver_name, week_num): (historical_locked_slack, new_unlocked_slack)}` for active drivers."""
+    num_days = int(result.cycle_dates.cycle_length_days)
+    start_dt = result.cycle_dates.week1_start
+    freeze_cutoff = (
+        locked_state.freeze_cutoff
+        if locked_state is not None
+        else max(0, int(result.config.freeze_before_day_idx))
+    )
+    out: dict[tuple[str, int], tuple[int, int]] = {}
+
+    for drv in result.driver_profiles:
+        if drv.status.strip().lower() != "active":
+            continue
+        if regular_only and _is_driver_fill_in(drv, result=result):
+            continue
+        wknd_off_req = max(0, min(2, int(drv.min_weekend_days_off)))
+        max_wknd_work = 2 - wknd_off_req
+        for wk_num, wk_start in enumerate(range(0, num_days, 7), start=1):
+            if wknd_off_req <= 0:
+                out[(drv.name, wk_num)] = (0, 0)
+                continue
+            wk_days = range(wk_start, min(wk_start + 7, num_days))
+            wknd_days = [
+                t for t in wk_days if calendar_weekday_idx(start_dt, t) in (0, 6)
+            ]
+            if not wknd_days:
+                out[(drv.name, wk_num)] = (0, 0)
+                continue
+            locked_wknd = sum(
+                1
+                for t in wknd_days
+                if t < freeze_cutoff
+                and (
+                    int(locked_state.locked_driver_work.get((drv.name, t), 0)) == 1
+                    if locked_state is not None
+                    else is_worked_driver_lookup_entry(
+                        result.driver_lookup.get((drv.name, t), ("OFF", "—"))
+                    )
+                )
+            )
+            total_wknd = sum(
+                1
+                for t in wknd_days
+                if is_worked_driver_lookup_entry(
+                    result.driver_lookup.get((drv.name, t), ("OFF", "—"))
+                )
+            )
+            hist_slack = max(0, locked_wknd - max_wknd_work)
+            tot_slack = max(0, total_wknd - max_wknd_work)
+            new_slack = max(0, tot_slack - hist_slack)
+            out[(drv.name, wk_num)] = (hist_slack, new_slack)
+    return out
+
+
+def _violates_no_gaps_block_limit(
+    worked_flags: Sequence[int],
+    *,
+    num_days: int,
+    freeze_cutoff: int,
+    worked_yesterday: int,
+    locked_flags: Sequence[int] | None = None,
+) -> tuple[int, int, int] | None:
+    """Returns `(week_num, total_starts, allowed_starts)` on the first No-Gaps violation, or `None` if valid."""
+    l_flags = locked_flags if locked_flags is not None else worked_flags
+    starts: list[int] = []
+    for t in range(num_days):
+        prev_w = worked_yesterday if t == 0 else worked_flags[t - 1]
+        starts.append(1 if (worked_flags[t] == 1 and prev_w == 0) else 0)
+
+    for wk_num, wk_start in enumerate(range(0, num_days, 7), start=1):
+        wk_days = range(wk_start, min(wk_start + 7, num_days))
+        locked_starts = 0
+        for t in wk_days:
+            if t >= freeze_cutoff:
+                break
+            prev_l = worked_yesterday if t == 0 else l_flags[t - 1]
+            if l_flags[t] == 1 and prev_l == 0:
+                locked_starts += 1
+        allowed_starts = max(1, locked_starts)
+        total_starts = sum(starts[t] for t in wk_days)
+        if total_starts > allowed_starts:
+            return (wk_num, total_starts, allowed_starts)
+    return None
+
+
+def compute_requirement_limited_shortfalls(
+    result: ScheduleResult,
+    *,
+    locked_state: LockedCycleState | None = None,
+) -> tuple[str, ...]:
+    """Builds private Manager-only diagnostic explanations for regular drivers capped below target/min by recorded requirements."""
+    if not is_solution_status(result.status):
+        return ()
+    num_days = int(result.cycle_dates.cycle_length_days)
+    eff_locked = (
+        locked_state
+        if locked_state is not None
+        else extract_locked_cycle_state(
+            lock_source=None,
+            fleet=result.fleet,
+            drivers=result.driver_profiles,
+            num_days=num_days,
+            freeze_before_day_idx=0,
+            cycle_dates=result.cycle_dates,
+        )
+    )
+    freeze_cutoff = eff_locked.freeze_cutoff
+    notes: list[str] = []
+
+    for drv in result.driver_profiles:
+        if drv.status.strip().lower() != "active" or _is_driver_fill_in(
+            drv, result=result
+        ):
+            continue
+        for wk_num, wk_start in enumerate(range(0, num_days, 7), start=1):
+            wk_days = range(wk_start, min(wk_start + 7, num_days))
+            worked_wk = sum(
+                1
+                for t in wk_days
+                if is_worked_driver_lookup_entry(
+                    result.driver_lookup.get((drv.name, t), ("OFF", "—"))
+                )
+            )
+            raw_target = (
+                int(drv.target_w1)
+                if wk_num == 1
+                else (int(drv.target_w2) if wk_num == 2 else int(drv.min_wkly))
+            )
+            desired_wk = max(int(drv.min_wkly), raw_target)
+            if worked_wk >= desired_wk:
+                continue
+            locked_wk = sum(
+                int(eff_locked.locked_driver_work.get((drv.name, t), 0))
+                for t in wk_days
+                if t < freeze_cutoff
+            )
+            usable_unlocked = _compute_weekly_usable_unlocked_days(
+                drv=drv,
+                week_days=wk_days,
+                freeze_cutoff=freeze_cutoff,
+                fleet=result.fleet,
+                locked_state=eff_locked,
+                cycle_dates=result.cycle_dates,
+            )
+            req_cap_wk = min(int(drv.max_wkly), locked_wk + usable_unlocked)
+            if req_cap_wk < desired_wk:
+                limiting: list[str] = []
+                if drv.require_consecutive_days:
+                    limiting.append("No Gaps (<=1 block/wk)")
+                if int(drv.min_weekend_days_off) > 0:
+                    limiting.append(
+                        f"min_weekend_days_off={int(drv.min_weekend_days_off)}"
+                    )
+                if len(set(drv.available_weekdays)) < 7:
+                    limiting.append("available_weekdays")
+                if any(t in wk_days for t in drv.unavailable_days):
+                    limiting.append("PTO/unavailable_days")
+                if not limiting:
+                    limiting.append("6-day consecutive fatigue limit / active fleet")
+                notes.append(
+                    f"{drv.name} W{wk_num}: scheduled {worked_wk} of {desired_wk} requested shift(s) "
+                    f"(feasible cap {req_cap_wk} due to {', '.join(limiting)})"
+                )
+    return tuple(notes)
+
+
 def diff_driver_allocations(
     baseline_counts: Mapping[str, tuple[int, int, int]],
     proposed_counts: Mapping[str, tuple[int, int, int]],
@@ -976,13 +1151,27 @@ def _driver_could_take_extra_day_in_week(
         for d_t in range(num_days):
             if trial[d_t] == 1:
                 streak += 1
-                if streak > MAX_CONSECUTIVE_DAYS_LIMIT:
+                if d_t >= freeze_cutoff and streak > MAX_CONSECUTIVE_DAYS_LIMIT:
                     exceeds_6 = True
                     break
             else:
                 streak = 0
-        if not exceeds_6:
-            return True
+        if exceeds_6:
+            continue
+        if higher.require_consecutive_days:
+            rec_yest = 1 if prior_streak > 0 else 0
+            if (
+                _violates_no_gaps_block_limit(
+                    trial,
+                    num_days=num_days,
+                    freeze_cutoff=freeze_cutoff,
+                    worked_yesterday=rec_yest,
+                    locked_flags=higher_worked,
+                )
+                is not None
+            ):
+                continue
+        return True
     return False
 
 
@@ -1116,42 +1305,25 @@ def audit_ranking_and_attendance_compliance(
 
                     # Classify whether a legitimate operational constraint explains l_cnt > h_cnt
                     # First check day-placement-independent weekly usable capacity for higher driver
-                    h_avail_set = set(high_d.available_weekdays)
-                    h_unavail_set = set(high_d.unavailable_days)
-                    h_wk_wkdays = 0
-                    h_wk_wknds = 0
-                    for d_t in wk_range:
-                        if d_t < freeze_cutoff:
-                            continue
-                        w_idx = calendar_weekday_idx(
-                            result.cycle_dates.week1_start, d_t
-                        )
-                        if w_idx not in h_avail_set or d_t in h_unavail_set:
-                            continue
-                        if w_idx in (0, 6):
-                            h_wk_wknds += 1
-                        else:
-                            h_wk_wkdays += 1
-                    h_wknd_req = max(0, min(2, int(high_d.min_weekend_days_off)))
-                    h_max_wknd = 2 - h_wknd_req
-                    h_locked_wknd = sum(
-                        1
-                        for d_t in wk_range
-                        if d_t < freeze_cutoff
-                        and calendar_weekday_idx(result.cycle_dates.week1_start, d_t)
-                        in (0, 6)
-                        and is_worked_driver_lookup_entry(
-                            result.driver_lookup.get((high_d.name, d_t), ("OFF", "—"))
+                    eff_locked_for_audit = (
+                        locked_state
+                        if locked_state is not None
+                        else extract_locked_cycle_state(
+                            lock_source=None,
+                            fleet=result.fleet,
+                            drivers=result.driver_profiles,
+                            num_days=num_days,
+                            freeze_before_day_idx=freeze_cutoff,
+                            cycle_dates=result.cycle_dates,
                         )
                     )
-                    h_usable_wk_cap = (
-                        h_locked
-                        + h_wk_wkdays
-                        + (
-                            min(h_wk_wknds, max(0, h_max_wknd - h_locked_wknd))
-                            if h_wknd_req > 0
-                            else h_wk_wknds
-                        )
+                    h_usable_wk_cap = h_locked + _compute_weekly_usable_unlocked_days(
+                        drv=high_d,
+                        week_days=wk_range,
+                        freeze_cutoff=freeze_cutoff,
+                        fleet=result.fleet,
+                        locked_state=eff_locked_for_audit,
+                        cycle_dates=result.cycle_dates,
                     )
                     reason = ""
                     if h_cnt >= min(
@@ -1367,6 +1539,65 @@ def _check_hard_schedule_guardrails(
         if num_days > 7 and w2 > max(int(drv.max_wkly), locked_w2):
             violations.append(
                 f"W2 max_wkly exceeded for {drv.name}: {w2} > {max(int(drv.max_wkly), locked_w2)}"
+            )
+
+        # Hard No-Gaps contiguous block-start check (<= max(1, locked_starts_wk) per week)
+        if bool(drv.require_consecutive_days) and num_days > 0:
+            worked_flags = [
+                1
+                if is_worked_driver_lookup_entry(
+                    candidate.driver_lookup.get((drv.name, t), ("OFF", "—"))
+                )
+                else 0
+                for t in range(num_days)
+            ]
+            locked_flags = [
+                (
+                    int(locked_state.locked_driver_work.get((drv.name, t), 0))
+                    if locked_state is not None
+                    else (worked_flags[t] if t < freeze_cutoff else 0)
+                )
+                for t in range(num_days)
+            ]
+            worked_yest = (
+                1
+                if (
+                    locked_state is not None
+                    and int(
+                        locked_state.worked_day_before_cycle.get(
+                            drv.name,
+                            1 if prior_streak > 0 else 0,
+                        )
+                    )
+                    > 0
+                )
+                else 0
+            )
+            gap_viol = _violates_no_gaps_block_limit(
+                worked_flags,
+                num_days=num_days,
+                freeze_cutoff=freeze_cutoff,
+                worked_yesterday=worked_yest,
+                locked_flags=locked_flags,
+            )
+            if gap_viol is not None:
+                v_wk, v_tot, v_allow = gap_viol
+                violations.append(
+                    f"No-gaps block start limit violated for {drv.name} in W{v_wk}: "
+                    f"{v_tot} block starts > allowed {v_allow}"
+                )
+
+    # 4. Hard per-driver, per-week weekend rest (zero new unlocked slack for regulars + fill-ins)
+    wknd_audit = audit_per_driver_weekly_weekend_slack(
+        candidate, locked_state=locked_state, regular_only=False
+    )
+    for (drv_name, wk_num), (_hist_slk, new_slk) in sorted(wknd_audit.items()):
+        if new_slk > 0:
+            drv_obj = drv_by_name.get(drv_name)
+            req_val = int(drv_obj.min_weekend_days_off) if drv_obj is not None else 0
+            violations.append(
+                f"Weekend rest requirement violated for {drv_name} in W{wk_num} "
+                f"(min_weekend_days_off={req_val}, new_unlocked_slack={new_slk})"
             )
 
     # Check that no vehicle in candidate vanished unexpectedly

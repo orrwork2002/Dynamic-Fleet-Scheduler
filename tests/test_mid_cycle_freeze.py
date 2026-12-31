@@ -1039,3 +1039,214 @@ def test_mid_cycle_freeze_scorecard_enabled_preserves_frozen_edits_and_caps_boun
             res.driver_lookup.get(("Blair", t), ("OFF", "—"))
         ):
             assert res.driver_lookup[("Alex", t)][1] == "101"
+
+
+def test_r7_real_date_adjacency_guard_and_called_out_carry_in_exclusion() -> None:
+    """Task 7 (R-7): Carry-in & trailing streak require exact 1-day calendar adjacency and actual worked shift (never CALLED OUT)."""
+    fleet = [
+        VehicleSpec(vehicle_id="101", status="Active", shifts_per_day=2, crew_size=1)
+    ]
+    drivers = [
+        _make_driver("WorkedSat", shift_type="Morning"),
+        _make_driver("CalledOutSat", shift_type="Afternoon"),
+    ]
+    target_cd = CycleDateConfig(week1_start=date(2026, 11, 22), cycle_length_days=14)
+
+    # 1. Adjacent preceding block (2026-11-08 .. 2026-11-21, ending Saturday yesterday):
+    #    WorkedSat worked Fri+Sat (days 12, 13); CalledOutSat worked Fri (12) and CALLED OUT Sat (13).
+    adj_cd = CycleDateConfig(week1_start=date(2026, 11, 8), cycle_length_days=14)
+    adj_lookup: dict[tuple[str, int], tuple[str, str]] = {
+        (d.name, t): ("OFF", "—") for d in drivers for t in range(14)
+    }
+    adj_lookup[("WorkedSat", 12)] = ("Morning", "101")
+    adj_lookup[("WorkedSat", 13)] = ("Morning", "101")
+    adj_lookup[("CalledOutSat", 12)] = ("Afternoon", "101")
+    adj_lookup[("CalledOutSat", 13)] = ("CALLED OUT (Afternoon)", "101")
+    adj_grid = {
+        (12, "101", "Morning"): "WorkedSat",
+        (13, "101", "Morning"): "WorkedSat",
+        (12, "101", "Afternoon"): "CalledOutSat",
+        (13, "101", "Afternoon"): "CALLED OUT: CalledOutSat",
+    }
+    adj_block = _make_schedule_result(
+        fleet, drivers, adj_grid, adj_lookup, cycle_dates=adj_cd
+    )
+
+    state_adj = extract_locked_cycle_state(
+        lock_source=None,
+        fleet=fleet,
+        drivers=drivers,
+        num_days=14,
+        freeze_before_day_idx=0,
+        preceding_block=adj_block,
+        cycle_dates=target_cd,
+    )
+    assert state_adj.prior_cycle_trailing_streak["WorkedSat"] == 2
+    assert state_adj.worked_day_before_cycle["WorkedSat"] == 1
+    assert state_adj.prior_cycle_trailing_streak["CalledOutSat"] == 0
+    assert state_adj.worked_day_before_cycle["CalledOutSat"] == 0
+
+    # 2. Non-adjacent preceding block (2026-11-01 .. 2026-11-14 -> 7-day gap before 2026-11-22!):
+    #    Must NEVER fabricate a trailing streak or carry-in!
+    gap_cd = CycleDateConfig(week1_start=date(2026, 11, 1), cycle_length_days=14)
+    gap_block = _make_schedule_result(
+        fleet, drivers, adj_grid, adj_lookup, cycle_dates=gap_cd
+    )
+    state_gap = extract_locked_cycle_state(
+        lock_source=None,
+        fleet=fleet,
+        drivers=drivers,
+        num_days=14,
+        freeze_before_day_idx=0,
+        preceding_block=gap_block,
+        cycle_dates=target_cd,
+    )
+    assert state_gap.prior_cycle_trailing_streak["WorkedSat"] == 0
+    assert state_gap.worked_day_before_cycle["WorkedSat"] == 0
+
+
+def test_r7_usable_weekly_days_and_scaled_targets_clamp_no_gaps_blocks() -> None:
+    """Task 7 (R-7): Usable unlocked capacity and scaled targets reflect single-block No Gaps feasibility (with carry-in)."""
+    fleet = [
+        VehicleSpec(vehicle_id="101", status="Active", shifts_per_day=2, crew_size=1),
+        VehicleSpec(vehicle_id="102", status="Active", shifts_per_day=2, crew_size=1),
+    ]
+    # WedBlackout: available Mon(1), Tue(2), Thu(4), Fri(5) with require_consecutive_days=True -> max 2/wk!
+    d_wed_gap = _make_driver(
+        "WedBlackout",
+        shift_type="Morning",
+        avail_weekdays=[1, 2, 4, 5],
+        min_wkly=4,
+        max_wkly=5,
+        target_2wk=8,
+        target_w1=4,
+        target_w2=4,
+    )
+    d_wed_gap.require_consecutive_days = True
+    d_wed_gap.hard_min_wkly = 2
+
+    # FriMonRepeat: available Sun(0), Mon(1), Fri(5), Sat(6) with require_consecutive_days=True
+    d_fri_mon = _make_driver(
+        "FriMonRepeat",
+        shift_type="Morning",
+        avail_weekdays=[0, 1, 5, 6],
+        min_wkly=4,
+        max_wkly=4,
+        target_2wk=8,
+        target_w1=4,
+        target_w2=4,
+    )
+    d_fri_mon.require_consecutive_days = True
+    d_fri_mon.hard_min_wkly = 2
+
+    d_fill_rest = _make_driver(
+        "AllWeekHelper",
+        shift_type="Morning",
+        avail_weekdays=[0, 1, 2, 3, 4, 5, 6],
+        min_wkly=3,
+        max_wkly=5,
+        target_2wk=10,
+        target_w1=5,
+        target_w2=5,
+    )
+    drivers = [d_wed_gap, d_fri_mon, d_fill_rest]
+    target_cd = CycleDateConfig(week1_start=date(2026, 11, 22), cycle_length_days=14)
+
+    # Case A: No prior carry-in -> FriMonRepeat capped at 2 in W1 (no wraparound!) and 4 in W2 (via W1 Fri-Sat carry-in);
+    #         WedBlackout capped at 2 in W1 and 2 in W2.
+    from src.ranking_engine import (
+        DriverAttendanceSummary,
+        DriverRankOverride,
+        RankingPolicyConfig,
+        evaluate_driver_rankings,
+        get_default_builtin_metrics,
+    )
+
+    state_no_carry = extract_locked_cycle_state(
+        None, fleet, drivers, 14, 0, cycle_dates=target_cd
+    )
+    snaps = evaluate_driver_rankings(
+        drivers,
+        attendance_by_driver={
+            d.name: DriverAttendanceSummary(
+                driver_name=d.name, total_scheduled_shifts=16
+            )
+            for d in drivers
+        },
+        metrics=get_default_builtin_metrics(),
+        overrides=[
+            DriverRankOverride(
+                driver_name="WedBlackout", manual_rank=1, override_reason="pin"
+            ),
+            DriverRankOverride(
+                driver_name="FriMonRepeat", manual_rank=2, override_reason="pin"
+            ),
+            DriverRankOverride(
+                driver_name="AllWeekHelper", manual_rank=3, override_reason="pin"
+            ),
+        ],
+        policy=RankingPolicyConfig(),
+    )
+    scaled_ranked = compute_crew_aware_scaled_targets(
+        fleet=fleet,
+        drivers=drivers,
+        veh_crew_sizes={"101": 1, "102": 1},
+        locked_state=state_no_carry,
+        num_days=14,
+        cycle_dates=target_cd,
+        ranking_snapshots=snaps,
+        use_rank_priority_mode=True,
+    )
+    assert scaled_ranked["WedBlackout"] == (4, 2, 2)
+    assert scaled_ranked["FriMonRepeat"] == (6, 2, 4)
+
+    scaled_fair = compute_crew_aware_scaled_targets(
+        fleet=fleet,
+        drivers=drivers,
+        veh_crew_sizes={"101": 1, "102": 1},
+        locked_state=state_no_carry,
+        num_days=14,
+        cycle_dates=target_cd,
+        ranking_snapshots=None,
+        use_rank_priority_mode=False,
+    )
+    assert scaled_fair["WedBlackout"] == (4, 2, 2)
+    assert scaled_fair["FriMonRepeat"] == (6, 2, 4)
+
+    # Case B: Genuine real-date carry-in from adjacent prior cycle -> FriMonRepeat gets (8, 4, 4)!
+    adj_cd = CycleDateConfig(week1_start=date(2026, 11, 8), cycle_length_days=14)
+    adj_lookup: dict[tuple[str, int], tuple[str, str]] = {
+        (d.name, t): ("OFF", "—") for d in drivers for t in range(14)
+    }
+    adj_lookup[("FriMonRepeat", 12)] = ("Morning", "101")
+    adj_lookup[("FriMonRepeat", 13)] = ("Morning", "101")
+    adj_block = _make_schedule_result(
+        fleet,
+        drivers,
+        {
+            (12, "101", "Morning"): "FriMonRepeat",
+            (13, "101", "Morning"): "FriMonRepeat",
+        },
+        adj_lookup,
+        cycle_dates=adj_cd,
+    )
+    state_carry = extract_locked_cycle_state(
+        None,
+        fleet,
+        drivers,
+        14,
+        0,
+        preceding_block=adj_block,
+        cycle_dates=target_cd,
+    )
+    scaled_carry = compute_crew_aware_scaled_targets(
+        fleet=fleet,
+        drivers=drivers,
+        veh_crew_sizes={"101": 1, "102": 1},
+        locked_state=state_carry,
+        num_days=14,
+        cycle_dates=target_cd,
+        ranking_snapshots=snaps,
+        use_rank_priority_mode=True,
+    )
+    assert scaled_carry["FriMonRepeat"] == (8, 4, 4)

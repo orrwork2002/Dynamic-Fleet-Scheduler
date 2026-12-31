@@ -72,6 +72,7 @@ from src.schedule_consistency import (
     build_weekday_affinity_profile,
     compute_coverage_snapshot,
     compute_driver_weekly_counts,
+    compute_requirement_limited_shortfalls,
     compute_weekend_rest_slack,
     diff_driver_allocations,
     is_solution_status,
@@ -116,6 +117,92 @@ def _run_cp_sat_stage(
     solver.parameters.random_seed = int(random_seed)
     status = int(solver.Solve(model))
     return status, solver
+
+
+def add_hard_driver_weekend_and_no_gaps_constraints(
+    model: cp_model.CpModel,
+    *,
+    work_by_day: Mapping[int, cp_model.IntVar],
+    drv: DriverProfile,
+    cycle_dates: CycleDateConfig,
+    locked_state: LockedCycleState,
+    var_prefix: str,
+) -> None:
+    """Enforces Decision 1 / R-7 hard weekend-rest and No-Gaps block-start limits for one active driver."""
+    num_days = int(cycle_dates.cycle_length_days)
+    freeze_cutoff = locked_state.freeze_cutoff
+    start_dt = cycle_dates.week1_start
+
+    # 1. Hard min_weekend_days_off per scheduling week (preserving locked historical work without new slack)
+    wknd_off_req = max(0, min(2, int(drv.min_weekend_days_off)))
+    if wknd_off_req > 0:
+        max_wknd_work = 2 - wknd_off_req
+        for wk_start in range(0, num_days, 7):
+            wk_days = range(wk_start, min(wk_start + 7, num_days))
+            wknd_days = [
+                t for t in wk_days if calendar_weekday_idx(start_dt, t) in (0, 6)
+            ]
+            if not wknd_days or not any(t >= freeze_cutoff for t in wknd_days):
+                continue
+            locked_wknd = sum(
+                int(locked_state.locked_driver_work.get((drv.name, t), 0))
+                for t in wknd_days
+                if t < freeze_cutoff
+            )
+            model.add(
+                sum(work_by_day[t] for t in wknd_days)
+                <= max(max_wknd_work, locked_wknd)
+            )
+
+    # 2. Hard require_consecutive_days ("No Gaps"): <= max(1, locked_starts_wk) block starts per week
+    if bool(drv.require_consecutive_days) and num_days > 0:
+        worked_yesterday = (
+            1
+            if int(
+                locked_state.worked_day_before_cycle.get(
+                    drv.name,
+                    1
+                    if int(locked_state.prior_cycle_trailing_streak.get(drv.name, 0))
+                    > 0
+                    else 0,
+                )
+            )
+            > 0
+            else 0
+        )
+        start_vars: dict[int, cp_model.IntVar] = {}
+        for t in range(num_days):
+            st_var = model.new_bool_var(f"{var_prefix}_bstart_t{t}")
+            start_vars[t] = st_var
+            w_t = work_by_day[t]
+            if t == 0:
+                if worked_yesterday == 1:
+                    model.add(st_var == 0)
+                else:
+                    model.add(st_var == w_t)
+            else:
+                prev_w = work_by_day[t - 1]
+                model.add(st_var >= w_t - prev_w)
+                model.add(st_var <= w_t)
+                model.add(st_var <= 1 - prev_w)
+
+        for wk_start in range(0, num_days, 7):
+            wk_days = range(wk_start, min(wk_start + 7, num_days))
+            if not any(t >= freeze_cutoff for t in wk_days):
+                continue
+            locked_starts_wk = 0
+            for t in wk_days:
+                if t >= freeze_cutoff:
+                    break
+                lw_t = int(locked_state.locked_driver_work.get((drv.name, t), 0))
+                prev_lw = (
+                    worked_yesterday
+                    if t == 0
+                    else int(locked_state.locked_driver_work.get((drv.name, t - 1), 0))
+                )
+                if lw_t == 1 and prev_lw == 0:
+                    locked_starts_wk += 1
+            model.add(sum(start_vars[t] for t in wk_days) <= max(1, locked_starts_wk))
 
 
 @dataclass
@@ -317,6 +404,15 @@ def _build_vehicle_free_core_model(
                 model.add(
                     sum(work[(d_idx, t)] for t in range(span_in_cur)) <= rem_allowed
                 )
+
+        add_hard_driver_weekend_and_no_gaps_constraints(
+            model,
+            work_by_day={t: work[(d_idx, t)] for t in range(num_days)},
+            drv=drv,
+            cycle_dates=cycle_dates,
+            locked_state=locked_state,
+            var_prefix=f"vf_d{d_idx}",
+        )
 
         if include_weekend_slack:
             wknd_off_req = max(0, min(2, int(drv.min_weekend_days_off)))
@@ -1284,6 +1380,15 @@ def _solve_stage_3c2_joint_polish(
                     sum(work[(d_idx, t)] for t in range(span_in_cur)) <= rem_allowed
                 )
 
+        add_hard_driver_weekend_and_no_gaps_constraints(
+            model,
+            work_by_day={t: work[(d_idx, t)] for t in range(num_days)},
+            drv=drv,
+            cycle_dates=cycle_dates,
+            locked_state=locked_state,
+            var_prefix=f"c2_d{d_idx}",
+        )
+
         # Personal max_consecutive_days soft penalty (-4_500)
         consec_cap = max(
             1,
@@ -1769,6 +1874,10 @@ def solve_hybrid_staged_consistency(
         violations: tuple[str, ...] = (),
     ) -> tuple[ScheduleResult, ConsistencySolveDiagnostics]:
         total_el = _total_elapsed_now()
+        base_shortfalls = compute_requirement_limited_shortfalls(
+            baseline_res, locked_state=locked_state
+        )
+        baseline_res.requirement_shortfall_notes = base_shortfalls
         logger.warning(
             "Consistency optimization fell back to validated baseline schedule (%s).",
             reason,
@@ -1804,6 +1913,7 @@ def solve_hybrid_staged_consistency(
             coverage_baseline_final=base_final_cov,
             coverage_returned_final=base_final_cov,
             protection_violations=violations,
+            requirement_shortfall_notes=base_shortfalls,
         )
         # Preserve honest status (do not claim OPTIMAL if fallback occurred after a non-optimal stage)
         baseline_res.solve_time_seconds = float(total_el)
@@ -2527,6 +2637,10 @@ def solve_hybrid_staged_consistency(
             violations=verification.violations,
         )
 
+    cand_shortfalls = compute_requirement_limited_shortfalls(
+        candidate_res, locked_state=locked_state
+    )
+    candidate_res.requirement_shortfall_notes = cand_shortfalls
     final_diag = ConsistencySolveDiagnostics(
         consistency_enabled=True,
         kill_switched=False,
@@ -2558,6 +2672,7 @@ def solve_hybrid_staged_consistency(
         coverage_baseline_final=verification.coverage_baseline,
         coverage_returned_final=verification.coverage_candidate,
         protection_violations=(),
+        requirement_shortfall_notes=cand_shortfalls,
     )
     candidate_res.consistency_diagnostics = final_diag
     return candidate_res, final_diag

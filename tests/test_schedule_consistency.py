@@ -995,3 +995,161 @@ def test_f03_status_guard_allows_valid_solved_imported_restored_and_manual_statu
     assert guard is not None, "_reject_non_solution_schedule_status helper must exist"
     guard(valid_status, action="stack")
     guard(valid_status, action="activate")
+
+
+def test_r7_guardrails_and_ranking_audit_enforce_weekend_rest_and_no_gaps_blocks() -> (
+    None
+):
+    """Task 7 (R-7): Independent grid checks reject unlocked weekend-rest and No-Gaps violations while honoring carry-in and frozen exceptions."""
+    from src.mid_cycle_freeze import extract_locked_cycle_state
+    from src.schedule_consistency import _check_hard_schedule_guardrails
+
+    fleet = [
+        VehicleSpec(vehicle_id="101", status="Active", crew_size=1),
+        VehicleSpec(vehicle_id="102", status="Active", crew_size=1),
+    ]
+    d_consec = DriverProfile(
+        name="Rank1NoGaps",
+        shift_type="Morning",
+        status="Active",
+        avail_days_per_wk=4,
+        min_wkly=4,
+        max_wkly=5,
+        hard_min_wkly=2,
+        target_2wk=8,
+        target_w1=4,
+        target_w2=4,
+        available_weekdays=[1, 2, 4, 5],
+        require_consecutive_days=True,
+    )
+    d_wknd = DriverProfile(
+        name="Rank2WkndOff",
+        shift_type="Morning",
+        status="Active",
+        avail_days_per_wk=7,
+        min_wkly=3,
+        max_wkly=5,
+        hard_min_wkly=2,
+        target_2wk=8,
+        target_w1=4,
+        target_w2=4,
+        available_weekdays=[0, 1, 2, 3, 4, 5, 6],
+        min_weekend_days_off=2,
+    )
+    d_fill = DriverProfile(
+        name="FillWkndOff",
+        shift_type="Morning",
+        status="Active",
+        avail_days_per_wk=7,
+        min_wkly=0,
+        max_wkly=3,
+        hard_min_wkly=0,
+        target_2wk=0,
+        target_w1=0,
+        target_w2=0,
+        available_weekdays=[0, 1, 2, 3, 4, 5, 6],
+        min_weekend_days_off=2,
+        is_fill_in=True,
+    )
+    drivers = [d_consec, d_wknd, d_fill]
+    start_dt = date(2026, 11, 22)  # Sunday
+
+    # 1. Split block [Mon, Tue] + [Thu, Fri] (2 starts in W1) and unlocked Saturday on min_weekend_days_off=2 (regular & fill-in) -> rejected!
+    bad_grid = {
+        (1, "101", "Morning"): "Rank1NoGaps",
+        (2, "101", "Morning"): "Rank1NoGaps",
+        (4, "101", "Morning"): "Rank1NoGaps",
+        (5, "101", "Morning"): "Rank1NoGaps",
+        (6, "101", "Morning"): "Rank2WkndOff",
+        (6, "102", "Morning"): "FillWkndOff",
+    }
+    bad_res = _make_simple_schedule(
+        start_dt, drivers=drivers, fleet=fleet, grid=bad_grid
+    )
+    viols = _check_hard_schedule_guardrails(bad_res, bad_res)
+    assert any("Rank1NoGaps" in v and "block start" in v.lower() for v in viols)
+    assert any("Rank2WkndOff" in v and "weekend" in v.lower() for v in viols)
+    assert any("FillWkndOff" in v and "weekend" in v.lower() for v in viols)
+
+    # 2. Compliant 1-block [Mon, Tue] for Rank1NoGaps (2 shifts) while Rank2WkndOff works 4 weekday shifts [Mon..Thu]:
+    #    Guardrails clean AND ranking audit excuses Rank1NoGaps (2 < 4) due to No-Gaps usable weekly cap!
+    good_grid = {
+        (1, "101", "Morning"): "Rank1NoGaps",
+        (2, "101", "Morning"): "Rank1NoGaps",
+        (1, "102", "Morning"): "Rank2WkndOff",
+        (2, "102", "Morning"): "Rank2WkndOff",
+        (3, "102", "Morning"): "Rank2WkndOff",
+        (4, "102", "Morning"): "Rank2WkndOff",
+    }
+    good_res = _make_simple_schedule(
+        start_dt, drivers=drivers, fleet=fleet, grid=good_grid
+    )
+    assert _check_hard_schedule_guardrails(good_res, good_res) == []
+
+    from src.ranking_engine import DriverRankOverride
+
+    att = {
+        d.name: DriverAttendanceSummary(driver_name=d.name, total_scheduled_shifts=16)
+        for d in drivers
+        if not d.is_fill_in
+    }
+    snaps = evaluate_driver_rankings(
+        drivers,
+        attendance_by_driver=att,
+        metrics=get_default_builtin_metrics(),
+        overrides=[
+            DriverRankOverride(
+                driver_name="Rank1NoGaps", manual_rank=1, override_reason="pin"
+            )
+        ],
+        policy=RankingPolicyConfig(),
+    )
+    assert snaps["Rank1NoGaps"].final_shift_rank == 1
+    audit = audit_ranking_and_attendance_compliance(good_res, snaps)
+    assert audit.illegitimate_inversions == ()
+
+    # 3. Repeating Fri-Mon with real-date carry-in passes guardrails, while missing carry-in fails W1 wraparound!
+    d_frimon = DriverProfile(
+        name="FriMon",
+        shift_type="Morning",
+        status="Active",
+        avail_days_per_wk=4,
+        min_wkly=4,
+        max_wkly=4,
+        hard_min_wkly=2,
+        target_2wk=8,
+        target_w1=4,
+        target_w2=4,
+        available_weekdays=[0, 1, 5, 6],
+        require_consecutive_days=True,
+    )
+    frimon_grid = {(t, "101", "Morning"): "FriMon" for t in (0, 1, 5, 6, 7, 8, 12, 13)}
+    frimon_res = _make_simple_schedule(
+        start_dt, drivers=[d_frimon], fleet=fleet, grid=frimon_grid
+    )
+    # Without carry-in: W1 [0,1]+[5,6] has 2 starts -> rejected!
+    no_carry_viols = _check_hard_schedule_guardrails(frimon_res, frimon_res)
+    assert any("FriMon" in v for v in no_carry_viols)
+
+    # With adjacent prior cycle carry-in: W1 start[0]=0, start[5]=1; W2 start[7]=0, start[12]=1 -> 0 violations!
+    prev_res = _make_simple_schedule(
+        date(2026, 11, 8),
+        drivers=[d_frimon],
+        fleet=fleet,
+        grid={(12, "101", "Morning"): "FriMon", (13, "101", "Morning"): "FriMon"},
+    )
+    carry_locked = extract_locked_cycle_state(
+        None,
+        fleet,
+        [d_frimon],
+        14,
+        0,
+        preceding_block=prev_res,
+        cycle_dates=frimon_res.cycle_dates,
+    )
+    assert (
+        _check_hard_schedule_guardrails(
+            frimon_res, frimon_res, locked_state=carry_locked
+        )
+        == []
+    )
