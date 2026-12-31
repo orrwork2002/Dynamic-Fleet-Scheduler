@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Sequence
+from typing import Literal, overload
 
 import pandas as pd
 import streamlit as st
@@ -38,12 +39,15 @@ from src.schedule_consistency import (
     resolve_consistency_reference_blocks,
 )
 from src.schedule_manager import (
+    RankingLoadResult,
     _add_or_update_stacked_schedule_block,
+    _coerce_ranking_load_result,
     _find_stack_window_conflict,
     _get_published_schedule_blocks,
     _load_live_ranking_snapshots_for_solve_async,
     _refresh_session_cache_from_db,
     _resolve_grounded_from_day_idx,
+    _unpack_ranking_load_for_solver,
 )
 from src.serialization import _serialize_schedule_result
 from src.solver import FleetScheduleSolver
@@ -65,15 +69,44 @@ from src.ui.rankings_tab import (
 logger = logging.getLogger(__name__)
 
 
+@overload
 def _load_ranking_snapshots_safe(
     drivers: Sequence[DriverProfile],
     *,
     auth_context: AuthContext,
     db_degraded: bool,
     use_rerun_cache: bool = True,
-) -> dict[str, DriverRankingSnapshot] | None:
-    """Loads live ranking snapshots for previews/solves, degrading gracefully if unavailable."""
+    return_load_result: Literal[False] = False,
+) -> dict[str, DriverRankingSnapshot] | None: ...
+
+
+@overload
+def _load_ranking_snapshots_safe(
+    drivers: Sequence[DriverProfile],
+    *,
+    auth_context: AuthContext,
+    db_degraded: bool,
+    use_rerun_cache: bool = True,
+    return_load_result: Literal[True],
+) -> RankingLoadResult: ...
+
+
+def _load_ranking_snapshots_safe(
+    drivers: Sequence[DriverProfile],
+    *,
+    auth_context: AuthContext,
+    db_degraded: bool,
+    use_rerun_cache: bool = True,
+    return_load_result: bool = False,
+) -> dict[str, DriverRankingSnapshot] | RankingLoadResult | None:
+    """Loads live ranking snapshots for previews (graceful) or solves (`return_load_result=True`)."""
     if db_degraded:
+        if return_load_result:
+            return RankingLoadResult(
+                policy_enabled=None,
+                snapshots=None,
+                error="Database is currently in degraded mode; ranking data unavailable.",
+            )
         return None
     memo = st.session_state.get("_ranking_rerun_memo") if use_rerun_cache else None
     cache_key = (
@@ -84,6 +117,13 @@ def _load_ranking_snapshots_safe(
     if isinstance(memo, dict) and cache_key in memo:
         return memo[cache_key]
     try:
+        if return_load_result:
+            raw_res = run_async(
+                _load_live_ranking_snapshots_for_solve_async(
+                    drivers, auth_context=auth_context, return_load_result=True
+                )
+            )
+            return _coerce_ranking_load_result(raw_res)
         result = run_async(
             _load_live_ranking_snapshots_for_solve_async(
                 drivers, auth_context=auth_context
@@ -100,6 +140,10 @@ def _load_ranking_snapshots_safe(
         RuntimeError,
     ) as exc:
         logger.warning("Ranking snapshots unavailable in Control Panel: %s", exc)
+        if return_load_result:
+            return RankingLoadResult(
+                policy_enabled=None, snapshots=None, error=str(exc)
+            )
         return None
 
 
@@ -498,15 +542,23 @@ def _render_control_panel_tab(
                     published_now,
                     archive_snapshots_map=st.session_state.get("archive_snapshots_map"),
                 )
-                stack_ranking_snapshots = (
-                    _load_ranking_snapshots_safe(
-                        new_drivers,
-                        auth_context=auth_ctx,
-                        db_degraded=db_degraded,
-                        use_rerun_cache=False,
+                stack_rank_load = (
+                    _coerce_ranking_load_result(
+                        _load_ranking_snapshots_safe(
+                            new_drivers,
+                            auth_context=auth_ctx,
+                            db_degraded=db_degraded,
+                            use_rerun_cache=False,
+                            return_load_result=True,
+                        )
                     )
                     if bool(st.session_state.config.use_rank_priority_mode)
                     else None
+                )
+                stack_ranking_snapshots, stack_policy_off, stack_ranking_err = (
+                    _unpack_ranking_load_for_solver(
+                        st.session_state.config, stack_rank_load
+                    )
                 )
                 stack_solver = FleetScheduleSolver(
                     fleet=new_fleet,
@@ -518,6 +570,8 @@ def _render_control_panel_tab(
                     preceding_published_block=preceding_block,
                     ranking_snapshots=stack_ranking_snapshots,
                     consistency_reference_blocks=stack_consistency_refs,
+                    ranking_policy_disabled=stack_policy_off,
+                    ranking_load_error=stack_ranking_err,
                 )
                 solved_stk = stack_solver.solve(anchor_to_reference=anchor_ref)
                 if not is_solution_status(solved_stk.status):
@@ -547,15 +601,23 @@ def _render_control_panel_tab(
                     published_now,
                     archive_snapshots_map=st.session_state.get("archive_snapshots_map"),
                 )
-                draft_ranking_snapshots = (
-                    _load_ranking_snapshots_safe(
-                        new_drivers,
-                        auth_context=auth_ctx,
-                        db_degraded=db_degraded,
-                        use_rerun_cache=False,
+                draft_rank_load = (
+                    _coerce_ranking_load_result(
+                        _load_ranking_snapshots_safe(
+                            new_drivers,
+                            auth_context=auth_ctx,
+                            db_degraded=db_degraded,
+                            use_rerun_cache=False,
+                            return_load_result=True,
+                        )
                     )
                     if bool(st.session_state.config.use_rank_priority_mode)
                     else None
+                )
+                draft_ranking_snapshots, draft_policy_off, draft_ranking_err = (
+                    _unpack_ranking_load_for_solver(
+                        st.session_state.config, draft_rank_load
+                    )
                 )
                 draft_solver = FleetScheduleSolver(
                     fleet=new_fleet,
@@ -567,6 +629,8 @@ def _render_control_panel_tab(
                     preceding_published_block=preceding_block,
                     ranking_snapshots=draft_ranking_snapshots,
                     consistency_reference_blocks=draft_consistency_refs,
+                    ranking_policy_disabled=draft_policy_off,
+                    ranking_load_error=draft_ranking_err,
                 )
                 solved_d = draft_solver.solve(anchor_to_reference=anchor_ref)
                 if not is_solution_status(solved_d.status):

@@ -70,6 +70,7 @@ from src.models import (
 )
 from src.ranking_engine import DriverRankingSnapshot
 from src.schedule_consistency import (
+    STATUS_RANKING_UNAVAILABLE,
     ConsistencyComparisonMetrics,
     ConsistencySolveDiagnostics,
     compute_consistency_comparison,
@@ -397,6 +398,8 @@ class FleetScheduleSolver:
         preceding_published_block: ScheduleResult | None = None,
         ranking_snapshots: Mapping[str, DriverRankingSnapshot] | None = None,
         consistency_reference_blocks: Sequence[ScheduleResult] | None = None,
+        ranking_policy_disabled: bool = False,
+        ranking_load_error: str | None = None,
     ):
         raw_fleet = (
             list(fleet)
@@ -448,6 +451,10 @@ class FleetScheduleSolver:
         )
         self.ranking_snapshots: dict[str, DriverRankingSnapshot] | None = (
             dict(ranking_snapshots) if ranking_snapshots is not None else None
+        )
+        self.ranking_policy_disabled: bool = bool(ranking_policy_disabled)
+        self.ranking_load_error: str | None = (
+            str(ranking_load_error) if ranking_load_error else None
         )
         self.last_consistency_diagnostics: ConsistencySolveDiagnostics | None = None
 
@@ -925,6 +932,40 @@ class FleetScheduleSolver:
             or getattr(self, "_config", None)
             or st.session_state.get("config", SolverConfig())
         )
+        ranking_load_err = getattr(self, "ranking_load_error", None)
+        if bool(config.use_rank_priority_mode) and ranking_load_err:
+            logger.warning(
+                "Solver aborted closed (%s) due to ranking load error: %s",
+                STATUS_RANKING_UNAVAILABLE,
+                ranking_load_err,
+            )
+            diag_err: ConsistencySolveDiagnostics | None = None
+            if bool(config.enable_schedule_consistency):
+                diag_err = ConsistencySolveDiagnostics(
+                    consistency_enabled=True,
+                    kill_switched=False,
+                    rank_mode_active=False,
+                    baseline_status="SKIPPED",
+                    total_runtime_seconds=0.0,
+                    fallback_triggered=False,
+                    fallback_reason=str(ranking_load_err),
+                    protection_violations=(str(ranking_load_err),),
+                )
+            self.last_consistency_diagnostics = diag_err
+            return ScheduleResult(
+                status=STATUS_RANKING_UNAVAILABLE,
+                objective_value=0.0,
+                solve_time_seconds=0.0,
+                fleet=fleet,
+                system_params=sys_params,
+                cycle_dates=cycle_dates,
+                driver_profiles=drivers,
+                assignments=[],
+                grid_lookup={},
+                driver_lookup={},
+                config=config,
+                consistency_diagnostics=diag_err,
+            )
         prev_result: ScheduleResult | None = getattr(
             self, "previous_result", None
         ) or getattr(self, "_previous_result", None)
@@ -1062,12 +1103,15 @@ class FleetScheduleSolver:
             if ranking_snapshots is not None
             else getattr(self, "ranking_snapshots", None)
         )
+        policy_disabled = bool(getattr(self, "ranking_policy_disabled", False))
         snap_lookup = (
             _build_ranking_snapshot_lookup(raw_snapshots)
-            if (config.use_rank_priority_mode and raw_snapshots)
+            if (config.use_rank_priority_mode and not policy_disabled and raw_snapshots)
             else {}
         )
-        rank_mode_active = bool(config.use_rank_priority_mode and snap_lookup)
+        rank_mode_active = bool(
+            config.use_rank_priority_mode and not policy_disabled and snap_lookup
+        )
         rank_pos_by_driver: dict[str, tuple[int, int]] = {}
         rank_shift_bonus_by_driver: dict[str, int] = {}
         if rank_mode_active:
@@ -2229,12 +2273,17 @@ class FleetScheduleSolver:
             if not ref_blocks and preceding_block is not None:
                 ref_blocks = [preceding_block]
 
+            consistency_cfg = config
+            if policy_disabled and bool(config.use_rank_priority_mode):
+                consistency_cfg = deepcopy(config)
+                consistency_cfg.use_rank_priority_mode = False
+
             res_consistent, diag = solve_hybrid_staged_consistency(
                 fleet=fleet,
                 drivers=drivers,
                 sys_params=sys_params,
                 cycle_dates=cycle_dates,
-                config=config,
+                config=consistency_cfg,
                 prev_result=prev_result,
                 locked_state=locked_state,
                 seats_by_veh_day=seats_by_veh_day,
@@ -2242,7 +2291,7 @@ class FleetScheduleSolver:
                 drv_qualified=drv_qualified,
                 drv_fill_in=drv_fill_in,
                 any_two_person_active=any_two_person_active,
-                raw_snapshots=raw_snapshots,
+                raw_snapshots=None if policy_disabled else raw_snapshots,
                 rank_pos_by_driver=rank_pos_by_driver,
                 rank_shift_bonus_by_driver=rank_shift_bonus_by_driver,
                 scaled_targets=scaled_targets,
@@ -2254,6 +2303,7 @@ class FleetScheduleSolver:
                 run_pass2_fill_in=_run_pass2_fill_in_on_grid,
                 precomputed_baseline_bundle=_precomputed_baseline_bundle,
             )
+            res_consistent.config = config
             self.last_consistency_diagnostics = diag
             return res_consistent
 

@@ -14,6 +14,7 @@ import streamlit as st
 from sqlalchemy import and_, delete, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
@@ -29,6 +30,7 @@ from src.database import (
     ActiveScheduleMetadataORM,
     AssignmentRecordORM,
     CycleDateConfigORM,
+    DatabaseConfigurationError,
     DriverAvailableWeekdayORM,
     DriverPreferredVehicleORM,
     DriverProfileORM,
@@ -1136,6 +1138,8 @@ async def _persist_and_sync_state_async(
     solved_res: ScheduleResult | None = None
     if re_solve:
         ranking_snapshots: dict[str, DriverRankingSnapshot] | None = None
+        ranking_policy_disabled = False
+        ranking_load_error: str | None = None
         preceding_published_block: ScheduleResult | None = None
         consistency_reference_blocks: list[ScheduleResult] = []
         # Short read-only session to snapshot prior assignments/metadata/history, then CLOSE before solve
@@ -1311,16 +1315,33 @@ async def _persist_and_sync_state_async(
             )
 
             if bool(target_config.use_rank_priority_mode):
-                ranking_policy = await _execute_get_ranking_policy(
-                    read_session, auth_context=ctx, seed_if_missing=False
-                )
-                if ranking_policy.enabled:
-                    ranking_snapshots = await compute_live_ranking_snapshots_db(
-                        read_session,
-                        target_drivers,
-                        auth_context=ctx,
-                        policy_override=ranking_policy,
+                try:
+                    ranking_policy = await _execute_get_ranking_policy(
+                        read_session, auth_context=ctx, seed_if_missing=False
                     )
+                    if not ranking_policy.enabled:
+                        ranking_policy_disabled = True
+                        ranking_snapshots = None
+                    else:
+                        ranking_snapshots = await compute_live_ranking_snapshots_db(
+                            read_session,
+                            target_drivers,
+                            auth_context=ctx,
+                            policy_override=ranking_policy,
+                        )
+                except (
+                    SQLAlchemyError,
+                    DatabaseConfigurationError,
+                    OSError,
+                    TimeoutError,
+                    RuntimeError,
+                ) as exc:
+                    logger.warning(
+                        "Failed to load live ranking policy/snapshots during re-solve: %s",
+                        exc,
+                    )
+                    ranking_snapshots = None
+                    ranking_load_error = str(exc)
 
         # DB session is now CLOSED; execute CPU-bound CP-SAT solve off the async event loop
         is_roll_forward = (
@@ -1353,6 +1374,8 @@ async def _persist_and_sync_state_async(
             preceding_published_block=preceding_published_block,
             ranking_snapshots=ranking_snapshots,
             consistency_reference_blocks=consistency_reference_blocks,
+            ranking_policy_disabled=ranking_policy_disabled,
+            ranking_load_error=ranking_load_error,
         )
         solved_res = await asyncio.to_thread(
             solver.solve, anchor_to_reference=anchor_ref

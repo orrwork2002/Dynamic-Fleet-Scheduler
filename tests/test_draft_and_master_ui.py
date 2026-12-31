@@ -2589,7 +2589,6 @@ def test_f03_initialize_new_draft_rejects_failed_immediate_solve(
     from src.database import (
         DRAFT_SANDBOX_META_ID,
         ActiveScheduleMetadataORM,
-        RankingPolicyConfigORM,
     )
     from src.schedule_consistency import STATUS_RANKING_UNAVAILABLE
 
@@ -2607,9 +2606,10 @@ def test_f03_initialize_new_draft_rejects_failed_immediate_solve(
 
     existing_draft_marker = {"preserved_draft": "VALID_EXISTING_DRAFT"}
 
+    from sqlalchemy import text
+
     async def _seed_db() -> None:
         async with factory() as sess:
-            sess.add(RankingPolicyConfigORM(id=1, enabled=False))
             sess.add(
                 ActiveScheduleMetadataORM(
                     id=DRAFT_SANDBOX_META_ID,
@@ -2620,6 +2620,7 @@ def test_f03_initialize_new_draft_rejects_failed_immediate_solve(
                     driver_lookup_serialized={},
                 )
             )
+            await sess.execute(text("DROP TABLE ranking_policy_configs"))
             await sess.commit()
 
     asyncio.run(_seed_db())
@@ -2686,7 +2687,7 @@ def test_f03_initialize_new_draft_rejects_failed_immediate_solve(
     monkeypatch.setattr(sp_mod, "init_db", _noop_init)
     monkeypatch.setattr(sp_mod, "run_async", lambda coro: asyncio.run(coro))
 
-    # 1. Real SQLite DB ranking policy disabled -> RANKING_UNAVAILABLE -> ValueError; id=2 draft preserved
+    # 1. Real SQLite DB ranking load failure -> RANKING_UNAVAILABLE -> ValueError; id=2 draft preserved
     with pytest.raises(ValueError, match=STATUS_RANKING_UNAVAILABLE):
         draft_mod._initialize_new_draft_result(
             mode="next_block",

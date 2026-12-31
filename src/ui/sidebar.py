@@ -43,13 +43,16 @@ from src.schedule_consistency import (
     resolve_consistency_reference_blocks,
 )
 from src.schedule_manager import (
+    RankingLoadResult,
     _add_or_update_stacked_schedule_block,
     _apply_imported_excel_schedule,
+    _coerce_ranking_load_result,
     _get_published_schedule_blocks,
     _load_live_ranking_snapshots_for_solve_async,
     _reconcile_driver_profiles_with_active_roster,
     _refresh_session_cache_from_db,
     _resolve_grounded_from_day_idx,
+    _unpack_ranking_load_for_solver,
 )
 from src.serialization import (
     _deserialize_schedule_result,
@@ -548,15 +551,41 @@ def render_sidebar(
                                     ),
                                 )
                             )
-                            draft_ranking_snapshots = (
-                                run_async(
-                                    _load_live_ranking_snapshots_for_solve_async(
-                                        base_for_draft.driver_profiles,
-                                        auth_context=auth_ctx,
+                            draft_rank_load: RankingLoadResult | None = None
+                            if bool(updated_cfg.use_rank_priority_mode):
+                                try:
+                                    raw_sb_rank = run_async(
+                                        _load_live_ranking_snapshots_for_solve_async(
+                                            base_for_draft.driver_profiles,
+                                            auth_context=auth_ctx,
+                                            return_load_result=True,
+                                        )
                                     )
-                                )
-                                if bool(updated_cfg.use_rank_priority_mode)
-                                else None
+                                    draft_rank_load = _coerce_ranking_load_result(
+                                        raw_sb_rank
+                                    )
+                                except (
+                                    SQLAlchemyError,
+                                    DatabaseConfigurationError,
+                                    OSError,
+                                    TimeoutError,
+                                    RuntimeError,
+                                ) as exc:
+                                    logger.warning(
+                                        "Ranking snapshots unavailable in Sidebar draft solve: %s",
+                                        exc,
+                                    )
+                                    draft_rank_load = RankingLoadResult(
+                                        policy_enabled=None,
+                                        snapshots=None,
+                                        error=str(exc),
+                                    )
+                            (
+                                draft_ranking_snapshots,
+                                draft_policy_off,
+                                draft_ranking_err,
+                            ) = _unpack_ranking_load_for_solver(
+                                updated_cfg, draft_rank_load
                             )
                             prev_ref_for_draft = (
                                 base_for_draft
@@ -581,6 +610,8 @@ def render_sidebar(
                                 preceding_published_block=preceding_blk,
                                 ranking_snapshots=draft_ranking_snapshots,
                                 consistency_reference_blocks=draft_consistency_refs,
+                                ranking_policy_disabled=draft_policy_off,
+                                ranking_load_error=draft_ranking_err,
                             )
                             solved_draft = solver.solve(anchor_to_reference=anchor_ref)
                             if not is_solution_status(solved_draft.status):

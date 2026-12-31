@@ -6,7 +6,7 @@ import re
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from datetime import date, datetime, timedelta
-from typing import Any, cast
+from typing import Any, Literal, cast, overload
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -61,6 +61,7 @@ from src.models import (
 )
 from src.ranking_engine import DriverRankingSnapshot
 from src.schedule_consistency import (
+    STATUS_RANKING_UNAVAILABLE,
     ConsistencyComparisonMetrics,
     ConsistencySolveDiagnostics,
     is_solution_status,
@@ -74,12 +75,15 @@ from src.schedule_diff import (
     compute_schedule_diff,
 )
 from src.schedule_manager import (
+    RankingLoadResult,
     _activate_schedule_result_as_primary,
     _add_or_update_stacked_schedule_block,
+    _coerce_ranking_load_result,
     _get_published_schedule_blocks,
     _load_live_ranking_snapshots_for_solve_async,
     _reconcile_driver_profiles_with_active_roster,
     _refresh_session_cache_from_db,
+    _unpack_ranking_load_for_solver,
     build_next_block_schedule_for_stack,
 )
 from src.serialization import (
@@ -305,15 +309,44 @@ def _default_grounding_day_label(
     return FULL_CYCLE_GROUNDING_OPTION
 
 
+@overload
 def _load_ranking_snapshots_safe(
     drivers: Sequence[DriverProfile],
     *,
     auth_context: AuthContext,
     db_degraded: bool,
     use_rerun_cache: bool = True,
-) -> dict[str, DriverRankingSnapshot] | None:
-    """Loads live ranking snapshots for Draft previews/solves, degrading gracefully if unavailable."""
+    return_load_result: Literal[False] = False,
+) -> dict[str, DriverRankingSnapshot] | None: ...
+
+
+@overload
+def _load_ranking_snapshots_safe(
+    drivers: Sequence[DriverProfile],
+    *,
+    auth_context: AuthContext,
+    db_degraded: bool,
+    use_rerun_cache: bool = True,
+    return_load_result: Literal[True],
+) -> RankingLoadResult: ...
+
+
+def _load_ranking_snapshots_safe(
+    drivers: Sequence[DriverProfile],
+    *,
+    auth_context: AuthContext,
+    db_degraded: bool,
+    use_rerun_cache: bool = True,
+    return_load_result: bool = False,
+) -> dict[str, DriverRankingSnapshot] | RankingLoadResult | None:
+    """Loads live ranking snapshots for Draft previews (graceful) or solves (`return_load_result=True`)."""
     if db_degraded:
+        if return_load_result:
+            return RankingLoadResult(
+                policy_enabled=None,
+                snapshots=None,
+                error="Database is currently in degraded mode; ranking data unavailable.",
+            )
         return None
     memo = st.session_state.get("_ranking_rerun_memo") if use_rerun_cache else None
     cache_key = (
@@ -324,6 +357,13 @@ def _load_ranking_snapshots_safe(
     if isinstance(memo, dict) and cache_key in memo:
         return memo[cache_key]
     try:
+        if return_load_result:
+            raw_res = run_async(
+                _load_live_ranking_snapshots_for_solve_async(
+                    drivers, auth_context=auth_context, return_load_result=True
+                )
+            )
+            return _coerce_ranking_load_result(raw_res)
         result = run_async(
             _load_live_ranking_snapshots_for_solve_async(
                 drivers, auth_context=auth_context
@@ -340,6 +380,10 @@ def _load_ranking_snapshots_safe(
         RuntimeError,
     ) as exc:
         logger.warning("Ranking snapshots unavailable in Draft Sandbox: %s", exc)
+        if return_load_result:
+            return RankingLoadResult(
+                policy_enabled=None, snapshots=None, error=str(exc)
+            )
         return None
 
 
@@ -1030,16 +1074,31 @@ def _render_consistency_shadow_comparison_section(
         )
         if run_shadow:
             try:
-                shadow_ranking_snaps = (
-                    _load_ranking_snapshots_safe(
-                        draft_res.driver_profiles,
-                        auth_context=ctx,
-                        db_degraded=db_degraded,
-                        use_rerun_cache=False,
+                shadow_rank_load = (
+                    _coerce_ranking_load_result(
+                        _load_ranking_snapshots_safe(
+                            draft_res.driver_profiles,
+                            auth_context=ctx,
+                            db_degraded=db_degraded,
+                            use_rerun_cache=False,
+                            return_load_result=True,
+                        )
                     )
                     if bool(draft_res.config.use_rank_priority_mode)
                     else None
                 )
+                shadow_ranking_snaps, shadow_policy_off, shadow_rank_err = (
+                    _unpack_ranking_load_for_solver(draft_res.config, shadow_rank_load)
+                )
+                if shadow_rank_err:
+                    st.error(
+                        f"Shadow comparison aborted ({STATUS_RANKING_UNAVAILABLE}): {shadow_rank_err}"
+                    )
+                    return
+                shadow_cfg = draft_res.config
+                if shadow_policy_off and bool(shadow_cfg.use_rank_priority_mode):
+                    shadow_cfg = deepcopy(draft_res.config)
+                    shadow_cfg.use_rank_priority_mode = False
                 shadow_preceding = find_immediately_preceding_published_block(
                     draft_cd, published_blocks
                 )
@@ -1061,7 +1120,7 @@ def _render_consistency_shadow_comparison_section(
                     drivers=draft_res.driver_profiles,
                     system_params=draft_res.system_params,
                     cycle_dates=draft_cd,
-                    config=draft_res.config,
+                    config=shadow_cfg,
                     previous_result=shadow_prev,
                     preceding_published_block=shadow_preceding,
                     consistency_reference_blocks=shadow_refs,
@@ -2604,15 +2663,21 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
 
             solve_failed_msg: str | None = None
             if solve_draft_now:
-                draft_ranking_snapshots = (
-                    _load_ranking_snapshots_safe(
-                        new_d_drivers,
-                        auth_context=auth_ctx,
-                        db_degraded=db_degraded,
-                        use_rerun_cache=False,
+                draft_rank_load = (
+                    _coerce_ranking_load_result(
+                        _load_ranking_snapshots_safe(
+                            new_d_drivers,
+                            auth_context=auth_ctx,
+                            db_degraded=db_degraded,
+                            use_rerun_cache=False,
+                            return_load_result=True,
+                        )
                     )
                     if bool(new_d_cfg.use_rank_priority_mode)
                     else None
+                )
+                draft_ranking_snapshots, draft_policy_off, draft_ranking_err = (
+                    _unpack_ranking_load_for_solver(new_d_cfg, draft_rank_load)
                 )
                 draft_preceding_blk = find_immediately_preceding_published_block(
                     preview_draft_cd, published
@@ -2645,6 +2710,8 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
                     preceding_published_block=draft_preceding_blk,
                     ranking_snapshots=draft_ranking_snapshots,
                     consistency_reference_blocks=draft_consistency_refs,
+                    ranking_policy_disabled=draft_policy_off,
+                    ranking_load_error=draft_ranking_err,
                 )
                 solved_draft = solver.solve(anchor_to_reference=False)
                 if not is_solution_status(solved_draft.status):

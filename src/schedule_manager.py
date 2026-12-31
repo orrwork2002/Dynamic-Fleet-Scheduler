@@ -7,8 +7,9 @@ import logging
 import re
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
+from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
-from typing import Any
+from typing import Any, Literal, overload
 
 import streamlit as st
 from sqlalchemy import and_, delete, select, update
@@ -572,11 +573,77 @@ def _find_stack_window_conflict(
     return _format_stack_window_conflict(stack_cd, primary_cd, stacked_windows)
 
 
+@dataclass(frozen=True)
+class RankingLoadResult:
+    """Typed outcome of loading live DB ranking policy & snapshots for a solve (`D-013c` / `F-09`)."""
+
+    policy_enabled: bool | None
+    snapshots: dict[str, DriverRankingSnapshot] | None = None
+    error: str | None = None
+
+    @property
+    def is_deliberately_disabled(self) -> bool:
+        return self.policy_enabled is False and self.error is None
+
+    @property
+    def is_unavailable_error(self) -> bool:
+        return self.error is not None or self.policy_enabled is None
+
+
+def _coerce_ranking_load_result(
+    raw: Mapping[str, DriverRankingSnapshot] | RankingLoadResult | None,
+) -> RankingLoadResult:
+    """Normalizes both typed `RankingLoadResult` and legacy `Mapping | None` test doubles."""
+    if isinstance(raw, RankingLoadResult):
+        return raw
+    if isinstance(raw, Mapping):
+        return RankingLoadResult(policy_enabled=True, snapshots=dict(raw))
+    return RankingLoadResult(policy_enabled=False, snapshots=None)
+
+
+def _unpack_ranking_load_for_solver(
+    config: SolverConfig,
+    load_result: RankingLoadResult | None,
+) -> tuple[dict[str, DriverRankingSnapshot] | None, bool, str | None]:
+    """Returns `(ranking_snapshots, ranking_policy_disabled, ranking_load_error)` without mutating `config`."""
+    if not bool(config.use_rank_priority_mode):
+        return None, False, None
+    if load_result is None or load_result.is_unavailable_error:
+        err_msg = (
+            load_result.error
+            if (load_result is not None and load_result.error)
+            else "Ranking policy or snapshots could not be loaded from database."
+        )
+        return None, False, err_msg
+    if load_result.is_deliberately_disabled:
+        return None, True, None
+    return load_result.snapshots, False, None
+
+
+@overload
 async def _load_live_ranking_snapshots_for_solve_async(
     drivers: Sequence[DriverProfile],
     *,
     auth_context: AuthContext,
-) -> dict[str, DriverRankingSnapshot] | None:
+    return_load_result: Literal[False] = False,
+) -> dict[str, DriverRankingSnapshot] | None: ...
+
+
+@overload
+async def _load_live_ranking_snapshots_for_solve_async(
+    drivers: Sequence[DriverProfile],
+    *,
+    auth_context: AuthContext,
+    return_load_result: Literal[True],
+) -> RankingLoadResult: ...
+
+
+async def _load_live_ranking_snapshots_for_solve_async(
+    drivers: Sequence[DriverProfile],
+    *,
+    auth_context: AuthContext,
+    return_load_result: bool = False,
+) -> dict[str, DriverRankingSnapshot] | None | RankingLoadResult:
     """Loads live DB ranking snapshots for a Manager solve, respecting `D-013c` `policy.enabled`."""
     await init_db()
     async with get_db_session() as session:
@@ -584,13 +651,18 @@ async def _load_live_ranking_snapshots_for_solve_async(
             session, auth_context=auth_context, seed_if_missing=False
         )
         if not policy.enabled:
+            if return_load_result:
+                return RankingLoadResult(policy_enabled=False, snapshots=None)
             return None
-        return await compute_live_ranking_snapshots_db(
+        snaps = await compute_live_ranking_snapshots_db(
             session,
             drivers,
             auth_context=auth_context,
             policy_override=policy,
         )
+        if return_load_result:
+            return RankingLoadResult(policy_enabled=True, snapshots=snaps)
+        return snaps
 
 
 def build_next_block_schedule_for_stack(
@@ -727,22 +799,40 @@ def build_next_block_schedule_for_stack(
             resolved_consistency_refs = [preceding_block]
 
     resolved_ranking_snapshots: dict[str, DriverRankingSnapshot] | None = None
+    ranking_policy_disabled = False
+    ranking_load_error: str | None = None
     if bool(src_cfg.use_rank_priority_mode):
         if ranking_snapshots is not None:
             resolved_ranking_snapshots = dict(ranking_snapshots)
         else:
             try:
-                resolved_ranking_snapshots = run_async(
+                raw_rank_load = run_async(
                     _load_live_ranking_snapshots_for_solve_async(
-                        draft_drivers, auth_context=ctx
+                        draft_drivers,
+                        auth_context=ctx,
+                        return_load_result=True,
                     )
                 )
-            except (SQLAlchemyError, DatabaseConfigurationError) as exc:
+                rank_load = _coerce_ranking_load_result(raw_rank_load)
+            except (
+                SQLAlchemyError,
+                DatabaseConfigurationError,
+                OSError,
+                TimeoutError,
+                RuntimeError,
+            ) as exc:
                 logger.warning(
                     "Unable to load live DB ranking snapshots for stack solve: %s",
                     exc,
                 )
-                resolved_ranking_snapshots = None
+                rank_load = RankingLoadResult(
+                    policy_enabled=None, snapshots=None, error=str(exc)
+                )
+            (
+                resolved_ranking_snapshots,
+                ranking_policy_disabled,
+                ranking_load_error,
+            ) = _unpack_ranking_load_for_solver(src_cfg, rank_load)
 
     solver = FleetScheduleSolver(
         fleet=draft_fleet,
@@ -754,6 +844,8 @@ def build_next_block_schedule_for_stack(
         preceding_published_block=preceding_block,
         ranking_snapshots=resolved_ranking_snapshots,
         consistency_reference_blocks=resolved_consistency_refs,
+        ranking_policy_disabled=ranking_policy_disabled,
+        ranking_load_error=ranking_load_error,
     )
     return solver.solve(anchor_to_reference=False)
 

@@ -1682,12 +1682,12 @@ async def test_persist_and_sync_passes_history_and_preserves_db_on_ranking_failu
 
     monkeypatch.setattr(FleetScheduleSolver, "__init__", _spy_init)
 
-    # First: disable ranking policy so `ranking_snapshots=None` while `use_rank_priority_mode=True`
-    # and `enable_schedule_consistency=True` -> Amendment #2 fails closed with ZERO DB overwrite!
+    # First: drop ranking_policy_configs to trigger a real DB ranking load failure while
+    # `use_rank_priority_mode=True` and `enable_schedule_consistency=True` -> fails closed with ZERO DB overwrite!
+    from sqlalchemy import text
+
     async with factory() as session:
-        pol = await session.get(RankingPolicyConfigORM, 1)
-        assert pol is not None
-        pol.enabled = False
+        await session.execute(text("DROP TABLE ranking_policy_configs"))
         await session.commit()
 
     mgr_ctx = AuthContext.manager("mgr@example.com")
@@ -1916,11 +1916,12 @@ async def test_f02_failed_live_resolve_ranking_unavailable_leaves_db_untouched(
     orig_driver_notes = drivers[0].custom_notes or ""
     orig_id5_payload = {"vehicle_crew_sizes": {v.vehicle_id: 1 for v in fleet}}
 
+    from sqlalchemy import text
+
     async with factory() as session:
         session.add(SystemConstraintParamsORM.from_domain(SystemConstraintParams()))
         session.add(CycleDateConfigORM.from_domain(c2_cd))
         session.add(SolverConfigORM.from_domain(orig_cfg))
-        session.add(RankingPolicyConfigORM(id=1, enabled=False))
         for idx, v in enumerate(fleet):
             session.add(VehicleSpecORM.from_domain(v, display_order=idx))
         await session.flush()
@@ -1959,6 +1960,7 @@ async def test_f02_failed_live_resolve_ranking_unavailable_leaves_db_untouched(
                 driver_lookup_serialized={},
             )
         )
+        await session.execute(text("DROP TABLE ranking_policy_configs"))
         await session.commit()
 
     edited_fleet = deepcopy(fleet)
@@ -2894,3 +2896,155 @@ def test_f23_unset_and_false_env_fail_closed_on_live_routes_while_shadow_allowed
     assert enabled_res.consistency_diagnostics is not None
     assert enabled_res.consistency_diagnostics.kill_switched is False
     assert enabled_res.consistency_diagnostics.stage3b_status != "SKIPPED"
+
+
+# ==============================================================================
+# TASK 5 (F-09 / D-013c / A3) — POLICY-OFF LEGACY PARITY VS DB/READ FAILURE
+# ==============================================================================
+
+
+@pytest.mark.asyncio
+async def test_f09_d013c_policy_disabled_runs_legacy_consistency_while_db_error_fails_closed(
+    consistency_sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Task 5 (F-09 / D-013c / R-3):
+    1. Confirmed deliberate `ranking_policy.enabled=False` solves cleanly in Legacy Fair-Share
+       consistency without mutating persisted `SolverConfig.use_rank_priority_mode=True`.
+    2. Real DB ranking load errors fail closed as `RANKING_UNAVAILABLE` with zero DB writes
+       (both when consistency is ON and when consistency is OFF).
+    """
+    from sqlalchemy import text
+
+    from src.schedule_manager import build_next_block_schedule_for_stack
+    from src.state_persistence import _persist_and_sync_state_async
+
+    monkeypatch.setenv("SCHEDULE_CONSISTENCY_ENABLED", "true")
+    _, factory = consistency_sqlite_env
+    mgr_ctx = AuthContext.manager("mgr@example.com", passcode_version=1)
+
+    fleet, drivers, _ = _standard_fixture(active_vans=3)
+    c1_cd = CycleDateConfig(week1_start=date(2026, 11, 8))
+    c2_cd = CycleDateConfig(week1_start=date(2026, 11, 22))
+    cfg_rank_cons = SolverConfig(
+        time_limit_seconds=4.0,
+        use_rank_priority_mode=True,
+        enable_schedule_consistency=True,
+    )
+    crew_map = {v.vehicle_id: 1 for v in fleet}
+    qual_map = {d.name: False for d in drivers}
+
+    # Seed explicit RankingPolicyConfigORM(id=1, enabled=False)
+    async with factory() as seed_sess:
+        seed_sess.add(RankingPolicyConfigORM(id=1, enabled=False))
+        await seed_sess.commit()
+
+    # 1. Live solve via `_persist_and_sync_state_async` solves cleanly in Legacy Fair-Share consistency
+    live_res = await _persist_and_sync_state_async(
+        re_solve=True,
+        anchor_ref=False,
+        target_fleet=fleet,
+        target_drivers=drivers,
+        target_sys_params=SystemConstraintParams(),
+        target_cycle_dates=c1_cd,
+        target_config=cfg_rank_cons,
+        updated_crew_sizes=crew_map,
+        updated_driver_qual=qual_map,
+        auth_context=mgr_ctx,
+        session_factory=factory,
+    )
+    assert live_res is not None
+    assert is_solution_status(live_res.status), (
+        f"Expected solution, got {live_res.status}"
+    )
+    assert live_res.consistency_diagnostics is not None
+    assert live_res.consistency_diagnostics.kill_switched is False
+    assert live_res.consistency_diagnostics.rank_mode_active is False
+    assert live_res.consistency_diagnostics.stage3b_status != "SKIPPED"
+    assert live_res.config.use_rank_priority_mode is True
+
+    # Persisted SolverConfigORM(1) must preserve `use_rank_priority_mode=True`
+    async with factory() as check_sess:
+        cfg_orm = await check_sess.get(SolverConfigORM, 1)
+        assert cfg_orm is not None
+        assert cfg_orm.use_rank_priority_mode is True
+
+    # 2. Stacked-block solve via `build_next_block_schedule_for_stack` also honors policy.enabled=False
+    import src.schedule_manager as sm_mod
+
+    monkeypatch.setattr(sm_mod, "st", type("_S", (), {"session_state": {}})())
+    stack_res = build_next_block_schedule_for_stack(
+        live_res,
+        c2_cd.week1_start,
+        fleet=fleet,
+        drivers=drivers,
+        system_params=SystemConstraintParams(),
+        config=cfg_rank_cons,
+        auth_context=mgr_ctx,
+    )
+    assert is_solution_status(stack_res.status), (
+        f"Expected solution, got {stack_res.status}"
+    )
+    assert stack_res.consistency_diagnostics is not None
+    assert stack_res.consistency_diagnostics.rank_mode_active is False
+    assert stack_res.config.use_rank_priority_mode is True
+
+    # 3. Real DB error (dropped ranking_policy_configs table) MUST fail closed with RANKING_UNAVAILABLE
+    async with factory() as break_sess:
+        await break_sess.execute(text("DROP TABLE ranking_policy_configs"))
+        await break_sess.commit()
+
+    err_live_cons = await _persist_and_sync_state_async(
+        re_solve=True,
+        anchor_ref=False,
+        target_fleet=fleet,
+        target_drivers=drivers,
+        target_sys_params=SystemConstraintParams(),
+        target_cycle_dates=c2_cd,
+        target_config=cfg_rank_cons,
+        updated_crew_sizes=crew_map,
+        updated_driver_qual=qual_map,
+        auth_context=mgr_ctx,
+        session_factory=factory,
+    )
+    assert err_live_cons is not None
+    assert err_live_cons.status == STATUS_RANKING_UNAVAILABLE
+
+    # Also fails closed when consistency is OFF but use_rank_priority_mode=True
+    err_live_plain = await _persist_and_sync_state_async(
+        re_solve=True,
+        anchor_ref=False,
+        target_fleet=fleet,
+        target_drivers=drivers,
+        target_sys_params=SystemConstraintParams(),
+        target_cycle_dates=c2_cd,
+        target_config=SolverConfig(
+            time_limit_seconds=4.0,
+            use_rank_priority_mode=True,
+            enable_schedule_consistency=False,
+        ),
+        updated_crew_sizes=crew_map,
+        updated_driver_qual=qual_map,
+        auth_context=mgr_ctx,
+        session_factory=factory,
+    )
+    assert err_live_plain is not None
+    assert err_live_plain.status == STATUS_RANKING_UNAVAILABLE
+
+    # Live DB CycleDateConfigORM(1) must still be C1 (untouched!)
+    async with factory() as verify_sess:
+        cd_orm = await verify_sess.get(CycleDateConfigORM, 1)
+        assert cd_orm is not None
+        assert cd_orm.week1_start == c1_cd.week1_start
+
+    # Stack solve also fails closed on DB error
+    err_stack = build_next_block_schedule_for_stack(
+        live_res,
+        c2_cd.week1_start,
+        fleet=fleet,
+        drivers=drivers,
+        system_params=SystemConstraintParams(),
+        config=cfg_rank_cons,
+        auth_context=mgr_ctx,
+    )
+    assert err_stack.status == STATUS_RANKING_UNAVAILABLE
