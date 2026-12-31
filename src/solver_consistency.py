@@ -113,11 +113,13 @@ def _run_cp_sat_stage(
     random_seed: int = _DEFAULT_CP_SAT_SEED,
 ) -> tuple[int, cp_model.CpSolver]:
     """Single centralized CP-SAT execution seam for all consistency stages (cleanly testable)."""
-    _ = stage_name
     solver = cp_model.CpSolver()
     solver.parameters.max_time_in_seconds = max(0.05, float(time_limit_seconds))
-    solver.parameters.num_search_workers = max(1, int(num_search_workers))
+    workers = max(1, int(num_search_workers))
+    solver.parameters.num_search_workers = workers
     solver.parameters.random_seed = int(random_seed)
+    if stage_name == "stage_3c2" and workers > 1:
+        solver.parameters.interleave_search = True
     status = int(solver.Solve(model))
     return status, solver
 
@@ -1140,7 +1142,22 @@ def _solve_stage_3c1_vehicle_assignment(
             veh_crew_sizes=veh_crew_sizes,
             drv_qualified=drv_qualified,
         )
-        return status, fallback_grid, {}
+        fb_x: dict[tuple[int, int, int, str, int], int] = {}
+        drv_idx_by_name = {d.name: idx for idx, d in enumerate(drivers)}
+        for t in range(freeze_cutoff, num_days):
+            for v_idx, v_spec in enumerate(fleet):
+                if not v_spec.is_active_on_day(t):
+                    continue
+                v_id = v_spec.vehicle_id
+                for s in _SHIFTS_TUPLE:
+                    for seat in seats_by_veh_day[(v_idx, t)]:
+                        occ = fallback_grid.get(
+                            (t, v_id, _shift_key_for_seat(s, seat)), ""
+                        )
+                        d_i = drv_idx_by_name.get(occ)
+                        if d_i is not None:
+                            fb_x[(d_i, v_idx, t, s, seat)] = 1
+        return status, fallback_grid, fb_x
 
     raw_grid: dict[tuple[int, str, str], str] = {}
     x_solution: dict[tuple[int, int, int, str, int], int] = {}
@@ -1245,6 +1262,82 @@ def _solve_stage_3c2_joint_polish(
         if lv in current_fleet_ids:
             locked_fleet_cnt[(occ_drv, lt)] = locked_fleet_cnt.get((occ_drv, lt), 0) + 1
 
+    # Complete, constraint-consistent incumbent evaluation across all days (frozen + unlocked)
+    inc_x_full: dict[tuple[int, int, int, str, int], int] = {}
+    inc_w_full: dict[tuple[int, int], int] = {}
+    aux_hints: list[tuple[cp_model.IntVar, int]] = []
+    for t in range(num_days):
+        if t < freeze_cutoff:
+            for v_idx, v_spec in enumerate(fleet):
+                v_id = v_spec.vehicle_id
+                for s in _SHIFTS_TUPLE:
+                    for seat in seats_by_veh_day[(v_idx, t)]:
+                        s_key = _shift_key_for_seat(s, seat)
+                        locked_drv = locked_state.locked_slot_occupants.get(
+                            (t, v_id, s_key)
+                        )
+                        matched = next(
+                            (
+                                idx
+                                for idx, d_o in enumerate(drivers)
+                                if locked_drv is not None and d_o.name == locked_drv
+                            ),
+                            None,
+                        )
+                        for d_idx in range(len(drivers)):
+                            inc_x_full[(d_idx, v_idx, t, s, seat)] = (
+                                1 if d_idx == matched else 0
+                            )
+            for d_idx, drv in enumerate(drivers):
+                inc_w_full[(d_idx, t)] = int(
+                    locked_state.locked_driver_work.get((drv.name, t), 0)
+                )
+        else:
+            day_wkday_h = calendar_weekday_idx(cycle_dates.week1_start, t)
+            for v_idx, v_spec in enumerate(fleet):
+                v_act_h = v_spec.is_active_on_day(t)
+                c_size_h = veh_crew_sizes.get(v_spec.vehicle_id, 1)
+                for s in _SHIFTS_TUPLE:
+                    for seat in seats_by_veh_day[(v_idx, t)]:
+                        for d_idx, drv in enumerate(drivers):
+                            disallow_h = (
+                                drv.status.strip().lower() != "active"
+                                or drv_fill_in.get(drv.name, False)
+                                or (config.strict_shift_type and drv.shift_type != s)
+                                or day_wkday_h not in drv.available_weekdays
+                                or t in drv.unavailable_days
+                                or (
+                                    c_size_h == 2
+                                    and not drv_qualified.get(drv.name, False)
+                                )
+                            )
+                            x_k = (d_idx, v_idx, t, s, seat)
+                            inc_x_full[x_k] = (
+                                1
+                                if (
+                                    v_act_h
+                                    and not disallow_h
+                                    and incumbent_x.get(x_k, 0) == 1
+                                )
+                                else 0
+                            )
+            for d_idx, drv in enumerate(drivers):
+                is_act_h = drv.status.strip().lower() == "active"
+                is_fill_h = drv_fill_in.get(drv.name, False)
+                if not is_act_h or is_fill_h:
+                    inc_w_full[(d_idx, t)] = 0
+                elif incumbent_x:
+                    inc_w_full[(d_idx, t)] = sum(
+                        inc_x_full[(d_idx, v_idx, t, s, seat)]
+                        for v_idx in range(len(fleet))
+                        for s in _SHIFTS_TUPLE
+                        for seat in seats_by_veh_day[(v_idx, t)]
+                    )
+                else:
+                    inc_w_full[(d_idx, t)] = (
+                        1 if int(incumbent_work.get((d_idx, t), 0)) > 0 else 0
+                    )
+
     # 1. Single shift/day & locked clamps
     for d_idx, drv in enumerate(drivers):
         is_act = drv.status.strip().lower() == "active"
@@ -1318,6 +1411,11 @@ def _solve_stage_3c2_joint_polish(
                     u_v = model.new_bool_var(f"c2_u_v{v_idx}_t{t}_{s}_s{seat}")
                     unfilled[(v_idx, t, s, seat)] = u_v
                     model.add(sum(slot_vars) + u_v == 1)
+                    slot_occ_h = sum(
+                        inc_x_full[(d_idx, v_idx, t, s, seat)]
+                        for d_idx in range(len(drivers))
+                    )
+                    aux_hints.append((u_v, 0 if slot_occ_h >= 1 else 1))
                     ds_u_vars.append(u_v)
                     if c_size == 2:
                         ds_2crew_u_vars.append(u_v)
@@ -1372,6 +1470,12 @@ def _solve_stage_3c2_joint_polish(
                     <= slk1
                 )
                 wknd_slack_vars.append(slk1)
+                slk1_h = max(
+                    0,
+                    sum(inc_w_full[(d_idx, t)] for t in w1_wknd)
+                    - max(max_wknd_work, locked_wknd_w1),
+                )
+                aux_hints.append((slk1, min(len(w1_wknd), slk1_h)))
             if num_days > 7:
                 w2_wknd = [
                     t
@@ -1393,6 +1497,12 @@ def _solve_stage_3c2_joint_polish(
                         <= slk2
                     )
                     wknd_slack_vars.append(slk2)
+                    slk2_h = max(
+                        0,
+                        sum(inc_w_full[(d_idx, t)] for t in w2_wknd)
+                        - max(max_wknd_work, locked_wknd_w2),
+                    )
+                    aux_hints.append((slk2, min(len(w2_wknd), slk2_h)))
 
         # Hard 6-day consecutive limit (intra & cross-cycle)
         window_len = MAX_CONSECUTIVE_DAYS_LIMIT + 1
@@ -1412,14 +1522,29 @@ def _solve_stage_3c2_joint_polish(
                     sum(work[(d_idx, t)] for t in range(span_in_cur)) <= rem_allowed
                 )
 
-        add_hard_driver_weekend_and_no_gaps_constraints(
-            model,
-            work_by_day={t: work[(d_idx, t)] for t in range(num_days)},
-            drv=drv,
-            cycle_dates=cycle_dates,
-            locked_state=locked_state,
-            var_prefix=f"c2_d{d_idx}",
+        worked_yest_c2, bstart_vars_c2 = (
+            add_hard_driver_weekend_and_no_gaps_constraints(
+                model,
+                work_by_day={t: work[(d_idx, t)] for t in range(num_days)},
+                drv=drv,
+                cycle_dates=cycle_dates,
+                locked_state=locked_state,
+                var_prefix=f"c2_d{d_idx}",
+            )
         )
+        for t_bs, st_var in bstart_vars_c2.items():
+            if t_bs == 0:
+                st_h = 0 if worked_yest_c2 == 1 else inc_w_full[(d_idx, 0)]
+            else:
+                st_h = (
+                    1
+                    if (
+                        inc_w_full[(d_idx, t_bs)] == 1
+                        and inc_w_full[(d_idx, t_bs - 1)] == 0
+                    )
+                    else 0
+                )
+            aux_hints.append((st_var, st_h))
 
         # Personal max_consecutive_days soft penalty (-4_500)
         consec_cap = max(
@@ -1438,6 +1563,16 @@ def _solve_stage_3c2_joint_polish(
                         <= consec_cap + ex_c
                     )
                     sec_terms.append(ex_c * (-4_500))
+                    ex_h = (
+                        1
+                        if sum(
+                            inc_w_full[(d_idx, start_t + k)]
+                            for k in range(consec_cap + 1)
+                        )
+                        > consec_cap
+                        else 0
+                    )
+                    aux_hints.append((ex_c, ex_h))
 
         # Consecutive working days preference
         if rank_mode_active:
@@ -1470,6 +1605,12 @@ def _solve_stage_3c2_joint_polish(
                     [work[(d_idx, t)].Not(), work[(d_idx, t + 1)].Not()]
                 ).only_enforce_if(bw.Not())
                 sec_terms.append(bw * consec_w)
+                bw_h = (
+                    1
+                    if (inc_w_full[(d_idx, t)] == 1 and inc_w_full[(d_idx, t + 1)] == 1)
+                    else 0
+                )
+                aux_hints.append((bw, bw_h))
 
         # Vehicle preference, 2-crew capacity, vehicle preservation, and reference anchoring
         for v_idx in range(len(fleet)):
@@ -1499,15 +1640,17 @@ def _solve_stage_3c2_joint_polish(
     if c_terms and min_consistency_score > 0:
         model.add(sum(c_terms) >= int(min_consistency_score))
 
-    # Warm-start from validated Step 3C-1 incumbent
+    # Complete warm-start from validated Step 3C-1 incumbent across all decision and auxiliary vars
     for x_key, x_var in x.items():
-        model.add_hint(x_var, 1 if incumbent_x.get(x_key, 0) == 1 else 0)
+        model.add_hint(x_var, inc_x_full[x_key])
     for w_key, w_var in work.items():
-        model.add_hint(w_var, int(incumbent_work.get(w_key, 0)))
+        model.add_hint(w_var, inc_w_full[w_key])
     for (d_idx, t1), sd_var in same_day_vars.items():
-        w1_h = int(incumbent_work.get((d_idx, t1), 0))
-        w2_h = int(incumbent_work.get((d_idx, t1 + 7), 0))
+        w1_h = inc_w_full[(d_idx, t1)]
+        w2_h = inc_w_full[(d_idx, t1 + 7)]
         model.add_hint(sd_var, 1 if w1_h == w2_h else 0)
+    for aux_var, aux_val in aux_hints:
+        model.add_hint(aux_var, int(aux_val))
 
     if sec_terms:
         model.maximize(sum(sec_terms))
