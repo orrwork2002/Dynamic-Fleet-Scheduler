@@ -6188,3 +6188,142 @@ async def test_r8_gap_d_strict_open_seat_active_vehicle_seat2_and_active_roster_
     )
     assert ok_app.status == "Approved"
     assert ok_app.scheduleUpdated is True
+
+
+@pytest.mark.asyncio
+async def test_r8_finding2_concurrent_two_session_id5_revocation_and_legacy_empty_weekof_pto(
+    async_db_engine: AsyncEngine,
+) -> None:
+    """
+    Verifier Finding 2:
+    1. On an `expire_on_commit=False` AsyncSession that already loaded `ActiveScheduleMetadataORM(id=5)`
+       during submit, a concurrent `id=5` 2-person qualification revocation committed in Session B
+       MUST be observed on approval in Session A (`populate_existing=True`).
+    2. A legacy `Approved` `time_off` `SwapRequest` with `weekOf=""` committed in Session B MUST
+       resolve to Primary and reject conflicting pickups in Session A (`populate_existing=True`).
+    """
+    session_factory = async_sessionmaker(
+        bind=async_db_engine, class_=AsyncSession, expire_on_commit=False
+    )
+    week1_start = date(2026, 10, 25)
+    pinned_today = date(2026, 10, 25)
+
+    async with session_factory() as seed_sess:
+        await _seed_basic_roster(
+            seed_sess,
+            driver_names=("Alex", "Taylor"),
+            vehicle_ids=("101", "102"),
+            week1_start=week1_start,
+        )
+        seed_sess.add(
+            ActiveScheduleMetadataORM(
+                id=1,
+                status="OPTIMAL",
+                grid_lookup_serialized={
+                    "3|101|Morning": OPEN_SHIFT_LABEL,
+                    f"3|101|Morning{SEAT_2_SUFFIX}": OPEN_SHIFT_LABEL,
+                    "5|102|Morning": OPEN_SHIFT_LABEL,
+                },
+                driver_lookup_serialized={},
+                saved_at=datetime.now(UTC),
+            )
+        )
+        seed_sess.add(
+            ActiveScheduleMetadataORM(
+                id=EMAIL_SETTINGS_META_ID,
+                status="SETTINGS",
+                grid_lookup_serialized={
+                    PAYLOAD_JSON_KEY: json.dumps(
+                        {
+                            "vehicle_crew_sizes": {"101": 2, "102": 1},
+                            "driver_two_person_qualified": {
+                                "Alex": True,
+                                "Taylor": False,
+                            },
+                        }
+                    )
+                },
+                driver_lookup_serialized={},
+                saved_at=datetime.now(UTC),
+            )
+        )
+        await seed_sess.commit()
+
+    async with session_factory() as sess_a:
+        # Session A submits valid 2-crew pickup for Alex -> caches Meta(5) (Alex=True) in identity map
+        submitted = await submit_swap_request_db(
+            SwapRequestCreatePayload(
+                weekOf="2026-10-25",
+                driver1="Alex",
+                driver2=OPEN_SHIFTS_KEY,
+                driver2DayIdx=3,
+                driver2Shift="Morning",
+                driver2Vehicle="101",
+            ),
+            sess_a,
+            auth_context=_ALEX_DRV_CTX,
+            today=pinned_today,
+        )
+        await sess_a.commit()
+
+        # Session B concurrently revokes Alex's 2-person qualification in Meta(5)
+        # AND inserts a legacy weekOf="" Approved time_off request for Alex on day 5
+        async with session_factory() as sess_b:
+            meta5_b = await sess_b.get(
+                ActiveScheduleMetadataORM, EMAIL_SETTINGS_META_ID
+            )
+            assert meta5_b is not None
+            meta5_b.grid_lookup_serialized = {
+                PAYLOAD_JSON_KEY: json.dumps(
+                    {
+                        "vehicle_crew_sizes": {"101": 2, "102": 1},
+                        "driver_two_person_qualified": {
+                            "Alex": False,
+                            "Taylor": False,
+                        },
+                    }
+                )
+            }
+            sess_b.add(
+                SwapRequest(
+                    id="SWP-LEGACY-PTO",
+                    submittedAt="2026-10-25",
+                    weekOf="",
+                    driver1="Alex",
+                    driver2=TIME_OFF_PARTNER_KEY,
+                    driver1DayIdx=5,
+                    driver2DayIdx=5,
+                    request_kind="time_off",
+                    openShiftRequestMode="swap",
+                    pto_day_indices=[5],
+                    vacated_slots=[],
+                    status="Approved",
+                )
+            )
+            await sess_b.commit()
+
+        # Reusing Session A (with stale identity map!): approval MUST see Alex=False in Meta(5)
+        with pytest.raises(SwapConflictError, match="2-person|2-Person|qualified"):
+            await update_swap_status_db(
+                submitted.id,
+                SwapStatusUpdatePayload(status="Approved"),
+                sess_a,
+                auth_context=_MGR_CTX,
+                today=pinned_today,
+            )
+
+        # Reusing Session A: pickup on day 5 MUST see legacy weekOf="" Approved PTO committed by Session B
+        with pytest.raises(SwapConflictError, match="PTO|blackout|unavailable"):
+            await submit_swap_request_db(
+                SwapRequestCreatePayload(
+                    weekOf="2026-10-25",
+                    driver1="Alex",
+                    driver2=OPEN_SHIFTS_KEY,
+                    driver2DayIdx=5,
+                    driver2Shift="Morning",
+                    driver2Vehicle="102",
+                ),
+                sess_a,
+                auth_context=_ALEX_DRV_CTX,
+                today=pinned_today,
+            )

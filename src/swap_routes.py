@@ -144,6 +144,20 @@ async def _enforce_db_version_rechecks(
             )
 
 
+async def _load_json_meta_row_fresh(
+    session: AsyncSession,
+    row_id: int,
+) -> dict[str, Any] | None:
+    """Reads `ActiveScheduleMetadataORM(id=row_id)` unlocked with `populate_existing=True`."""
+    stmt = (
+        select(ActiveScheduleMetadataORM)
+        .where(ActiveScheduleMetadataORM.id == row_id)
+        .execution_options(populate_existing=True)
+    )
+    meta_orm = (await session.execute(stmt)).scalars().first()
+    return _decode_meta_payload(meta_orm)
+
+
 async def _load_email_and_crew_snapshot_from_db(
     session: AsyncSession,
 ) -> tuple[dict[str, str], dict[str, Any], dict[str, int]]:
@@ -151,9 +165,7 @@ async def _load_email_and_crew_snapshot_from_db(
     Loads `(driver_email_map, persisted_smtp_config, vehicle_crew_sizes)` from PostgreSQL
     `EMAIL_SETTINGS_META_ID` (`id=5`) without touching `st.session_state` on `_bg_loop`.
     """
-    bundle = await _load_json_meta_row(
-        session, EMAIL_SETTINGS_META_ID, for_update=False
-    )
+    bundle = await _load_json_meta_row_fresh(session, EMAIL_SETTINGS_META_ID)
     driver_emails = dict(DRIVER_EMAILS)
     smtp_cfg: dict[str, Any] = {}
     crew_sizes: dict[str, int] = {}
@@ -903,7 +915,7 @@ async def _load_roster_drivers_from_db(session: AsyncSession) -> list[DriverProf
         .execution_options(populate_existing=True)
     )
     d_rows = (await session.execute(d_stmt)).scalars().all()
-    email_wrapper = await _load_json_meta_row(session, EMAIL_SETTINGS_META_ID)
+    email_wrapper = await _load_json_meta_row_fresh(session, EMAIL_SETTINGS_META_ID)
     qual_map: dict[str, bool] = (
         {
             str(k): bool(v)
@@ -2048,11 +2060,9 @@ async def _load_pickup_validation_context_db(
     norm_drv = normalize_driver_name(driver_name)
     norm_low = norm_drv.strip().lower()
 
-    # 1. Roster drivers + id=5 qualification map
+    # 1. Roster drivers + id=5 qualification map (fresh read bypassing identity-map cache)
     roster_drivers = await _load_roster_drivers_from_db(session)
-    email_wrapper = await _load_json_meta_row(
-        session, EMAIL_SETTINGS_META_ID, for_update=False
-    )
+    email_wrapper = await _load_json_meta_row_fresh(session, EMAIL_SETTINGS_META_ID)
     qual_map: dict[str, bool] = (
         {
             str(k): bool(v)
@@ -2069,13 +2079,16 @@ async def _load_pickup_validation_context_db(
     approved_rows = (
         (
             await session.execute(
-                select(SwapRequest).where(SwapRequest.status == "Approved")
+                select(SwapRequest)
+                .where(SwapRequest.status == "Approved")
+                .execution_options(populate_existing=True)
             )
         )
         .scalars()
         .all()
     )
     block_by_id = {blk.block_id: blk for blk in live_blocks}
+    primary_blk = next((blk for blk in live_blocks if blk.is_primary), None)
     for row in approved_rows:
         if not (
             _is_pto_or_time_off_entity(row) or _is_pto_or_time_off_entity(row.driver1)
@@ -2088,7 +2101,9 @@ async def _load_pickup_validation_context_db(
             continue
         pto_days, _ = _extract_pto_days_and_slots(row)
         row_week_str = str(row.weekOf or "").strip()
-        row_blk = block_by_id.get(row_week_str)
+        row_blk = (
+            _find_live_block(live_blocks, row_week_str) if row_week_str else primary_blk
+        )
         if not pto_days:
             fb1 = (
                 int(row.driver1DayIdx)
@@ -2129,8 +2144,8 @@ async def _load_pickup_validation_context_db(
 
     # 3. Adjacent archived cycle snapshots (`ARCHIVE_SNAPSHOTS_META_ID`, id=4) for cross-cycle streaks
     archive_blocks: list[tuple[str, str, ScheduleResult, bool]] = []
-    archive_wrapper = await _load_json_meta_row(
-        session, ARCHIVE_SNAPSHOTS_META_ID, for_update=False
+    archive_wrapper = await _load_json_meta_row_fresh(
+        session, ARCHIVE_SNAPSHOTS_META_ID
     )
     if isinstance(archive_wrapper, Mapping):
         nested = archive_wrapper.get("snapshots")
