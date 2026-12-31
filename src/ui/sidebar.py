@@ -570,6 +570,10 @@ def render_sidebar(
                                     OSError,
                                     TimeoutError,
                                     RuntimeError,
+                                    ValueError,
+                                    TypeError,
+                                    KeyError,
+                                    ArithmeticError,
                                 ) as exc:
                                     logger.warning(
                                         "Ranking snapshots unavailable in Sidebar draft solve: %s",

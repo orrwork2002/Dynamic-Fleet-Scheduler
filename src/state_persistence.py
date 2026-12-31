@@ -1335,6 +1335,10 @@ async def _persist_and_sync_state_async(
                     OSError,
                     TimeoutError,
                     RuntimeError,
+                    ValueError,
+                    TypeError,
+                    KeyError,
+                    ArithmeticError,
                 ) as exc:
                     logger.warning(
                         "Failed to load live ranking policy/snapshots during re-solve: %s",

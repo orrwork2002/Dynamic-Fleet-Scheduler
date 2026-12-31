@@ -820,6 +820,10 @@ def build_next_block_schedule_for_stack(
                 OSError,
                 TimeoutError,
                 RuntimeError,
+                ValueError,
+                TypeError,
+                KeyError,
+                ArithmeticError,
             ) as exc:
                 logger.warning(
                     "Unable to load live DB ranking snapshots for stack solve: %s",

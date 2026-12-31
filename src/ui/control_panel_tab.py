@@ -108,7 +108,11 @@ def _load_ranking_snapshots_safe(
                 error="Database is currently in degraded mode; ranking data unavailable.",
             )
         return None
-    memo = st.session_state.get("_ranking_rerun_memo") if use_rerun_cache else None
+    memo = (
+        st.session_state.get("_ranking_rerun_memo")
+        if (use_rerun_cache and not return_load_result)
+        else None
+    )
     cache_key = (
         _ranking_rerun_cache_key(drivers, auth_context)
         if isinstance(memo, dict)
@@ -138,6 +142,10 @@ def _load_ranking_snapshots_safe(
         OSError,
         TimeoutError,
         RuntimeError,
+        ValueError,
+        TypeError,
+        KeyError,
+        ArithmeticError,
     ) as exc:
         logger.warning("Ranking snapshots unavailable in Control Panel: %s", exc)
         if return_load_result:

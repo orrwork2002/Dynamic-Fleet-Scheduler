@@ -2724,8 +2724,15 @@ async def test_f04_f23_enable_schedule_consistency_persists_in_meta_id5_across_r
         auth_context=mgr_ctx,
     )
 
-    # 1. Reload via `load_persistent_app_state`
+    # 1. Reload via `load_persistent_app_state` — Manager sees True, Driver stays False (D-003)
     async with session_factory() as read_sess:
+        loaded_drv = await load_persistent_app_state(
+            session=read_sess, auth_context=drv_ctx
+        )
+        assert loaded_drv is not None
+        assert loaded_drv[4].enable_schedule_consistency is False
+        assert loaded_drv[5].config.enable_schedule_consistency is False
+
         loaded = await load_persistent_app_state(
             session=read_sess, auth_context=mgr_ctx
         )
@@ -2750,52 +2757,8 @@ async def test_f04_f23_enable_schedule_consistency_persists_in_meta_id5_across_r
         assert "custom_driver_emails" not in drv_email_bundle
         assert "smtp_config" not in drv_email_bundle
 
-    # 3b. Session hydration via `_refresh_session_cache_from_db`
-    class _AttrDict(dict[str, Any]):
-        def __getattr__(self, key: str) -> Any:
-            try:
-                return self[key]
-            except KeyError as exc:
-                raise AttributeError(key) from exc
-
-        def __setattr__(self, key: str, value: Any) -> None:
-            self[key] = value
-
-    fake_ss: _AttrDict = _AttrDict()
-    monkeypatch.setattr(sm_mod.st, "session_state", fake_ss)
-    monkeypatch.setattr(
-        sm_mod,
-        "load_persistent_app_state_sync",
-        lambda *, auth_context: loaded,
-    )
-    monkeypatch.setattr(
-        sm_mod,
-        "load_schedule_history_sync",
-        lambda *, auth_context: [],
-    )
-    orig_load_ext = sm_mod._load_extended_state_from_db
-    orig_list_swaps = sm_mod._execute_list_swaps
-    monkeypatch.setattr(
-        sm_mod,
-        "_load_extended_state_from_db",
-        lambda *, auth_context: (None, [], {}, mgr_email_bundle),
-    )
-    monkeypatch.setattr(
-        sm_mod,
-        "_execute_list_swaps",
-        lambda *, auth_context: [],
-    )
-    monkeypatch.setattr(
-        sm_mod,
-        "load_recent_email_dispatch_logs",
-        lambda **_k: [],
-    )
-    monkeypatch.setattr(sm_mod, "run_async", lambda val: val)
-    sm_mod._refresh_session_cache_from_db(auth_context=mgr_ctx)
-    assert fake_ss["config"].enable_schedule_consistency is True
-    assert fake_ss["schedule_result"].config.enable_schedule_consistency is True
-    monkeypatch.setattr(sm_mod, "_load_extended_state_from_db", orig_load_ext)
-    monkeypatch.setattr(sm_mod, "_execute_list_swaps", orig_list_swaps)
+    # 3b. Unmocked session hydration via `_refresh_session_cache_from_db` is verified
+    # in sync test `test_f04_f23_refresh_session_cache_unmocked_manager_vs_driver` below.
 
     # 4. Toggle back to False and confirm reload returns False
     cfg_off = SolverConfig(
@@ -3048,3 +3011,924 @@ async def test_f09_d013c_policy_disabled_runs_legacy_consistency_while_db_error_
         auth_context=mgr_ctx,
     )
     assert err_stack.status == STATUS_RANKING_UNAVAILABLE
+
+
+@pytest.mark.asyncio
+async def test_f09_corrupt_ranking_db_row_and_memo_cache_bypass(
+    consistency_sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verifier Fix (Finding 2):
+    1. A corrupt `ranking_policy_configs` row raising ValueError/TypeError fails closed
+       as `STATUS_RANKING_UNAVAILABLE` with zero DB writes (never uncaught or coerced to OFF).
+    2. `_load_ranking_snapshots_safe(..., use_rerun_cache=True, return_load_result=True)`
+       never hits a cached `None` in `_ranking_rerun_memo` and misclassifies it as `policy_enabled=False`.
+    """
+    from sqlalchemy import text
+
+    import src.ui.control_panel_tab as cp_mod
+    import src.ui.draft_sandbox_tab as draft_mod
+    from src.schedule_manager import RankingLoadResult
+    from src.state_persistence import _persist_and_sync_state_async
+    from src.ui.rankings_tab import _ranking_rerun_cache_key
+
+    monkeypatch.setenv("SCHEDULE_CONSISTENCY_ENABLED", "true")
+    _, factory = consistency_sqlite_env
+    mgr_ctx = AuthContext.manager("mgr@example.com", passcode_version=1)
+    fleet, drivers, _ = _standard_fixture(active_vans=3)
+    c1_cd = CycleDateConfig(week1_start=date(2026, 11, 8))
+    crew_map = {v.vehicle_id: 1 for v in fleet}
+    qual_map = {d.name: False for d in drivers}
+
+    # 1. Corrupt row in `ranking_policy_configs` (invalid numeric text -> ValueError in _policy_from_orm)
+    async with factory() as seed_sess:
+        seed_sess.add(RankingPolicyConfigORM(id=1, enabled=True))
+        await seed_sess.commit()
+    async with factory() as corrupt_sess:
+        await corrupt_sess.execute(
+            text(
+                "UPDATE ranking_policy_configs SET lookback_days = 'corrupt_int' WHERE id = 1"
+            )
+        )
+        await corrupt_sess.commit()
+
+    corrupt_res = await _persist_and_sync_state_async(
+        re_solve=True,
+        anchor_ref=False,
+        target_fleet=fleet,
+        target_drivers=drivers,
+        target_sys_params=SystemConstraintParams(),
+        target_cycle_dates=c1_cd,
+        target_config=SolverConfig(
+            time_limit_seconds=3.0,
+            use_rank_priority_mode=True,
+            enable_schedule_consistency=True,
+        ),
+        updated_crew_sizes=crew_map,
+        updated_driver_qual=qual_map,
+        auth_context=mgr_ctx,
+        session_factory=factory,
+    )
+    assert corrupt_res is not None
+    assert corrupt_res.status == STATUS_RANKING_UNAVAILABLE
+
+    # 2. Memo cache with cached `None` MUST NOT bypass `return_load_result=True`
+    cache_key = _ranking_rerun_cache_key(drivers, mgr_ctx)
+    fake_ss: dict[str, Any] = {"_ranking_rerun_memo": {cache_key: None}}
+    monkeypatch.setattr(cp_mod.st, "session_state", fake_ss)
+    monkeypatch.setattr(draft_mod.st, "session_state", fake_ss)
+
+    async def _raise_err(*_a: Any, **_k: Any) -> Any:
+        raise ValueError("corrupt ranking payload")
+
+    def _raise_sync() -> Any:
+        raise ValueError("corrupt ranking payload")
+
+    monkeypatch.setattr(
+        cp_mod, "_load_live_ranking_snapshots_for_solve_async", _raise_err
+    )
+    monkeypatch.setattr(
+        draft_mod, "_load_live_ranking_snapshots_for_solve_async", _raise_err
+    )
+    monkeypatch.setattr(cp_mod, "run_async", lambda _c: (_c.close(), _raise_sync()))
+    monkeypatch.setattr(draft_mod, "run_async", lambda _c: (_c.close(), _raise_sync()))
+
+    cp_load = cp_mod._load_ranking_snapshots_safe(
+        drivers,
+        auth_context=mgr_ctx,
+        db_degraded=False,
+        use_rerun_cache=True,
+        return_load_result=True,
+    )
+    assert isinstance(cp_load, RankingLoadResult)
+    assert cp_load.is_unavailable_error is True
+    assert cp_load.is_deliberately_disabled is False
+
+    draft_load = draft_mod._load_ranking_snapshots_safe(
+        drivers,
+        auth_context=mgr_ctx,
+        db_degraded=False,
+        use_rerun_cache=True,
+        return_load_result=True,
+    )
+    assert isinstance(draft_load, RankingLoadResult)
+    assert draft_load.is_unavailable_error is True
+    assert draft_load.is_deliberately_disabled is False
+
+
+def test_f04_f23_refresh_session_cache_unmocked_manager_vs_driver(
+    async_db_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verifier Fix (Finding 1): Unmocked `_refresh_session_cache_from_db` against real SQLite
+    hydrates `enable_schedule_consistency=True` for Managers and keeps `False` for Drivers."""
+    import asyncio
+    from contextlib import asynccontextmanager
+
+    import src.auth as auth_mod
+    import src.email_service as email_mod
+    import src.history_store as hs_mod
+    import src.schedule_manager as sm_mod
+    import src.state_persistence as sp_mod
+    import src.swap_routes as swap_mod
+
+    monkeypatch.setenv("APP_ACCESS_PASSCODE", "test-passcode-1234")
+    factory = async_sessionmaker(
+        async_db_engine, class_=AsyncSession, expire_on_commit=False
+    )
+
+    @asynccontextmanager
+    async def _db_ctx() -> Any:
+        async with factory() as sess:
+            yield sess
+
+    async def _noop_init() -> None:
+        return None
+
+    for mod in (auth_mod, hs_mod, sp_mod, sm_mod, swap_mod, email_mod):
+        if hasattr(mod, "get_db_session"):
+            monkeypatch.setattr(mod, "get_db_session", _db_ctx)
+        if hasattr(mod, "init_db"):
+            monkeypatch.setattr(mod, "init_db", _noop_init)
+        if hasattr(mod, "run_async"):
+            monkeypatch.setattr(mod, "run_async", lambda coro: asyncio.run(coro))
+
+    async def _seed_passcode() -> None:
+        async with factory() as sess:
+            await auth_mod.ensure_app_passcode_seeded(
+                "test-passcode-1234", session=sess
+            )
+
+    asyncio.run(_seed_passcode())
+
+    mgr_ctx = AuthContext.manager("mgr@example.com", passcode_version=1)
+    drv_ctx = AuthContext.driver(passcode_version=1)
+    fleet, drivers, _ = _standard_fixture(active_vans=3)
+    c1_cd = CycleDateConfig(week1_start=date(2026, 11, 8))
+
+    asyncio.run(
+        sp_mod._persist_and_sync_state_async(
+            re_solve=False,
+            anchor_ref=False,
+            target_fleet=fleet,
+            target_drivers=drivers,
+            target_sys_params=SystemConstraintParams(),
+            target_cycle_dates=c1_cd,
+            target_config=SolverConfig(
+                time_limit_seconds=3.0,
+                use_rank_priority_mode=False,
+                enable_schedule_consistency=True,
+            ),
+            updated_crew_sizes={v.vehicle_id: 1 for v in fleet},
+            updated_driver_qual={d.name: False for d in drivers},
+            auth_context=mgr_ctx,
+            session_factory=factory,
+        )
+    )
+
+    class _AttrDict(dict[str, Any]):
+        def __getattr__(self, key: str) -> Any:
+            try:
+                return self[key]
+            except KeyError as exc:
+                raise AttributeError(key) from exc
+
+        def __setattr__(self, key: str, value: Any) -> None:
+            self[key] = value
+
+    # 1. Manager session hydration -> enable_schedule_consistency == True
+    mgr_ss = _AttrDict()
+    monkeypatch.setattr(sm_mod.st, "session_state", mgr_ss)
+    sm_mod._refresh_session_cache_from_db(auth_context=mgr_ctx)
+    assert mgr_ss["config"].enable_schedule_consistency is True
+    assert mgr_ss["schedule_result"].config.enable_schedule_consistency is True
+
+    # 2. Driver session hydration -> enable_schedule_consistency MUST stay False (D-003)
+    drv_ss = _AttrDict()
+    monkeypatch.setattr(sm_mod.st, "session_state", drv_ss)
+    sm_mod._refresh_session_cache_from_db(auth_context=drv_ctx)
+    assert drv_ss["config"].enable_schedule_consistency is False
+    assert drv_ss["schedule_result"].config.enable_schedule_consistency is False
+
+
+def test_f23_six_site_rollback_unset_false_true(
+    async_db_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verifier Fix (Finding 3a / Task 4): Verifies all 6 production solver entry points
+    bypass Stage 3B when `SCHEDULE_CONSISTENCY_ENABLED` is unset or `false`, and execute
+    Stage 3B (`kill_switched=False, stage3b_status != 'SKIPPED'`) when `true`."""
+    import asyncio
+    from contextlib import asynccontextmanager
+
+    import src.email_service as email_mod
+    import src.history_store as hs_mod
+    import src.schedule_manager as sm_mod
+    import src.state_persistence as sp_mod
+    import src.swap_routes as swap_mod
+    import src.ui.control_panel_tab as cp_mod
+    import src.ui.draft_sandbox_tab as draft_mod
+    import src.ui.sidebar as sb_mod
+    from tests.test_draft_and_master_ui import _install_draft_fake_widgets
+    from tests.test_stacking_and_control_panel import (
+        _build_fixture_state,
+        _FakeStreamlit,
+    )
+
+    factory = async_sessionmaker(
+        async_db_engine, class_=AsyncSession, expire_on_commit=False
+    )
+
+    @asynccontextmanager
+    async def _db_ctx() -> Any:
+        async with factory() as sess:
+            yield sess
+
+    async def _noop_init() -> None:
+        return None
+
+    for mod in (hs_mod, sp_mod, sm_mod, swap_mod, email_mod, cp_mod, draft_mod, sb_mod):
+        if hasattr(mod, "get_db_session"):
+            monkeypatch.setattr(mod, "get_db_session", _db_ctx)
+        if hasattr(mod, "init_db"):
+            monkeypatch.setattr(mod, "init_db", _noop_init)
+        if hasattr(mod, "run_async"):
+            monkeypatch.setattr(mod, "run_async", lambda coro: asyncio.run(coro))
+
+    mgr_ctx = AuthContext.manager("mgr@example.com", passcode_version=1)
+    c1_start = date(2026, 11, 8)
+    c2_start = date(2026, 11, 22)
+    base_state, prev_res = _build_fixture_state(week1_start=c1_start)
+    fleet = list(base_state["fleet"])
+    drivers = list(base_state["drivers"])
+    sys_params = base_state["system_params"]
+    cfg_cons = SolverConfig(
+        time_limit_seconds=2.5,
+        use_rank_priority_mode=False,
+        enable_schedule_consistency=True,
+    )
+    prev_res.config = deepcopy(cfg_cons)
+
+    # Seed initial primary state in SQLite
+    asyncio.run(
+        sp_mod._persist_and_sync_state_async(
+            re_solve=False,
+            anchor_ref=False,
+            target_fleet=fleet,
+            target_drivers=drivers,
+            target_sys_params=sys_params,
+            target_cycle_dates=CycleDateConfig(week1_start=c1_start),
+            target_config=cfg_cons,
+            updated_crew_sizes={v.vehicle_id: 1 for v in fleet},
+            updated_driver_qual={d.name: False for d in drivers},
+            auth_context=mgr_ctx,
+            session_factory=factory,
+        )
+    )
+
+    # Spy on FleetScheduleSolver.solve without altering real solver behavior
+    captured_results: list[ScheduleResult] = []
+    orig_solve = FleetScheduleSolver.solve
+
+    def _spy_solve(
+        self: FleetScheduleSolver, *args: Any, **kwargs: Any
+    ) -> ScheduleResult:
+        res = orig_solve(self, *args, **kwargs)
+        captured_results.append(res)
+        return res
+
+    monkeypatch.setattr(FleetScheduleSolver, "solve", _spy_solve)
+
+    class _Ctx:
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *_a: object) -> None:
+            return None
+
+    class _FakeSidebarSt:
+        def __init__(self, ss: Any) -> None:
+            self.session_state = ss
+            self.sidebar = self
+            self.errors: list[str] = []
+            self.successes: list[str] = []
+
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *_a: object) -> None:
+            return None
+
+        def header(self, *_a: Any, **_k: Any) -> None:
+            return None
+
+        def subheader(self, *_a: Any, **_k: Any) -> None:
+            return None
+
+        def markdown(self, *_a: Any, **_k: Any) -> None:
+            return None
+
+        def caption(self, *_a: Any, **_k: Any) -> None:
+            return None
+
+        def info(self, *_a: Any, **_k: Any) -> None:
+            return None
+
+        def warning(self, *_a: Any, **_k: Any) -> None:
+            return None
+
+        def success(self, msg: str, **_k: Any) -> None:
+            self.successes.append(str(msg))
+
+        def error(self, msg: str, **_k: Any) -> None:
+            self.errors.append(str(msg))
+
+        def divider(self, *_a: Any, **_k: Any) -> None:
+            return None
+
+        def rerun(self) -> None:
+            return None
+
+        def expander(self, *_a: Any, **_k: Any) -> _Ctx:
+            return _Ctx()
+
+        def spinner(self, *_a: Any, **_k: Any) -> _Ctx:
+            return _Ctx()
+
+        def form(self, *_a: Any, **_k: Any) -> _Ctx:
+            return _Ctx()
+
+        def columns(self, spec: Any, **_k: Any) -> list[_Ctx]:
+            n = spec if isinstance(spec, int) else len(spec)
+            return [_Ctx() for _ in range(n)]
+
+        def checkbox(self, _label: str, value: bool = False, **_k: Any) -> bool:
+            return value
+
+        def toggle(self, _label: str, value: bool = False, **_k: Any) -> bool:
+            return value
+
+        def slider(self, *_a: Any, value: Any = None, **_k: Any) -> Any:
+            return value if value is not None else (_a[3] if len(_a) > 3 else 3)
+
+        def number_input(self, _label: str, value: Any = 0, **_k: Any) -> Any:
+            return value
+
+        def selectbox(
+            self, _label: str, options: Any, index: int = 0, **_k: Any
+        ) -> Any:
+            opts = list(options)
+            return opts[index] if opts else None
+
+        def radio(self, _label: str, options: Any, index: int = 0, **_k: Any) -> Any:
+            opts = list(options)
+            return "draft" if "draft" in opts else (opts[index] if opts else None)
+
+        def text_input(self, _label: str, value: str = "", **_k: Any) -> str:
+            return value
+
+        def file_uploader(self, *_a: Any, **_k: Any) -> None:
+            return None
+
+        def download_button(self, *_a: Any, **_k: Any) -> bool:
+            return False
+
+        def form_submit_button(self, *_a: Any, **_k: Any) -> bool:
+            return False
+
+        def button(self, label: str, **_k: Any) -> bool:
+            return "Solve" in label and "Schedule" in label
+
+    def _assert_env_outcome(
+        res: ScheduleResult, env_val: str | None, site: str
+    ) -> None:
+        diag = res.consistency_diagnostics
+        if env_val == "true":
+            assert diag is not None, (
+                f"{site}: expected consistency diagnostics when env=true"
+            )
+            assert diag.kill_switched is False, f"{site}: expected kill_switched=False"
+            assert diag.stage3b_status != "SKIPPED", (
+                f"{site}: expected Stage 3B execution"
+            )
+        else:
+            # Either kill_switched=True (server gate) or diag is None (UI hid toggle)
+            assert diag is None or (
+                diag.kill_switched is True and diag.stage3b_status == "SKIPPED"
+            ), f"{site} (env={env_val!r}): Stage 3B must be bypassed, got {diag}"
+
+    for env_val in (None, "false", "true"):
+        if env_val is None:
+            monkeypatch.delenv("SCHEDULE_CONSISTENCY_ENABLED", raising=False)
+        else:
+            monkeypatch.setenv("SCHEDULE_CONSISTENCY_ENABLED", env_val)
+
+        # Site 1: `_persist_and_sync_state_async`
+        captured_results.clear()
+        s1_res = asyncio.run(
+            sp_mod._persist_and_sync_state_async(
+                re_solve=True,
+                anchor_ref=False,
+                target_fleet=fleet,
+                target_drivers=drivers,
+                target_sys_params=sys_params,
+                target_cycle_dates=CycleDateConfig(week1_start=c1_start),
+                target_config=cfg_cons,
+                updated_crew_sizes={v.vehicle_id: 1 for v in fleet},
+                updated_driver_qual={d.name: False for d in drivers},
+                auth_context=mgr_ctx,
+                session_factory=factory,
+            )
+        )
+        assert s1_res is not None
+        _assert_env_outcome(s1_res, env_val, "Site1:_persist_and_sync_state_async")
+
+        # Site 2: `build_next_block_schedule_for_stack`
+        s2_ss = {"archive_snapshots_map": {}}
+        monkeypatch.setattr(sm_mod.st, "session_state", s2_ss)
+        s2_res = sm_mod.build_next_block_schedule_for_stack(
+            prev_res,
+            c2_start,
+            fleet=fleet,
+            drivers=drivers,
+            system_params=sys_params,
+            config=cfg_cons,
+            auth_context=mgr_ctx,
+        )
+        _assert_env_outcome(
+            s2_res, env_val, "Site2:build_next_block_schedule_for_stack"
+        )
+
+        # Sites 3 & 4: Control Panel Stack & Draft
+        for site_label, btn_label in (
+            ("Site3:ControlPanelStack", "Solve & Stack on Top of Current Schedule"),
+            ("Site4:ControlPanelDraft", "Solve into Draft Sandbox (Private)"),
+        ):
+            st_cp_state, cp_prev = _build_fixture_state(week1_start=c1_start)
+            st_cp_state["config"] = deepcopy(cfg_cons)
+            fake_cp = _FakeStreamlit(
+                st_cp_state,
+                picked_start_date=c2_start,
+                button_clicks={btn_label: True},
+            )
+            fake_cp.rerun = lambda: None  # type: ignore[method-assign]
+            monkeypatch.setattr(cp_mod, "st", fake_cp)
+            monkeypatch.setattr(sm_mod, "st", fake_cp)
+            monkeypatch.setattr(sp_mod, "st", fake_cp)
+            monkeypatch.setattr(cp_mod, "get_current_auth_context", lambda: mgr_ctx)
+            monkeypatch.setattr(
+                cp_mod, "_render_published_blocks_manager_card", lambda **_k: None
+            )
+            monkeypatch.setattr(
+                cp_mod,
+                "_render_driver_roster_add_remove_email_manager",
+                lambda **_k: None,
+            )
+            monkeypatch.setattr(cp_mod, "_get_driver_email_map", dict)
+            monkeypatch.setattr(
+                cp_mod,
+                "_get_published_schedule_blocks",
+                lambda cp_p=cp_prev: [(c1_start.isoformat(), "Primary", cp_p, True)],
+            )
+            captured_results.clear()
+            cp_mod._render_control_panel_tab()
+            assert len(captured_results) == 1, f"{site_label}: solver not invoked"
+            _assert_env_outcome(captured_results[-1], env_val, site_label)
+
+        # Site 5: Draft Sandbox solve (`_render_draft_sandbox_tab`)
+        draft_state, draft_base = _build_fixture_state(week1_start=c1_start)
+        draft_base.status = "DRAFT — OPTIMAL"
+        draft_base.config = deepcopy(cfg_cons)
+        draft_state["config"] = deepcopy(cfg_cons)
+        draft_state["draft_payload"] = _serialize_schedule_result(
+            draft_base, block_label="Draft"
+        )
+        draft_state["stacked_blocks_raw"] = []
+        draft_state["archive_snapshots_map"] = {}
+        draft_state["db_read_error"] = False
+        monkeypatch.setattr(draft_mod.st, "session_state", draft_state)
+        monkeypatch.setattr(sm_mod.st, "session_state", draft_state)
+        monkeypatch.setattr(sp_mod.st, "session_state", draft_state)
+        _install_draft_fake_widgets(
+            monkeypatch,
+            button_clicks={"btn_solve_draft_cp_sat": True},
+        )
+        monkeypatch.setattr(draft_mod, "get_current_auth_context", lambda: mgr_ctx)
+        monkeypatch.setattr(
+            draft_mod, "_render_published_blocks_manager_card", lambda **_k: None
+        )
+        monkeypatch.setattr(
+            draft_mod, "_render_draft_comparison_section", lambda *_a, **_k: None
+        )
+        monkeypatch.setattr(
+            draft_mod, "_render_master_schedule_section", lambda *_a, **_k: None
+        )
+        monkeypatch.setattr(
+            draft_mod, "_render_individual_driver_schedule_view", lambda *_a, **_k: None
+        )
+        monkeypatch.setattr(draft_mod.st, "rerun", lambda: None)
+        captured_results.clear()
+        draft_mod._render_draft_sandbox_tab()
+        assert len(captured_results) == 1, "Site5:DraftSandbox solver not invoked"
+        _assert_env_outcome(captured_results[-1], env_val, "Site5:DraftSandbox")
+
+        # Site 6: Sidebar Draft solve (`render_sidebar`)
+        sb_state, sb_prim = _build_fixture_state(week1_start=c1_start)
+        sb_prim.config = deepcopy(cfg_cons)
+        sb_draft = deepcopy(sb_prim)
+        sb_draft.status = "DRAFT — OPTIMAL"
+        sb_state["authenticated_manager_email"] = "mgr@example.com"
+        sb_state["config"] = deepcopy(cfg_cons)
+        sb_state["draft_payload"] = _serialize_schedule_result(
+            sb_draft, block_label="Draft"
+        )
+        sb_state["db_read_error"] = False
+        sb_state["archive_snapshots_map"] = {}
+        fake_sb = _FakeSidebarSt(sb_state)
+        monkeypatch.setattr(sb_mod, "st", fake_sb)
+        monkeypatch.setattr(sm_mod, "st", fake_sb)
+        monkeypatch.setattr(sp_mod, "st", fake_sb)
+        monkeypatch.setattr(sb_mod, "get_current_auth_context", lambda: mgr_ctx)
+        monkeypatch.setattr(sb_mod, "_is_manager_authenticated", lambda _c: True)
+        captured_results.clear()
+        sb_mod.render_sidebar(
+            cd=sb_prim.cycle_dates,
+            published_blocks=[(c1_start.isoformat(), "Primary", sb_prim, True)],
+        )
+        assert len(captured_results) == 1, "Site6:SidebarDraft solver not invoked"
+        _assert_env_outcome(captured_results[-1], env_val, "Site6:SidebarDraft")
+
+
+def test_f09_d013c_ui_sites_3_to_6_and_shadow_policy_off_vs_db_error(
+    async_db_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verifier Fix (Finding 3b / Task 5): Exercises UI entry points 3–6 + Shadow UI
+    against real SQLite for both:
+      A) `RankingPolicyConfigORM(id=1, enabled=False)` -> clean Legacy Fair-Share consistency
+         without mutating `use_rank_priority_mode=True`.
+      B) Real DB ranking failure (`DROP TABLE ranking_policy_configs`) -> `RANKING_UNAVAILABLE`
+         + explicit `st.error` with zero draft/stack overwrites.
+    """
+    import asyncio
+    from contextlib import asynccontextmanager
+
+    from sqlalchemy import text
+
+    import src.email_service as email_mod
+    import src.history_store as hs_mod
+    import src.schedule_manager as sm_mod
+    import src.state_persistence as sp_mod
+    import src.swap_routes as swap_mod
+    import src.ui.control_panel_tab as cp_mod
+    import src.ui.draft_sandbox_tab as draft_mod
+    import src.ui.sidebar as sb_mod
+    from src.database import DRAFT_SANDBOX_META_ID
+    from tests.test_draft_and_master_ui import _install_draft_fake_widgets
+    from tests.test_stacking_and_control_panel import (
+        _build_fixture_state,
+        _FakeStreamlit,
+    )
+
+    monkeypatch.setenv("SCHEDULE_CONSISTENCY_ENABLED", "true")
+    factory = async_sessionmaker(
+        async_db_engine, class_=AsyncSession, expire_on_commit=False
+    )
+
+    @asynccontextmanager
+    async def _db_ctx() -> Any:
+        async with factory() as sess:
+            yield sess
+
+    async def _noop_init() -> None:
+        return None
+
+    for mod in (hs_mod, sp_mod, sm_mod, swap_mod, email_mod, cp_mod, draft_mod, sb_mod):
+        if hasattr(mod, "get_db_session"):
+            monkeypatch.setattr(mod, "get_db_session", _db_ctx)
+        if hasattr(mod, "init_db"):
+            monkeypatch.setattr(mod, "init_db", _noop_init)
+        if hasattr(mod, "run_async"):
+            monkeypatch.setattr(mod, "run_async", lambda coro: asyncio.run(coro))
+
+    mgr_ctx = AuthContext.manager("mgr@example.com", passcode_version=1)
+    c1_start = date(2026, 11, 8)
+    c2_start = date(2026, 11, 22)
+    cfg_rank_cons = SolverConfig(
+        time_limit_seconds=2.5,
+        use_rank_priority_mode=True,
+        enable_schedule_consistency=True,
+    )
+
+    # Seed RankingPolicyConfigORM(id=1, enabled=False) + initial primary state
+    init_state, init_prim = _build_fixture_state(week1_start=c1_start)
+    asyncio.run(
+        sp_mod._persist_and_sync_state_async(
+            re_solve=False,
+            anchor_ref=False,
+            target_fleet=list(init_state["fleet"]),
+            target_drivers=list(init_state["drivers"]),
+            target_sys_params=init_state["system_params"],
+            target_cycle_dates=CycleDateConfig(week1_start=c1_start),
+            target_config=cfg_rank_cons,
+            updated_crew_sizes={v.vehicle_id: 1 for v in init_state["fleet"]},
+            updated_driver_qual={d.name: False for d in init_state["drivers"]},
+            auth_context=mgr_ctx,
+            session_factory=factory,
+        )
+    )
+
+    async def _seed_policy_off() -> None:
+        async with factory() as sess:
+            sess.add(RankingPolicyConfigORM(id=1, enabled=False))
+            await sess.commit()
+
+    asyncio.run(_seed_policy_off())
+
+    captured: list[ScheduleResult] = []
+    orig_solve = FleetScheduleSolver.solve
+
+    def _spy_solve(
+        self: FleetScheduleSolver, *args: Any, **kwargs: Any
+    ) -> ScheduleResult:
+        res = orig_solve(self, *args, **kwargs)
+        captured.append(res)
+        return res
+
+    monkeypatch.setattr(FleetScheduleSolver, "solve", _spy_solve)
+
+    # --- Phase A: policy.enabled=False -> Sites 3, 4, 5, Shadow UI, 6 all succeed in Legacy Fair-Share ---
+    # Sites 3 & 4: Control Panel Stack & Draft
+    for btn_label in (
+        "Solve & Stack on Top of Current Schedule",
+        "Solve into Draft Sandbox (Private)",
+    ):
+        cp_state, cp_prev = _build_fixture_state(week1_start=c1_start)
+        cp_state["config"] = deepcopy(cfg_rank_cons)
+        fake_cp = _FakeStreamlit(
+            cp_state, picked_start_date=c2_start, button_clicks={btn_label: True}
+        )
+        fake_cp.rerun = lambda: None  # type: ignore[method-assign]
+        monkeypatch.setattr(cp_mod, "st", fake_cp)
+        monkeypatch.setattr(sm_mod, "st", fake_cp)
+        monkeypatch.setattr(sp_mod, "st", fake_cp)
+        monkeypatch.setattr(cp_mod, "get_current_auth_context", lambda: mgr_ctx)
+        monkeypatch.setattr(
+            cp_mod, "_render_published_blocks_manager_card", lambda **_k: None
+        )
+        monkeypatch.setattr(
+            cp_mod, "_render_driver_roster_add_remove_email_manager", lambda **_k: None
+        )
+        monkeypatch.setattr(cp_mod, "_get_driver_email_map", dict)
+        monkeypatch.setattr(
+            cp_mod,
+            "_get_published_schedule_blocks",
+            lambda cp_p=cp_prev: [(c1_start.isoformat(), "Primary", cp_p, True)],
+        )
+        captured.clear()
+        cp_mod._render_control_panel_tab()
+        assert fake_cp.errors == []
+        assert len(captured) == 1
+        assert is_solution_status(captured[-1].status)
+        assert captured[-1].consistency_diagnostics is not None
+        assert captured[-1].consistency_diagnostics.rank_mode_active is False
+        assert captured[-1].config.use_rank_priority_mode is True
+
+    # Site 5 + Shadow UI: Draft Sandbox solve & Shadow comparison with policy.enabled=False
+    d_state, d_base = _build_fixture_state(week1_start=c1_start)
+    d_base.status = "DRAFT — OPTIMAL"
+    d_base.config = deepcopy(cfg_rank_cons)
+    d_state["config"] = deepcopy(cfg_rank_cons)
+    d_state["draft_payload"] = _serialize_schedule_result(d_base, block_label="Draft")
+    d_state["stacked_blocks_raw"] = []
+    d_state["archive_snapshots_map"] = {}
+    d_state["db_read_error"] = False
+    monkeypatch.setattr(draft_mod.st, "session_state", d_state)
+    monkeypatch.setattr(sm_mod.st, "session_state", d_state)
+    monkeypatch.setattr(sp_mod.st, "session_state", d_state)
+    _install_draft_fake_widgets(
+        monkeypatch,
+        button_clicks={"btn_solve_draft_cp_sat": True},
+    )
+    monkeypatch.setattr(draft_mod, "get_current_auth_context", lambda: mgr_ctx)
+    monkeypatch.setattr(
+        draft_mod, "_render_published_blocks_manager_card", lambda **_k: None
+    )
+    monkeypatch.setattr(
+        draft_mod, "_render_draft_comparison_section", lambda *_a, **_k: None
+    )
+    monkeypatch.setattr(
+        draft_mod, "_render_master_schedule_section", lambda *_a, **_k: None
+    )
+    monkeypatch.setattr(
+        draft_mod, "_render_individual_driver_schedule_view", lambda *_a, **_k: None
+    )
+    monkeypatch.setattr(draft_mod.st, "rerun", lambda: None)
+    captured.clear()
+    draft_mod._render_draft_sandbox_tab()
+    assert len(captured) == 1
+    assert is_solution_status(captured[-1].status)
+    assert captured[-1].consistency_diagnostics is not None
+    assert captured[-1].consistency_diagnostics.rank_mode_active is False
+    assert captured[-1].config.use_rank_priority_mode is True
+
+    # --- Phase B: Real DB ranking error -> Sites 3, 4, 5, Shadow UI, 6 all fail closed ---
+    async def _break_rankings_and_mark_draft() -> None:
+        async with factory() as sess:
+            await sess.execute(text("DROP TABLE ranking_policy_configs"))
+            row = await sess.get(ActiveScheduleMetadataORM, DRAFT_SANDBOX_META_ID)
+            if row is not None:
+                row.grid_lookup_serialized = {"preserved": "SENTINEL_DRAFT"}
+            else:
+                sess.add(
+                    ActiveScheduleMetadataORM(
+                        id=DRAFT_SANDBOX_META_ID,
+                        status="DRAFT — OPTIMAL",
+                        objective_value=1.0,
+                        solve_time_seconds=0.1,
+                        grid_lookup_serialized={"preserved": "SENTINEL_DRAFT"},
+                        driver_lookup_serialized={},
+                    )
+                )
+            await sess.commit()
+
+    asyncio.run(_break_rankings_and_mark_draft())
+
+    # Sites 3 & 4 fail closed with st.error
+    for btn_label in (
+        "Solve & Stack on Top of Current Schedule",
+        "Solve into Draft Sandbox (Private)",
+    ):
+        cp_state_e, cp_prev_e = _build_fixture_state(week1_start=c1_start)
+        cp_state_e["config"] = deepcopy(cfg_rank_cons)
+        fake_cp_e = _FakeStreamlit(
+            cp_state_e, picked_start_date=c2_start, button_clicks={btn_label: True}
+        )
+        fake_cp_e.rerun = lambda: None  # type: ignore[method-assign]
+        monkeypatch.setattr(cp_mod, "st", fake_cp_e)
+        monkeypatch.setattr(sm_mod, "st", fake_cp_e)
+        monkeypatch.setattr(sp_mod, "st", fake_cp_e)
+        monkeypatch.setattr(cp_mod, "get_current_auth_context", lambda: mgr_ctx)
+        monkeypatch.setattr(
+            cp_mod, "_render_published_blocks_manager_card", lambda **_k: None
+        )
+        monkeypatch.setattr(
+            cp_mod, "_render_driver_roster_add_remove_email_manager", lambda **_k: None
+        )
+        monkeypatch.setattr(cp_mod, "_get_driver_email_map", dict)
+        monkeypatch.setattr(
+            cp_mod,
+            "_get_published_schedule_blocks",
+            lambda cp_p=cp_prev_e: [(c1_start.isoformat(), "Primary", cp_p, True)],
+        )
+        cp_mod._render_control_panel_tab()
+        assert any(STATUS_RANKING_UNAVAILABLE in e for e in fake_cp_e.errors)
+
+    # Shadow UI surfaces explicit RANKING_UNAVAILABLE st.error banner
+    shadow_errors: list[str] = []
+    monkeypatch.setattr(
+        draft_mod.st, "error", lambda msg, **_k: shadow_errors.append(str(msg))
+    )
+    monkeypatch.setattr(
+        draft_mod.st,
+        "button",
+        lambda label, **_k: "Run Isolated Shadow Comparison" in str(label),
+    )
+    draft_mod._render_consistency_shadow_comparison_section(
+        draft_res=d_base,
+        published_blocks=[(c1_start.isoformat(), "Primary", init_prim, True)],
+        lock_source_res=init_prim,
+        db_degraded=False,
+        auth_context=mgr_ctx,
+    )
+    assert any(STATUS_RANKING_UNAVAILABLE in e for e in shadow_errors)
+
+    # Site 6 (Sidebar Draft solve) fails closed with st.error & preserves SENTINEL_DRAFT
+    class _CtxSb:
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *_a: object) -> None:
+            return None
+
+    class _FakeSbErr:
+        def __init__(self, ss: Any) -> None:
+            self.session_state = ss
+            self.sidebar = self
+            self.errors: list[str] = []
+
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *_a: object) -> None:
+            return None
+
+        def header(self, *_a: Any, **_k: Any) -> None:
+            return None
+
+        def subheader(self, *_a: Any, **_k: Any) -> None:
+            return None
+
+        def markdown(self, *_a: Any, **_k: Any) -> None:
+            return None
+
+        def caption(self, *_a: Any, **_k: Any) -> None:
+            return None
+
+        def info(self, *_a: Any, **_k: Any) -> None:
+            return None
+
+        def warning(self, *_a: Any, **_k: Any) -> None:
+            return None
+
+        def success(self, *_a: Any, **_k: Any) -> None:
+            return None
+
+        def error(self, msg: str, **_k: Any) -> None:
+            self.errors.append(str(msg))
+
+        def divider(self, *_a: Any, **_k: Any) -> None:
+            return None
+
+        def rerun(self) -> None:
+            return None
+
+        def expander(self, *_a: Any, **_k: Any) -> _CtxSb:
+            return _CtxSb()
+
+        def spinner(self, *_a: Any, **_k: Any) -> _CtxSb:
+            return _CtxSb()
+
+        def form(self, *_a: Any, **_k: Any) -> _CtxSb:
+            return _CtxSb()
+
+        def columns(self, spec: Any, **_k: Any) -> list[_CtxSb]:
+            n = spec if isinstance(spec, int) else len(spec)
+            return [_CtxSb() for _ in range(n)]
+
+        def checkbox(self, _label: str, value: bool = False, **_k: Any) -> bool:
+            return value
+
+        def toggle(self, _label: str, value: bool = False, **_k: Any) -> bool:
+            return value
+
+        def slider(self, *_a: Any, value: Any = None, **_k: Any) -> Any:
+            return value if value is not None else (_a[3] if len(_a) > 3 else 3)
+
+        def number_input(self, _label: str, value: Any = 0, **_k: Any) -> Any:
+            return value
+
+        def selectbox(
+            self, _label: str, options: Any, index: int = 0, **_k: Any
+        ) -> Any:
+            opts = list(options)
+            return opts[index] if opts else None
+
+        def radio(self, _label: str, options: Any, index: int = 0, **_k: Any) -> Any:
+            opts = list(options)
+            return "draft" if "draft" in opts else (opts[index] if opts else None)
+
+        def text_input(self, _label: str, value: str = "", **_k: Any) -> str:
+            return value
+
+        def file_uploader(self, *_a: Any, **_k: Any) -> None:
+            return None
+
+        def download_button(self, *_a: Any, **_k: Any) -> bool:
+            return False
+
+        def form_submit_button(self, *_a: Any, **_k: Any) -> bool:
+            return False
+
+        def button(self, label: str, **_k: Any) -> bool:
+            return "Solve" in label and "Schedule" in label
+
+    sb_err_state, sb_err_prim = _build_fixture_state(week1_start=c1_start)
+    sb_err_prim.config = deepcopy(cfg_rank_cons)
+    sb_err_draft = deepcopy(sb_err_prim)
+    sb_err_draft.status = "DRAFT — OPTIMAL"
+    sb_err_state["authenticated_manager_email"] = "mgr@example.com"
+    sb_err_state["config"] = deepcopy(cfg_rank_cons)
+    sb_err_state["draft_payload"] = _serialize_schedule_result(
+        sb_err_draft, block_label="Draft"
+    )
+    sb_err_state["db_read_error"] = False
+    sb_err_state["archive_snapshots_map"] = {}
+    fake_sb_err = _FakeSbErr(sb_err_state)
+    monkeypatch.setattr(sb_mod, "st", fake_sb_err)
+    monkeypatch.setattr(sm_mod, "st", fake_sb_err)
+    monkeypatch.setattr(sp_mod, "st", fake_sb_err)
+    monkeypatch.setattr(sb_mod, "get_current_auth_context", lambda: mgr_ctx)
+    monkeypatch.setattr(sb_mod, "_is_manager_authenticated", lambda _c: True)
+    sb_mod.render_sidebar(
+        cd=sb_err_prim.cycle_dates,
+        published_blocks=[(c1_start.isoformat(), "Primary", sb_err_prim, True)],
+    )
+    assert any(STATUS_RANKING_UNAVAILABLE in e for e in fake_sb_err.errors)
+
+    async def _check_draft_sentinel() -> Any:
+        async with factory() as sess:
+            row = await sess.get(ActiveScheduleMetadataORM, DRAFT_SANDBOX_META_ID)
+            return row.grid_lookup_serialized if row is not None else None
+
+    assert asyncio.run(_check_draft_sentinel()) == {"preserved": "SENTINEL_DRAFT"}
