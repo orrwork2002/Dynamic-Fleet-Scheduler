@@ -2235,18 +2235,23 @@ async def test_f05_roll_forward_preserves_grounded_and_removed_2crew_van_history
     fleet_c2 = [
         VehicleSpec("101", "Active", 2, crew_size=2),
         VehicleSpec("102", "Active", 2, crew_size=1),
+        VehicleSpec("103", "Grounded", 2, crew_size=2),
         VehicleSpec("199", "Active", 2, crew_size=1),
     ]
     drivers = generate_synthetic_drivers(10, fleet_c2)
     for d in drivers[:4]:
         d.two_person_qualified = True
 
-    # Seed C2 Primary with worked shifts on Van 101 (Seat 1 + Seat 2) and Van 199 on trailing days
+    # Seed C2 Primary with worked shifts on Van 101 (Seat 1 + Seat 2) and Van 199 on trailing days,
+    # plus grounded 2-crew Van 103 ("GROUNDED" on both seats), plus an AssignmentRecordORM row on
+    # day 12 for Van 102 Afternoon that is absent from grid_lookup_serialized (tests prev_assigns overlay).
     c2_grid: dict[str, str] = {
         "13|101|Morning": drivers[0].name,
         f"13|101|Morning{SEAT_2_SUFFIX}": drivers[1].name,
         "13|199|Morning": drivers[2].name,
         "13|102|Morning": drivers[3].name,
+        "13|103|Morning": "GROUNDED",
+        f"13|103|Morning{SEAT_2_SUFFIX}": "GROUNDED",
     }
     c2_drv_lookup: dict[str, list[str]] = {
         f"{drivers[0].name}|13": ["Morning", "101"],
@@ -2254,6 +2259,7 @@ async def test_f05_roll_forward_preserves_grounded_and_removed_2crew_van_history
         f"{drivers[2].name}|13": ["Morning", "199"],
         f"{drivers[3].name}|13": ["Morning", "102"],
     }
+    day12_lbl, day12_date, day12_wk = c2_cd.day_labels[12][1:]
     day13_lbl, day13_date, day13_wk = c2_cd.day_labels[13][1:]
     c2_assigns = [
         AssignmentRecord(
@@ -2273,6 +2279,9 @@ async def test_f05_roll_forward_preserves_grounded_and_removed_2crew_van_history
         ),
         AssignmentRecord(
             13, day13_lbl, day13_date, day13_wk, "102", "Morning", drivers[3].name
+        ),
+        AssignmentRecord(
+            12, day12_lbl, day12_date, day12_wk, "102", "Afternoon", drivers[4].name
         ),
     ]
     c2_res = ScheduleResult(
@@ -2328,10 +2337,11 @@ async def test_f05_roll_forward_preserves_grounded_and_removed_2crew_van_history
         )
         await session.commit()
 
-    # Roll forward to C3: ground Van 101 (and shrink crew_size to 1), remove Van 199
+    # Roll forward to C3: ground Van 101 (shrink 2->1), expand Van 102 (1->2), keep Van 103 Grounded, remove Van 199
     fleet_c3 = [
         VehicleSpec("101", "Grounded", 2, crew_size=1),
-        VehicleSpec("102", "Active", 2, crew_size=1),
+        VehicleSpec("102", "Active", 2, crew_size=2),
+        VehicleSpec("103", "Grounded", 2, crew_size=2),
     ]
     captured: dict[str, Any] = {}
     orig_init = FleetScheduleSolver.__init__
@@ -2360,7 +2370,7 @@ async def test_f05_roll_forward_preserves_grounded_and_removed_2crew_van_history
             use_rank_priority_mode=False,
             preserve_existing_schedule=True,
         ),
-        updated_crew_sizes={"101": 1, "102": 1},
+        updated_crew_sizes={"101": 1, "102": 2, "103": 2},
         updated_driver_qual={d.name: d.two_person_qualified for d in drivers},
         updated_driver_fill_in={d.name: d.is_fill_in for d in drivers},
         previous_result=c2_res,
@@ -2376,13 +2386,50 @@ async def test_f05_roll_forward_preserves_grounded_and_removed_2crew_van_history
         prec.grid_lookup.get((13, "101", f"Morning{SEAT_2_SUFFIX}")) == drivers[1].name
     )
     assert prec.grid_lookup.get((13, "199", "Morning")) == drivers[2].name
+    # Authoritative AssignmentRecordORM row (day 12 Van 102 Afternoon) must be overlaid
+    assert prec.grid_lookup.get((12, "102", "Afternoon")) == drivers[4].name
     assert (drivers[0].name, 13) in prec.driver_lookup
     assert (drivers[1].name, 13) in prec.driver_lookup
     assert (drivers[2].name, 13) in prec.driver_lookup
+    assert (drivers[4].name, 12) in prec.driver_lookup
+
+    # (a) Grounded 2-crew Van 103 stays Grounded in C2 prev_fleet
+    prec_fleet_map = {v.vehicle_id: v for v in prec.fleet}
+    assert prec_fleet_map["103"].status == "Grounded"
+    # (b) Solo Van 102 expanded 1->2 for C3 must stay crew_size=1 in C2 with zero fabricated Seat-2 slots
+    assert prec_fleet_map["102"].crew_size == 1
+    assert not any(
+        v_k == "102" and str(s_k).endswith(SEAT_2_SUFFIX)
+        for (_t_k, v_k, s_k) in prec.grid_lookup
+    )
 
     # Roll-forward must NOT pass C2 as same-cycle previous_result/previous_metadata
     assert captured["has_prev"] is False
     assert captured["prev_res"] is None
+
+    # (c) Same-cycle re-solve (target_cycle_dates == c2_cd) MUST keep has_previous_state=True
+    captured.clear()
+    await _persist_and_sync_state_async(
+        re_solve=True,
+        anchor_ref=False,
+        target_fleet=fleet_c2,
+        target_drivers=drivers,
+        target_sys_params=SystemConstraintParams(),
+        target_cycle_dates=c2_cd,
+        target_config=SolverConfig(
+            time_limit_seconds=3.0,
+            use_rank_priority_mode=False,
+            preserve_existing_schedule=True,
+        ),
+        updated_crew_sizes={"101": 2, "102": 1, "103": 2, "199": 1},
+        updated_driver_qual={d.name: d.two_person_qualified for d in drivers},
+        updated_driver_fill_in={d.name: d.is_fill_in for d in drivers},
+        previous_result=c2_res,
+        auth_context=AuthContext.manager("mgr@example.com"),
+        session_factory=factory,
+    )
+    assert captured["has_prev"] is True
+    assert captured["prev_res"] is not None
 
 
 def test_f10_sidebar_draft_solve_retains_base_for_draft_when_freeze_active_and_preserve_false(

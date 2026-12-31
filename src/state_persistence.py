@@ -1175,14 +1175,24 @@ async def _persist_and_sync_state_async(
                 prev_drv_tuples = _parse_driver_serialized_to_tuples(
                     dict(prev_meta.driver_lookup_serialized or {})
                 )
-                prev_inferred_crew_sizes: dict[str, int] = dict(updated_crew_sizes)
+                for a_orm in prev_assigns:
+                    t_idx = int(a_orm.day_idx)
+                    prev_grid_tuples[(t_idx, a_orm.vehicle, a_orm.shift)] = a_orm.driver
+                    prev_drv_tuples[(a_orm.driver, t_idx)] = (
+                        a_orm.shift,
+                        a_orm.vehicle,
+                    )
+
+                prev_inferred_crew_sizes: dict[str, int] = {}
                 prev_active_vids: set[str] = set()
                 for (_t_k, v_k, s_k), occ_val in prev_grid_tuples.items():
+                    if str(s_k).endswith(SEAT_2_SUFFIX):
+                        prev_inferred_crew_sizes[v_k] = 2
+                    else:
+                        prev_inferred_crew_sizes.setdefault(v_k, 1)
                     occ_clean = str(occ_val or "").strip().upper()
                     if occ_clean not in ("", "GROUNDED", "—"):
                         prev_active_vids.add(v_k)
-                        if str(s_k).endswith(SEAT_2_SUFFIX):
-                            prev_inferred_crew_sizes[v_k] = 2
 
                 known_vids = {v.vehicle_id for v in target_fleet}
                 prev_fleet: list[VehicleSpec] = [
@@ -1197,9 +1207,7 @@ async def _persist_and_sync_state_async(
                             if v.vehicle_id in prev_active_vids
                             else v.grounded_from_day_idx
                         ),
-                        crew_size=prev_inferred_crew_sizes.get(
-                            v.vehicle_id, v.crew_size
-                        ),
+                        crew_size=prev_inferred_crew_sizes.get(v.vehicle_id, 1),
                     )
                     for v in target_fleet
                 ]
