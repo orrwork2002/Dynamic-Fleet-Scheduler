@@ -240,8 +240,11 @@ def _get_cached_cycle1(
 
 
 @pytest.mark.parametrize("budget", [6.0, 15.0])
-def test_t01_normal_5_van_operations_6s_and_15s(budget: float) -> None:
+def test_t01_normal_5_van_operations_6s_and_15s(
+    budget: float, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """T01: Normal 5-van 2-cycle operations at both 6s and 15s budgets."""
+    monkeypatch.setenv("SCHEDULE_CONSISTENCY_ENABLED", "true")
     fleet, drivers, snaps = _standard_fixture(active_vans=5)
     c2_cd = CycleDateConfig(week1_start=date(2026, 11, 22))
     c1 = _get_cached_cycle1(5, budget, fleet, drivers, snaps)
@@ -293,8 +296,11 @@ def test_t01_normal_5_van_operations_6s_and_15s(budget: float) -> None:
 
 
 @pytest.mark.parametrize("budget", [6.0, 15.0])
-def test_t02_tight_6_van_operations_6s_and_15s(budget: float) -> None:
+def test_t02_tight_6_van_operations_6s_and_15s(
+    budget: float, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """T02: Tight 6-van operations protect coverage, rest, and allocations while lifting retention."""
+    monkeypatch.setenv("SCHEDULE_CONSISTENCY_ENABLED", "true")
     fleet, drivers, snaps = _standard_fixture(active_vans=6)
     c2_cd = CycleDateConfig(week1_start=date(2026, 11, 22))
     c1 = _get_cached_cycle1(6, budget, fleet, drivers, snaps)
@@ -335,8 +341,11 @@ def test_t02_tight_6_van_operations_6s_and_15s(budget: float) -> None:
     )
 
 
-def test_t03_understaffed_7_van_operations_6s_and_15s() -> None:
+def test_t03_understaffed_7_van_operations_6s_and_15s(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """T03: 7-van shortage preserves exact open-seat totals, AM/PM balance, Tier 2 spillover, and allocations."""
+    monkeypatch.setenv("SCHEDULE_CONSISTENCY_ENABLED", "true")
     fleet, drivers, snaps = _standard_fixture(active_vans=7)
     c2_cd = CycleDateConfig(week1_start=date(2026, 11, 22))
     c1 = _get_cached_cycle1(7, 6.0, fleet, drivers, snaps)
@@ -404,8 +413,11 @@ def test_t03_understaffed_7_van_operations_6s_and_15s() -> None:
 # ==============================================================================
 
 
-def test_t04_four_consecutive_identical_cycles_convergence() -> None:
+def test_t04_four_consecutive_identical_cycles_convergence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """T04: 4 consecutive identical cycles (8 weeks) converge cleanly with >=95% retention and 0 drift."""
+    monkeypatch.setenv("SCHEDULE_CONSISTENCY_ENABLED", "true")
     fleet, drivers, snaps = _standard_fixture(active_vans=5)
     start0 = date(2026, 11, 8)
     history: list[ScheduleResult] = [_get_cached_cycle1(5, 6.0, fleet, drivers, snaps)]
@@ -438,8 +450,11 @@ def test_t04_four_consecutive_identical_cycles_convergence() -> None:
         history.append(res)
 
 
-def test_t05_repeated_runs_nondeterminism_bounded() -> None:
+def test_t05_repeated_runs_nondeterminism_bounded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """T05: 3 independent runs on identical inputs yield 0 coverage/allocation variance and bounded retention."""
+    monkeypatch.setenv("SCHEDULE_CONSISTENCY_ENABLED", "true")
     fleet, drivers, snaps = _standard_fixture(active_vans=5)
     c1 = _get_cached_cycle1(5, 6.0, fleet, drivers, snaps)
     c2_cd = CycleDateConfig(week1_start=date(2026, 11, 22))
@@ -475,8 +490,11 @@ def test_t05_repeated_runs_nondeterminism_bounded() -> None:
 # ==============================================================================
 
 
-def test_t06_single_and_multi_driver_pto_and_snapback() -> None:
+def test_t06_single_and_multi_driver_pto_and_snapback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """T06: PTO is strictly respected, Week 2 snaps back from W1 PTO, and Cycle 3 snaps back to Cycle 1."""
+    monkeypatch.setenv("SCHEDULE_CONSISTENCY_ENABLED", "true")
     fleet, drivers, snaps = _standard_fixture(active_vans=5)
     c1 = _get_cached_cycle1(5, 6.0, fleet, drivers, snaps)
     # Give 2 Morning + 1 Afternoon driver PTO in W1 on their usual Cycle 1 working days
@@ -539,8 +557,11 @@ def test_t06_single_and_multi_driver_pto_and_snapback() -> None:
     assert cmp_c3_vs_c1.same_weekday_shift_retention_proposed_pct >= 88.0
 
 
-def test_t07_t08_t09_grounding_mid_cycle_freeze_and_restoration() -> None:
+def test_t07_t08_t09_grounding_mid_cycle_freeze_and_restoration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """T07 (full-cycle grounding), T08 (mid-cycle freeze grounding), and T09 (van restoration snap-back)."""
+    monkeypatch.setenv("SCHEDULE_CONSISTENCY_ENABLED", "true")
     fleet5, drivers, snaps = _standard_fixture(active_vans=5)
     c1 = _get_cached_cycle1(5, 6.0, fleet5, drivers, snaps)
 
@@ -638,8 +659,11 @@ def test_t07_t08_t09_grounding_mid_cycle_freeze_and_restoration() -> None:
     assert cmp_restore.same_weekday_shift_retention_proposed_pct >= 88.0
 
 
-def test_t10_t11_ranking_pin_swap_and_attendance_tier_changes() -> None:
+def test_t10_t11_ranking_pin_swap_and_attendance_tier_changes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """T10 (ranking swap + manual pin) and T11 (Tier 1 -> Tier 2 cap -> Tier 1 recovery)."""
+    monkeypatch.setenv("SCHEDULE_CONSISTENCY_ENABLED", "true")
     fleet, drivers, snaps_c1 = _standard_fixture(active_vans=5, tier2_indices=())
     c1 = solve_schedule(
         drivers=drivers,
@@ -712,8 +736,11 @@ def test_t10_t11_ranking_pin_swap_and_attendance_tier_changes() -> None:
     assert w2_t2 <= snaps_t11[target_d].eff_max_wkly
 
 
-def test_t12_t13_t14_t15_availability_weekend_6day_boundary_and_callouts() -> None:
+def test_t12_t13_t14_t15_availability_weekend_6day_boundary_and_callouts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """T12 (avail change), T13 (weekend rest), T14 (6-day boundary), T15 (CALLED OUT consistency memory)."""
+    monkeypatch.setenv("SCHEDULE_CONSISTENCY_ENABLED", "true")
     fleet, drivers, snaps = _standard_fixture(active_vans=5)
     # Enforce min_weekend_days_off >= 1 on several drivers (T13)
     for d in drivers[:6]:
@@ -794,8 +821,11 @@ def test_t12_t13_t14_t15_availability_weekend_6day_boundary_and_callouts() -> No
 # ==============================================================================
 
 
-def test_t16_two_person_crews_qualification_and_coverage() -> None:
+def test_t16_two_person_crews_qualification_and_coverage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """T16: 2-person crews enforce qualification, distinct co-drivers, and zero 2-crew regressions."""
+    monkeypatch.setenv("SCHEDULE_CONSISTENCY_ENABLED", "true")
     fleet, drivers, snaps = _standard_fixture(active_vans=4)
     for v in fleet:
         if v.is_active:
@@ -843,6 +873,7 @@ def test_t17_amendment_1_fill_in_final_coverage_and_pass2_exhaustion_guard(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """T17 + Amendment #1: Protects FINAL coverage after Pass 2 fill-ins and catches Pass 2 budget exhaustion."""
+    monkeypatch.setenv("SCHEDULE_CONSISTENCY_ENABLED", "true")
     fleet = generate_synthetic_fleet(7, 7)
     drivers = generate_synthetic_drivers(18, fleet)
     # Add two fill-in drivers with restricted weekday availability (Mon/Wed/Fri and Tue/Thu/Sat)
@@ -943,8 +974,11 @@ def test_t17_amendment_1_fill_in_final_coverage_and_pass2_exhaustion_guard(
     )
 
 
-def test_t18_changed_cycle_start_weekday_alignment() -> None:
+def test_t18_changed_cycle_start_weekday_alignment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """T18: Cycle 1 starts Sunday, Cycle 2 starts Monday — calendar weekday alignment stays >= 88%."""
+    monkeypatch.setenv("SCHEDULE_CONSISTENCY_ENABLED", "true")
     fleet, drivers, snaps = _standard_fixture(active_vans=5)
     c1 = _get_cached_cycle1(5, 6.0, fleet, drivers, snaps)
     c2_cd = CycleDateConfig(week1_start=date(2026, 11, 23))  # Monday!
@@ -973,7 +1007,8 @@ def test_t18_changed_cycle_start_weekday_alignment() -> None:
 def test_t19_cold_start_legacy_mode_and_kill_switch_rollback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """T19: Cold-start W1==W2 >=90%, explicit Legacy Fair-Share works, and kill-switch / flag-off rollback works."""
+    """T19: Cold-start W1==W2 >=90%, explicit Legacy Fair-Share works, and kill-switch / unset rollback works."""
+    monkeypatch.setenv("SCHEDULE_CONSISTENCY_ENABLED", "true")
     fleet, drivers, snaps = _standard_fixture(active_vans=5)
     c1_cd = CycleDateConfig(week1_start=date(2026, 11, 8))
 
@@ -1013,22 +1048,26 @@ def test_t19_cold_start_legacy_mode_and_kill_switch_rollback(
     assert leg_prop.status.startswith(("OPTIMAL", "FEASIBLE"))
     assert compute_coverage_snapshot(leg_prop).total_open_seats == 0
 
-    # Kill-switch rollback (`SCHEDULE_CONSISTENCY_ENABLED=false`) bypasses consistency completely
-    monkeypatch.setenv("SCHEDULE_CONSISTENCY_ENABLED", "false")
-    ks_res = solve_schedule(
-        drivers=drivers,
-        fleet=fleet,
-        cycle_dates=c1_cd,
-        config=SolverConfig(
-            time_limit_seconds=5.0,
-            use_rank_priority_mode=True,
-            enable_schedule_consistency=True,
-        ),
-        ranking_snapshots=snaps,
-    )
-    assert ks_res.consistency_diagnostics is not None
-    assert ks_res.consistency_diagnostics.kill_switched is True
-    assert ks_res.consistency_diagnostics.stage3b_status == "SKIPPED"
+    # Kill-switch rollback (`SCHEDULE_CONSISTENCY_ENABLED=false` AND unset) bypasses consistency completely
+    for env_state in ("false", None):
+        if env_state is None:
+            monkeypatch.delenv("SCHEDULE_CONSISTENCY_ENABLED", raising=False)
+        else:
+            monkeypatch.setenv("SCHEDULE_CONSISTENCY_ENABLED", env_state)
+        ks_res = solve_schedule(
+            drivers=drivers,
+            fleet=fleet,
+            cycle_dates=c1_cd,
+            config=SolverConfig(
+                time_limit_seconds=5.0,
+                use_rank_priority_mode=True,
+                enable_schedule_consistency=True,
+            ),
+            ranking_snapshots=snaps,
+        )
+        assert ks_res.consistency_diagnostics is not None
+        assert ks_res.consistency_diagnostics.kill_switched is True
+        assert ks_res.consistency_diagnostics.stage3b_status == "SKIPPED"
 
 
 # ==============================================================================
@@ -1050,6 +1089,7 @@ def test_t20_amendment_2_stage_3a_failure_never_uses_stage_2_counts(
     expected_reason: str,
 ) -> None:
     """Amendment #2: Forces Stage 3A UNKNOWN, INFEASIBLE, and MODEL_INVALID; verifies safe baseline fallback."""
+    monkeypatch.setenv("SCHEDULE_CONSISTENCY_ENABLED", "true")
     fleet, drivers, snaps = _standard_fixture(active_vans=5)
     orig_run = sc_mod._run_cp_sat_stage
 
@@ -1086,6 +1126,7 @@ def test_t20_amendment_2_stage_3a_feasible_unverified_rejected(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Amendment #2: Forces Stage 3A FEASIBLE returning a degraded allocation; independent verifier rejects it."""
+    monkeypatch.setenv("SCHEDULE_CONSISTENCY_ENABLED", "true")
     fleet, drivers, snaps = _standard_fixture(active_vans=5)
     orig_run = sc_mod._run_cp_sat_stage
 
@@ -1121,10 +1162,11 @@ def test_t20_amendment_2_stage_3a_feasible_unverified_rejected(
     assert diag.stage3b_status == "SKIPPED"
 
 
-def test_t20_amendment_2_missing_incomplete_invalid_ranking_inputs_fail_closed() -> (
-    None
-):
+def test_t20_amendment_2_missing_incomplete_invalid_ranking_inputs_fail_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Amendment #2: Missing/incomplete/invalid ranking inputs terminate safely without Legacy Fair-Share."""
+    monkeypatch.setenv("SCHEDULE_CONSISTENCY_ENABLED", "true")
     fleet, drivers, snaps = _standard_fixture(active_vans=5)
     cd = CycleDateConfig(week1_start=date(2026, 11, 8))
     cfg = SolverConfig(
@@ -1169,6 +1211,7 @@ def test_t20_stage_3b_and_3c_timeout_fallback_and_amendment_3_hybrid_lock(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """T20 + Amendment #3: Stage 3B/3C timeouts fall back cleanly; Stage 3A vs baseline diff triggers hybrid lock."""
+    monkeypatch.setenv("SCHEDULE_CONSISTENCY_ENABLED", "true")
     fleet, drivers, snaps = _standard_fixture(active_vans=5)
     cd = CycleDateConfig(week1_start=date(2026, 11, 8))
     cfg = SolverConfig(
@@ -1258,6 +1301,7 @@ def test_amendment_3_detects_stage_3a_vs_baseline_anomaly_and_preserves_baseline
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Amendment #3: Detects Stage 3A vs. baseline allocation diff and locks baseline (w1, w2) via hybrid lock."""
+    monkeypatch.setenv("SCHEDULE_CONSISTENCY_ENABLED", "true")
     fleet, drivers, _ = _standard_fixture(active_vans=5, tier2_indices=())
     # Give every Morning driver headroom (min_wkly=3, max_wkly=5) so a valid rank-preserving
     # +1/-1 divergence between baseline and Stage 3A causes zero soft-min or rank violations.
@@ -1332,8 +1376,11 @@ def test_amendment_3_detects_stage_3a_vs_baseline_anomaly_and_preserves_baseline
 # ==============================================================================
 
 
-def test_t21_rolling_8_week_disrupted_multi_cycle_simulation() -> None:
+def test_t21_rolling_8_week_disrupted_multi_cycle_simulation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """T21: 4-cycle (8-week) disrupted simulation (Normal -> PTO+CallOut -> Grounding+RankSwap -> Restore+Turnover)."""
+    monkeypatch.setenv("SCHEDULE_CONSISTENCY_ENABLED", "true")
     fleet5, drivers_base, snaps_base = _standard_fixture(active_vans=5)
     start0 = date(2026, 11, 8)
 
@@ -1538,6 +1585,7 @@ async def test_persist_and_sync_passes_history_and_preserves_db_on_ranking_failu
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Real SQLite test: `_persist_and_sync_state_async` passes 2-cycle history and never overwrites DB on failure."""
+    monkeypatch.setenv("SCHEDULE_CONSISTENCY_ENABLED", "true")
     _engine, factory = consistency_sqlite_env
     fleet, drivers, snaps = _standard_fixture(active_vans=5)
     c1_cd = CycleDateConfig(week1_start=date(2026, 10, 25))
@@ -2594,3 +2642,255 @@ def test_f10_sidebar_draft_solve_retains_base_for_draft_when_freeze_active_and_p
     assert len(captured_prev) == 1
     assert captured_prev[0] is not None
     assert captured_prev[0].cycle_dates.week1_start == draft_cd.week1_start
+
+
+# ==============================================================================
+# TASK 4 (F-04, F-23 / A3) — ZERO-MIGRATION id=5 PERSISTENCE & FAIL-CLOSED GATE
+# ==============================================================================
+
+
+@pytest.mark.asyncio
+async def test_f04_f23_enable_schedule_consistency_persists_in_meta_id5_across_reloads(
+    consistency_sqlite_env: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Task 4 (F-04 / R-3): `enable_schedule_consistency` persists zero-migration in id=5,
+    survives unrelated id=5 updates, and hydrates via load_persistent_app_state,
+    FleetScheduleSolver.from_db_session, and _refresh_session_cache_from_db while preserving Driver redaction."""
+    import json
+
+    import src.schedule_manager as sm_mod
+    from src.database import EMAIL_SETTINGS_META_ID, PAYLOAD_JSON_KEY
+    from src.history_store import load_persistent_app_state
+    from src.state_persistence import (
+        _add_new_driver_to_roster_db,
+        _load_extended_state_from_db,
+        _persist_and_sync_state_async,
+        _remove_driver_from_roster_db,
+        _save_email_settings_and_log_to_db,
+    )
+
+    _, session_factory = consistency_sqlite_env
+    mgr_ctx = AuthContext.manager("mgr@example.com", passcode_version=1)
+    drv_ctx = AuthContext.driver(passcode_version=1)
+
+    fleet, drivers, _ = _standard_fixture(active_vans=3)
+    c1_cd = CycleDateConfig(week1_start=date(2026, 11, 8))
+    cfg_on = SolverConfig(
+        time_limit_seconds=3.0,
+        use_rank_priority_mode=False,
+        enable_schedule_consistency=True,
+    )
+
+    crew_map = {v.vehicle_id: 1 for v in fleet}
+    qual_map = {d.name: False for d in drivers}
+
+    await _persist_and_sync_state_async(
+        re_solve=False,
+        anchor_ref=False,
+        target_fleet=fleet,
+        target_drivers=drivers,
+        target_sys_params=SystemConstraintParams(),
+        target_cycle_dates=c1_cd,
+        target_config=cfg_on,
+        updated_crew_sizes=crew_map,
+        updated_driver_qual=qual_map,
+        auth_context=mgr_ctx,
+        session_factory=session_factory,
+    )
+
+    async with session_factory() as check_sess:
+        meta5 = await check_sess.get(ActiveScheduleMetadataORM, EMAIL_SETTINGS_META_ID)
+        assert meta5 is not None and meta5.grid_lookup_serialized
+        raw_payload = json.loads(meta5.grid_lookup_serialized[PAYLOAD_JSON_KEY])
+        assert raw_payload.get("enable_schedule_consistency") is True
+
+    # Unrelated id=5 mutations must NOT wipe `enable_schedule_consistency`
+    await _save_email_settings_and_log_to_db(
+        custom_emails={"Alex": "alex@example.com"},
+        auth_context=mgr_ctx,
+    )
+    new_drv = deepcopy(drivers[0])
+    new_drv.name = "Temp Driver"
+    await _add_new_driver_to_roster_db(
+        new_drv,
+        "temp@example.com",
+        auth_context=mgr_ctx,
+    )
+    await _remove_driver_from_roster_db(
+        "Temp Driver",
+        auth_context=mgr_ctx,
+    )
+
+    # 1. Reload via `load_persistent_app_state`
+    async with session_factory() as read_sess:
+        loaded = await load_persistent_app_state(
+            session=read_sess, auth_context=mgr_ctx
+        )
+        assert loaded is not None
+        _, _, _, _, loaded_cfg, loaded_res = loaded
+        assert loaded_cfg.enable_schedule_consistency is True
+        assert loaded_res.config.enable_schedule_consistency is True
+
+        # 2. Reload via `FleetScheduleSolver.from_db_session`
+        solver_from_db = await FleetScheduleSolver.from_db_session(read_sess)
+        assert solver_from_db.config.enable_schedule_consistency is True
+
+        # 3. Extended state redaction check: Manager sees flag, Driver remains redacted
+        _, _, _, mgr_email_bundle = await _load_extended_state_from_db(
+            session=read_sess, auth_context=mgr_ctx
+        )
+        assert mgr_email_bundle.get("enable_schedule_consistency") is True
+
+        _, _, _, drv_email_bundle = await _load_extended_state_from_db(
+            session=read_sess, auth_context=drv_ctx
+        )
+        assert "custom_driver_emails" not in drv_email_bundle
+        assert "smtp_config" not in drv_email_bundle
+
+    # 3b. Session hydration via `_refresh_session_cache_from_db`
+    class _AttrDict(dict[str, Any]):
+        def __getattr__(self, key: str) -> Any:
+            try:
+                return self[key]
+            except KeyError as exc:
+                raise AttributeError(key) from exc
+
+        def __setattr__(self, key: str, value: Any) -> None:
+            self[key] = value
+
+    fake_ss: _AttrDict = _AttrDict()
+    monkeypatch.setattr(sm_mod.st, "session_state", fake_ss)
+    monkeypatch.setattr(
+        sm_mod,
+        "load_persistent_app_state_sync",
+        lambda *, auth_context: loaded,
+    )
+    monkeypatch.setattr(
+        sm_mod,
+        "load_schedule_history_sync",
+        lambda *, auth_context: [],
+    )
+    orig_load_ext = sm_mod._load_extended_state_from_db
+    orig_list_swaps = sm_mod._execute_list_swaps
+    monkeypatch.setattr(
+        sm_mod,
+        "_load_extended_state_from_db",
+        lambda *, auth_context: (None, [], {}, mgr_email_bundle),
+    )
+    monkeypatch.setattr(
+        sm_mod,
+        "_execute_list_swaps",
+        lambda *, auth_context: [],
+    )
+    monkeypatch.setattr(
+        sm_mod,
+        "load_recent_email_dispatch_logs",
+        lambda **_k: [],
+    )
+    monkeypatch.setattr(sm_mod, "run_async", lambda val: val)
+    sm_mod._refresh_session_cache_from_db(auth_context=mgr_ctx)
+    assert fake_ss["config"].enable_schedule_consistency is True
+    assert fake_ss["schedule_result"].config.enable_schedule_consistency is True
+    monkeypatch.setattr(sm_mod, "_load_extended_state_from_db", orig_load_ext)
+    monkeypatch.setattr(sm_mod, "_execute_list_swaps", orig_list_swaps)
+
+    # 4. Toggle back to False and confirm reload returns False
+    cfg_off = SolverConfig(
+        time_limit_seconds=3.0,
+        use_rank_priority_mode=False,
+        enable_schedule_consistency=False,
+    )
+    await _persist_and_sync_state_async(
+        re_solve=False,
+        anchor_ref=False,
+        target_fleet=fleet,
+        target_drivers=drivers,
+        target_sys_params=SystemConstraintParams(),
+        target_cycle_dates=c1_cd,
+        target_config=cfg_off,
+        updated_crew_sizes=crew_map,
+        updated_driver_qual=qual_map,
+        auth_context=mgr_ctx,
+        session_factory=session_factory,
+    )
+    async with session_factory() as read_sess2:
+        loaded2 = await load_persistent_app_state(
+            session=read_sess2, auth_context=mgr_ctx
+        )
+        assert loaded2 is not None
+        assert loaded2[4].enable_schedule_consistency is False
+        solver_from_db2 = await FleetScheduleSolver.from_db_session(read_sess2)
+        assert solver_from_db2.config.enable_schedule_consistency is False
+
+    # Verify `_refresh_session_cache_from_db` also reflects False
+    assert hasattr(sm_mod, "_refresh_session_cache_from_db")
+
+
+def test_f23_unset_and_false_env_fail_closed_on_live_routes_while_shadow_allowed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Task 4 (F-23 / R-3): Both unset and falsy `SCHEDULE_CONSISTENCY_ENABLED` fail closed
+    (`kill_switched=True`, Stage 3B bypassed) on live routes, while Manager `shadow_evaluation=True`
+    remains allowed and `SCHEDULE_CONSISTENCY_ENABLED=true` runs Stage 3B."""
+    fleet, drivers, snaps = _standard_fixture(active_vans=3)
+    c1_cd = CycleDateConfig(week1_start=date(2026, 11, 8))
+    mgr_ctx = AuthContext.manager("mgr@example.com", passcode_version=1)
+
+    for env_val in (None, "false", "0"):
+        if env_val is None:
+            monkeypatch.delenv("SCHEDULE_CONSISTENCY_ENABLED", raising=False)
+        else:
+            monkeypatch.setenv("SCHEDULE_CONSISTENCY_ENABLED", env_val)
+
+        live_res = solve_schedule(
+            drivers=drivers,
+            fleet=fleet,
+            cycle_dates=c1_cd,
+            config=SolverConfig(
+                time_limit_seconds=4.0,
+                use_rank_priority_mode=True,
+                enable_schedule_consistency=True,
+            ),
+            ranking_snapshots=snaps,
+            shadow_evaluation=False,
+        )
+        assert live_res.consistency_diagnostics is not None
+        assert live_res.consistency_diagnostics.kill_switched is True
+        assert live_res.consistency_diagnostics.stage3b_status == "SKIPPED"
+
+        # Explicit Manager shadow comparison remains allowed even when env is unset/false
+        shadow_bundle = run_consistency_shadow_comparison(
+            drivers=drivers,
+            fleet=fleet,
+            system_params=SystemConstraintParams(),
+            cycle_dates=c1_cd,
+            config=SolverConfig(
+                time_limit_seconds=4.0,
+                use_rank_priority_mode=True,
+                enable_schedule_consistency=True,
+            ),
+            ranking_snapshots=snaps,
+            auth_context=mgr_ctx,
+        )
+        assert shadow_bundle.diagnostics is not None
+        assert shadow_bundle.diagnostics.kill_switched is False
+        assert shadow_bundle.diagnostics.stage3b_status != "SKIPPED"
+
+    # Explicit truthy env enables Stage 3B on live routes
+    monkeypatch.setenv("SCHEDULE_CONSISTENCY_ENABLED", "true")
+    enabled_res = solve_schedule(
+        drivers=drivers,
+        fleet=fleet,
+        cycle_dates=c1_cd,
+        config=SolverConfig(
+            time_limit_seconds=4.0,
+            use_rank_priority_mode=True,
+            enable_schedule_consistency=True,
+        ),
+        ranking_snapshots=snaps,
+        shadow_evaluation=False,
+    )
+    assert enabled_res.consistency_diagnostics is not None
+    assert enabled_res.consistency_diagnostics.kill_switched is False
+    assert enabled_res.consistency_diagnostics.stage3b_status != "SKIPPED"

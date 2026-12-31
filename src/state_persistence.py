@@ -259,6 +259,7 @@ async def _upsert_email_settings_in_session(
     vehicle_crew_sizes: dict[str, int] | None = None,
     driver_two_person_qualified: dict[str, bool] | None = None,
     driver_fill_in: dict[str, bool] | None = None,
+    enable_schedule_consistency: bool | None = None,
     email_updates: dict[str, str] | None = None,
     qual_updates: dict[str, bool] | None = None,
     fill_in_updates: dict[str, bool] | None = None,
@@ -367,12 +368,19 @@ async def _upsert_email_settings_in_session(
     for rem_drv in remove_drivers:
         fill_in_final.pop(rem_drv, None)
 
+    enable_consistency_final = (
+        bool(enable_schedule_consistency)
+        if enable_schedule_consistency is not None
+        else bool(base_bundle.get("enable_schedule_consistency", False))
+    )
+
     payload: dict[str, Any] = {
         "custom_driver_emails": emails_final,
         "smtp_config": smtp_final,
         "vehicle_crew_sizes": crew_final,
         "driver_two_person_qualified": qual_final,
         "driver_fill_in": fill_in_final,
+        "enable_schedule_consistency": enable_consistency_final,
     }
     status_label = (
         f"SETTINGS ({len(emails_final)} drivers, "
@@ -1826,6 +1834,7 @@ async def _persist_and_sync_state_async(
             vehicle_crew_sizes=updated_crew_sizes,
             driver_two_person_qualified=updated_driver_qual,
             driver_fill_in=effective_driver_fill_in,
+            enable_schedule_consistency=bool(target_config.enable_schedule_consistency),
         )
 
         # 8. Optional custom ranking metric upserts/deletes inside the same atomic commit

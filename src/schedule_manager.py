@@ -406,6 +406,13 @@ def _refresh_session_cache_from_db(
         sched_res.grid_lookup = clean_grid
         sched_res.driver_lookup = driver_lookup
 
+        if is_manager and "enable_schedule_consistency" in email_bundle:
+            hydrated_consistency = bool(
+                email_bundle.get("enable_schedule_consistency", False)
+            )
+            cfg.enable_schedule_consistency = hydrated_consistency
+            sched_res.config.enable_schedule_consistency = hydrated_consistency
+
         st.session_state.fleet = fleet
         st.session_state.drivers = drivers
         st.session_state.system_params = sys_params
@@ -1235,6 +1242,9 @@ def _activate_schedule_result_as_primary(
             email_payload["driver_fill_in"] = {
                 str(k): bool(v) for k, v in f_map_act_tx.items()
             }
+            email_payload["enable_schedule_consistency"] = bool(
+                target_res.config.enable_schedule_consistency
+            )
             await _save_json_meta_row_locked(
                 session,
                 EMAIL_SETTINGS_META_ID,

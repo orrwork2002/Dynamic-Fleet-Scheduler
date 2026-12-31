@@ -62,7 +62,7 @@ from src.models import (
     _set_vehicle_crew_size_attr,
     _shift_key_for_seat,
     get_solver_num_workers_limit,
-    is_schedule_consistency_kill_switched,
+    is_schedule_consistency_env_enabled,
     is_synthetic_slot_status,
     is_worked_driver_lookup_entry,
     normalize_driver_name,
@@ -706,6 +706,10 @@ class FleetScheduleSolver:
             if isinstance(meta5, dict) and isinstance(meta5.get("driver_fill_in"), dict)
             else {}
         )
+        if isinstance(meta5, dict) and "enable_schedule_consistency" in meta5:
+            solver_inst.config.enable_schedule_consistency = bool(
+                meta5.get("enable_schedule_consistency", False)
+            )
         for v_spec in solver_inst.fleet:
             _set_vehicle_crew_size_attr(
                 v_spec, _normalize_crew_size(c_map.get(v_spec.vehicle_id, 1))
@@ -2196,10 +2200,10 @@ class FleetScheduleSolver:
 
         # Feature-flag & kill-switch routing (`D-016`): disabled by default (100% legacy parity)
         if bool(config.enable_schedule_consistency):
-            if is_schedule_consistency_kill_switched() and not shadow_evaluation:
+            if (not is_schedule_consistency_env_enabled()) and not shadow_evaluation:
                 logger.warning(
-                    "Schedule consistency stage bypassed by SCHEDULE_CONSISTENCY_ENABLED kill switch; "
-                    "running unmodified existing solver."
+                    "Schedule consistency stage bypassed by SCHEDULE_CONSISTENCY_ENABLED gate "
+                    "(unset or disabled); running unmodified existing solver."
                 )
                 base_res, _, base_s1_opt = _solve_existing_pipeline(total_time_budget)
                 ks_diag = ConsistencySolveDiagnostics(

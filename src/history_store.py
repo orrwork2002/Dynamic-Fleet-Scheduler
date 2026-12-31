@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -13,6 +15,8 @@ from sqlalchemy.orm import selectinload
 
 from src.auth import AuthContext, require_manager, require_passcode
 from src.database import (
+    EMAIL_SETTINGS_META_ID,
+    PAYLOAD_JSON_KEY,
     PRIMARY_ACTIVE_META_ID,
     ActiveScheduleMetadataORM,
     AssignmentRecordORM,
@@ -359,6 +363,27 @@ async def load_persistent_app_state(
 
         cfg_orm = await db.get(SolverConfigORM, 1)
         config = cfg_orm.to_domain() if cfg_orm else SolverConfig()
+
+        meta5_orm = await db.get(ActiveScheduleMetadataORM, EMAIL_SETTINGS_META_ID)
+        if meta5_orm is not None and meta5_orm.grid_lookup_serialized:
+            raw_meta5 = dict(meta5_orm.grid_lookup_serialized)
+            meta5_payload: dict[str, Any] | None = None
+            if PAYLOAD_JSON_KEY in raw_meta5:
+                try:
+                    decoded_meta5 = json.loads(raw_meta5[PAYLOAD_JSON_KEY])
+                    if isinstance(decoded_meta5, dict):
+                        meta5_payload = decoded_meta5
+                except (TypeError, ValueError):
+                    meta5_payload = None
+            else:
+                meta5_payload = raw_meta5
+            if (
+                isinstance(meta5_payload, dict)
+                and "enable_schedule_consistency" in meta5_payload
+            ):
+                config.enable_schedule_consistency = bool(
+                    meta5_payload.get("enable_schedule_consistency", False)
+                )
 
         meta_orm = await db.get(ActiveScheduleMetadataORM, PRIMARY_ACTIVE_META_ID)
         a_stmt = select(AssignmentRecordORM).order_by(

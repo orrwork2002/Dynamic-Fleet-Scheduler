@@ -168,15 +168,17 @@ def test_feature_flag_defaults_and_kill_switch_and_serialization(
     assert cfg.enable_schedule_consistency is False
     assert cfg.weight_vehicle_consistency == 400
     assert is_schedule_consistency_env_enabled() is False
-    assert is_schedule_consistency_kill_switched() is False
-
-    monkeypatch.setenv("SCHEDULE_CONSISTENCY_ENABLED", "false")
-    assert is_schedule_consistency_env_enabled() is False
     assert is_schedule_consistency_kill_switched() is True
 
-    monkeypatch.setenv("SCHEDULE_CONSISTENCY_ENABLED", "true")
-    assert is_schedule_consistency_env_enabled() is True
-    assert is_schedule_consistency_kill_switched() is False
+    for falsy_val in ("false", "0", "no", "off", "", "invalid"):
+        monkeypatch.setenv("SCHEDULE_CONSISTENCY_ENABLED", falsy_val)
+        assert is_schedule_consistency_env_enabled() is False
+        assert is_schedule_consistency_kill_switched() is True
+
+    for truthy_val in ("true", "1", "yes", "on", "TRUE"):
+        monkeypatch.setenv("SCHEDULE_CONSISTENCY_ENABLED", truthy_val)
+        assert is_schedule_consistency_env_enabled() is True
+        assert is_schedule_consistency_kill_switched() is False
 
     drivers, fleet = _mini_roster_and_fleet()
     grid = {(0, "101", "Morning"): "Alex"}

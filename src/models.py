@@ -307,9 +307,8 @@ def is_schedule_consistency_env_enabled() -> bool:
 
 
 def is_schedule_consistency_kill_switched() -> bool:
-    """Returns True when `SCHEDULE_CONSISTENCY_ENABLED` is explicitly falsy (emergency kill switch)."""
-    raw = os.environ.get("SCHEDULE_CONSISTENCY_ENABLED", "").strip().lower()
-    return raw in {"0", "false", "no", "off"}
+    """Returns True when `SCHEDULE_CONSISTENCY_ENABLED` is unset or non-truthy (fail-closed live gate)."""
+    return not is_schedule_consistency_env_enabled()
 
 
 def get_solver_num_workers_limit() -> int:
