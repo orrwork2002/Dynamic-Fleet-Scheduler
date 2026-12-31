@@ -29,6 +29,7 @@ from src.models import (
     _set_vehicle_crew_size_attr,
 )
 from src.ranking_engine import DriverRankingSnapshot
+from src.schedule_consistency import is_solution_status
 from src.schedule_manager import (
     _load_live_ranking_snapshots_for_solve_async,
     _resolve_grounded_from_day_idx,
@@ -400,19 +401,29 @@ def _render_availability_rules_tab(
                 )
             )
         try:
-            _persist_and_sync_state(
+            solved_rules = _persist_and_sync_state(
                 re_solve=save_rules_and_solve,
                 anchor_ref=anchor_ref,
                 fleet_updates=updated_fleet,
                 driver_updates=updated_drivers,
                 auth_context=auth_ctx,
             )
-            st.session_state.pop(_PTO_STAGED_MAP_KEY, None)
-            _clear_pto_widget_keys(st.session_state)
-            st.success(
-                "Saved all driver availability, PTO blackouts, fleet status, and custom rules via SQL UPDATE!"
-            )
-            st.rerun()
+            if (
+                save_rules_and_solve
+                and solved_rules is not None
+                and not is_solution_status(solved_rules.status)
+            ):
+                st.error(
+                    f"Live schedule solve did not produce a verified solution ({solved_rules.status}); "
+                    "availability rules, staged PTO, and live schedule were NOT saved."
+                )
+            else:
+                st.session_state.pop(_PTO_STAGED_MAP_KEY, None)
+                _clear_pto_widget_keys(st.session_state)
+                st.success(
+                    "Saved all driver availability, PTO blackouts, fleet status, and custom rules via SQL UPDATE!"
+                )
+                st.rerun()
         except AuthorizationError:
             st.error(
                 "Manager access required to save Driver Availability & Custom Rules."

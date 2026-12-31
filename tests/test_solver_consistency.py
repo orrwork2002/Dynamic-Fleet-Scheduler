@@ -1835,6 +1835,131 @@ async def test_f02_failed_live_resolve_leaves_db_completely_untouched(
         assert len(assigns_after) == len(c2_res.assignments)
 
 
+@pytest.mark.asyncio
+async def test_f02_failed_live_resolve_ranking_unavailable_leaves_db_untouched(
+    async_db_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Task 1 (F-02 / A1): Live roll-forward (`C2 -> C3`) with `SCHEDULE_CONSISTENCY_ENABLED=true`,
+    `use_rank_priority_mode=True`, `enable_schedule_consistency=True`, and unmocked
+    `FleetScheduleSolver` returning `RANKING_UNAVAILABLE` must leave CycleDateConfigORM,
+    VehicleSpecORM, DriverProfileORM, SolverConfigORM, AssignmentRecordORM, and
+    ActiveScheduleMetadataORM(id=1, id=5) byte-identical.
+    """
+    from src.database import EMAIL_SETTINGS_META_ID
+    from src.state_persistence import _persist_and_sync_state_async
+
+    monkeypatch.setenv("SCHEDULE_CONSISTENCY_ENABLED", "true")
+    factory = async_sessionmaker(
+        async_db_engine, class_=AsyncSession, expire_on_commit=False
+    )
+    fleet = generate_synthetic_fleet(5, 5)
+    drivers = generate_synthetic_drivers(12, fleet)
+    c2_cd = CycleDateConfig(week1_start=date(2026, 11, 8))
+    c3_cd = CycleDateConfig(week1_start=date(2026, 11, 22))
+    orig_cfg = SolverConfig(time_limit_seconds=4.0, use_rank_priority_mode=False)
+    c2_res = solve_schedule(
+        fleet=fleet, drivers=drivers, cycle_dates=c2_cd, config=orig_cfg
+    )
+    assert is_solution_status(c2_res.status)
+
+    orig_van_id = fleet[0].vehicle_id
+    orig_driver_name = drivers[0].name
+    orig_driver_notes = drivers[0].custom_notes or ""
+    orig_id5_payload = {"vehicle_crew_sizes": {v.vehicle_id: 1 for v in fleet}}
+
+    async with factory() as session:
+        session.add(SystemConstraintParamsORM.from_domain(SystemConstraintParams()))
+        session.add(CycleDateConfigORM.from_domain(c2_cd))
+        session.add(SolverConfigORM.from_domain(orig_cfg))
+        session.add(RankingPolicyConfigORM(id=1, enabled=False))
+        for idx, v in enumerate(fleet):
+            session.add(VehicleSpecORM.from_domain(v, display_order=idx))
+        await session.flush()
+        valid_ids = {v.vehicle_id for v in fleet}
+        for idx, d in enumerate(drivers):
+            session.add(
+                DriverProfileORM.from_domain(
+                    d, roster_order=idx, valid_vehicle_ids=valid_ids
+                )
+            )
+        await session.flush()
+        for a in c2_res.assignments:
+            session.add(AssignmentRecordORM.from_domain(a))
+        session.add(
+            ActiveScheduleMetadataORM(
+                id=PRIMARY_ACTIVE_META_ID,
+                status="OPTIMAL",
+                objective_value=float(c2_res.objective_value),
+                solve_time_seconds=float(c2_res.solve_time_seconds),
+                grid_lookup_serialized={
+                    f"{k[0]}|{k[1]}|{k[2]}": v for k, v in c2_res.grid_lookup.items()
+                },
+                driver_lookup_serialized={
+                    f"{k[0]}|{k[1]}": [v[0], v[1]]
+                    for k, v in c2_res.driver_lookup.items()
+                },
+            )
+        )
+        session.add(
+            ActiveScheduleMetadataORM(
+                id=EMAIL_SETTINGS_META_ID,
+                status="EMAIL_SETTINGS",
+                objective_value=0.0,
+                solve_time_seconds=0.0,
+                grid_lookup_serialized=dict(orig_id5_payload),
+                driver_lookup_serialized={},
+            )
+        )
+        await session.commit()
+
+    edited_fleet = deepcopy(fleet)
+    edited_fleet[0].status = "Grounded"
+    edited_drivers = deepcopy(drivers)
+    edited_drivers[0].custom_notes = "SHOULD_NOT_SAVE_ON_RANKING_ABORT"
+
+    failed_res = await _persist_and_sync_state_async(
+        re_solve=True,
+        anchor_ref=False,
+        target_fleet=edited_fleet,
+        target_drivers=edited_drivers,
+        target_sys_params=SystemConstraintParams(),
+        target_cycle_dates=c3_cd,
+        target_config=SolverConfig(
+            time_limit_seconds=8.0,
+            use_rank_priority_mode=True,
+            enable_schedule_consistency=True,
+        ),
+        updated_crew_sizes={v.vehicle_id: 2 for v in edited_fleet},
+        updated_driver_qual={d.name: True for d in edited_drivers},
+        updated_driver_fill_in={d.name: False for d in edited_drivers},
+        auth_context=AuthContext.manager("mgr@example.com"),
+        session_factory=factory,
+    )
+    assert failed_res is not None
+    assert failed_res.status == STATUS_RANKING_UNAVAILABLE
+
+    async with factory() as session:
+        cd_after = await session.get(CycleDateConfigORM, 1)
+        assert cd_after is not None and cd_after.week1_start == c2_cd.week1_start
+        van_after = await session.get(VehicleSpecORM, orig_van_id)
+        assert van_after is not None and van_after.status == "Active"
+        drv_after = await session.get(DriverProfileORM, orig_driver_name)
+        assert drv_after is not None and drv_after.custom_notes == orig_driver_notes
+        cfg_after = await session.get(SolverConfigORM, 1)
+        assert cfg_after is not None and cfg_after.time_limit_seconds == pytest.approx(
+            4.0
+        )
+        meta1 = await session.get(ActiveScheduleMetadataORM, PRIMARY_ACTIVE_META_ID)
+        assert meta1 is not None and meta1.status == "OPTIMAL"
+        meta5 = await session.get(ActiveScheduleMetadataORM, EMAIL_SETTINGS_META_ID)
+        assert meta5 is not None and meta5.grid_lookup_serialized == orig_id5_payload
+        assigns_after = (
+            (await session.execute(select(AssignmentRecordORM))).scalars().all()
+        )
+        assert len(assigns_after) == len(c2_res.assignments)
+
+
 def test_f02_persist_and_sync_state_returns_failed_result_without_mutating_session(
     async_db_engine: AsyncEngine,
     monkeypatch: pytest.MonkeyPatch,
@@ -1886,36 +2011,49 @@ def test_f02_persist_and_sync_state_returns_failed_result_without_mutating_sessi
 
 
 def test_f02_control_panel_and_sidebar_surface_error_on_failed_live_resolve(
+    async_db_engine: AsyncEngine,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Task 1 (F-02 / A1): Control Panel and Sidebar live re-solve must display `st.error`
-    (not `st.success` / `st.rerun`) when `_persist_and_sync_state(re_solve=True)` returns
-    a non-solution status such as `RANKING_UNAVAILABLE`.
+    """Task 1 (F-02 / A1): Control Panel and Sidebar live re-solve running through real
+    `_persist_and_sync_state` + SQLite `async_db_engine` (zero `src/` service mocks)
+    must display `st.error`, skip `id=5` email writes, and NOT call `st.success`/`st.rerun`.
     """
+    import asyncio
+    from contextlib import asynccontextmanager
+
+    import src.state_persistence as sp_mod
     import src.ui.control_panel_tab as cp_mod
     import src.ui.sidebar as sb_mod
+    from src.database import EMAIL_SETTINGS_META_ID
     from tests.test_stacking_and_control_panel import (
         _build_fixture_state,
         _FakeStreamlit,
     )
 
-    mgr_ctx = AuthContext.manager("mgr@example.com", passcode_version=1)
-    state, prev_res = _build_fixture_state(week1_start=date(2026, 11, 8))
-    failed_res = ScheduleResult(
-        status=STATUS_RANKING_UNAVAILABLE,
-        objective_value=0.0,
-        solve_time_seconds=0.0,
-        assignments=[],
-        fleet=list(prev_res.fleet),
-        driver_profiles=list(prev_res.driver_profiles),
-        system_params=prev_res.system_params,
-        cycle_dates=prev_res.cycle_dates,
-        config=prev_res.config,
-        grid_lookup={},
-        driver_lookup={},
+    factory = async_sessionmaker(
+        async_db_engine, class_=AsyncSession, expire_on_commit=False
     )
 
-    # 1. Control Panel: Save & Re-Solve Primary Schedule -> st.error, no st.success, no st.rerun, no id=5 write
+    @asynccontextmanager
+    async def _db_ctx() -> Any:
+        async with factory() as sess:
+            yield sess
+
+    async def _noop_init() -> None:
+        return None
+
+    mgr_ctx = AuthContext.manager("mgr@example.com", passcode_version=1)
+    state, prev_res = _build_fixture_state(week1_start=date(2026, 11, 8))
+    state["config"] = SolverConfig(time_limit_seconds=2.0, use_rank_priority_mode=False)
+
+    monkeypatch.setattr(sp_mod, "get_db_session", _db_ctx)
+    monkeypatch.setattr(sp_mod, "init_db", _noop_init)
+    monkeypatch.setattr(sp_mod, "run_async", lambda coro: asyncio.run(coro))
+    monkeypatch.setattr(
+        cp_model.CpSolver, "Solve", lambda _self, _model: cp_model.INFEASIBLE
+    )
+
+    # 1. Control Panel: Save & Re-Solve Primary Schedule -> st.error, no st.success, no st.rerun, no id=5 DB row
     fake_cp_st = _FakeStreamlit(
         state,
         picked_start_date=date(2026, 11, 8),
@@ -1923,12 +2061,9 @@ def test_f02_control_panel_and_sidebar_surface_error_on_failed_live_resolve(
     )
     rerun_called: list[bool] = []
     fake_cp_st.rerun = lambda: rerun_called.append(True)  # type: ignore[method-assign]
-    id5_writes: list[dict[str, Any]] = []
-
-    async def _track_id5_write(**kwargs: Any) -> None:
-        id5_writes.append(kwargs)
 
     monkeypatch.setattr(cp_mod, "st", fake_cp_st)
+    monkeypatch.setattr(sp_mod, "st", fake_cp_st)
     monkeypatch.setattr(cp_mod, "get_current_auth_context", lambda: mgr_ctx)
     monkeypatch.setattr(
         cp_mod, "_render_published_blocks_manager_card", lambda **_k: None
@@ -1942,19 +2077,20 @@ def test_f02_control_panel_and_sidebar_surface_error_on_failed_live_resolve(
         "_get_published_schedule_blocks",
         lambda: [("primary", "Primary", prev_res, True)],
     )
-    monkeypatch.setattr(cp_mod, "_save_email_settings_and_log_to_db", _track_id5_write)
-    monkeypatch.setattr(
-        cp_mod, "run_async", lambda coro: __import__("asyncio").run(coro)
-    )
-    monkeypatch.setattr(cp_mod, "_persist_and_sync_state", lambda **_k: failed_res)
+    monkeypatch.setattr(cp_mod, "run_async", lambda coro: asyncio.run(coro))
 
     cp_mod._render_control_panel_tab()
-    assert id5_writes == []
-    assert any(STATUS_RANKING_UNAVAILABLE in msg for msg in fake_cp_st.errors)
+
+    async def _check_no_id5() -> Any:
+        async with factory() as sess:
+            return await sess.get(ActiveScheduleMetadataORM, EMAIL_SETTINGS_META_ID)
+
+    assert asyncio.run(_check_no_id5()) is None
+    assert any("INFEASIBLE" in msg for msg in fake_cp_st.errors)
     assert fake_cp_st.successes == []
     assert rerun_called == []
 
-    # 2. Sidebar: Live Solve & Optimize -> st.error, no st.success, no st.rerun
+    # 2. Sidebar: Live Solve & Optimize -> st.error, no solve st.success, no st.rerun
     class _Ctx:
         def __enter__(self) -> Self:
             return self
@@ -2054,17 +2190,22 @@ def test_f02_control_panel_and_sidebar_surface_error_on_failed_live_resolve(
 
     sb_state, _ = _build_fixture_state(week1_start=date(2026, 11, 8))
     sb_state["authenticated_manager_email"] = "mgr@example.com"
+    sb_state["config"] = SolverConfig(
+        time_limit_seconds=2.0, use_rank_priority_mode=False
+    )
     fake_sb_st = _FakeSidebarSt(sb_state)
     monkeypatch.setattr(sb_mod, "st", fake_sb_st)
+    monkeypatch.setattr(sp_mod, "st", fake_sb_st)
     monkeypatch.setattr(sb_mod, "get_current_auth_context", lambda: mgr_ctx)
     monkeypatch.setattr(sb_mod, "_is_manager_authenticated", lambda _c: True)
-    monkeypatch.setattr(sb_mod, "_persist_and_sync_state", lambda **_k: failed_res)
 
     sb_mod.render_sidebar(
         cd=prev_res.cycle_dates,
         published_blocks=[("primary", "Primary", prev_res, True)],
     )
-    assert any(STATUS_RANKING_UNAVAILABLE in msg for msg in fake_sb_st.errors)
+    assert any(
+        "feasible" in msg.lower() or "INFEASIBLE" in msg for msg in fake_sb_st.errors
+    )
     assert not any(
         "Solved" in msg or "saved" in msg.lower() for msg in fake_sb_st.successes
     )
