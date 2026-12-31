@@ -18,6 +18,7 @@ from sqlalchemy import delete, event, insert, select, update
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+from sqlalchemy.orm import selectinload
 
 import src.attendance_service as att_mod
 import src.email_service as email_service_mod
@@ -31,6 +32,7 @@ from src.auth_store import (
     set_driver_pin_if_unset,
 )
 from src.database import (
+    ARCHIVE_SNAPSHOTS_META_ID,
     EMAIL_SETTINGS_META_ID,
     PAYLOAD_JSON_KEY,
     STACKED_BLOCKS_META_ID,
@@ -4802,3 +4804,1387 @@ async def test_submit_time_off_persists_validated_pto_day_indices_bounds(
     assert {2, 3, 4}.issubset(unavail)
     assert -1 not in unavail
     assert 99 not in unavail
+
+
+# ==============================================================================
+# TASK 6 (`R-SCHEDULE-CONSISTENCY-8` / `A9`): VOLUNTARY ONE-SEAT PICKUP EXCEPTION
+# ==============================================================================
+
+
+@pytest.mark.asyncio
+async def test_r8_voluntary_saturday_pickup_single_seat_exception_preserves_profile_and_next_week(
+    async_db_session: AsyncSession,
+) -> None:
+    """
+    R-8 Scenario 1 / A9 Positive Control:
+    A driver who normally has Saturdays off requests ONE specific open Saturday seat.
+    - Pending / declined / reverted requests never grant consent; Driver cannot self-approve;
+      wrong driver cannot submit on their behalf.
+    - Manager approval assigns ONLY that single Saturday seat.
+    - DriverProfile (`available_weekdays`, `unavailable_days`) and next week's Saturday
+      remain completely unchanged.
+    - Mid-cycle freeze preserves the approved Saturday pickup, counts it toward actual-work
+      safety streaks, and subsequent W2 re-solve keeps W2 Saturday OFF.
+    """
+    from src.mid_cycle_freeze import extract_locked_cycle_state
+    from src.solver import FleetScheduleSolver
+
+    week1_start = date(
+        2026, 10, 25
+    )  # Sun Oct 25 -> day 6 = Sat Oct 31, day 13 = Sat Nov 7
+    await _seed_basic_roster(
+        async_db_session,
+        driver_names=("Alex", "Taylor"),
+        vehicle_ids=("102", "103"),
+        week1_start=week1_start,
+    )
+    # Configure Alex so Saturday (wkday=6) is normally OFF (`available_weekdays=[0..5]`), no PTO.
+    alex_orm = (
+        (
+            await async_db_session.execute(
+                select(DriverProfileORM)
+                .options(
+                    selectinload(DriverProfileORM.available_weekday_rows),
+                    selectinload(DriverProfileORM.unavailable_day_rows),
+                )
+                .where(DriverProfileORM.name == "Alex")
+            )
+        )
+        .scalars()
+        .one()
+    )
+    alex_dom = alex_orm.to_domain()
+    alex_dom.available_weekdays = [0, 1, 2, 3, 4, 5]
+    alex_dom.unavailable_days = []
+    await async_db_session.delete(alex_orm)
+    await async_db_session.flush()
+    async_db_session.add(
+        DriverProfileORM.from_domain(
+            alex_dom, roster_order=0, valid_vehicle_ids={"102", "103"}
+        )
+    )
+    # Alex works Tue..Fri (days 2..5 = 4 days); Sat W1 (day 6) and Sat W2 (day 13) are OPEN.
+    day_rows = [
+        (2, 1, "Tue 27th", "2026-10-27"),
+        (3, 1, "Wed 28th", "2026-10-28"),
+        (4, 1, "Thu 29th", "2026-10-29"),
+        (5, 1, "Fri 30th", "2026-10-30"),
+    ]
+    grid_ser: dict[str, str] = {
+        "6|102|Morning": OPEN_SHIFT_LABEL,
+        "13|102|Morning": OPEN_SHIFT_LABEL,
+        "7|102|Morning": OPEN_SHIFT_LABEL,
+        "8|102|Morning": OPEN_SHIFT_LABEL,
+    }
+    for d_idx, wk_n, lbl, iso_s in day_rows:
+        async_db_session.add(
+            AssignmentRecordORM(
+                day_idx=d_idx,
+                week_num=wk_n,
+                day_label=lbl,
+                calendar_date=iso_s,
+                vehicle="102",
+                shift="Morning",
+                driver="Alex",
+            )
+        )
+        grid_ser[f"{d_idx}|102|Morning"] = "Alex"
+    async_db_session.add(
+        ActiveScheduleMetadataORM(
+            id=1,
+            status="OPTIMAL",
+            grid_lookup_serialized=grid_ser,
+            driver_lookup_serialized={},
+            saved_at=datetime.now(UTC),
+        )
+    )
+    await async_db_session.commit()
+
+    sat_w1_payload = SwapRequestCreatePayload(
+        weekOf="2026-10-25",
+        driver1="Alex",
+        driver2=OPEN_SHIFTS_KEY,
+        driver2DayIdx=6,
+        driver2Shift="Morning",
+        driver2Vehicle="102",
+        status="Approved",  # Driver must be forced to Pending
+    )
+
+    # 1. Wrong driver (Taylor PIN) cannot submit pickup for Alex
+    with pytest.raises(AuthorizationError):
+        await submit_swap_request_db(
+            sat_w1_payload,
+            async_db_session,
+            auth_context=_TAYLOR_DRV_CTX,
+            today=date(2026, 10, 25),
+        )
+    assert (await async_db_session.execute(select(SwapRequest))).scalars().all() == []
+
+    # 2. Alex submits voluntary Saturday W1 pickup -> forced Pending, schedule NOT mutated
+    submitted = await submit_swap_request_db(
+        sat_w1_payload,
+        async_db_session,
+        auth_context=_ALEX_DRV_CTX,
+        today=date(2026, 10, 25),
+    )
+    assert submitted.status == "Pending"
+    assert submitted.scheduleUpdated is False
+    assert submitted.request.submittedByRole == "driver"
+    await async_db_session.commit()
+
+    # Pending request grants zero consent: day 6 is still OPEN
+    meta_pending = await async_db_session.get(ActiveScheduleMetadataORM, 1)
+    assert meta_pending is not None
+    assert meta_pending.grid_lookup_serialized["6|102|Morning"] == OPEN_SHIFT_LABEL
+
+    # 3. Driver cannot self-approve
+    with pytest.raises(AuthorizationError):
+        await update_swap_status_db(
+            submitted.id,
+            SwapStatusUpdatePayload(status="Approved"),
+            async_db_session,
+            auth_context=_ALEX_DRV_CTX,
+            today=date(2026, 10, 25),
+        )
+
+    # 4. Manager approves -> ONLY W1 Saturday (day 6) assigned; profile & W2 Saturday unchanged
+    approved = await update_swap_status_db(
+        submitted.id,
+        SwapStatusUpdatePayload(status="Approved"),
+        async_db_session,
+        auth_context=_MGR_CTX,
+        today=date(2026, 10, 25),
+    )
+    assert approved.status == "Approved"
+    assert approved.scheduleUpdated is True
+    await async_db_session.commit()
+
+    meta_after = await async_db_session.get(ActiveScheduleMetadataORM, 1)
+    assert meta_after is not None
+    assert meta_after.grid_lookup_serialized["6|102|Morning"] == "Alex"
+    assert meta_after.grid_lookup_serialized["13|102|Morning"] == OPEN_SHIFT_LABEL
+
+    # Re-approving an already-Approved request fails closed with zero mutation
+    with pytest.raises(SwapConflictError, match="already 'Approved'"):
+        await update_swap_status_db(
+            submitted.id,
+            SwapStatusUpdatePayload(status="Approved"),
+            async_db_session,
+            auth_context=_MGR_CTX,
+            today=date(2026, 10, 25),
+        )
+
+    # DriverProfile standing rules untouched
+    alex_after = (
+        (
+            await async_db_session.execute(
+                select(DriverProfileORM)
+                .options(
+                    selectinload(DriverProfileORM.available_weekday_rows),
+                    selectinload(DriverProfileORM.unavailable_day_rows),
+                )
+                .where(DriverProfileORM.name == "Alex")
+            )
+        )
+        .scalars()
+        .one()
+    ).to_domain()
+    assert alex_after.available_weekdays == [0, 1, 2, 3, 4, 5]
+    assert alex_after.unavailable_days == []
+
+    # 5. Approved Saturday pickup counts toward actual-work safety streak:
+    #    Alex now works Tue(2)..Sat(6) = 5 days; picking up Sun(7) = 6 days (allowed),
+    #    then picking up Mon(8) = 7th consecutive day -> REJECTED!
+    sun_w2 = await submit_swap_request_db(
+        SwapRequestCreatePayload(
+            weekOf="2026-10-25",
+            driver1="Alex",
+            driver2=OPEN_SHIFTS_KEY,
+            driver2DayIdx=7,
+            driver2Shift="Morning",
+            driver2Vehicle="102",
+        ),
+        async_db_session,
+        auth_context=_MGR_CTX,
+        today=date(2026, 10, 25),
+    )
+    await update_swap_status_db(
+        sun_w2.id,
+        SwapStatusUpdatePayload(status="Approved"),
+        async_db_session,
+        auth_context=_MGR_CTX,
+        today=date(2026, 10, 25),
+    )
+    await async_db_session.commit()
+
+    with pytest.raises(SwapConflictError, match="consecutive"):
+        await submit_swap_request_db(
+            SwapRequestCreatePayload(
+                weekOf="2026-10-25",
+                driver1="Alex",
+                driver2=OPEN_SHIFTS_KEY,
+                driver2DayIdx=8,
+                driver2Shift="Morning",
+                driver2Vehicle="102",
+            ),
+            async_db_session,
+            auth_context=_ALEX_DRV_CTX,
+            today=date(2026, 10, 25),
+        )
+
+    # 6. Mid-cycle freeze preserves approved W1 Saturday pickup & keeps W2 Saturday OFF
+    fleet = [VehicleSpec(vehicle_id="102", status="Active", shifts_per_day=1)]
+    drivers = [
+        DriverProfile(
+            name="Alex",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=6,
+            min_wkly=3,
+            max_wkly=5,
+            target_2wk=8,
+            target_w1=4,
+            target_w2=4,
+            available_weekdays=[0, 1, 2, 3, 4, 5],  # Saturday OFF
+            unavailable_days=[],
+        ),
+        DriverProfile(
+            name="Taylor",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=6,
+            min_wkly=3,
+            max_wkly=5,
+            target_2wk=8,
+            target_w1=4,
+            target_w2=4,
+            available_weekdays=[0, 1, 2, 3, 4, 5],  # Saturday OFF
+            unavailable_days=[],
+        ),
+    ]
+    cd = CycleDateConfig(week1_start=week1_start, cycle_length_days=14)
+    prev_grid: dict[tuple[int, str, str], str] = {
+        (2, "102", "Morning"): "Alex",
+        (3, "102", "Morning"): "Alex",
+        (4, "102", "Morning"): "Alex",
+        (5, "102", "Morning"): "Alex",
+        (6, "102", "Morning"): "Alex",  # Approved Saturday W1 pickup
+    }
+    prev_res = ScheduleResult(
+        status="OPTIMAL",
+        objective_value=0.0,
+        solve_time_seconds=0.1,
+        fleet=fleet,
+        driver_profiles=drivers,
+        system_params=SystemConstraintParams(),
+        cycle_dates=cd,
+        assignments=[],
+        grid_lookup=prev_grid,
+        driver_lookup={("Alex", d): ("Morning", "102") for d in range(2, 7)},
+        config=SolverConfig(time_limit_seconds=5.0, use_rank_priority_mode=False),
+    )
+    locked = extract_locked_cycle_state(
+        prev_res, fleet, drivers, num_days=14, freeze_before_day_idx=7
+    )
+    assert locked.locked_slot_occupants[(6, "102", "Morning")] == "Alex"
+    assert locked.locked_driver_work[("Alex", 6)] == 1
+    assert locked.pre_cutoff_consecutive_streak["Alex"] == 5
+
+    solved = FleetScheduleSolver(
+        fleet=fleet,
+        drivers=drivers,
+        system_params=SystemConstraintParams(),
+        cycle_dates=cd,
+        config=SolverConfig(
+            time_limit_seconds=5.0,
+            use_rank_priority_mode=False,
+            freeze_before_day_idx=7,
+        ),
+        previous_result=prev_res,
+    ).solve()
+    assert solved.grid_lookup[(6, "102", "Morning")] == "Alex"
+    assert solved.grid_lookup[(13, "102", "Morning")] != "Alex"
+
+
+@pytest.mark.asyncio
+async def test_r8_gap_a_two_crew_qualification_enforced_on_pickup_submit_and_approve(
+    async_db_session: AsyncSession,
+) -> None:
+    """
+    R-8 Gap A: Unqualified driver (`two_person_qualified=False`) MUST be rejected with
+    `SwapConflictError` on BOTH submit AND manager approval for 2-crew vehicles on Primary
+    (via `id=5` `vehicle_crew_sizes` and Seat-2 grid presence) AND Stacked (`id=3`).
+    Revoking qualification while `Pending` also blocks approval.
+    """
+    week1_primary = date(2026, 10, 25)
+    week1_stacked = date(2026, 11, 8)
+    await _seed_basic_roster(
+        async_db_session,
+        driver_names=("Alex", "Taylor"),
+        vehicle_ids=("101", "102"),
+        week1_start=week1_primary,
+    )
+    async_db_session.add(
+        ActiveScheduleMetadataORM(
+            id=1,
+            status="OPTIMAL",
+            grid_lookup_serialized={
+                "3|101|Morning": OPEN_SHIFT_LABEL,
+                f"3|101|Morning{SEAT_2_SUFFIX}": OPEN_SHIFT_LABEL,
+                "4|102|Morning": OPEN_SHIFT_LABEL,
+                f"4|102|Morning{SEAT_2_SUFFIX}": OPEN_SHIFT_LABEL,
+            },
+            driver_lookup_serialized={},
+            saved_at=datetime.now(UTC),
+        )
+    )
+    # Only Alex is 2-person qualified; Taylor is NOT. Van 101 is crew_size=2 in id=5.
+    # Van 102 is crew_size=1 in id=5, but has Seat 2 present in grid on day 4.
+    async_db_session.add(
+        ActiveScheduleMetadataORM(
+            id=EMAIL_SETTINGS_META_ID,
+            status="SETTINGS",
+            grid_lookup_serialized={
+                PAYLOAD_JSON_KEY: json.dumps(
+                    {
+                        "vehicle_crew_sizes": {"101": 2, "102": 1},
+                        "driver_two_person_qualified": {"Alex": True, "Taylor": False},
+                    }
+                )
+            },
+            driver_lookup_serialized={},
+            saved_at=datetime.now(UTC),
+        )
+    )
+    stacked_fleet = [
+        VehicleSpec(vehicle_id="201", status="Active", shifts_per_day=2, crew_size=2)
+    ]
+    stacked_drivers = [
+        DriverProfile(
+            name="Alex",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=7,
+            min_wkly=3,
+            max_wkly=5,
+            target_2wk=8,
+            target_w1=4,
+            target_w2=4,
+            available_weekdays=[0, 1, 2, 3, 4, 5, 6],
+            unavailable_days=[],
+            two_person_qualified=True,
+        ),
+        DriverProfile(
+            name="Taylor",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=7,
+            min_wkly=3,
+            max_wkly=5,
+            target_2wk=8,
+            target_w1=4,
+            target_w2=4,
+            available_weekdays=[0, 1, 2, 3, 4, 5, 6],
+            unavailable_days=[],
+            two_person_qualified=False,
+        ),
+    ]
+    stacked_res = ScheduleResult(
+        status="OPTIMAL",
+        objective_value=0.0,
+        solve_time_seconds=0.1,
+        fleet=stacked_fleet,
+        driver_profiles=stacked_drivers,
+        system_params=SystemConstraintParams(),
+        cycle_dates=CycleDateConfig(week1_start=week1_stacked),
+        assignments=[],
+        grid_lookup={
+            (2, "201", "Morning"): OPEN_SHIFT_LABEL,
+            (2, "201", f"Morning{SEAT_2_SUFFIX}"): OPEN_SHIFT_LABEL,
+        },
+        driver_lookup={},
+        config=SolverConfig(),
+    )
+    async_db_session.add(
+        ActiveScheduleMetadataORM(
+            id=STACKED_BLOCKS_META_ID,
+            status="STACKED_BLOCKS (1)",
+            grid_lookup_serialized={
+                PAYLOAD_JSON_KEY: json.dumps(
+                    {
+                        "blocks": [
+                            _serialize_schedule_result(stacked_res, block_label="Nov 8")
+                        ]
+                    }
+                )
+            },
+            driver_lookup_serialized={},
+            saved_at=datetime.now(UTC),
+        )
+    )
+    await async_db_session.commit()
+    pinned_today = date(2026, 10, 25)
+
+    # 1. Unqualified Taylor rejected on SUBMIT (Primary crew_size=2, Seat-2 grid, and Stacked crew_size=2)
+    for wk_of, d_idx, vid, shf in (
+        ("2026-10-25", 3, "101", "Morning"),
+        ("2026-10-25", 4, "102", f"Morning{SEAT_2_SUFFIX}"),
+        ("2026-11-08", 2, "201", "Morning"),
+    ):
+        with pytest.raises(SwapConflictError, match="2-person|2-Person|qualified"):
+            await submit_swap_request_db(
+                SwapRequestCreatePayload(
+                    weekOf=wk_of,
+                    driver1="Taylor",
+                    driver2=OPEN_SHIFTS_KEY,
+                    driver2DayIdx=d_idx,
+                    driver2Shift=shf,
+                    driver2Vehicle=vid,
+                ),
+                async_db_session,
+                auth_context=_TAYLOR_DRV_CTX,
+                today=pinned_today,
+            )
+    assert (await async_db_session.execute(select(SwapRequest))).scalars().all() == []
+
+    # 2. Pre-existing Pending unqualified pickups rejected on APPROVAL (Primary & Stacked) with zero DB mutation
+    async_db_session.add_all(
+        [
+            SwapRequest(
+                id="SWP-UNQUAL-PRIM",
+                submittedAt="2026-10-25",
+                weekOf="2026-10-25",
+                driver1="Taylor",
+                driver2=OPEN_SHIFTS_KEY,
+                driver1DayIdx=None,
+                driver2DayIdx=3,
+                driver2Shift="Morning",
+                driver2Vehicle="101",
+                openShiftRequestMode="pickup",
+                request_kind="pickup",
+                status="Pending",
+            ),
+            SwapRequest(
+                id="SWP-UNQUAL-STK",
+                submittedAt="2026-10-25",
+                weekOf="2026-11-08",
+                driver1="Taylor",
+                driver2=OPEN_SHIFTS_KEY,
+                driver1DayIdx=None,
+                driver2DayIdx=2,
+                driver2Shift="Morning",
+                driver2Vehicle="201",
+                openShiftRequestMode="pickup",
+                request_kind="pickup",
+                status="Pending",
+            ),
+        ]
+    )
+    await async_db_session.commit()
+
+    for req_id in ("SWP-UNQUAL-PRIM", "SWP-UNQUAL-STK"):
+        with pytest.raises(SwapConflictError, match="2-person|2-Person|qualified"):
+            await update_swap_status_db(
+                req_id,
+                SwapStatusUpdatePayload(status="Approved"),
+                async_db_session,
+                auth_context=_MGR_CTX,
+                today=pinned_today,
+            )
+    assert (
+        await async_db_session.execute(select(AssignmentRecordORM))
+    ).scalars().all() == []
+
+    # 3. Qualified Alex succeeds on submit, then revoking Alex's qualification blocks approval!
+    alex_req = await submit_swap_request_db(
+        SwapRequestCreatePayload(
+            weekOf="2026-10-25",
+            driver1="Alex",
+            driver2=OPEN_SHIFTS_KEY,
+            driver2DayIdx=3,
+            driver2Shift="Morning",
+            driver2Vehicle="101",
+        ),
+        async_db_session,
+        auth_context=_ALEX_DRV_CTX,
+        today=pinned_today,
+    )
+    await async_db_session.commit()
+
+    # Revoke Alex's 2-person qualification in id=5 before approval
+    meta5 = await async_db_session.get(
+        ActiveScheduleMetadataORM, EMAIL_SETTINGS_META_ID
+    )
+    assert meta5 is not None
+    meta5.grid_lookup_serialized = {
+        PAYLOAD_JSON_KEY: json.dumps(
+            {
+                "vehicle_crew_sizes": {"101": 2, "102": 1},
+                "driver_two_person_qualified": {"Alex": False, "Taylor": False},
+            }
+        )
+    }
+    await async_db_session.commit()
+
+    with pytest.raises(SwapConflictError, match="2-person|2-Person|qualified"):
+        await update_swap_status_db(
+            alex_req.id,
+            SwapStatusUpdatePayload(status="Approved"),
+            async_db_session,
+            auth_context=_MGR_CTX,
+            today=pinned_today,
+        )
+
+    # Restore Alex qualification -> approval succeeds cleanly on Primary & Stacked!
+    meta5.grid_lookup_serialized = {
+        PAYLOAD_JSON_KEY: json.dumps(
+            {
+                "vehicle_crew_sizes": {"101": 2, "102": 1},
+                "driver_two_person_qualified": {"Alex": True, "Taylor": False},
+            }
+        )
+    }
+    await async_db_session.commit()
+
+    ok_prim = await update_swap_status_db(
+        alex_req.id,
+        SwapStatusUpdatePayload(status="Approved"),
+        async_db_session,
+        auth_context=_MGR_CTX,
+        today=pinned_today,
+    )
+    assert ok_prim.status == "Approved"
+    assert ok_prim.scheduleUpdated is True
+
+    ok_stk_sub = await submit_swap_request_db(
+        SwapRequestCreatePayload(
+            weekOf="2026-11-08",
+            driver1="Alex",
+            driver2=OPEN_SHIFTS_KEY,
+            driver2DayIdx=2,
+            driver2Shift="Morning",
+            driver2Vehicle="201",
+        ),
+        async_db_session,
+        auth_context=_ALEX_DRV_CTX,
+        today=pinned_today,
+    )
+    ok_stk_app = await update_swap_status_db(
+        ok_stk_sub.id,
+        SwapStatusUpdatePayload(status="Approved"),
+        async_db_session,
+        auth_context=_MGR_CTX,
+        today=pinned_today,
+    )
+    assert ok_stk_app.status == "Approved"
+    assert ok_stk_app.scheduleUpdated is True
+
+
+@pytest.mark.asyncio
+async def test_r8_gap_b_approved_pto_and_specific_date_blackout_rejected_on_pickup(
+    async_db_session: AsyncSession,
+) -> None:
+    """
+    R-8 Gap B: Pickup MUST be rejected with `SwapConflictError` on BOTH submit and approval when
+    `driver1` has (i) an Approved `time_off` SwapRequest covering `d2_iso`, (ii) Primary
+    `DriverUnavailableDayORM` covering `day2`, or (iii) Stacked `unavailable_days` covering `day2`.
+    Primary's `day_idx=2` blackout MUST NOT falsely block non-overlapping Stacked `day_idx=2`.
+    """
+    week1_primary = date(2026, 10, 25)  # day 2 = Oct 27, day 4 = Oct 29
+    week1_stacked = date(2026, 11, 8)  # day 2 = Nov 10, day 5 = Nov 13
+    await _seed_basic_roster(
+        async_db_session,
+        driver_names=("Alex", "Taylor"),
+        vehicle_ids=("102", "103"),
+        week1_start=week1_primary,
+    )
+    # Give Alex a specific-date blackout on Primary day 2 (2026-10-27) in DriverUnavailableDayORM
+    async_db_session.add(DriverUnavailableDayORM(driver_name="Alex", day_idx=2))
+    # Give Alex an Approved time_off SwapRequest covering Primary day 4 (2026-10-29) ONLY
+    async_db_session.add(
+        SwapRequest(
+            id="SWP-PTO-APPROVED",
+            submittedAt="2026-10-25",
+            weekOf="2026-10-25",
+            driver1="Alex",
+            driver2=TIME_OFF_PARTNER_KEY,
+            driver1DayIdx=4,
+            driver2DayIdx=4,
+            request_kind="time_off",
+            openShiftRequestMode="swap",
+            pto_day_indices=[4],
+            vacated_slots=[],
+            status="Approved",
+        )
+    )
+    async_db_session.add(
+        ActiveScheduleMetadataORM(
+            id=1,
+            status="OPTIMAL",
+            grid_lookup_serialized={
+                "2|102|Morning": OPEN_SHIFT_LABEL,
+                "4|102|Morning": OPEN_SHIFT_LABEL,
+                "5|102|Morning": OPEN_SHIFT_LABEL,
+            },
+            driver_lookup_serialized={},
+            saved_at=datetime.now(UTC),
+        )
+    )
+    # Stacked block: Alex has blackout on Stacked day 5 (2026-11-13), NOT day 2 (2026-11-10)
+    stacked_fleet = [
+        VehicleSpec(vehicle_id="102", status="Active", shifts_per_day=2, crew_size=1)
+    ]
+    stacked_drivers = [
+        DriverProfile(
+            name="Alex",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=7,
+            min_wkly=3,
+            max_wkly=5,
+            target_2wk=8,
+            target_w1=4,
+            target_w2=4,
+            available_weekdays=[0, 1, 2, 3, 4, 5, 6],
+            unavailable_days=[5],
+        )
+    ]
+    stacked_res = ScheduleResult(
+        status="OPTIMAL",
+        objective_value=0.0,
+        solve_time_seconds=0.1,
+        fleet=stacked_fleet,
+        driver_profiles=stacked_drivers,
+        system_params=SystemConstraintParams(),
+        cycle_dates=CycleDateConfig(week1_start=week1_stacked),
+        assignments=[],
+        grid_lookup={
+            (2, "102", "Morning"): OPEN_SHIFT_LABEL,
+            (5, "102", "Morning"): OPEN_SHIFT_LABEL,
+        },
+        driver_lookup={},
+        config=SolverConfig(),
+    )
+    async_db_session.add(
+        ActiveScheduleMetadataORM(
+            id=STACKED_BLOCKS_META_ID,
+            status="STACKED_BLOCKS (1)",
+            grid_lookup_serialized={
+                PAYLOAD_JSON_KEY: json.dumps(
+                    {
+                        "blocks": [
+                            _serialize_schedule_result(stacked_res, block_label="Nov 8")
+                        ]
+                    }
+                )
+            },
+            driver_lookup_serialized={},
+            saved_at=datetime.now(UTC),
+        )
+    )
+    await async_db_session.commit()
+    pinned_today = date(2026, 10, 25)
+
+    # 1. All 3 blackout sources rejected at SUBMIT
+    for wk_of, d_idx in (
+        ("2026-10-25", 2),  # Primary DriverUnavailableDayORM
+        ("2026-10-25", 4),  # Approved time_off SwapRequest
+        ("2026-11-08", 5),  # Stacked unavailable_days
+    ):
+        with pytest.raises(SwapConflictError, match="PTO|blackout|unavailable"):
+            await submit_swap_request_db(
+                SwapRequestCreatePayload(
+                    weekOf=wk_of,
+                    driver1="Alex",
+                    driver2=OPEN_SHIFTS_KEY,
+                    driver2DayIdx=d_idx,
+                    driver2Shift="Morning",
+                    driver2Vehicle="102",
+                ),
+                async_db_session,
+                auth_context=_ALEX_DRV_CTX,
+                today=pinned_today,
+            )
+
+    # 2. All 3 blackout sources rejected at APPROVAL on pre-existing Pending rows (zero DB writes)
+    async_db_session.add_all(
+        [
+            SwapRequest(
+                id="SWP-PTO-CONFLICT-1",
+                submittedAt="2026-10-25",
+                weekOf="2026-10-25",
+                driver1="Alex",
+                driver2=OPEN_SHIFTS_KEY,
+                driver1DayIdx=None,
+                driver2DayIdx=2,
+                driver2Shift="Morning",
+                driver2Vehicle="102",
+                openShiftRequestMode="pickup",
+                request_kind="pickup",
+                status="Pending",
+            ),
+            SwapRequest(
+                id="SWP-PTO-CONFLICT-2",
+                submittedAt="2026-10-25",
+                weekOf="2026-10-25",
+                driver1="Alex",
+                driver2=OPEN_SHIFTS_KEY,
+                driver1DayIdx=None,
+                driver2DayIdx=4,
+                driver2Shift="Morning",
+                driver2Vehicle="102",
+                openShiftRequestMode="pickup",
+                request_kind="pickup",
+                status="Pending",
+            ),
+            SwapRequest(
+                id="SWP-PTO-CONFLICT-3",
+                submittedAt="2026-10-25",
+                weekOf="2026-11-08",
+                driver1="Alex",
+                driver2=OPEN_SHIFTS_KEY,
+                driver1DayIdx=None,
+                driver2DayIdx=5,
+                driver2Shift="Morning",
+                driver2Vehicle="102",
+                openShiftRequestMode="pickup",
+                request_kind="pickup",
+                status="Pending",
+            ),
+        ]
+    )
+    await async_db_session.commit()
+
+    for rid in ("SWP-PTO-CONFLICT-1", "SWP-PTO-CONFLICT-2", "SWP-PTO-CONFLICT-3"):
+        with pytest.raises(SwapConflictError, match="PTO|blackout|unavailable"):
+            await update_swap_status_db(
+                rid,
+                SwapStatusUpdatePayload(status="Approved"),
+                async_db_session,
+                auth_context=_MGR_CTX,
+                today=pinned_today,
+            )
+    assert (
+        await async_db_session.execute(select(AssignmentRecordORM))
+    ).scalars().all() == []
+
+    # 3. Non-regression: Primary's day_idx=2 blackout (Oct 27) MUST NOT block Stacked day_idx=2 (Nov 10)
+    ok_stk = await submit_swap_request_db(
+        SwapRequestCreatePayload(
+            weekOf="2026-11-08",
+            driver1="Alex",
+            driver2=OPEN_SHIFTS_KEY,
+            driver2DayIdx=2,
+            driver2Shift="Morning",
+            driver2Vehicle="102",
+        ),
+        async_db_session,
+        auth_context=_ALEX_DRV_CTX,
+        today=pinned_today,
+    )
+    approved_stk = await update_swap_status_db(
+        ok_stk.id,
+        SwapStatusUpdatePayload(status="Approved"),
+        async_db_session,
+        auth_context=_MGR_CTX,
+        today=pinned_today,
+    )
+    assert approved_stk.status == "Approved"
+    assert approved_stk.scheduleUpdated is True
+
+
+@pytest.mark.asyncio
+async def test_r8_gap_c_seventh_consecutive_day_rejected_within_and_across_cycles(
+    async_db_session: AsyncSession,
+) -> None:
+    """
+    R-8 Gap C: 7th consecutive working day (`> 6`) MUST be rejected with `SwapConflictError`
+    on BOTH submit and approval:
+    1. Within a single cycle (6 worked + pickup 7th; and bridging a gap to 7).
+    2. Across archived cycle trailing days (`ARCHIVE_SNAPSHOTS_META_ID` `id=4`) into Primary leading days `0..5`.
+    3. Across live Primary trailing days into Stacked leading days.
+    4. `CALLED OUT` cells break the streak and DO allow pickup when actual worked streak <= 6.
+    """
+    archive_start = date(2026, 10, 11)  # days 10..13 = Oct 21..24 (4 trailing days)
+    primary_start = date(2026, 10, 25)  # day 0 = Oct 25 .. day 13 = Nov 7
+    stacked_start = date(2026, 11, 8)  # day 0 = Nov 8 .. day 13 = Nov 21
+    await _seed_basic_roster(
+        async_db_session,
+        driver_names=("Alex", "Taylor"),
+        vehicle_ids=("102", "103"),
+        week1_start=primary_start,
+    )
+    # Primary:
+    # - Alex works days 0, 1 (Oct 25, 26 -> combined with archived Oct 21..24 = 6 consecutive days!)
+    #   Day 2 (Oct 27) is OPEN -> picking up day 2 makes 7 days across archive boundary!
+    # - Alex ALSO works days 9, 10, 11, 12, 13 (Nov 3..7 = 5 trailing days in Primary)
+    # - Taylor works days 4, 5, 6, 8, 9, 10 -> picking up day 7 bridges a 7-day streak!
+    primary_assigns = [
+        (0, "102", "Morning", "Alex"),
+        (1, "102", "Morning", "Alex"),
+        (9, "102", "Morning", "Alex"),
+        (10, "102", "Morning", "Alex"),
+        (11, "102", "Morning", "Alex"),
+        (12, "102", "Morning", "Alex"),
+        (13, "102", "Morning", "Alex"),
+        (4, "103", "Morning", "Taylor"),
+        (5, "103", "Morning", "Taylor"),
+        (6, "103", "Morning", "Taylor"),
+        (8, "103", "Morning", "Taylor"),
+        (9, "103", "Morning", "Taylor"),
+        (10, "103", "Morning", "Taylor"),
+    ]
+    cd_prim = CycleDateConfig(week1_start=primary_start)
+    day_map_p = {d[0]: d for d in cd_prim.day_labels}
+    grid_prim: dict[str, str] = {
+        "2|102|Morning": OPEN_SHIFT_LABEL,
+        "7|103|Morning": OPEN_SHIFT_LABEL,
+    }
+    for d_idx, vid, shf, drv in primary_assigns:
+        _, wk_n, lbl, iso_s = day_map_p[d_idx]
+        async_db_session.add(
+            AssignmentRecordORM(
+                day_idx=d_idx,
+                week_num=wk_n,
+                day_label=lbl,
+                calendar_date=iso_s,
+                vehicle=vid,
+                shift=shf,
+                driver=drv,
+            )
+        )
+        grid_prim[f"{d_idx}|{vid}|{shf}"] = drv
+    async_db_session.add(
+        ActiveScheduleMetadataORM(
+            id=1,
+            status="OPTIMAL",
+            grid_lookup_serialized=grid_prim,
+            driver_lookup_serialized={},
+            saved_at=datetime.now(UTC),
+        )
+    )
+    # Archive (id=4): Alex worked trailing days 10, 11, 12, 13 (Oct 21..24)
+    arch_fleet = [
+        VehicleSpec(vehicle_id="102", status="Active", shifts_per_day=2, crew_size=1)
+    ]
+    arch_drivers = [d for d in get_default_drivers() if d.name in ("Alex", "Taylor")]
+    arch_res = ScheduleResult(
+        status="OPTIMAL",
+        objective_value=0.0,
+        solve_time_seconds=0.1,
+        fleet=arch_fleet,
+        driver_profiles=arch_drivers,
+        system_params=SystemConstraintParams(),
+        cycle_dates=CycleDateConfig(week1_start=archive_start),
+        assignments=[],
+        grid_lookup={
+            (10, "102", "Morning"): "Alex",
+            (11, "102", "Morning"): "Alex",
+            (12, "102", "Morning"): "Alex",
+            (13, "102", "Morning"): "Alex",
+        },
+        driver_lookup={("Alex", d): ("Morning", "102") for d in (10, 11, 12, 13)},
+        config=SolverConfig(),
+    )
+    async_db_session.add(
+        ActiveScheduleMetadataORM(
+            id=ARCHIVE_SNAPSHOTS_META_ID,
+            status="ARCHIVE_SNAPSHOTS (1)",
+            grid_lookup_serialized={
+                PAYLOAD_JSON_KEY: json.dumps(
+                    {
+                        "snapshots": {
+                            "cycle-2026-10-11": _serialize_schedule_result(
+                                arch_res, block_label="Oct 11"
+                            )
+                        }
+                    }
+                )
+            },
+            driver_lookup_serialized={},
+            saved_at=datetime.now(UTC),
+        )
+    )
+    # Stacked (id=3): Alex works day 0 (Nov 8 -> 6th consecutive day after Primary Nov 3..7);
+    # day 1 (Nov 9) is OPEN -> picking up day 1 makes 7 consecutive days across live blocks!
+    stacked_res = ScheduleResult(
+        status="OPTIMAL",
+        objective_value=0.0,
+        solve_time_seconds=0.1,
+        fleet=arch_fleet,
+        driver_profiles=arch_drivers,
+        system_params=SystemConstraintParams(),
+        cycle_dates=CycleDateConfig(week1_start=stacked_start),
+        assignments=[],
+        grid_lookup={
+            (0, "102", "Morning"): "Alex",
+            (1, "102", "Morning"): OPEN_SHIFT_LABEL,
+        },
+        driver_lookup={("Alex", 0): ("Morning", "102")},
+        config=SolverConfig(),
+    )
+    async_db_session.add(
+        ActiveScheduleMetadataORM(
+            id=STACKED_BLOCKS_META_ID,
+            status="STACKED_BLOCKS (1)",
+            grid_lookup_serialized={
+                PAYLOAD_JSON_KEY: json.dumps(
+                    {
+                        "blocks": [
+                            _serialize_schedule_result(stacked_res, block_label="Nov 8")
+                        ]
+                    }
+                )
+            },
+            driver_lookup_serialized={},
+            saved_at=datetime.now(UTC),
+        )
+    )
+    await async_db_session.commit()
+    pinned_today = date(2026, 10, 25)
+
+    # 1. Cross-cycle archive -> Primary 7th day rejected on SUBMIT
+    with pytest.raises(SwapConflictError, match="consecutive"):
+        await submit_swap_request_db(
+            SwapRequestCreatePayload(
+                weekOf="2026-10-25",
+                driver1="Alex",
+                driver2=OPEN_SHIFTS_KEY,
+                driver2DayIdx=2,
+                driver2Shift="Morning",
+                driver2Vehicle="102",
+            ),
+            async_db_session,
+            auth_context=_ALEX_DRV_CTX,
+            today=pinned_today,
+        )
+
+    # 2. Within-cycle gap-bridging 7th day rejected on SUBMIT
+    with pytest.raises(SwapConflictError, match="consecutive"):
+        await submit_swap_request_db(
+            SwapRequestCreatePayload(
+                weekOf="2026-10-25",
+                driver1="Taylor",
+                driver2=OPEN_SHIFTS_KEY,
+                driver2DayIdx=7,
+                driver2Shift="Morning",
+                driver2Vehicle="103",
+            ),
+            async_db_session,
+            auth_context=_TAYLOR_DRV_CTX,
+            today=pinned_today,
+        )
+
+    # 3. Cross-cycle live Primary -> Stacked 7th day rejected on SUBMIT
+    with pytest.raises(SwapConflictError, match="consecutive"):
+        await submit_swap_request_db(
+            SwapRequestCreatePayload(
+                weekOf="2026-11-08",
+                driver1="Alex",
+                driver2=OPEN_SHIFTS_KEY,
+                driver2DayIdx=1,
+                driver2Shift="Morning",
+                driver2Vehicle="102",
+            ),
+            async_db_session,
+            auth_context=_ALEX_DRV_CTX,
+            today=pinned_today,
+        )
+
+    # 4. Pre-existing Pending 7th-day pickups rejected on APPROVAL with zero DB mutation
+    async_db_session.add_all(
+        [
+            SwapRequest(
+                id="SWP-7D-ARCH",
+                submittedAt="2026-10-25",
+                weekOf="2026-10-25",
+                driver1="Alex",
+                driver2=OPEN_SHIFTS_KEY,
+                driver1DayIdx=None,
+                driver2DayIdx=2,
+                driver2Shift="Morning",
+                driver2Vehicle="102",
+                openShiftRequestMode="pickup",
+                request_kind="pickup",
+                status="Pending",
+            ),
+            SwapRequest(
+                id="SWP-7D-STK",
+                submittedAt="2026-10-25",
+                weekOf="2026-11-08",
+                driver1="Alex",
+                driver2=OPEN_SHIFTS_KEY,
+                driver1DayIdx=None,
+                driver2DayIdx=1,
+                driver2Shift="Morning",
+                driver2Vehicle="102",
+                openShiftRequestMode="pickup",
+                request_kind="pickup",
+                status="Pending",
+            ),
+        ]
+    )
+    await async_db_session.commit()
+    for rid in ("SWP-7D-ARCH", "SWP-7D-STK"):
+        with pytest.raises(SwapConflictError, match="consecutive"):
+            await update_swap_status_db(
+                rid,
+                SwapStatusUpdatePayload(status="Approved"),
+                async_db_session,
+                auth_context=_MGR_CTX,
+                today=pinned_today,
+            )
+
+    # 5. CALLED OUT cell in archived snapshot breaks the streak -> pickup IS allowed!
+    arch_res_co = ScheduleResult(
+        status="OPTIMAL",
+        objective_value=0.0,
+        solve_time_seconds=0.1,
+        fleet=arch_fleet,
+        driver_profiles=arch_drivers,
+        system_params=SystemConstraintParams(),
+        cycle_dates=CycleDateConfig(week1_start=archive_start),
+        assignments=[],
+        grid_lookup={
+            (10, "102", "Morning"): "Alex",
+            (11, "102", "Morning"): "Alex",
+            (12, "102", "Morning"): "CALLED OUT: Alex",
+            (13, "102", "Morning"): "Alex",
+        },
+        driver_lookup={
+            ("Alex", 10): ("Morning", "102"),
+            ("Alex", 11): ("Morning", "102"),
+            ("Alex", 12): ("CALLED OUT (Morning)", "102"),
+            ("Alex", 13): ("Morning", "102"),
+        },
+        config=SolverConfig(),
+    )
+    meta4 = await async_db_session.get(
+        ActiveScheduleMetadataORM, ARCHIVE_SNAPSHOTS_META_ID
+    )
+    assert meta4 is not None
+    meta4.grid_lookup_serialized = {
+        PAYLOAD_JSON_KEY: json.dumps(
+            {
+                "snapshots": {
+                    "cycle-2026-10-11": _serialize_schedule_result(
+                        arch_res_co, block_label="Oct 11"
+                    )
+                }
+            }
+        )
+    }
+    await async_db_session.commit()
+
+    # Now streak is only Oct 24..27 = 4 days -> approval of SWP-7D-ARCH succeeds!
+    ok_after_co = await update_swap_status_db(
+        "SWP-7D-ARCH",
+        SwapStatusUpdatePayload(status="Approved"),
+        async_db_session,
+        auth_context=_MGR_CTX,
+        today=pinned_today,
+    )
+    assert ok_after_co.status == "Approved"
+    assert ok_after_co.scheduleUpdated is True
+
+
+@pytest.mark.asyncio
+async def test_r8_gap_d_strict_open_seat_active_vehicle_seat2_and_active_roster_binding(
+    async_db_session: AsyncSession,
+) -> None:
+    """
+    R-8 Gap D / D-009:
+    1. `CALLED OUT: ...` cells are NOT open for pickup (must be vacated to OPEN first) on
+       submit, approval, and direct `apply_swap_to_schedule_db` / `_apply_swap_or_revert_on_schedule_result`.
+    2. Nonexistent vehicle, grounded vehicle (`is_active_on_day(day2) is False`), stale
+       `"Morning (Seat 2)"` key after `2 -> 1` crew change, and inactive/non-roster driver
+       are all rejected with `SwapConflictError` on BOTH submit and approval (zero DB mutation).
+    """
+    from src.database import VehicleGroundedDayORM
+
+    week1_start = date(2026, 10, 25)
+    await _seed_basic_roster(
+        async_db_session,
+        driver_names=("Alex", "Taylor"),
+        vehicle_ids=("102", "103"),
+        week1_start=week1_start,
+    )
+    # Ground Van 103 starting day 4 (active on day 3, grounded on days 4..13)
+    v103 = await async_db_session.get(VehicleSpecORM, "103")
+    assert v103 is not None
+    v103.status = "Grounded"
+    async_db_session.add(
+        VehicleGroundedDayORM(vehicle_id="103", grounded_from_day_idx=4)
+    )
+    # Add an Inactive driver "Jordan"
+    jordan_dom = next(d for d in get_default_drivers() if d.name == "Jordan")
+    jordan_dom.status = "Inactive"
+    async_db_session.add(
+        DriverProfileORM.from_domain(
+            jordan_dom, roster_order=2, valid_vehicle_ids={"102", "103"}
+        )
+    )
+    # Van 102 is 1-crew (no Seat 2 in grid after 2 -> 1 re-solve)
+    async_db_session.add(
+        ActiveScheduleMetadataORM(
+            id=EMAIL_SETTINGS_META_ID,
+            status="SETTINGS",
+            grid_lookup_serialized={
+                PAYLOAD_JSON_KEY: json.dumps(
+                    {
+                        "vehicle_crew_sizes": {"102": 1, "103": 1},
+                        "driver_two_person_qualified": {"Alex": True, "Taylor": True},
+                    }
+                )
+            },
+            driver_lookup_serialized={},
+            saved_at=datetime.now(UTC),
+        )
+    )
+    async_db_session.add(
+        ActiveScheduleMetadataORM(
+            id=1,
+            status="OPTIMAL",
+            grid_lookup_serialized={
+                "2|102|Morning": "CALLED OUT: Taylor",
+                "3|102|Morning": OPEN_SHIFT_LABEL,
+                "3|103|Morning": OPEN_SHIFT_LABEL,
+                "4|103|Morning": OPEN_SHIFT_LABEL,  # Grounded on day 4!
+            },
+            driver_lookup_serialized={},
+            saved_at=datetime.now(UTC),
+        )
+    )
+    await async_db_session.commit()
+    pinned_today = date(2026, 10, 25)
+
+    # 1. CALLED OUT cell rejected at SUBMIT
+    with pytest.raises(SwapConflictError, match="CALLED OUT|vacated|not open"):
+        await submit_swap_request_db(
+            SwapRequestCreatePayload(
+                weekOf="2026-10-25",
+                driver1="Alex",
+                driver2=OPEN_SHIFTS_KEY,
+                driver2DayIdx=2,
+                driver2Shift="Morning",
+                driver2Vehicle="102",
+            ),
+            async_db_session,
+            auth_context=_ALEX_DRV_CTX,
+            today=pinned_today,
+        )
+
+    # 2. Nonexistent vehicle "999" rejected at SUBMIT
+    with pytest.raises(SwapConflictError, match="Vehicle|fleet|exist"):
+        await submit_swap_request_db(
+            SwapRequestCreatePayload(
+                weekOf="2026-10-25",
+                driver1="Alex",
+                driver2=OPEN_SHIFTS_KEY,
+                driver2DayIdx=3,
+                driver2Shift="Morning",
+                driver2Vehicle="999",
+            ),
+            async_db_session,
+            auth_context=_ALEX_DRV_CTX,
+            today=pinned_today,
+        )
+
+    # 3. Grounded vehicle on day 4 rejected at SUBMIT (even if grid cell says OPEN)
+    with pytest.raises(SwapConflictError, match="grounded|inactive"):
+        await submit_swap_request_db(
+            SwapRequestCreatePayload(
+                weekOf="2026-10-25",
+                driver1="Alex",
+                driver2=OPEN_SHIFTS_KEY,
+                driver2DayIdx=4,
+                driver2Shift="Morning",
+                driver2Vehicle="103",
+            ),
+            async_db_session,
+            auth_context=_ALEX_DRV_CTX,
+            today=pinned_today,
+        )
+
+    # 4. Stale Seat-2 key after 2 -> 1 re-solve rejected at SUBMIT
+    with pytest.raises(SwapConflictError, match="Seat 2|2-person|crew"):
+        await submit_swap_request_db(
+            SwapRequestCreatePayload(
+                weekOf="2026-10-25",
+                driver1="Alex",
+                driver2=OPEN_SHIFTS_KEY,
+                driver2DayIdx=3,
+                driver2Shift=f"Morning{SEAT_2_SUFFIX}",
+                driver2Vehicle="102",
+            ),
+            async_db_session,
+            auth_context=_ALEX_DRV_CTX,
+            today=pinned_today,
+        )
+
+    # 5. Inactive driver ("Jordan") and non-roster driver ("GhostDriver") rejected at SUBMIT
+    with pytest.raises(SwapConflictError, match="Inactive|Active|roster"):
+        await submit_swap_request_db(
+            SwapRequestCreatePayload(
+                weekOf="2026-10-25",
+                driver1="Jordan",
+                driver2=OPEN_SHIFTS_KEY,
+                driver2DayIdx=3,
+                driver2Shift="Morning",
+                driver2Vehicle="102",
+            ),
+            async_db_session,
+            auth_context=_MGR_CTX,
+            today=pinned_today,
+        )
+    with pytest.raises(SwapConflictError, match="roster|active"):
+        await submit_swap_request_db(
+            SwapRequestCreatePayload(
+                weekOf="2026-10-25",
+                driver1="GhostDriver",
+                driver2=OPEN_SHIFTS_KEY,
+                driver2DayIdx=3,
+                driver2Shift="Morning",
+                driver2Vehicle="102",
+            ),
+            async_db_session,
+            auth_context=_MGR_CTX,
+            today=pinned_today,
+        )
+
+    # 6. Pre-existing Pending rows for all 5 cases rejected at APPROVAL with zero DB writes
+    bad_pending = [
+        SwapRequest(
+            id="SWP-GAPD-CO",
+            submittedAt="2026-10-25",
+            weekOf="2026-10-25",
+            driver1="Alex",
+            driver2=OPEN_SHIFTS_KEY,
+            driver1DayIdx=None,
+            driver2DayIdx=2,
+            driver2Shift="Morning",
+            driver2Vehicle="102",
+            openShiftRequestMode="pickup",
+            request_kind="pickup",
+            status="Pending",
+        ),
+        SwapRequest(
+            id="SWP-GAPD-NO-VEH",
+            submittedAt="2026-10-25",
+            weekOf="2026-10-25",
+            driver1="Alex",
+            driver2=OPEN_SHIFTS_KEY,
+            driver1DayIdx=None,
+            driver2DayIdx=3,
+            driver2Shift="Morning",
+            driver2Vehicle="999",
+            openShiftRequestMode="pickup",
+            request_kind="pickup",
+            status="Pending",
+        ),
+        SwapRequest(
+            id="SWP-GAPD-GROUNDED",
+            submittedAt="2026-10-25",
+            weekOf="2026-10-25",
+            driver1="Alex",
+            driver2=OPEN_SHIFTS_KEY,
+            driver1DayIdx=None,
+            driver2DayIdx=4,
+            driver2Shift="Morning",
+            driver2Vehicle="103",
+            openShiftRequestMode="pickup",
+            request_kind="pickup",
+            status="Pending",
+        ),
+        SwapRequest(
+            id="SWP-GAPD-SEAT2",
+            submittedAt="2026-10-25",
+            weekOf="2026-10-25",
+            driver1="Alex",
+            driver2=OPEN_SHIFTS_KEY,
+            driver1DayIdx=None,
+            driver2DayIdx=3,
+            driver2Shift=f"Morning{SEAT_2_SUFFIX}",
+            driver2Vehicle="102",
+            openShiftRequestMode="pickup",
+            request_kind="pickup",
+            status="Pending",
+        ),
+        SwapRequest(
+            id="SWP-GAPD-INACTIVE",
+            submittedAt="2026-10-25",
+            weekOf="2026-10-25",
+            driver1="Jordan",
+            driver2=OPEN_SHIFTS_KEY,
+            driver1DayIdx=None,
+            driver2DayIdx=3,
+            driver2Shift="Morning",
+            driver2Vehicle="102",
+            openShiftRequestMode="pickup",
+            request_kind="pickup",
+            status="Pending",
+        ),
+    ]
+    async_db_session.add_all(bad_pending)
+    await async_db_session.commit()
+
+    for bad_row in bad_pending:
+        with pytest.raises(SwapConflictError):
+            await update_swap_status_db(
+                bad_row.id,
+                SwapStatusUpdatePayload(status="Approved"),
+                async_db_session,
+                auth_context=_MGR_CTX,
+                today=pinned_today,
+            )
+    assert (
+        await async_db_session.execute(select(AssignmentRecordORM))
+    ).scalars().all() == []
+
+    # 7. Direct `apply_swap_to_schedule_db` and `_apply_swap_or_revert_on_schedule_result` also reject CALLED OUT
+    co_orm = await async_db_session.get(SwapRequest, "SWP-GAPD-CO")
+    assert co_orm is not None
+    with pytest.raises(SwapConflictError, match="CALLED OUT|vacated|not open"):
+        await apply_swap_to_schedule_db(async_db_session, co_orm)
+
+    stk_co_res = ScheduleResult(
+        status="OPTIMAL",
+        objective_value=0.0,
+        solve_time_seconds=0.1,
+        fleet=[VehicleSpec(vehicle_id="102", status="Active", shifts_per_day=2)],
+        driver_profiles=[d for d in get_default_drivers() if d.name == "Alex"],
+        system_params=SystemConstraintParams(),
+        cycle_dates=CycleDateConfig(week1_start=week1_start),
+        assignments=[],
+        grid_lookup={(2, "102", "Morning"): "CALLED OUT: Taylor"},
+        driver_lookup={},
+        config=SolverConfig(),
+    )
+    with pytest.raises(SwapConflictError, match="CALLED OUT|vacated|not open"):
+        swap_routes_mod._apply_swap_or_revert_on_schedule_result(
+            stk_co_res, co_orm, revert=False
+        )
+
+    # 8. Positive control: Active day 3 on Van 103 (before grounded_from_day_idx=4) succeeds!
+    ok_active = await submit_swap_request_db(
+        SwapRequestCreatePayload(
+            weekOf="2026-10-25",
+            driver1="Alex",
+            driver2=OPEN_SHIFTS_KEY,
+            driver2DayIdx=3,
+            driver2Shift="Morning",
+            driver2Vehicle="103",
+        ),
+        async_db_session,
+        auth_context=_ALEX_DRV_CTX,
+        today=pinned_today,
+    )
+    ok_app = await update_swap_status_db(
+        ok_active.id,
+        SwapStatusUpdatePayload(status="Approved"),
+        async_db_session,
+        auth_context=_MGR_CTX,
+        today=pinned_today,
+    )
+    assert ok_app.status == "Approved"
+    assert ok_app.scheduleUpdated is True

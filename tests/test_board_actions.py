@@ -38,6 +38,7 @@ from src.board_actions import (
 )
 from src.database import (
     DRAFT_SANDBOX_META_ID,
+    EMAIL_SETTINGS_META_ID,
     PAYLOAD_JSON_KEY,
     PRIMARY_ACTIVE_META_ID,
     STACKED_BLOCKS_META_ID,
@@ -568,6 +569,29 @@ async def _seed_primary_schedule_in_db(
             solve_time_seconds=float(res.solve_time_seconds),
             grid_lookup_serialized=grid_ser,
             driver_lookup_serialized=drv_ser,
+            saved_at=now_utc,
+        )
+    )
+    session.add(
+        ActiveScheduleMetadataORM(
+            id=EMAIL_SETTINGS_META_ID,
+            status="SETTINGS",
+            objective_value=0.0,
+            solve_time_seconds=0.0,
+            grid_lookup_serialized={
+                PAYLOAD_JSON_KEY: json.dumps(
+                    {
+                        "vehicle_crew_sizes": {
+                            v.vehicle_id: int(v.crew_size) for v in res.fleet
+                        },
+                        "driver_two_person_qualified": {
+                            d.name: bool(d.two_person_qualified)
+                            for d in res.driver_profiles
+                        },
+                    }
+                )
+            },
+            driver_lookup_serialized={},
             saved_at=now_utc,
         )
     )
