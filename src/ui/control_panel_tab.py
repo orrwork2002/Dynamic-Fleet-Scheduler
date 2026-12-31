@@ -466,21 +466,23 @@ def _render_control_panel_tab(
         }
         updated_fill_in = {d.name: _is_driver_fill_in(d) for d in new_drivers}
         try:
-            run_async(
-                _save_email_settings_and_log_to_db(
-                    custom_emails=updated_cp_emails,
-                    vehicle_crew_sizes=updated_crew_sizes,
-                    driver_two_person_qualified=updated_two_person_qualified,
-                    driver_fill_in=updated_fill_in,
-                    auth_context=auth_ctx,
+
+            def _commit_cp_id5_and_session() -> None:
+                run_async(
+                    _save_email_settings_and_log_to_db(
+                        custom_emails=updated_cp_emails,
+                        vehicle_crew_sizes=updated_crew_sizes,
+                        driver_two_person_qualified=updated_two_person_qualified,
+                        driver_fill_in=updated_fill_in,
+                        auth_context=auth_ctx,
+                    )
                 )
-            )
-            st.session_state["custom_driver_emails"] = updated_cp_emails
-            st.session_state["vehicle_crew_sizes"] = updated_crew_sizes
-            st.session_state["driver_two_person_qualified"] = (
-                updated_two_person_qualified
-            )
-            st.session_state["driver_fill_in"] = updated_fill_in
+                st.session_state["custom_driver_emails"] = updated_cp_emails
+                st.session_state["vehicle_crew_sizes"] = updated_crew_sizes
+                st.session_state["driver_two_person_qualified"] = (
+                    updated_two_person_qualified
+                )
+                st.session_state["driver_fill_in"] = updated_fill_in
 
             if solve_cp_and_stack:
                 published_now = _get_published_schedule_blocks()
@@ -524,6 +526,7 @@ def _render_control_panel_tab(
                         "live stacked schedules were not modified."
                     )
                 else:
+                    _commit_cp_id5_and_session()
                     stacked_out = _add_or_update_stacked_schedule_block(
                         solved_stk,
                         block_label=f"Cycle: {stack_cd.window_summary}",
@@ -572,6 +575,7 @@ def _render_control_panel_tab(
                         "Draft Sandbox was not overwritten."
                     )
                 else:
+                    _commit_cp_id5_and_session()
                     solved_d.status = f"DRAFT — {solved_d.status}"
                     run_async(
                         _save_draft_bundle_to_db(
@@ -589,7 +593,9 @@ def _render_control_panel_tab(
                     )
                     st.rerun()
             else:
-                _persist_and_sync_state(
+                if not save_cp_and_solve:
+                    _commit_cp_id5_and_session()
+                solved_live = _persist_and_sync_state(
                     re_solve=save_cp_and_solve,
                     anchor_ref=anchor_ref,
                     fleet_updates=new_fleet,
@@ -598,8 +604,22 @@ def _render_control_panel_tab(
                     cycle_dates_update=new_cycle_dates,
                     auth_context=auth_ctx,
                 )
-                st.success("Control Panel changes saved to PostgreSQL via SQL UPDATE!")
-                st.rerun()
+                if (
+                    save_cp_and_solve
+                    and solved_live is not None
+                    and not is_solution_status(solved_live.status)
+                ):
+                    st.error(
+                        f"Live schedule solve did not produce a verified solution ({solved_live.status}); "
+                        "Control Panel changes and live schedule were NOT saved."
+                    )
+                else:
+                    if save_cp_and_solve:
+                        _commit_cp_id5_and_session()
+                    st.success(
+                        "Control Panel changes saved to PostgreSQL via SQL UPDATE!"
+                    )
+                    st.rerun()
         except AuthorizationError:
             st.error("Manager access required to save or solve Control Panel changes.")
         except ValueError as exc:

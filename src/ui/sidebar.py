@@ -607,18 +607,28 @@ def render_sidebar(
                                 )
                                 st.rerun()
                         else:
-                            _persist_and_sync_state(
+                            solved_res = _persist_and_sync_state(
                                 re_solve=True,
                                 anchor_ref=anchor_ref,
                                 config_update=updated_cfg,
                                 auth_context=auth_ctx,
                             )
-                            res_solve = st.session_state.schedule_result
-                            if "INFEASIBLE" in res_solve.status:
-                                st.error(
-                                    "No feasible schedule found! Check if you have enough "
-                                    "available drivers on every day to cover all Active vehicles."
-                                )
+                            res_solve = (
+                                solved_res
+                                if solved_res is not None
+                                else st.session_state.schedule_result
+                            )
+                            if not is_solution_status(res_solve.status):
+                                if "INFEASIBLE" in res_solve.status:
+                                    st.error(
+                                        "No feasible schedule found! Check if you have enough "
+                                        "available drivers on every day to cover all Active vehicles."
+                                    )
+                                else:
+                                    st.error(
+                                        f"Live schedule solve did not produce a verified solution ({res_solve.status}); "
+                                        "live schedule and settings were preserved untouched."
+                                    )
                             else:
                                 st.success(
                                     f"Solved ({res_solve.status}) & saved to PostgreSQL!"

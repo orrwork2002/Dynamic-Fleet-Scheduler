@@ -9,7 +9,7 @@ from __future__ import annotations
 from copy import deepcopy
 from datetime import date, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 
 import pytest
 import pytest_asyncio
@@ -74,6 +74,7 @@ from src.schedule_consistency import (
     compute_coverage_snapshot,
     compute_driver_weekly_counts,
     compute_weekend_rest_slack,
+    is_solution_status,
     verify_final_schedule_protection,
 )
 from src.schedule_manager import build_next_block_schedule_for_stack
@@ -1701,3 +1702,370 @@ async def test_persist_and_sync_passes_history_and_preserves_db_on_ranking_failu
     )
     assert stacked_next.status.startswith(("OPTIMAL", "FEASIBLE"))
     assert captured_refs[-1] == [c2_cd.week1_start, c1_cd.week1_start]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("cp_status", "expected_status"),
+    [
+        (cp_model.INFEASIBLE, "INFEASIBLE"),
+        (cp_model.UNKNOWN, "TIMEOUT"),
+    ],
+)
+async def test_f02_failed_live_resolve_leaves_db_completely_untouched(
+    async_db_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+    cp_status: int,
+    expected_status: str,
+) -> None:
+    """Task 1 (F-02 / A1): Failed live re-solve must abort BEFORE opening the write transaction,
+    leaving CycleDateConfigORM, VehicleSpecORM, DriverProfileORM, SolverConfigORM,
+    ActiveScheduleMetadataORM(id=1), and AssignmentRecordORM untouched.
+    """
+    from src.state_persistence import _persist_and_sync_state_async
+
+    factory = async_sessionmaker(
+        async_db_engine, class_=AsyncSession, expire_on_commit=False
+    )
+    fleet = generate_synthetic_fleet(5, 5)
+    drivers = generate_synthetic_drivers(12, fleet)
+    c2_cd = CycleDateConfig(week1_start=date(2026, 11, 8))
+    c3_cd = CycleDateConfig(week1_start=date(2026, 11, 22))
+    orig_cfg = SolverConfig(time_limit_seconds=4.0, use_rank_priority_mode=False)
+    c2_res = solve_schedule(
+        fleet=fleet,
+        drivers=drivers,
+        cycle_dates=c2_cd,
+        config=orig_cfg,
+    )
+    assert is_solution_status(c2_res.status)
+
+    orig_van_id = fleet[0].vehicle_id
+    orig_driver_name = drivers[0].name
+    orig_driver_notes = drivers[0].custom_notes
+
+    async with factory() as session:
+        session.add(SystemConstraintParamsORM.from_domain(SystemConstraintParams()))
+        session.add(CycleDateConfigORM.from_domain(c2_cd))
+        session.add(SolverConfigORM.from_domain(orig_cfg))
+        for idx, v in enumerate(fleet):
+            session.add(VehicleSpecORM.from_domain(v, display_order=idx))
+        await session.flush()
+        valid_ids = {v.vehicle_id for v in fleet}
+        for idx, d in enumerate(drivers):
+            session.add(
+                DriverProfileORM.from_domain(
+                    d, roster_order=idx, valid_vehicle_ids=valid_ids
+                )
+            )
+        await session.flush()
+        for a in c2_res.assignments:
+            session.add(AssignmentRecordORM.from_domain(a))
+        session.add(
+            ActiveScheduleMetadataORM(
+                id=PRIMARY_ACTIVE_META_ID,
+                status="OPTIMAL",
+                objective_value=float(c2_res.objective_value),
+                solve_time_seconds=float(c2_res.solve_time_seconds),
+                grid_lookup_serialized={
+                    f"{k[0]}|{k[1]}|{k[2]}": v for k, v in c2_res.grid_lookup.items()
+                },
+                driver_lookup_serialized={
+                    f"{k[0]}|{k[1]}": [v[0], v[1]]
+                    for k, v in c2_res.driver_lookup.items()
+                },
+            )
+        )
+        await session.commit()
+
+    # Mutate fleet (ground van 0), driver notes, cycle dates (C2 -> C3), and config
+    edited_fleet = deepcopy(fleet)
+    edited_fleet[0].status = "Grounded"
+    edited_drivers = deepcopy(drivers)
+    edited_drivers[0].custom_notes = "SHOULD_NOT_BE_PERSISTED_ON_FAILED_SOLVE"
+    edited_cfg = SolverConfig(time_limit_seconds=9.5, use_rank_priority_mode=False)
+
+    monkeypatch.setattr(cp_model.CpSolver, "Solve", lambda _self, _model: cp_status)
+
+    mgr_ctx = AuthContext.manager("mgr@example.com")
+    failed_res = await _persist_and_sync_state_async(
+        re_solve=True,
+        anchor_ref=False,
+        target_fleet=edited_fleet,
+        target_drivers=edited_drivers,
+        target_sys_params=SystemConstraintParams(),
+        target_cycle_dates=c3_cd,
+        target_config=edited_cfg,
+        updated_crew_sizes={v.vehicle_id: v.crew_size for v in edited_fleet},
+        updated_driver_qual={d.name: d.two_person_qualified for d in edited_drivers},
+        updated_driver_fill_in={d.name: d.is_fill_in for d in edited_drivers},
+        auth_context=mgr_ctx,
+        session_factory=factory,
+    )
+    assert failed_res is not None
+    assert failed_res.status == expected_status
+
+    # Verify ZERO tables were mutated
+    async with factory() as session:
+        cd_after = await session.get(CycleDateConfigORM, 1)
+        assert cd_after is not None
+        assert cd_after.week1_start == c2_cd.week1_start
+
+        van_after = await session.get(VehicleSpecORM, orig_van_id)
+        assert van_after is not None
+        assert van_after.status == "Active"
+
+        drv_after = await session.get(DriverProfileORM, orig_driver_name)
+        assert drv_after is not None
+        assert drv_after.custom_notes == (orig_driver_notes or "")
+
+        cfg_after = await session.get(SolverConfigORM, 1)
+        assert cfg_after is not None
+        assert cfg_after.time_limit_seconds == pytest.approx(4.0)
+
+        meta_after = await session.get(
+            ActiveScheduleMetadataORM, PRIMARY_ACTIVE_META_ID
+        )
+        assert meta_after is not None
+        assert meta_after.status == "OPTIMAL"
+
+        assigns_after = (
+            (await session.execute(select(AssignmentRecordORM))).scalars().all()
+        )
+        assert len(assigns_after) == len(c2_res.assignments)
+
+
+def test_f02_persist_and_sync_state_returns_failed_result_without_mutating_session(
+    async_db_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Task 1 (F-02 / A1): `_persist_and_sync_state(re_solve=True)` returns the failed
+    `ScheduleResult` instead of `None` and does not overwrite `st.session_state`.
+    """
+    import asyncio
+
+    import src.state_persistence as sp_mod
+
+    factory = async_sessionmaker(
+        async_db_engine, class_=AsyncSession, expire_on_commit=False
+    )
+    fleet = generate_synthetic_fleet(5, 5)
+    drivers = generate_synthetic_drivers(12, fleet)
+    cd = CycleDateConfig(week1_start=date(2026, 11, 8))
+    cfg = SolverConfig(time_limit_seconds=3.0, use_rank_priority_mode=False)
+
+    monkeypatch.setattr(
+        cp_model.CpSolver, "Solve", lambda _self, _model: cp_model.INFEASIBLE
+    )
+    monkeypatch.setattr(sp_mod, "run_async", lambda coro: asyncio.run(coro))
+
+    orig_crew = {v.vehicle_id: 1 for v in fleet}
+    fake_state: dict[str, Any] = {
+        "fleet": list(fleet),
+        "drivers": list(drivers),
+        "system_params": SystemConstraintParams(),
+        "cycle_dates": cd,
+        "config": cfg,
+        "vehicle_crew_sizes": dict(orig_crew),
+        "driver_two_person_qualified": {d.name: False for d in drivers},
+        "driver_fill_in": {d.name: False for d in drivers},
+    }
+    monkeypatch.setattr(st, "session_state", fake_state)
+
+    edited_drivers = deepcopy(drivers)
+    edited_drivers[0].custom_notes = "EDITED_UNCOMMITTED"
+    res = sp_mod._persist_and_sync_state(
+        re_solve=True,
+        driver_updates=edited_drivers,
+        auth_context=AuthContext.manager("mgr@example.com"),
+        session_factory=factory,
+    )
+    assert res is not None
+    assert res.status == "INFEASIBLE"
+    assert fake_state["drivers"][0].custom_notes != "EDITED_UNCOMMITTED"
+
+
+def test_f02_control_panel_and_sidebar_surface_error_on_failed_live_resolve(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Task 1 (F-02 / A1): Control Panel and Sidebar live re-solve must display `st.error`
+    (not `st.success` / `st.rerun`) when `_persist_and_sync_state(re_solve=True)` returns
+    a non-solution status such as `RANKING_UNAVAILABLE`.
+    """
+    import src.ui.control_panel_tab as cp_mod
+    import src.ui.sidebar as sb_mod
+    from tests.test_stacking_and_control_panel import (
+        _build_fixture_state,
+        _FakeStreamlit,
+    )
+
+    mgr_ctx = AuthContext.manager("mgr@example.com", passcode_version=1)
+    state, prev_res = _build_fixture_state(week1_start=date(2026, 11, 8))
+    failed_res = ScheduleResult(
+        status=STATUS_RANKING_UNAVAILABLE,
+        objective_value=0.0,
+        solve_time_seconds=0.0,
+        assignments=[],
+        fleet=list(prev_res.fleet),
+        driver_profiles=list(prev_res.driver_profiles),
+        system_params=prev_res.system_params,
+        cycle_dates=prev_res.cycle_dates,
+        config=prev_res.config,
+        grid_lookup={},
+        driver_lookup={},
+    )
+
+    # 1. Control Panel: Save & Re-Solve Primary Schedule -> st.error, no st.success, no st.rerun, no id=5 write
+    fake_cp_st = _FakeStreamlit(
+        state,
+        picked_start_date=date(2026, 11, 8),
+        button_clicks={"Save & Re-Solve Primary Schedule": True},
+    )
+    rerun_called: list[bool] = []
+    fake_cp_st.rerun = lambda: rerun_called.append(True)  # type: ignore[method-assign]
+    id5_writes: list[dict[str, Any]] = []
+
+    async def _track_id5_write(**kwargs: Any) -> None:
+        id5_writes.append(kwargs)
+
+    monkeypatch.setattr(cp_mod, "st", fake_cp_st)
+    monkeypatch.setattr(cp_mod, "get_current_auth_context", lambda: mgr_ctx)
+    monkeypatch.setattr(
+        cp_mod, "_render_published_blocks_manager_card", lambda **_k: None
+    )
+    monkeypatch.setattr(
+        cp_mod, "_render_driver_roster_add_remove_email_manager", lambda **_k: None
+    )
+    monkeypatch.setattr(cp_mod, "_get_driver_email_map", dict)
+    monkeypatch.setattr(
+        cp_mod,
+        "_get_published_schedule_blocks",
+        lambda: [("primary", "Primary", prev_res, True)],
+    )
+    monkeypatch.setattr(cp_mod, "_save_email_settings_and_log_to_db", _track_id5_write)
+    monkeypatch.setattr(
+        cp_mod, "run_async", lambda coro: __import__("asyncio").run(coro)
+    )
+    monkeypatch.setattr(cp_mod, "_persist_and_sync_state", lambda **_k: failed_res)
+
+    cp_mod._render_control_panel_tab()
+    assert id5_writes == []
+    assert any(STATUS_RANKING_UNAVAILABLE in msg for msg in fake_cp_st.errors)
+    assert fake_cp_st.successes == []
+    assert rerun_called == []
+
+    # 2. Sidebar: Live Solve & Optimize -> st.error, no st.success, no st.rerun
+    class _Ctx:
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+    class _FakeSidebarSt:
+        def __init__(self, sess: Any) -> None:
+            self.session_state = sess
+            self.errors: list[str] = []
+            self.successes: list[str] = []
+            self.reruns: int = 0
+            self.sidebar = _Ctx()
+
+        def header(self, *_a: Any, **_k: Any) -> None:
+            pass
+
+        def subheader(self, *_a: Any, **_k: Any) -> None:
+            pass
+
+        def caption(self, *_a: Any, **_k: Any) -> None:
+            pass
+
+        def markdown(self, *_a: Any, **_k: Any) -> None:
+            pass
+
+        def divider(self, *_a: Any, **_k: Any) -> None:
+            pass
+
+        def info(self, *_a: Any, **_k: Any) -> None:
+            pass
+
+        def warning(self, *_a: Any, **_k: Any) -> None:
+            pass
+
+        def error(self, msg: Any) -> None:
+            self.errors.append(str(msg))
+
+        def success(self, msg: Any) -> None:
+            self.successes.append(str(msg))
+
+        def rerun(self) -> None:
+            self.reruns += 1
+
+        def spinner(self, *_a: Any, **_k: Any) -> _Ctx:
+            return _Ctx()
+
+        def expander(self, *_a: Any, **_k: Any) -> _Ctx:
+            return _Ctx()
+
+        def form(self, *_a: Any, **_k: Any) -> _Ctx:
+            return _Ctx()
+
+        def columns(self, spec: Any, **_k: Any) -> list[_Ctx]:
+            n = spec if isinstance(spec, int) else len(spec)
+            return [_Ctx() for _ in range(n)]
+
+        def checkbox(self, _label: str, value: bool = False, **_k: Any) -> bool:
+            return value
+
+        def toggle(self, _label: str, value: bool = False, **_k: Any) -> bool:
+            return value
+
+        def slider(self, *_a: Any, value: Any = None, **_k: Any) -> Any:
+            if value is not None:
+                return value
+            return _a[3] if len(_a) > 3 else 5
+
+        def number_input(self, _label: str, value: Any = 0, **_k: Any) -> Any:
+            return value
+
+        def selectbox(
+            self, _label: str, options: Any, index: int = 0, **_k: Any
+        ) -> Any:
+            opts = list(options)
+            return opts[index] if opts else None
+
+        def radio(self, _label: str, options: Any, index: int = 0, **_k: Any) -> Any:
+            opts = list(options)
+            return opts[index] if opts else None
+
+        def text_input(self, _label: str, value: str = "", **_k: Any) -> str:
+            return value
+
+        def file_uploader(self, *_a: Any, **_k: Any) -> None:
+            return None
+
+        def download_button(self, *_a: Any, **_k: Any) -> bool:
+            return False
+
+        def form_submit_button(self, *_a: Any, **_k: Any) -> bool:
+            return False
+
+        def button(self, label: str, **_k: Any) -> bool:
+            return "Solve" in label and "Schedule" in label
+
+    sb_state, _ = _build_fixture_state(week1_start=date(2026, 11, 8))
+    sb_state["authenticated_manager_email"] = "mgr@example.com"
+    fake_sb_st = _FakeSidebarSt(sb_state)
+    monkeypatch.setattr(sb_mod, "st", fake_sb_st)
+    monkeypatch.setattr(sb_mod, "get_current_auth_context", lambda: mgr_ctx)
+    monkeypatch.setattr(sb_mod, "_is_manager_authenticated", lambda _c: True)
+    monkeypatch.setattr(sb_mod, "_persist_and_sync_state", lambda **_k: failed_res)
+
+    sb_mod.render_sidebar(
+        cd=prev_res.cycle_dates,
+        published_blocks=[("primary", "Primary", prev_res, True)],
+    )
+    assert any(STATUS_RANKING_UNAVAILABLE in msg for msg in fake_sb_st.errors)
+    assert not any(
+        "Solved" in msg or "saved" in msg.lower() for msg in fake_sb_st.successes
+    )
+    assert fake_sb_st.reruns == 0

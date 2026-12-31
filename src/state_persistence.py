@@ -1285,6 +1285,12 @@ async def _persist_and_sync_state_async(
         solved_res = await asyncio.to_thread(
             solver.solve, anchor_to_reference=anchor_ref
         )
+        if solved_res is not None and not is_solution_status(solved_res.status):
+            logger.warning(
+                "Aborting live persistence transaction before DB write after non-solution solve status=%s.",
+                solved_res.status,
+            )
+            return solved_res
 
     now_utc = datetime.now(UTC)
     async with _persist_session_scope(session_factory) as session:
@@ -1786,7 +1792,7 @@ def _persist_and_sync_state(
     ranking_value_upserts: Mapping[tuple[str, str], float] | None = None,
     ranking_value_deletes: Sequence[tuple[str, str]] | None = None,
     session_factory: SessionFactory | None = None,
-) -> None:
+) -> ScheduleResult | None:
     """
     Synchronizes modified fleet specs, driver profiles, system constraint parameters,
     cycle dates, solver config, active schedule metadata, and optional custom ranking
@@ -1829,7 +1835,7 @@ def _persist_and_sync_state(
     }
     updated_driver_fill_in = {d.name: _is_driver_fill_in(d) for d in target_drivers}
 
-    run_async(
+    solved_res = run_async(
         _persist_and_sync_state_async(
             re_solve=re_solve,
             anchor_ref=anchor_ref,
@@ -1850,6 +1856,13 @@ def _persist_and_sync_state(
         )
     )
 
+    if (
+        re_solve
+        and solved_res is not None
+        and not is_solution_status(solved_res.status)
+    ):
+        return solved_res
+
     st.session_state["vehicle_crew_sizes"] = updated_crew_sizes
     st.session_state["driver_two_person_qualified"] = updated_driver_qual
     st.session_state["driver_fill_in"] = updated_driver_fill_in
@@ -1860,3 +1873,5 @@ def _persist_and_sync_state(
         _refresh_session_cache_from_db(auth_context=ctx)
     else:
         st.session_state["drivers"] = list(target_drivers)
+
+    return solved_res
