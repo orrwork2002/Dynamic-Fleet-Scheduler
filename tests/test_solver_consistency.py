@@ -4104,3 +4104,631 @@ def test_r7_consistency_on_and_kill_switched_enforces_hard_weekend_and_no_gaps_a
         for t in range(7)
         if is_worked_driver_lookup_entry(c1_ks.driver_lookup[("FriMonRepeat", t)])
     ] == [5, 6]
+
+
+def _task8_two_shift_fixture(
+    *, include_fill_in: bool = False
+) -> tuple[
+    list[VehicleSpec],
+    list[DriverProfile],
+    dict[str, DriverRankingSnapshot],
+    CycleDateConfig,
+]:
+    """Compact 1-van 14-day Morning+Afternoon fixture (28 total seats: 14 AM + 14 PM)."""
+    fleet = [
+        VehicleSpec(vehicle_id="101", status="Active", shifts_per_day=2, crew_size=1)
+    ]
+    drivers = [
+        DriverProfile(
+            name="Reg1",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=7,
+            min_wkly=3,
+            max_wkly=4,
+            hard_min_wkly=2,
+            target_2wk=8,
+            target_w1=4,
+            target_w2=4,
+        ),
+        DriverProfile(
+            name="Reg2",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=7,
+            min_wkly=3,
+            max_wkly=4,
+            hard_min_wkly=2,
+            target_2wk=6,
+            target_w1=3,
+            target_w2=3,
+        ),
+        DriverProfile(
+            name="Reg3",
+            shift_type="Afternoon",
+            status="Active",
+            avail_days_per_wk=7,
+            min_wkly=3,
+            max_wkly=4,
+            hard_min_wkly=2,
+            target_2wk=7,
+            target_w1=4,
+            target_w2=3,
+        ),
+        DriverProfile(
+            name="Reg4",
+            shift_type="Afternoon",
+            status="Active",
+            avail_days_per_wk=7,
+            min_wkly=3,
+            max_wkly=4,
+            hard_min_wkly=2,
+            target_2wk=7,
+            target_w1=3,
+            target_w2=4,
+        ),
+    ]
+    if include_fill_in:
+        drivers.append(
+            DriverProfile(
+                name="Fill1",
+                shift_type="Morning",
+                status="Active",
+                avail_days_per_wk=7,
+                min_wkly=0,
+                max_wkly=3,
+                hard_min_wkly=0,
+                target_2wk=0,
+                target_w1=0,
+                target_w2=0,
+                is_fill_in=True,
+            )
+        )
+    scores = {"Reg1": 99.0, "Reg2": 90.0, "Reg3": 95.0, "Reg4": 95.0}
+    snaps = _make_rankings(drivers, custom_scores=scores)
+    cd = CycleDateConfig(week1_start=date(2026, 11, 8), cycle_length_days=14)
+    return fleet, drivers, snaps, cd
+
+
+def _build_result_from_grid(
+    grid: dict[tuple[int, str, str], str],
+    *,
+    fleet: list[VehicleSpec],
+    drivers: list[DriverProfile],
+    cd: CycleDateConfig,
+    cfg: SolverConfig,
+    status: str = "FEASIBLE",
+) -> ScheduleResult:
+    from src.serialization import _rebuild_assignments_and_lookups_from_grid
+
+    assigns, clean_grid, drv_lookup = _rebuild_assignments_and_lookups_from_grid(
+        grid, fleet, drivers, cd
+    )
+    return ScheduleResult(
+        status=status,
+        objective_value=100.0,
+        solve_time_seconds=0.05,
+        fleet=fleet,
+        system_params=SystemConstraintParams(),
+        cycle_dates=cd,
+        driver_profiles=drivers,
+        assignments=assigns,
+        grid_lookup=clean_grid,
+        driver_lookup=drv_lookup,
+        config=cfg,
+    )
+
+
+def test_task8_f21_case_1a_fill_in_final_coverage_parity_locks_baseline_allocations(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Task 8 (F-21 Case 1A / R-4): When baseline Pass 1 leaves 1 seat open (Reg1=(3,4,7)) but Pass 2 Fill-In
+    covers it (final open 0 == 0), consistency must NOT waive baseline allocation parity on pre-Pass-2 best_u_s1 < base_p1_open.
+    """
+    monkeypatch.setenv("SCHEDULE_CONSISTENCY_ENABLED", "true")
+    fleet, drivers, snaps, cd = _task8_two_shift_fixture(include_fill_in=True)
+    cfg = SolverConfig(
+        time_limit_seconds=3.0,
+        num_search_workers=1,
+        use_rank_priority_mode=True,
+        enable_schedule_consistency=True,
+    )
+
+    # Baseline Pass 1: Reg1 works 3 in W1 (days 0..2) and 4 in W2 (days 7..10) -> (3, 4, 7);
+    # Reg2 works 3 in W1 (days 3..5) and 3 in W2 (days 11..13) -> (3, 3, 6); day 6 Morning is OPEN in Pass 1!
+    p1_grid: dict[tuple[int, str, str], str] = {}
+    for t in (0, 1, 2, 7, 8, 9, 10):
+        p1_grid[(t, "101", "Morning")] = "Reg1"
+    for t in (3, 4, 5, 11, 12, 13):
+        p1_grid[(t, "101", "Morning")] = "Reg2"
+    p1_grid[(6, "101", "Morning")] = "OPEN (Unfilled)"
+    for t in (0, 1, 2, 3, 7, 8, 9, 10):
+        p1_grid[(t, "101", "Afternoon")] = "Reg3"
+    for t in (4, 5, 6, 11, 12, 13):
+        p1_grid[(t, "101", "Afternoon")] = "Reg4"
+
+    # Baseline Pass 2: Fill1 covers day 6 Morning -> 0 final open seats!
+    final_base_grid = dict(p1_grid)
+    final_base_grid[(6, "101", "Morning")] = "Fill1"
+    base_res = _build_result_from_grid(
+        final_base_grid,
+        fleet=fleet,
+        drivers=drivers,
+        cd=cd,
+        cfg=cfg,
+        status="FEASIBLE",
+    )
+    assert compute_coverage_snapshot(base_res).total_open_seats == 0
+
+    solver = FleetScheduleSolver(
+        fleet=fleet,
+        drivers=drivers,
+        system_params=SystemConstraintParams(),
+        cycle_dates=cd,
+        config=cfg,
+        ranking_snapshots=snaps,
+    )
+    res = solver.solve(
+        _precomputed_baseline_bundle=(base_res, p1_grid, False),
+    )
+    diag = res.consistency_diagnostics
+    assert diag is not None
+    assert diag.fallback_triggered is False
+    assert diag.allocation_lock_source == "baseline_hybrid_lock"
+    assert compute_coverage_snapshot(res).total_open_seats == 0
+    counts = compute_driver_weekly_counts(res, regular_only=True)
+    assert counts["Reg1"] == (3, 4, 7)
+    assert counts["Reg2"] == (3, 3, 6)
+    assert diag.final_vs_baseline_diffs == ()
+
+
+def test_task8_f21_case_1b_genuine_post_pass2_coverage_improvement_preserves_unrelated_shift(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Task 8 (F-21 Case 1B / R-4): Genuine post-Pass-2 final coverage improvement (0 < 1 open seat) adopts
+    verified Stage 3A ranked Morning counts, logs diffs, and preserves unrelated Afternoon counts without gratuitous shift loss.
+    """
+    monkeypatch.setenv("SCHEDULE_CONSISTENCY_ENABLED", "true")
+    fleet, drivers, snaps, cd = _task8_two_shift_fixture(include_fill_in=False)
+    # Make Reg3 & Reg4 completely symmetric (both target 4+3 or equal 7-shift split) so baseline Afternoon
+    # picked Reg3=(3,4,7) and Reg4=(4,3,7) while pure Stage 3A without tie-protection could flip them!
+    drivers[2].target_w1, drivers[2].target_w2 = 4, 4
+    drivers[2].target_2wk = 8
+    drivers[3].target_w1, drivers[3].target_w2 = 4, 4
+    drivers[3].target_2wk = 8
+    snaps = _make_rankings(
+        drivers,
+        custom_scores={"Reg1": 99.0, "Reg2": 90.0, "Reg3": 95.0, "Reg4": 95.0},
+    )
+    cfg = SolverConfig(
+        time_limit_seconds=3.0,
+        num_search_workers=1,
+        use_rank_priority_mode=True,
+        enable_schedule_consistency=True,
+    )
+
+    # Timed-out FEASIBLE baseline: 1 final open seat on day 6 Morning (Reg1=(3,4,7), Reg2=(3,3,6)),
+    # while Afternoon is 100% covered with Reg3=(3,4,7) and Reg4=(4,3,7) (Reg4 ranked #2 alphabetically, Reg3 #1;
+    # wait: give Reg3=(4,3,7) and Reg4=(3,4,7) so baseline Afternoon is 0-inversion compliant!).
+    p1_grid: dict[tuple[int, str, str], str] = {}
+    for t in (0, 1, 2, 7, 8, 9, 10):
+        p1_grid[(t, "101", "Morning")] = "Reg1"
+    for t in (3, 4, 5, 11, 12, 13):
+        p1_grid[(t, "101", "Morning")] = "Reg2"
+    p1_grid[(6, "101", "Morning")] = "OPEN (Unfilled)"
+    # Give Reg3 and Reg4 equal rank-compliant Afternoon split where Reg3=(4,3,7) or where Reg3/Reg4 have targets (3,4,7) & (4,3,7):
+    drivers[2].target_w1, drivers[2].target_w2, drivers[2].target_2wk = 3, 4, 7
+    drivers[3].target_w1, drivers[3].target_w2, drivers[3].target_2wk = 4, 3, 7
+    # Make Reg4 higher ranked than Reg3 so Reg4=(4,3,7), Reg3=(3,4,7) has 0 inversions in W1 (4>3) and W2 (3<4 excused if Reg4 target/cap? Wait: give Reg4=(4,4,8)? No, 14 PM seats -> 4+3=7 each! Make Reg4 unavailable Thu/Fri/Sat in W2 so Reg4 usable W2 cap is 3!).
+    drivers[3].unavailable_days = [10, 11, 12, 13]  # Reg4 max 3 days in W2 (7, 8, 9)!
+    snaps = _make_rankings(
+        drivers,
+        overrides=[
+            DriverRankOverride(
+                driver_name="Reg1", manual_rank=1, override_reason="pin"
+            ),
+            DriverRankOverride(
+                driver_name="Reg4", manual_rank=1, override_reason="pin"
+            ),
+        ],
+    )
+    for t in (0, 1, 2, 3, 7, 8, 9):
+        p1_grid[(t, "101", "Afternoon")] = "Reg4"
+    for t in (4, 5, 6, 10, 11, 12, 13):
+        p1_grid[(t, "101", "Afternoon")] = "Reg3"
+
+    base_res = _build_result_from_grid(
+        p1_grid,
+        fleet=fleet,
+        drivers=drivers,
+        cd=cd,
+        cfg=cfg,
+        status="FEASIBLE (1 Open Seat)",
+    )
+    assert compute_coverage_snapshot(base_res).total_open_seats == 1
+
+    solver = FleetScheduleSolver(
+        fleet=fleet,
+        drivers=drivers,
+        system_params=SystemConstraintParams(),
+        cycle_dates=cd,
+        config=cfg,
+        ranking_snapshots=snaps,
+    )
+    res = solver.solve(
+        _precomputed_baseline_bundle=(base_res, p1_grid, False),
+    )
+    diag = res.consistency_diagnostics
+    assert diag is not None
+    assert diag.fallback_triggered is False
+    assert diag.stage3a_verified is True
+    assert diag.allocation_lock_source == "stage_3a_improved_coverage"
+    assert diag.coverage_baseline_final is not None
+    assert diag.coverage_returned_final is not None
+    assert diag.coverage_baseline_final.total_open_seats == 1
+    assert diag.coverage_returned_final.total_open_seats == 0
+    counts = compute_driver_weekly_counts(res, regular_only=True)
+    # Higher-ranked Reg1 takes the extra W1 Morning shift -> (4, 4, 8)
+    assert counts["Reg1"] == (4, 4, 8)
+    assert counts["Reg2"] == (3, 3, 6)
+    # Unrelated Afternoon counts preserved without gratuitous change
+    assert counts["Reg4"] == (4, 3, 7)
+    assert counts["Reg3"] == (3, 4, 7)
+    assert any(d.driver_name == "Reg1" for d in diag.stage3a_vs_baseline_diffs)
+    assert any(d.driver_name == "Reg1" for d in diag.final_vs_baseline_diffs)
+    assert all(d.shift_type == "Morning" for d in diag.final_vs_baseline_diffs)
+
+
+def test_task8_r4_consistency_on_10_vs_9_seats_and_equal_coverage_rank_win(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Task 8 (R-4 / Decision 1): Under live SCHEDULE_CONSISTENCY_ENABLED=true, 10 compliant seats beat 9
+    even when 9 favors Rank #1, and at equal compliant coverage (10 vs 10) eligible higher rank wins.
+    """
+    monkeypatch.setenv("SCHEDULE_CONSISTENCY_ENABLED", "true")
+    fleet = [
+        VehicleSpec(vehicle_id="101", status="Active", shifts_per_day=1, crew_size=1)
+    ]
+    cd = CycleDateConfig(week1_start=date(2026, 11, 8), cycle_length_days=14)
+    cfg = SolverConfig(
+        time_limit_seconds=3.0,
+        num_search_workers=1,
+        use_rank_priority_mode=True,
+        enable_schedule_consistency=True,
+    )
+
+    # 1. 10 compliant seats vs 9: Active Morning demand on days 0..4 (W1: 5 seats) and 7..11 (W2: 5 seats) = 10 seats
+    #    (ground van on Fri/Sat via unavailable_days=[5,6,12,13] on all drivers so max possible seats = 10).
+    #    Rank #1 has No Gaps + Tue blackout (can only cover [0,1] = 2 OR [3,4] = 2 per week -> max 4/2wk);
+    #    Rank #2 is available all 5 days [0..4] with max_wkly=3 (up to 6/2wk). Together 4 + 6 = 10 compliant seats!
+    d_r1 = DriverProfile(
+        name="Rank1Restricted",
+        shift_type="Morning",
+        status="Active",
+        avail_days_per_wk=4,
+        min_wkly=2,
+        max_wkly=4,
+        hard_min_wkly=2,
+        target_2wk=8,
+        target_w1=4,
+        target_w2=4,
+        available_weekdays=[0, 1, 3, 4],
+        require_consecutive_days=True,
+    )
+    d_r2 = DriverProfile(
+        name="Rank2Flex",
+        shift_type="Morning",
+        status="Active",
+        avail_days_per_wk=5,
+        min_wkly=2,
+        max_wkly=3,
+        hard_min_wkly=2,
+        target_2wk=6,
+        target_w1=3,
+        target_w2=3,
+        available_weekdays=[0, 1, 2, 3, 4],
+    )
+    snaps_10v9 = _make_rankings(
+        [d_r1, d_r2],
+        custom_scores={"Rank1Restricted": 99.0, "Rank2Flex": 85.0},
+    )
+    res_10 = solve_schedule(
+        drivers=[d_r1, d_r2],
+        fleet=fleet,
+        cycle_dates=cd,
+        config=cfg,
+        ranking_snapshots=snaps_10v9,
+    )
+    assert is_solution_status(res_10.status)
+    assert len(res_10.assignments) == 10
+    cnts_10 = compute_driver_weekly_counts(res_10, regular_only=True)
+    assert cnts_10["Rank1Restricted"] == (2, 2, 4)
+    assert cnts_10["Rank2Flex"] == (3, 3, 6)
+
+    # 2. Equal compliant coverage (10 vs 10): 3 identical eligible Morning drivers competing for 10 seats (5/wk -> 2+2+1).
+    #    Every permutation of (4, 3, 3) total shifts has identical target variance, so Rank #1 strictly wins (2, 2, 4)!
+    eq_drivers = [
+        DriverProfile(
+            name=nm,
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=5,
+            min_wkly=1,
+            max_wkly=3,
+            hard_min_wkly=1,
+            target_2wk=4,
+            target_w1=2,
+            target_w2=2,
+            available_weekdays=[0, 1, 2, 3, 4],
+        )
+        for nm in ("Rank1Eligible", "Rank2Eligible", "Rank3Eligible")
+    ]
+    snaps_eq = _make_rankings(
+        eq_drivers,
+        custom_scores={
+            "Rank1Eligible": 99.0,
+            "Rank2Eligible": 90.0,
+            "Rank3Eligible": 80.0,
+        },
+    )
+    res_eq = solve_schedule(
+        drivers=eq_drivers,
+        fleet=fleet,
+        cycle_dates=cd,
+        config=cfg,
+        ranking_snapshots=snaps_eq,
+    )
+    assert is_solution_status(res_eq.status)
+    assert len(res_eq.assignments) == 10
+    cnts_eq = compute_driver_weekly_counts(res_eq, regular_only=True)
+    assert cnts_eq["Rank1Eligible"] == (2, 2, 4)
+    assert cnts_eq["Rank2Eligible"] == (2, 2, 4)
+    assert cnts_eq["Rank3Eligible"] == (1, 1, 2)
+
+    # Subject to D-013a tier rules: if Rank #1 (pinned) is Tier 2 (eff_max_wkly=1), Tier 1 drivers win (4, 4) while Rank #1 gets (1, 1, 2) at 10 seats!
+    snaps_tier = _make_rankings(
+        eq_drivers,
+        unexcused_callouts_by_name={"Rank1Eligible": 4},
+        overrides=[
+            DriverRankOverride(
+                driver_name="Rank1Eligible",
+                manual_rank=1,
+                override_reason="pin",
+            )
+        ],
+    )
+    assert snaps_tier["Rank1Eligible"].tier == 2
+    assert snaps_tier["Rank1Eligible"].eff_max_wkly == 1
+    res_tier = solve_schedule(
+        drivers=eq_drivers,
+        fleet=fleet,
+        cycle_dates=cd,
+        config=cfg,
+        ranking_snapshots=snaps_tier,
+    )
+    assert is_solution_status(res_tier.status)
+    assert len(res_tier.assignments) == 10
+    cnts_tier = compute_driver_weekly_counts(res_tier, regular_only=True)
+    assert cnts_tier["Rank1Eligible"] == (1, 1, 2)
+    assert cnts_tier["Rank2Eligible"] == (2, 2, 4)
+    assert cnts_tier["Rank3Eligible"] == (2, 2, 4)
+
+
+def test_task8_r4_noncompliant_legacy_reference_rejected_never_clamps_or_falls_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Task 8 (R-4): A noncompliant legacy baseline/reference that filled Saturday by violating
+    min_weekend_days_off=2 is rejected as unverified, never clamps Stage 1 to 0 open seats, and is never returned on Stage 3B fallback.
+    """
+    monkeypatch.setenv("SCHEDULE_CONSISTENCY_ENABLED", "true")
+    fleet = [
+        VehicleSpec(vehicle_id="101", status="Active", shifts_per_day=1, crew_size=1)
+    ]
+    drivers = [
+        DriverProfile(
+            name="WkdayA",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=7,
+            min_wkly=3,
+            max_wkly=3,
+            hard_min_wkly=2,
+            target_2wk=6,
+            target_w1=3,
+            target_w2=3,
+            min_weekend_days_off=2,
+        ),
+        DriverProfile(
+            name="WkdayB",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=7,
+            min_wkly=2,
+            max_wkly=3,
+            hard_min_wkly=2,
+            target_2wk=4,
+            target_w1=2,
+            target_w2=2,
+            min_weekend_days_off=2,
+        ),
+    ]
+    snaps = _make_rankings(drivers, custom_scores={"WkdayA": 99.0, "WkdayB": 90.0})
+    cd = CycleDateConfig(week1_start=date(2026, 11, 8), cycle_length_days=14)
+    cfg = SolverConfig(
+        time_limit_seconds=3.0,
+        num_search_workers=1,
+        use_rank_priority_mode=True,
+        enable_schedule_consistency=True,
+    )
+
+    # Noncompliant legacy reference illegally put WkdayA & WkdayB onto Sunday/Saturday (0 open seats, violating min_weekend_days_off=2!)
+    bad_p1: dict[tuple[int, str, str], str] = {}
+    for t in (0, 1, 2, 3, 7, 8, 9, 10):
+        bad_p1[(t, "101", "Morning")] = "WkdayA"
+    for t in (4, 5, 6, 11, 12, 13):
+        bad_p1[(t, "101", "Morning")] = "WkdayB"
+    bad_base = _build_result_from_grid(
+        bad_p1, fleet=fleet, drivers=drivers, cd=cd, cfg=cfg, status="OPTIMAL"
+    )
+
+    solver = FleetScheduleSolver(
+        fleet=fleet,
+        drivers=drivers,
+        system_params=SystemConstraintParams(),
+        cycle_dates=cd,
+        config=cfg,
+        ranking_snapshots=snaps,
+    )
+    res = solver.solve(_precomputed_baseline_bundle=(bad_base, bad_p1, True))
+    diag = res.consistency_diagnostics
+    assert diag is not None
+    assert diag.fallback_triggered is False
+    assert diag.stage3a_verified is True
+    # All 4 weekend Morning seats (0, 6, 7, 13) stay OPEN_SHIFT_LABEL (10 filled weekday seats)!
+    assert len(res.assignments) == 10
+    for wknd_t in (0, 6, 7, 13):
+        assert res.grid_lookup[(wknd_t, "101", "Morning")] == "OPEN (Unfilled)"
+
+    # Even if Stage 3B fails (UNKNOWN), fallback MUST return verified compliant Stage 3A — NEVER bad_base!
+    orig_run = sc_mod._run_cp_sat_stage
+
+    def _fail_3b(
+        stage_name: str, model: cp_model.CpModel, **kwargs: Any
+    ) -> tuple[int, cp_model.CpSolver]:
+        if stage_name == "stage_3b":
+            return int(cp_model.UNKNOWN), cp_model.CpSolver()
+        return orig_run(stage_name, model, **kwargs)
+
+    monkeypatch.setattr(sc_mod, "_run_cp_sat_stage", _fail_3b)
+    res_fb = solver.solve(_precomputed_baseline_bundle=(bad_base, bad_p1, True))
+    assert res_fb.consistency_diagnostics is not None
+    assert res_fb.consistency_diagnostics.fallback_triggered is True
+    assert len(res_fb.assignments) == 10
+    for wknd_t in (0, 6, 7, 13):
+        assert res_fb.grid_lookup[(wknd_t, "101", "Morning")] == "OPEN (Unfilled)"
+
+
+def test_task8_f22_unranked_baseline_never_overwrites_valid_stage3a_and_dual_failure_aborts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Task 8 (F-22 Case 3A & Case 3B):
+    - Case 3A: When baseline Stage 3 did not succeed (`stage3_succeeded=False` with inverted counts)
+      but Stage 3A succeeds, `baseline_hybrid_lock` NEVER overwrites valid Stage 3A, and post-3A fallback returns Stage 3A.
+    - Case 3B: When neither baseline nor Stage 3A is verified ranked & compliant, returns `STATUS_CONSISTENCY_ABORTED` (`assignments=[]`).
+    """
+    from src.schedule_consistency import (
+        STATUS_CONSISTENCY_ABORTED,
+        audit_ranking_and_attendance_compliance,
+    )
+
+    monkeypatch.setenv("SCHEDULE_CONSISTENCY_ENABLED", "true")
+    fleet, drivers, snaps, cd = _task8_two_shift_fixture(include_fill_in=False)
+    # Give Reg1 & Reg2 identical targets (4, 4, 8) with max_wkly=4 on 14 AM seats so Rank #1 Reg1 MUST get (4, 4, 8) and Rank #2 Reg2 (3, 3, 6)!
+    drivers[0].target_w1, drivers[0].target_w2, drivers[0].target_2wk = 4, 4, 8
+    drivers[1].target_w1, drivers[1].target_w2, drivers[1].target_2wk = 4, 4, 8
+    drivers[2].target_w1, drivers[2].target_w2, drivers[2].target_2wk = 4, 4, 8
+    drivers[3].target_w1, drivers[3].target_w2, drivers[3].target_2wk = 4, 4, 8
+    snaps = _make_rankings(
+        drivers,
+        custom_scores={"Reg1": 99.0, "Reg2": 85.0, "Reg3": 98.0, "Reg4": 84.0},
+    )
+    cfg = SolverConfig(
+        time_limit_seconds=3.0,
+        num_search_workers=1,
+        use_rank_priority_mode=True,
+        enable_schedule_consistency=True,
+    )
+
+    # Unranked Stage 1/2 baseline where Stage 3 failed (`stage3_succeeded=False`) and Reg2 (#2) got (4,4,8) > Reg1 (#1) (3,3,6)!
+    unranked_p1: dict[tuple[int, str, str], str] = {}
+    for t in (0, 1, 2, 7, 8, 9):
+        unranked_p1[(t, "101", "Morning")] = "Reg1"
+    for t in (3, 4, 5, 6, 10, 11, 12, 13):
+        unranked_p1[(t, "101", "Morning")] = "Reg2"
+    for t in (0, 1, 2, 3, 7, 8, 9, 10):
+        unranked_p1[(t, "101", "Afternoon")] = "Reg3"
+    for t in (4, 5, 6, 11, 12, 13):
+        unranked_p1[(t, "101", "Afternoon")] = "Reg4"
+    unranked_base = _build_result_from_grid(
+        unranked_p1,
+        fleet=fleet,
+        drivers=drivers,
+        cd=cd,
+        cfg=cfg,
+        status="FEASIBLE",
+    )
+    assert (
+        len(
+            audit_ranking_and_attendance_compliance(
+                unranked_base, snaps
+            ).illegitimate_inversions
+        )
+        > 0
+    )
+
+    # Case 3A: Unranked baseline (`stage3_succeeded=False`) + valid Stage 3A -> Stage 3A ranked counts win!
+    solver = FleetScheduleSolver(
+        fleet=fleet,
+        drivers=drivers,
+        system_params=SystemConstraintParams(),
+        cycle_dates=cd,
+        config=cfg,
+        ranking_snapshots=snaps,
+    )
+    res_3a = solver.solve(
+        _precomputed_baseline_bundle=(unranked_base, unranked_p1, True, False),
+    )
+    assert is_solution_status(res_3a.status)
+    assert res_3a.consistency_diagnostics is not None
+    assert res_3a.consistency_diagnostics.fallback_triggered is False
+    assert (
+        res_3a.consistency_diagnostics.allocation_lock_source != "baseline_hybrid_lock"
+    )
+    cnts_3a = compute_driver_weekly_counts(res_3a, regular_only=True)
+    assert cnts_3a["Reg1"] == (4, 4, 8)
+    assert cnts_3a["Reg2"] == (3, 3, 6)
+    assert (
+        audit_ranking_and_attendance_compliance(res_3a, snaps).illegitimate_inversions
+        == ()
+    )
+
+    # Case 3A post-3A fallback: Force Stage 3B UNKNOWN -> falls back to verified Stage 3A, NEVER unranked_base!
+    orig_run = sc_mod._run_cp_sat_stage
+
+    def _fail_3b(
+        stage_name: str, model: cp_model.CpModel, **kwargs: Any
+    ) -> tuple[int, cp_model.CpSolver]:
+        if stage_name == "stage_3b":
+            return int(cp_model.UNKNOWN), cp_model.CpSolver()
+        return orig_run(stage_name, model, **kwargs)
+
+    monkeypatch.setattr(sc_mod, "_run_cp_sat_stage", _fail_3b)
+    res_3a_fb = solver.solve(
+        _precomputed_baseline_bundle=(unranked_base, unranked_p1, True, False),
+    )
+    assert is_solution_status(res_3a_fb.status)
+    assert res_3a_fb.consistency_diagnostics is not None
+    assert res_3a_fb.consistency_diagnostics.fallback_triggered is True
+    assert compute_driver_weekly_counts(res_3a_fb, regular_only=True)["Reg1"] == (
+        4,
+        4,
+        8,
+    )
+
+    # Case 3B: Dual ranking failure (unranked baseline + Stage 3A UNKNOWN) -> STATUS_CONSISTENCY_ABORTED (never FEASIBLE!)
+    def _fail_3a(
+        stage_name: str, model: cp_model.CpModel, **kwargs: Any
+    ) -> tuple[int, cp_model.CpSolver]:
+        if stage_name == "stage_3a":
+            return int(cp_model.UNKNOWN), cp_model.CpSolver()
+        return orig_run(stage_name, model, **kwargs)
+
+    monkeypatch.setattr(sc_mod, "_run_cp_sat_stage", _fail_3a)
+    res_abort = solver.solve(
+        _precomputed_baseline_bundle=(unranked_base, unranked_p1, True, False),
+    )
+    assert res_abort.status == STATUS_CONSISTENCY_ABORTED
+    assert not is_solution_status(res_abort.status)
+    assert res_abort.assignments == []
+    assert res_abort.consistency_diagnostics is not None
+    assert res_abort.consistency_diagnostics.stage3a_verified is False

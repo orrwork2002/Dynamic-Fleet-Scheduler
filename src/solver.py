@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any
@@ -78,8 +78,10 @@ from src.schedule_consistency import (
 )
 from src.serialization import _rebuild_assignments_and_lookups_from_grid
 from src.solver_consistency import (
+    _add_stage_3a_allocation_terms,
     _build_vehicle_free_core_model,
-    _map_work_s_to_vehicles_deterministic,
+    _compute_driver_vehicle_slot_weights,
+    _solve_stage_3c1_vehicle_assignment,
     add_hard_driver_weekend_and_no_gaps_constraints,
     solve_hybrid_staged_consistency,
 )
@@ -98,6 +100,8 @@ def _solve_rank_priority_lexicographic(
     total_time_budget: float,
     effective_workers: int,
     stage1_optimal_out: list[bool] | None = None,
+    stage3_succeeded_out: list[bool] | None = None,
+    stage3_hint_map: Mapping[cp_model.IntVar, int] | None = None,
 ) -> tuple[int, cp_model.CpSolver]:
     """Enforces D-013a schedule-wide priority via staged lexicographic CP-SAT optimization.
 
@@ -126,18 +130,34 @@ def _solve_rank_priority_lexicographic(
 
     best_solver: cp_model.CpSolver | None = None
     all_optimal = True
+    stage3_ok = not bool(lower_terms)
+
+    def _record_s3() -> None:
+        if stage3_succeeded_out is not None:
+            stage3_succeeded_out.clear()
+            stage3_succeeded_out.append(stage3_ok)
+
+    use_interleave = bool(stage3_hint_map) and effective_workers > 1
+
+    def _new_seeded_solver(time_limit: float) -> cp_model.CpSolver:
+        slv = cp_model.CpSolver()
+        slv.parameters.max_time_in_seconds = time_limit
+        slv.parameters.num_search_workers = effective_workers
+        slv.parameters.random_seed = 42
+        if use_interleave:
+            slv.parameters.interleave_search = True
+        return slv
 
     # Stage 1: Minimize unfilled vehicle seats (Coverage first)
     if unfilled_vars:
         model.minimize(sum(unfilled_vars))
-        solver1 = cp_model.CpSolver()
-        solver1.parameters.max_time_in_seconds = max(0.25, total_time_budget * 0.3)
-        solver1.parameters.num_search_workers = effective_workers
+        solver1 = _new_seeded_solver(max(0.25, total_time_budget * 0.3))
         status1 = int(solver1.Solve(model))
         if stage1_optimal_out is not None:
             stage1_optimal_out.clear()
             stage1_optimal_out.append(status1 == cp_model.OPTIMAL)
         if status1 not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+            _record_s3()
             return status1, solver1
         best_solver = solver1
         all_optimal = status1 == cp_model.OPTIMAL
@@ -158,10 +178,8 @@ def _solve_rank_priority_lexicographic(
             if best_solver is not None:
                 _apply_hints(best_solver)
             model.minimize(sum(wknd_slack_vars))
-            solver2 = cp_model.CpSolver()
             rem_s2 = _remaining() if best_solver is not None else total_time_budget
-            solver2.parameters.max_time_in_seconds = max(0.25, rem_s2 * 0.45)
-            solver2.parameters.num_search_workers = effective_workers
+            solver2 = _new_seeded_solver(max(0.25, rem_s2 * 0.45))
             status2 = int(solver2.Solve(model))
             if status2 in (cp_model.OPTIMAL, cp_model.FEASIBLE):
                 best_solver = solver2
@@ -169,6 +187,7 @@ def _solve_rank_priority_lexicographic(
                 best_wknd = round(solver2.ObjectiveValue())
                 model.add(sum(wknd_slack_vars) <= best_wknd)
             elif best_solver is None:
+                _record_s3()
                 return status2, solver2
             else:
                 all_optimal = False
@@ -181,18 +200,22 @@ def _solve_rank_priority_lexicographic(
 
     # Stage 3: Optimize Tier 2 cap, hard floors, soft mins, targets, rank & tie-breakers
     if lower_terms and (best_solver is None or _remaining() > 0.05):
-        if best_solver is not None:
+        if stage3_hint_map:
+            model.clear_hints()
+            for var, h_val in stage3_hint_map.items():
+                model.add_hint(var, int(h_val))
+        elif best_solver is not None:
             _apply_hints(best_solver)
         model.maximize(sum(lower_terms))
-        solver3 = cp_model.CpSolver()
         rem_s3 = _remaining() if best_solver is not None else total_time_budget
-        solver3.parameters.max_time_in_seconds = max(0.25, rem_s3)
-        solver3.parameters.num_search_workers = effective_workers
+        solver3 = _new_seeded_solver(max(0.25, rem_s3))
         status3 = int(solver3.Solve(model))
         if status3 in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+            stage3_ok = True
             best_solver = solver3
             all_optimal = all_optimal and (status3 == cp_model.OPTIMAL)
         elif best_solver is None:
+            _record_s3()
             return status3, solver3
         else:
             all_optimal = False
@@ -201,12 +224,14 @@ def _solve_rank_priority_lexicographic(
 
     if best_solver is None:
         # Degenerate empty-objective model: run once to check feasibility.
-        fallback_solver = cp_model.CpSolver()
-        fallback_solver.parameters.max_time_in_seconds = total_time_budget
-        fallback_solver.parameters.num_search_workers = effective_workers
+        fallback_solver = _new_seeded_solver(total_time_budget)
         fallback_status = int(fallback_solver.Solve(model))
+        if not lower_terms:
+            stage3_ok = fallback_status in (cp_model.OPTIMAL, cp_model.FEASIBLE)
+        _record_s3()
         return fallback_status, fallback_solver
 
+    _record_s3()
     return (
         int(cp_model.OPTIMAL) if all_optimal else int(cp_model.FEASIBLE),
         best_solver,
@@ -881,7 +906,9 @@ class FleetScheduleSolver:
         *,
         shadow_evaluation: bool = False,
         _precomputed_baseline_bundle: (
-            tuple[ScheduleResult, dict[tuple[int, str, str], str], bool] | None
+            tuple[ScheduleResult, dict[tuple[int, str, str], str], bool]
+            | tuple[ScheduleResult, dict[tuple[int, str, str], str], bool, bool]
+            | None
         ) = None,
     ) -> ScheduleResult:
         """
@@ -1430,6 +1457,7 @@ class FleetScheduleSolver:
             cp_solver2 = cp_model.CpSolver()
             cp_solver2.parameters.max_time_in_seconds = max(0.1, pass2_time_budget)
             cp_solver2.parameters.num_search_workers = effective_workers
+            cp_solver2.parameters.random_seed = 42
             p2_status = cp_solver2.Solve(model2)
 
             if p2_status in (cp_model.OPTIMAL, cp_model.FEASIBLE):
@@ -1464,7 +1492,7 @@ class FleetScheduleSolver:
 
         def _solve_existing_pipeline(
             pipeline_time_budget: float,
-        ) -> tuple[ScheduleResult, dict[tuple[int, str, str], str], bool]:
+        ) -> tuple[ScheduleResult, dict[tuple[int, str, str], str], bool, bool]:
             """Executes the unmodified existing Pass 1 + Pass 2 CP-SAT solver verbatim."""
             t_pipe_start = time.perf_counter()
             model = cp_model.CpModel()
@@ -1594,6 +1622,79 @@ class FleetScheduleSolver:
             # 3. Cumulative Shift Accounting, Consecutive-Day & Weekend Guardrails, and Equity Objectives
             obj_terms: list[Any] = []
             wknd_slack_vars: list[cp_model.IntVar] = []
+            aux_hint_fns: list[
+                tuple[cp_model.IntVar, Callable[[Mapping[tuple[int, int], int]], int]]
+            ] = []
+
+            def _reg_excess(
+                avar: cp_model.IntVar,
+                cnt_fn: Callable[[Mapping[tuple[int, int], int]], int],
+                cap_val: int,
+            ) -> None:
+                def _eval(wm: Mapping[tuple[int, int], int]) -> int:
+                    return max(0, cnt_fn(wm) - cap_val)
+
+                aux_hint_fns.append((avar, _eval))
+
+            def _reg_short(
+                avar: cp_model.IntVar,
+                cnt_fn: Callable[[Mapping[tuple[int, int], int]], int],
+                req_val: int,
+            ) -> None:
+                def _eval(wm: Mapping[tuple[int, int], int]) -> int:
+                    return max(0, req_val - cnt_fn(wm))
+
+                aux_hint_fns.append((avar, _eval))
+
+            def _reg_abs_dev(
+                avar: cp_model.IntVar,
+                sq_var: cp_model.IntVar,
+                cnt_fn: Callable[[Mapping[tuple[int, int], int]], int],
+                tgt_val: int,
+            ) -> None:
+                def _eval_abs(wm: Mapping[tuple[int, int], int]) -> int:
+                    return abs(cnt_fn(wm) - tgt_val)
+
+                def _eval_sq(wm: Mapping[tuple[int, int], int]) -> int:
+                    diff = cnt_fn(wm) - tgt_val
+                    return diff * diff
+
+                aux_hint_fns.append((avar, _eval_abs))
+                aux_hint_fns.append((sq_var, _eval_sq))
+
+            def _reg_bstart(
+                avar: cp_model.IntVar,
+                di: int,
+                tt: int,
+                wy: int,
+            ) -> None:
+                def _eval(wm: Mapping[tuple[int, int], int]) -> int:
+                    if tt == 0:
+                        return 0 if wy == 1 else wm[(di, 0)]
+                    return 1 if (wm[(di, tt)] == 1 and wm[(di, tt - 1)] == 0) else 0
+
+                aux_hint_fns.append((avar, _eval))
+
+            def _reg_consec_ex(
+                avar: cp_model.IntVar,
+                di: int,
+                st: int,
+                cc: int,
+            ) -> None:
+                def _eval(wm: Mapping[tuple[int, int], int]) -> int:
+                    return 1 if sum(wm[(di, st + k)] for k in range(cc + 1)) > cc else 0
+
+                aux_hint_fns.append((avar, _eval))
+
+            def _reg_adj(
+                avar: cp_model.IntVar,
+                di: int,
+                tt: int,
+            ) -> None:
+                def _eval(wm: Mapping[tuple[int, int], int]) -> int:
+                    return 1 if (wm[(di, tt)] == 1 and wm[(di, tt + 1)] == 1) else 0
+
+                aux_hint_fns.append((avar, _eval))
 
             if not rank_mode_active:
                 for u_var in unfilled.values():
@@ -1630,6 +1731,33 @@ class FleetScheduleSolver:
                 tot_sum = locked_2wk + sum(
                     work[(d_idx, t)] for t in range(freeze_cutoff, num_days)
                 )
+                uw1_tup = tuple(unlocked_w1_days)
+                uw2_tup = tuple(unlocked_w2_days)
+
+                def _w1_fn(
+                    wm: Mapping[tuple[int, int], int],
+                    di: int = d_idx,
+                    lw1: int = locked_w1,
+                    uw1: tuple[int, ...] = uw1_tup,
+                ) -> int:
+                    return lw1 + sum(wm[(di, tt)] for tt in uw1)
+
+                def _w2_fn(
+                    wm: Mapping[tuple[int, int], int],
+                    di: int = d_idx,
+                    lw2: int = locked_w2,
+                    uw2: tuple[int, ...] = uw2_tup,
+                ) -> int:
+                    return lw2 + sum(wm[(di, tt)] for tt in uw2)
+
+                def _tot_fn(
+                    wm: Mapping[tuple[int, int], int],
+                    di: int = d_idx,
+                    l2wk: int = locked_2wk,
+                    fc: int = freeze_cutoff,
+                    nd: int = num_days,
+                ) -> int:
+                    return l2wk + sum(wm[(di, tt)] for tt in range(fc, nd))
 
                 eff_target_2wk, eff_target_w1, eff_target_w2 = scaled_targets[drv.name]
 
@@ -1664,6 +1792,7 @@ class FleetScheduleSolver:
                         t2_ex_w1 = model.new_int_var(0, 7, f"t2_ex_w1_d{d_idx}")
                         model.add(t2_ex_w1 >= w1_sum - soft_max_w1)
                         obj_terms.append(t2_ex_w1 * (-w_tier2_excess))
+                        _reg_excess(t2_ex_w1, _w1_fn, soft_max_w1)
                     if num_days > 7:
                         soft_max_w2 = max(drv_eff_max, locked_w2)
                         if w_tier2_excess > 0 and soft_max_w2 < min(
@@ -1672,6 +1801,7 @@ class FleetScheduleSolver:
                             t2_ex_w2 = model.new_int_var(0, 7, f"t2_ex_w2_d{d_idx}")
                             model.add(t2_ex_w2 >= w2_sum - soft_max_w2)
                             obj_terms.append(t2_ex_w2 * (-w_tier2_excess))
+                            _reg_excess(t2_ex_w2, _w2_fn, soft_max_w2)
 
                     w_hard_floor = max(0, int(config.weight_hard_floor_shortfall))
                     hard_floor_w1 = min(drv_hard_min, min(7, hard_ceiling_w1))
@@ -1681,6 +1811,7 @@ class FleetScheduleSolver:
                         )
                         model.add(floor_short_w1 >= hard_floor_w1 - w1_sum)
                         obj_terms.append(floor_short_w1 * (-w_hard_floor))
+                        _reg_short(floor_short_w1, _w1_fn, hard_floor_w1)
                     if num_days > 7:
                         hard_floor_w2 = min(
                             drv_hard_min, min(num_days - 7, hard_ceiling_w2)
@@ -1691,6 +1822,7 @@ class FleetScheduleSolver:
                             )
                             model.add(floor_short_w2 >= hard_floor_w2 - w2_sum)
                             obj_terms.append(floor_short_w2 * (-w_hard_floor))
+                            _reg_short(floor_short_w2, _w2_fn, hard_floor_w2)
 
                     w_soft_min = max(0, int(config.weight_soft_min_shortfall))
                     soft_min_w1 = min(drv_eff_min, min(7, hard_ceiling_w1))
@@ -1698,6 +1830,7 @@ class FleetScheduleSolver:
                         short_w1 = model.new_int_var(0, 7, f"short_w1_d{d_idx}")
                         model.add(short_w1 >= soft_min_w1 - w1_sum)
                         obj_terms.append(short_w1 * (-w_soft_min))
+                        _reg_short(short_w1, _w1_fn, soft_min_w1)
                     if num_days > 7:
                         soft_min_w2 = min(
                             drv_eff_min, min(num_days - 7, hard_ceiling_w2)
@@ -1706,6 +1839,7 @@ class FleetScheduleSolver:
                             short_w2 = model.new_int_var(0, 7, f"short_w2_d{d_idx}")
                             model.add(short_w2 >= soft_min_w2 - w2_sum)
                             obj_terms.append(short_w2 * (-w_soft_min))
+                            _reg_short(short_w2, _w2_fn, soft_min_w2)
                 else:
                     eff_max_w1 = max(int(drv.max_wkly), locked_w1, eff_target_w1)
                     eff_max_w2 = max(int(drv.max_wkly), locked_w2, eff_target_w2)
@@ -1719,19 +1853,25 @@ class FleetScheduleSolver:
                         short_w1 = model.new_int_var(0, 7, f"short_w1_d{d_idx}")
                         model.add(short_w1 >= eff_min_w1 - w1_sum)
                         obj_terms.append(short_w1 * (-35_000))
+                        _reg_short(short_w1, _w1_fn, eff_min_w1)
                     if num_days > 7 and eff_min_w2 > 0:
                         short_w2 = model.new_int_var(0, 7, f"short_w2_d{d_idx}")
                         model.add(short_w2 >= eff_min_w2 - w2_sum)
                         obj_terms.append(short_w2 * (-35_000))
+                        _reg_short(short_w2, _w2_fn, eff_min_w2)
 
-                add_hard_driver_weekend_and_no_gaps_constraints(
-                    model,
-                    work_by_day={t: work[(d_idx, t)] for t in range(num_days)},
-                    drv=drv,
-                    cycle_dates=cycle_dates,
-                    locked_state=locked_state,
-                    var_prefix=f"p1_d{d_idx}",
+                worked_yday, bstart_vars = (
+                    add_hard_driver_weekend_and_no_gaps_constraints(
+                        model,
+                        work_by_day={t: work[(d_idx, t)] for t in range(num_days)},
+                        drv=drv,
+                        cycle_dates=cycle_dates,
+                        locked_state=locked_state,
+                        var_prefix=f"p1_d{d_idx}",
+                    )
                 )
+                for bt, bvar in bstart_vars.items():
+                    _reg_bstart(bvar, d_idx, bt, worked_yday)
 
                 consec_cap = max(
                     1,
@@ -1783,6 +1923,7 @@ class FleetScheduleSolver:
                                 <= consec_cap + excess_c
                             )
                             obj_terms.append(excess_c * (-4_500))
+                            _reg_consec_ex(excess_c, d_idx, start_t, consec_cap)
 
                 dev_2wk = model.new_int_var(0, num_days, f"dev2wk_d{d_idx}")
                 model.add(dev_2wk >= tot_sum - eff_target_2wk)
@@ -1792,18 +1933,21 @@ class FleetScheduleSolver:
                     0, num_days * num_days, f"dev2wk_sq_d{d_idx}"
                 )
                 model.add_multiplication_equality(dev_2wk_sq, [dev_2wk, dev_2wk])
+                _reg_abs_dev(dev_2wk, dev_2wk_sq, _tot_fn, eff_target_2wk)
 
                 dev_w1 = model.new_int_var(0, 7, f"devw1_d{d_idx}")
                 model.add(dev_w1 >= w1_sum - eff_target_w1)
                 model.add(dev_w1 >= eff_target_w1 - w1_sum)
                 dev_w1_sq = model.new_int_var(0, 49, f"devw1_sq_d{d_idx}")
                 model.add_multiplication_equality(dev_w1_sq, [dev_w1, dev_w1])
+                _reg_abs_dev(dev_w1, dev_w1_sq, _w1_fn, eff_target_w1)
 
                 dev_w2 = model.new_int_var(0, 7, f"devw2_d{d_idx}")
                 model.add(dev_w2 >= w2_sum - eff_target_w2)
                 model.add(dev_w2 >= eff_target_w2 - w2_sum)
                 dev_w2_sq = model.new_int_var(0, 49, f"devw2_sq_d{d_idx}")
                 model.add_multiplication_equality(dev_w2_sq, [dev_w2, dev_w2])
+                _reg_abs_dev(dev_w2, dev_w2_sq, _w2_fn, eff_target_w2)
 
                 if rank_mode_active:
                     rank_pos, n_shift = rank_pos_by_driver.get(drv.name, (1, 1))
@@ -1895,6 +2039,7 @@ class FleetScheduleSolver:
                             [work[(d_idx, t)].Not(), work[(d_idx, t + 1)].Not()]
                         ).only_enforce_if(both_work.Not())
                         obj_terms.append(both_work * consec_weight)
+                        _reg_adj(both_work, d_idx, t)
 
                 active_pref_list = [
                     v_id
@@ -2003,6 +2148,7 @@ class FleetScheduleSolver:
 
             s1_opt_flag: list[bool] = []
             if rank_mode_active:
+                s3_ranked_hints: dict[cp_model.IntVar, int] = {}
                 has_hard_rest_or_nogaps = any(
                     d.status.strip().lower() == "active"
                     and not drv_fill_in.get(d.name, False)
@@ -2030,61 +2176,258 @@ class FleetScheduleSolver:
                         vf_s1.model.minimize(sum(vf_s1.unfilled_all))
                         vf_solver = cp_model.CpSolver()
                         vf_solver.parameters.max_time_in_seconds = min(
-                            0.50, max(0.15, pipeline_time_budget * 0.15)
+                            0.40, max(0.15, pipeline_time_budget * 0.12)
                         )
-                        vf_solver.parameters.num_search_workers = effective_workers
+                        vf_solver.parameters.num_search_workers = 1
+                        vf_solver.parameters.random_seed = 42
                         vf_status = int(vf_solver.Solve(vf_s1.model))
                         if vf_status in (cp_model.OPTIMAL, cp_model.FEASIBLE):
-                            if vf_status == cp_model.OPTIMAL:
-                                vf_best_u = round(vf_solver.ObjectiveValue())
-                                if vf_best_u > 0:
-                                    model.add(sum(unfilled.values()) >= vf_best_u)
-                            vf_work_s = {
-                                k: int(vf_solver.Value(v))
-                                for k, v in vf_s1.work_s.items()
-                            }
-                            vf_grid = _map_work_s_to_vehicles_deterministic(
-                                vf_work_s,
+                            vf_best_u = round(vf_solver.ObjectiveValue())
+                            if vf_status == cp_model.OPTIMAL and vf_best_u > 0:
+                                model.add(sum(unfilled.values()) >= vf_best_u)
+                            vf_s1.model.add(sum(vf_s1.unfilled_all) <= vf_best_u)
+                            vf_slot_weights = _compute_driver_vehicle_slot_weights(
                                 fleet=fleet,
                                 drivers=drivers,
-                                cycle_dates=cycle_dates,
+                                config=config,
                                 freeze_cutoff=freeze_cutoff,
-                                locked_state=locked_state,
-                                prev_result=prev_result,
-                                seats_by_veh_day=seats_by_veh_day,
+                                num_days=num_days,
                                 veh_crew_sizes=veh_crew_sizes,
                                 drv_qualified=drv_qualified,
+                                drv_fill_in=drv_fill_in,
+                                any_two_person_active=any_two_person_active,
+                                rank_mode_active=rank_mode_active,
+                                rank_pos_by_driver=rank_pos_by_driver,
+                                prev_result=prev_result,
+                                anchor_to_reference=anchor_to_reference,
+                            )
+                            vf_s3a_terms = _add_stage_3a_allocation_terms(
+                                vf_s1,
+                                drivers=drivers,
+                                drv_fill_in=drv_fill_in,
+                                locked_state=locked_state,
+                                num_days=num_days,
+                                config=config,
+                                scaled_targets=scaled_targets,
+                                snap_lookup=snap_lookup,
+                                rank_mode_active=rank_mode_active,
+                                rank_shift_bonus_by_driver=rank_shift_bonus_by_driver,
+                            )
+                            vf_w_day_keep = (
+                                min(450, max(50, int(config.weight_day_work_change)))
+                                if config.preserve_existing_schedule
+                                and prev_result is not None
+                                else 0
                             )
                             for d_idx, drv in enumerate(drivers):
+                                if (
+                                    drv.status.strip().lower() != "active"
+                                    or drv_fill_in.get(drv.name, False)
+                                ):
+                                    continue
+                                r_pos, n_shf = rank_pos_by_driver.get(drv.name, (1, 1))
+                                r_frac = (n_shf - r_pos) / max(1, n_shf - 1)
+                                vf_consec_cap = max(
+                                    1,
+                                    min(
+                                        MAX_CONSECUTIVE_DAYS_LIMIT,
+                                        int(
+                                            drv.max_consecutive_days
+                                            or MAX_CONSECUTIVE_DAYS_LIMIT
+                                        ),
+                                    ),
+                                )
+                                if (
+                                    vf_consec_cap < MAX_CONSECUTIVE_DAYS_LIMIT
+                                    and num_days >= vf_consec_cap + 1
+                                ):
+                                    for st_t in range(num_days - vf_consec_cap):
+                                        if st_t + vf_consec_cap >= freeze_cutoff:
+                                            vf_ex_c = vf_s1.model.new_bool_var(
+                                                f"vf_ex_c_d{d_idx}_t{st_t}"
+                                            )
+                                            vf_s1.model.add(
+                                                sum(
+                                                    vf_s1.work[(d_idx, st_t + k)]
+                                                    for k in range(vf_consec_cap + 1)
+                                                )
+                                                <= vf_consec_cap + vf_ex_c
+                                            )
+                                            vf_s3a_terms.append(vf_ex_c * (-4_500))
+                                base_cw = (
+                                    min(
+                                        800,
+                                        max(
+                                            300,
+                                            int(config.weight_consecutive_days) * 8,
+                                        ),
+                                    )
+                                    if drv.require_consecutive_days
+                                    else min(150, int(config.weight_consecutive_days))
+                                )
+                                cw = (
+                                    max(1, round(base_cw * (0.75 + 0.75 * r_frac)))
+                                    + (n_shf - r_pos)
+                                    if base_cw > 0
+                                    else 0
+                                )
+                                if cw > 0:
+                                    for t in range(
+                                        max(0, freeze_cutoff - 1), num_days - 1
+                                    ):
+                                        bw = vf_s1.model.new_bool_var(
+                                            f"vf_adj_d{d_idx}_t{t}"
+                                        )
+                                        vf_s1.model.add_bool_and(
+                                            [
+                                                vf_s1.work[(d_idx, t)],
+                                                vf_s1.work[(d_idx, t + 1)],
+                                            ]
+                                        ).only_enforce_if(bw)
+                                        vf_s1.model.add_bool_or(
+                                            [
+                                                vf_s1.work[(d_idx, t)].Not(),
+                                                vf_s1.work[(d_idx, t + 1)].Not(),
+                                            ]
+                                        ).only_enforce_if(bw.Not())
+                                        vf_s3a_terms.append(bw * cw)
+                                is_q_drv = drv_qualified.get(drv.name, False)
+                                for t in range(freeze_cutoff, num_days):
+                                    if vf_w_day_keep > 0 and prev_result is not None:
+                                        p_shf, p_veh = prev_result.driver_lookup.get(
+                                            (drv.name, t), ("OFF", "—")
+                                        )
+                                        if is_worked_driver_lookup_entry(p_shf, p_veh):
+                                            vf_s3a_terms.append(
+                                                vf_s1.work[(d_idx, t)] * vf_w_day_keep
+                                            )
+                                        else:
+                                            vf_s3a_terms.append(
+                                                (1 - vf_s1.work[(d_idx, t)])
+                                                * (vf_w_day_keep // 2)
+                                            )
+                                    for s in shifts_tuple:
+                                        ws_var = vf_s1.work_s.get((d_idx, t, s))
+                                        if ws_var is None:
+                                            continue
+                                        best_sw = max(
+                                            (
+                                                vf_slot_weights.get(
+                                                    (d_idx, v_idx, t, s), 0
+                                                )
+                                                for v_idx, v_sp in enumerate(fleet)
+                                                if v_sp.is_active_on_day(t)
+                                                and not (
+                                                    veh_crew_sizes.get(
+                                                        v_sp.vehicle_id, 1
+                                                    )
+                                                    == 2
+                                                    and not is_q_drv
+                                                )
+                                            ),
+                                            default=0,
+                                        )
+                                        if best_sw != 0:
+                                            vf_s3a_terms.append(ws_var * best_sw)
+                            seed_solver = vf_solver
+                            if vf_s3a_terms:
+                                vf_s1.model.clear_hints()
+                                vf_s1.model.maximize(sum(vf_s3a_terms))
+                                vf_solver3 = cp_model.CpSolver()
+                                vf_solver3.parameters.max_time_in_seconds = min(
+                                    0.65, max(0.18, pipeline_time_budget * 0.14)
+                                )
+                                vf_solver3.parameters.num_search_workers = (
+                                    effective_workers
+                                )
+                                vf_solver3.parameters.random_seed = 42
+                                if effective_workers > 1:
+                                    vf_solver3.parameters.interleave_search = True
+                                vf_st3 = int(vf_solver3.Solve(vf_s1.model))
+                                if vf_st3 in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+                                    seed_solver = vf_solver3
+                            vf_work_s = {
+                                k: int(seed_solver.Value(v))
+                                for k, v in vf_s1.work_s.items()
+                            }
+                            _vf_3c1_st, vf_grid, _vf_x = (
+                                _solve_stage_3c1_vehicle_assignment(
+                                    vf_work_s,
+                                    fleet=fleet,
+                                    drivers=drivers,
+                                    cycle_dates=cycle_dates,
+                                    freeze_cutoff=freeze_cutoff,
+                                    locked_state=locked_state,
+                                    prev_result=prev_result,
+                                    seats_by_veh_day=seats_by_veh_day,
+                                    veh_crew_sizes=veh_crew_sizes,
+                                    drv_qualified=drv_qualified,
+                                    slot_weights=vf_slot_weights,
+                                    time_limit_seconds=0.25,
+                                    num_search_workers=effective_workers,
+                                )
+                            )
+                            vf_w_map: dict[tuple[int, int], int] = {}
+                            for d_idx, _drv in enumerate(drivers):
                                 for t in range(num_days):
-                                    w_val = int(vf_solver.Value(vf_s1.work[(d_idx, t)]))
+                                    w_val = int(
+                                        seed_solver.Value(vf_s1.work[(d_idx, t)])
+                                    )
+                                    vf_w_map[(d_idx, t)] = w_val
                                     model.add_hint(work[(d_idx, t)], w_val)
+                                    s3_ranked_hints[work[(d_idx, t)]] = w_val
                             for v_idx, v_spec in enumerate(fleet):
                                 v_id = v_spec.vehicle_id
                                 for t in range(num_days):
                                     for s in shifts_tuple:
                                         for seat in seats_by_veh_day[(v_idx, t)]:
                                             s_key = _shift_key_for_seat(s, seat)
-                                            occ = vf_grid.get(
-                                                (t, v_id, s_key), OPEN_SHIFT_LABEL
-                                            )
+                                            if t < freeze_cutoff:
+                                                occ = (
+                                                    locked_state.locked_slot_occupants.get(
+                                                        (t, v_id, s_key)
+                                                    )
+                                                    or OPEN_SHIFT_LABEL
+                                                )
+                                            elif not v_spec.is_active_on_day(t):
+                                                occ = "GROUNDED"
+                                            else:
+                                                occ = vf_grid.get(
+                                                    (t, v_id, s_key), OPEN_SHIFT_LABEL
+                                                )
                                             for d_idx, drv in enumerate(drivers):
+                                                x_val = 1 if occ == drv.name else 0
                                                 model.add_hint(
                                                     x[(d_idx, v_idx, t, s, seat)],
-                                                    1 if occ == drv.name else 0,
+                                                    x_val,
                                                 )
+                                                s3_ranked_hints[
+                                                    x[(d_idx, v_idx, t, s, seat)]
+                                                ] = x_val
                                             if (v_idx, t, s, seat) in unfilled:
+                                                u_val = (
+                                                    1 if occ == OPEN_SHIFT_LABEL else 0
+                                                )
                                                 model.add_hint(
                                                     unfilled[(v_idx, t, s, seat)],
-                                                    1 if occ == OPEN_SHIFT_LABEL else 0,
+                                                    u_val,
                                                 )
+                                                s3_ranked_hints[
+                                                    unfilled[(v_idx, t, s, seat)]
+                                                ] = u_val
+                            for avar, afn in aux_hint_fns:
+                                aval = int(afn(vf_w_map))
+                                model.add_hint(avar, aval)
+                                s3_ranked_hints[avar] = aval
 
                 hint_vars = [
                     *x.values(),
                     *work.values(),
                     *unfilled.values(),
                     *wknd_slack_vars,
+                    *(avar for avar, _afn in aux_hint_fns),
                 ]
+                s3_ok_flag: list[bool] = []
                 solve_status, cp_solver = _solve_rank_priority_lexicographic(
                     model,
                     unfilled_vars=list(unfilled.values()),
@@ -2097,14 +2440,19 @@ class FleetScheduleSolver:
                     ),
                     effective_workers=effective_workers,
                     stage1_optimal_out=s1_opt_flag,
+                    stage3_succeeded_out=s3_ok_flag,
+                    stage3_hint_map=s3_ranked_hints if s3_ranked_hints else None,
                 )
+                stage3_succeeded = bool(s3_ok_flag and s3_ok_flag[0])
             else:
                 model.maximize(sum(obj_terms))
                 cp_solver = cp_model.CpSolver()
                 cp_solver.parameters.max_time_in_seconds = pipeline_time_budget
                 cp_solver.parameters.num_search_workers = effective_workers
+                cp_solver.parameters.random_seed = 42
                 solve_status = int(cp_solver.Solve(model))
                 s1_opt_flag.append(solve_status == cp_model.OPTIMAL)
+                stage3_succeeded = solve_status in (cp_model.OPTIMAL, cp_model.FEASIBLE)
             stage1_proven_opt = bool(s1_opt_flag and s1_opt_flag[0])
             elapsed_p1 = time.perf_counter() - t_pipe_start
 
@@ -2151,6 +2499,7 @@ class FleetScheduleSolver:
                     ),
                     empty_grid,
                     stage1_proven_opt,
+                    False,
                 )
 
             raw_grid: dict[tuple[int, str, str], str] = {}
@@ -2270,6 +2619,7 @@ class FleetScheduleSolver:
                 solved_out,
                 pass1_grid_snapshot,
                 stage1_proven_opt,
+                stage3_succeeded,
             )
 
         # Feature-flag & kill-switch routing (`D-016`): disabled by default (100% legacy parity)
@@ -2279,7 +2629,9 @@ class FleetScheduleSolver:
                     "Schedule consistency stage bypassed by SCHEDULE_CONSISTENCY_ENABLED gate "
                     "(unset or disabled); running unmodified existing solver."
                 )
-                base_res, _, base_s1_opt = _solve_existing_pipeline(total_time_budget)
+                base_res, _, base_s1_opt, _ = _solve_existing_pipeline(
+                    total_time_budget
+                )
                 ks_diag = ConsistencySolveDiagnostics(
                     consistency_enabled=True,
                     kill_switched=True,
@@ -2339,11 +2691,15 @@ class FleetScheduleSolver:
             return res_consistent
 
         self.last_consistency_diagnostics = None
-        existing_res, existing_p1_grid, existing_s1_opt = _solve_existing_pipeline(
-            total_time_budget
-        )
+        (
+            existing_res,
+            existing_p1_grid,
+            existing_s1_opt,
+            existing_s3_ok,
+        ) = _solve_existing_pipeline(total_time_budget)
         self._last_existing_p1_grid = existing_p1_grid
         self._last_existing_stage1_optimal = existing_s1_opt
+        self._last_existing_stage3_succeeded = existing_s3_ok
         return existing_res
 
 
@@ -2438,8 +2794,11 @@ def run_consistency_shadow_comparison(
     pre_base_s1_opt = bool(
         getattr(baseline_solver, "_last_existing_stage1_optimal", False)
     )
+    pre_base_s3_ok = bool(
+        getattr(baseline_solver, "_last_existing_stage3_succeeded", True)
+    )
     pre_base_bundle = (
-        (baseline_res, dict(pre_base_grid), pre_base_s1_opt)
+        (baseline_res, dict(pre_base_grid), pre_base_s1_opt, pre_base_s3_ok)
         if pre_base_grid is not None
         else None
     )

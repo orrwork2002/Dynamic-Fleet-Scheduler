@@ -65,9 +65,12 @@ from src.schedule_consistency import (
     CONSISTENCY_SAME_CYCLE_KEEP_WEIGHT,
     RANK_TIEBREAK_MAX_EXTRA,
     RANK_TIEBREAK_MIN_SCALE,
+    STATUS_CONSISTENCY_ABORTED,
     AllocationDifference,
     ConsistencySolveDiagnostics,
     DriverWeekdayAffinityProfile,
+    RankInversionFinding,
+    _check_hard_schedule_guardrails,
     audit_ranking_and_attendance_compliance,
     build_weekday_affinity_profile,
     compute_coverage_snapshot,
@@ -127,7 +130,7 @@ def add_hard_driver_weekend_and_no_gaps_constraints(
     cycle_dates: CycleDateConfig,
     locked_state: LockedCycleState,
     var_prefix: str,
-) -> None:
+) -> tuple[int, dict[int, cp_model.IntVar]]:
     """Enforces Decision 1 / R-7 hard weekend-rest and No-Gaps block-start limits for one active driver."""
     num_days = int(cycle_dates.cycle_length_days)
     freeze_cutoff = locked_state.freeze_cutoff
@@ -155,6 +158,8 @@ def add_hard_driver_weekend_and_no_gaps_constraints(
             )
 
     # 2. Hard require_consecutive_days ("No Gaps"): <= max(1, locked_starts_wk) block starts per week
+    worked_yesterday = 0
+    start_vars: dict[int, cp_model.IntVar] = {}
     if bool(drv.require_consecutive_days) and num_days > 0:
         worked_yesterday = (
             1
@@ -170,7 +175,6 @@ def add_hard_driver_weekend_and_no_gaps_constraints(
             > 0
             else 0
         )
-        start_vars: dict[int, cp_model.IntVar] = {}
         for t in range(num_days):
             st_var = model.new_bool_var(f"{var_prefix}_bstart_t{t}")
             start_vars[t] = st_var
@@ -203,6 +207,8 @@ def add_hard_driver_weekend_and_no_gaps_constraints(
                 if lw_t == 1 and prev_lw == 0:
                     locked_starts_wk += 1
             model.add(sum(start_vars[t] for t in wk_days) <= max(1, locked_starts_wk))
+
+    return worked_yesterday, start_vars
 
 
 @dataclass
@@ -1653,6 +1659,68 @@ def _build_empty_failure_result(
     )
 
 
+BaselineBundle = (
+    tuple[ScheduleResult, dict[tuple[int, str, str], str], bool]
+    | tuple[ScheduleResult, dict[tuple[int, str, str], str], bool, bool]
+)
+
+
+def _unpack_baseline_bundle(
+    bundle: BaselineBundle,
+) -> tuple[ScheduleResult, dict[tuple[int, str, str], str], bool, bool]:
+    if len(bundle) >= 4:
+        return bundle[0], bundle[1], bool(bundle[2]), bool(bundle[3])
+    return bundle[0], bundle[1], bool(bundle[2]), True
+
+
+def _is_amendment3_tier1_preference_tiebreak(
+    inv: RankInversionFinding,
+    result: ScheduleResult,
+    snap_lookup: Mapping[str, DriverRankingSnapshot],
+    scaled_targets: Mapping[str, tuple[int, int, int]] | None = None,
+) -> bool:
+    """Returns True ONLY for a 1-shift Tier-1-vs-Tier-1 preference/consecutive-day tie-break
+    in a completed Stage 3 solve where the higher-ranked driver already met their effective
+    scaled weekly target and hard floor (`D-016` Amendment #3).
+    Never excuses unranked Stage 1/2 fallbacks, Tier 2 spillover, below-target/min inversions,
+    or multi-shift inversions (`F-22`).
+    """
+    if inv.is_legitimate_exception:
+        return True
+    if (inv.lower_shifts - inv.higher_shifts) != 1:
+        return False
+    drv_map = {d.name: d for d in result.driver_profiles}
+    h_drv = drv_map.get(inv.higher_driver)
+    l_drv = drv_map.get(inv.lower_driver)
+    if h_drv is None or l_drv is None:
+        return False
+    h_snap = snap_lookup.get(
+        normalize_driver_name(h_drv.name).strip().lower()
+    ) or snap_lookup.get(h_drv.name.strip().lower())
+    l_snap = snap_lookup.get(
+        normalize_driver_name(l_drv.name).strip().lower()
+    ) or snap_lookup.get(l_drv.name.strip().lower())
+    if h_snap is None or l_snap is None:
+        return False
+    if h_snap.tier != 1 or l_snap.tier != 1:
+        return False
+    h_raw_tgt = (
+        int(h_drv.target_w1)
+        if inv.week_num == 1
+        else (int(h_drv.target_w2) if inv.week_num == 2 else int(h_drv.min_wkly))
+    )
+    if scaled_targets is not None and h_drv.name in scaled_targets:
+        sc_tup = scaled_targets[h_drv.name]
+        h_eff_tgt = int(sc_tup[1] if inv.week_num == 1 else sc_tup[2])
+    else:
+        h_eff_tgt = h_raw_tgt
+    req_threshold = max(
+        int(h_snap.hard_min_wkly),
+        min(int(h_snap.eff_min_wkly), h_eff_tgt),
+    )
+    return inv.higher_shifts >= req_threshold
+
+
 def solve_hybrid_staged_consistency(
     *,
     fleet: list[VehicleSpec],
@@ -1675,16 +1743,12 @@ def solve_hybrid_staged_consistency(
     anchor_to_reference: bool,
     total_time_budget: float,
     effective_workers: int,
-    run_existing_baseline: Callable[
-        [float], tuple[ScheduleResult, dict[tuple[int, str, str], str], bool]
-    ],
+    run_existing_baseline: Callable[[float], BaselineBundle],
     run_pass2_fill_in: Callable[
         [dict[tuple[int, str, str], str], float],
         tuple[dict[tuple[int, str, str], str], int, int | None, bool, float],
     ],
-    precomputed_baseline_bundle: (
-        tuple[ScheduleResult, dict[tuple[int, str, str], str], bool] | None
-    ) = None,
+    precomputed_baseline_bundle: BaselineBundle | None = None,
 ) -> tuple[ScheduleResult, ConsistencySolveDiagnostics]:
     """Executes Hybrid Approach B + Runtime Baseline-Verified Staged Consistency (`D-016`)."""
     t_total_start = time.perf_counter()
@@ -1756,7 +1820,12 @@ def solve_hybrid_staged_consistency(
     # never starved even on 6s budgets, and grant a dedicated bounded consistency window for
     # fast vehicle-free Stages 1–3B, Stage 3C polish, and Pass 2 Fill-In.
     if precomputed_baseline_bundle is not None:
-        raw_base_res, raw_base_p1, baseline_stage1_optimal = precomputed_baseline_bundle
+        (
+            raw_base_res,
+            raw_base_p1,
+            baseline_stage1_optimal,
+            baseline_stage3_succeeded,
+        ) = _unpack_baseline_bundle(precomputed_baseline_bundle)
         baseline_res = deepcopy(raw_base_res)
         baseline_p1_grid = dict(raw_base_p1)
         baseline_elapsed = float(baseline_res.solve_time_seconds)
@@ -1771,9 +1840,12 @@ def solve_hybrid_staged_consistency(
             else max(0.5, total_time_budget)
         )
         t_base_start = time.perf_counter()
-        baseline_res, baseline_p1_grid, baseline_stage1_optimal = run_existing_baseline(
-            baseline_budget
-        )
+        (
+            baseline_res,
+            baseline_p1_grid,
+            baseline_stage1_optimal,
+            baseline_stage3_succeeded,
+        ) = _unpack_baseline_bundle(run_existing_baseline(baseline_budget))
         baseline_elapsed = time.perf_counter() - t_base_start
         # Dedicated post-baseline budget keeps 15s runs <= 15s while preventing 6s baseline runs
         # from starving fast vehicle-free Stages 1–3B, Stage 3C, and Pass 2 Fill-In.
@@ -1791,7 +1863,11 @@ def solve_hybrid_staged_consistency(
             return baseline_elapsed + (time.perf_counter() - t_post_start)
         return time.perf_counter() - t_total_start
 
-    if not is_solution_status(baseline_res.status):
+    base_status_upper = str(baseline_res.status or "").strip().upper()
+    if not is_solution_status(baseline_res.status) and base_status_upper in (
+        "INFEASIBLE",
+        "MODEL_INVALID",
+    ):
         total_elapsed = _total_elapsed_now()
         diag = ConsistencySolveDiagnostics(
             consistency_enabled=True,
@@ -1812,9 +1888,32 @@ def solve_hybrid_staged_consistency(
         baseline_res.consistency_diagnostics = diag
         return baseline_res, diag
 
+    base_is_solution = is_solution_status(baseline_res.status)
+    base_hard_violations = (
+        _check_hard_schedule_guardrails(
+            baseline_res, baseline_res, locked_state=locked_state
+        )
+        if base_is_solution
+        else ["baseline_non_solution"]
+    )
+    base_is_hard_compliant = base_is_solution and (len(base_hard_violations) == 0)
+
     base_final_cov = compute_coverage_snapshot(baseline_res)
-    base_weekly_counts = compute_driver_weekly_counts(baseline_res, regular_only=True)
-    base_wknd_slack = compute_weekend_rest_slack(baseline_res, regular_only=True)
+    base_weekly_counts = (
+        compute_driver_weekly_counts(baseline_res, regular_only=True)
+        if base_is_solution
+        else {
+            d.name: (0, 0, 0)
+            for d in drivers
+            if d.status.strip().lower() == "active"
+            and not drv_fill_in.get(d.name, False)
+        }
+    )
+    base_wknd_slack = (
+        compute_weekend_rest_slack(baseline_res, regular_only=True)
+        if base_is_solution
+        else 0
+    )
     (
         base_p1_open_total,
         base_p1_open_by_ds,
@@ -1840,8 +1939,26 @@ def solve_hybrid_staged_consistency(
         audit_ranking_and_attendance_compliance(
             baseline_res, raw_snapshots, locked_state=locked_state
         )
-        if (rank_mode_active and raw_snapshots)
+        if (base_is_solution and rank_mode_active and raw_snapshots)
         else None
+    )
+    baseline_verified = (
+        base_is_solution
+        and base_is_hard_compliant
+        and (
+            not rank_mode_active
+            or (
+                baseline_stage3_succeeded
+                and base_rank_audit is not None
+                and base_rank_audit.hard_ceiling_violations == 0
+                and all(
+                    _is_amendment3_tier1_preference_tiebreak(
+                        inv, baseline_res, snap_lookup, scaled_targets
+                    )
+                    for inv in base_rank_audit.illegitimate_inversions
+                )
+            )
+        )
     )
     base_s3a_score = _evaluate_stage_3a_score_from_counts(
         base_weekly_counts,
@@ -1856,7 +1973,17 @@ def solve_hybrid_staged_consistency(
         rank_shift_bonus_by_driver=rank_shift_bonus_by_driver,
     )
 
-    def _return_validated_baseline(
+    locked_existing_lookup = (
+        {
+            (drv_k, int(day_k)): val
+            for (drv_k, day_k), val in prev_result.driver_lookup.items()
+            if 0 <= int(day_k) < freeze_cutoff
+        }
+        if prev_result is not None and freeze_cutoff > 0
+        else None
+    )
+
+    def _fallback_or_abort(
         *,
         reason: str,
         stage1_st: str = "SKIPPED",
@@ -1872,17 +1999,144 @@ def solve_hybrid_staged_consistency(
         s3a_diffs: tuple[AllocationDifference, ...] = (),
         c_score: int | None = None,
         violations: tuple[str, ...] = (),
+        verified_s3a_fallback: ScheduleResult | None = None,
+        diff_classification: str = "baseline_unverified_stage3a_adopted",
+        diff_notes: str = "",
     ) -> tuple[ScheduleResult, ConsistencySolveDiagnostics]:
         total_el = _total_elapsed_now()
-        base_shortfalls = compute_requirement_limited_shortfalls(
-            baseline_res, locked_state=locked_state
+
+        # 1. If a post-3A stage failed after Stage 3A was verified AND either baseline is unverified
+        #    or verified Stage 3A achieved strictly better final coverage, return verified post-Pass-2 Stage 3A!
+        if verified_s3a_fallback is not None and (
+            not baseline_verified
+            or compute_coverage_snapshot(verified_s3a_fallback).total_open_seats
+            < base_final_cov.total_open_seats
+        ):
+            s3a_fb = deepcopy(verified_s3a_fallback)
+            s3a_cov = compute_coverage_snapshot(s3a_fb)
+            s3a_shortfalls = compute_requirement_limited_shortfalls(
+                s3a_fb, locked_state=locked_state
+            )
+            s3a_fb.requirement_shortfall_notes = s3a_shortfalls
+            fb_final_diffs = (
+                diff_driver_allocations(
+                    base_weekly_counts,
+                    compute_driver_weekly_counts(s3a_fb, regular_only=True),
+                    drivers,
+                    ranking_snapshots=raw_snapshots if rank_mode_active else None,
+                    classification=diff_classification,
+                    notes=diff_notes,
+                )
+                if base_is_solution
+                else ()
+            )
+            logger.warning(
+                "Consistency optimization fell back to verified post-Pass-2 Stage 3A schedule (%s).",
+                reason,
+            )
+            diag_s3a = ConsistencySolveDiagnostics(
+                consistency_enabled=True,
+                kill_switched=False,
+                rank_mode_active=rank_mode_active,
+                baseline_status=str(baseline_res.status),
+                baseline_runtime_seconds=round(baseline_elapsed, 4),
+                baseline_coverage_proven_optimal=baseline_stage1_optimal,
+                stage1_status=stage1_st,
+                stage1_proven_optimal=stage1_opt,
+                stage2_status=stage2_st,
+                stage3a_status=stage3a_st,
+                stage3a_verified=True,
+                stage3b_status=stage3b_st,
+                stage3c_status=stage3c_st,
+                pass2_status=pass2_st,
+                pass2_skipped_budget=pass2_skip,
+                total_runtime_seconds=round(total_el, 4),
+                consistency_overhead_seconds=round(
+                    max(0.0, total_el - baseline_elapsed), 4
+                ),
+                allocation_lock_source=alloc_source,
+                stage3a_vs_baseline_diffs=s3a_diffs,
+                final_vs_baseline_diffs=fb_final_diffs,
+                fallback_triggered=True,
+                fallback_reason=reason,
+                reference_cycle_starts=affinity_profile.reference_cycle_starts,
+                is_same_cycle_preservation=affinity_profile.is_same_cycle_preservation,
+                consistency_score_3b=c_score,
+                coverage_baseline_final=base_final_cov if base_is_solution else None,
+                coverage_returned_final=s3a_cov,
+                protection_violations=violations,
+                requirement_shortfall_notes=s3a_shortfalls,
+            )
+            s3a_fb.solve_time_seconds = float(total_el)
+            if s3a_fb.status.startswith("OPTIMAL"):
+                s3a_fb.status = s3a_fb.status.replace("OPTIMAL", "FEASIBLE", 1)
+            s3a_fb.consistency_diagnostics = diag_s3a
+            return s3a_fb, diag_s3a
+
+        # 2. If baseline itself is verified ranked & hard-compliant, return validated baseline!
+        if baseline_verified:
+            base_shortfalls = compute_requirement_limited_shortfalls(
+                baseline_res, locked_state=locked_state
+            )
+            baseline_res.requirement_shortfall_notes = base_shortfalls
+            logger.warning(
+                "Consistency optimization fell back to validated baseline schedule (%s).",
+                reason,
+            )
+            diag = ConsistencySolveDiagnostics(
+                consistency_enabled=True,
+                kill_switched=False,
+                rank_mode_active=rank_mode_active,
+                baseline_status=str(baseline_res.status),
+                baseline_runtime_seconds=round(baseline_elapsed, 4),
+                baseline_coverage_proven_optimal=baseline_stage1_optimal,
+                stage1_status=stage1_st,
+                stage1_proven_optimal=stage1_opt,
+                stage2_status=stage2_st,
+                stage3a_status=stage3a_st,
+                stage3a_verified=stage3a_ver,
+                stage3b_status=stage3b_st,
+                stage3c_status=stage3c_st,
+                pass2_status=pass2_st,
+                pass2_skipped_budget=pass2_skip,
+                total_runtime_seconds=round(total_el, 4),
+                consistency_overhead_seconds=round(
+                    max(0.0, total_el - baseline_elapsed), 4
+                ),
+                allocation_lock_source=alloc_source,
+                stage3a_vs_baseline_diffs=s3a_diffs,
+                final_vs_baseline_diffs=(),
+                fallback_triggered=True,
+                fallback_reason=reason,
+                reference_cycle_starts=affinity_profile.reference_cycle_starts,
+                is_same_cycle_preservation=affinity_profile.is_same_cycle_preservation,
+                consistency_score_3b=c_score,
+                coverage_baseline_final=base_final_cov,
+                coverage_returned_final=base_final_cov,
+                protection_violations=violations,
+                requirement_shortfall_notes=base_shortfalls,
+            )
+            # Preserve honest status (do not claim OPTIMAL if fallback occurred after a non-optimal stage)
+            baseline_res.solve_time_seconds = float(total_el)
+            if baseline_res.status.startswith("OPTIMAL"):
+                baseline_res.status = baseline_res.status.replace(
+                    "OPTIMAL", "FEASIBLE", 1
+                )
+            baseline_res.consistency_diagnostics = diag
+            return baseline_res, diag
+
+        # 3. Dual failure (neither baseline nor Stage 3A is verified ranked & hard-compliant): fail closed!
+        abort_reason = (
+            f"Dual verification failure (baseline unverified, {reason})"
+            if reason
+            else "Dual verification failure (neither baseline nor Stage 3A verified)"
         )
-        baseline_res.requirement_shortfall_notes = base_shortfalls
         logger.warning(
-            "Consistency optimization fell back to validated baseline schedule (%s).",
-            reason,
+            "Consistency solver aborted closed (%s): %s",
+            STATUS_CONSISTENCY_ABORTED,
+            abort_reason,
         )
-        diag = ConsistencySolveDiagnostics(
+        abort_diag = ConsistencySolveDiagnostics(
             consistency_enabled=True,
             kill_switched=False,
             rank_mode_active=rank_mode_active,
@@ -1893,7 +2147,7 @@ def solve_hybrid_staged_consistency(
             stage1_proven_optimal=stage1_opt,
             stage2_status=stage2_st,
             stage3a_status=stage3a_st,
-            stage3a_verified=stage3a_ver,
+            stage3a_verified=False,
             stage3b_status=stage3b_st,
             stage3c_status=stage3c_st,
             pass2_status=pass2_st,
@@ -1905,36 +2159,48 @@ def solve_hybrid_staged_consistency(
             allocation_lock_source=alloc_source,
             stage3a_vs_baseline_diffs=s3a_diffs,
             final_vs_baseline_diffs=(),
-            fallback_triggered=True,
-            fallback_reason=reason,
+            fallback_triggered=False,
+            fallback_reason=abort_reason,
             reference_cycle_starts=affinity_profile.reference_cycle_starts,
             is_same_cycle_preservation=affinity_profile.is_same_cycle_preservation,
             consistency_score_3b=c_score,
-            coverage_baseline_final=base_final_cov,
-            coverage_returned_final=base_final_cov,
-            protection_violations=violations,
-            requirement_shortfall_notes=base_shortfalls,
+            coverage_baseline_final=base_final_cov if base_is_solution else None,
+            coverage_returned_final=None,
+            protection_violations=violations or (abort_reason,),
         )
-        # Preserve honest status (do not claim OPTIMAL if fallback occurred after a non-optimal stage)
-        baseline_res.solve_time_seconds = float(total_el)
-        if baseline_res.status.startswith("OPTIMAL"):
-            baseline_res.status = baseline_res.status.replace("OPTIMAL", "FEASIBLE", 1)
-        baseline_res.consistency_diagnostics = diag
-        return baseline_res, diag
+        abort_res = _build_empty_failure_result(
+            status=STATUS_CONSISTENCY_ABORTED,
+            elapsed=total_el,
+            fleet=fleet,
+            sys_params=sys_params,
+            cycle_dates=cycle_dates,
+            drivers=drivers,
+            config=config,
+            seats_by_veh_day=seats_by_veh_day,
+            diagnostics=abort_diag,
+        )
+        return abort_res, abort_diag
 
-    # Reserve Pass 2 Fill-In budget if Pass 1 has open seats and active fill-in drivers exist
+    # Reserve Pass 2 Fill-In budget if Pass 1 could have open seats and active fill-in drivers exist
     has_active_fill_ins = any(
         d.status.strip().lower() == "active" and drv_fill_in.get(d.name, False)
         for d in drivers
     )
     pass2_reserve = (
         min(1.0, max(0.35, total_time_budget * 0.15))
-        if (has_active_fill_ins and base_p1_open_total > 0)
+        if (
+            has_active_fill_ins
+            and (
+                not base_is_solution
+                or not base_is_hard_compliant
+                or base_p1_open_total > 0
+            )
+        )
         else 0.0
     )
 
     if _remaining() - pass2_reserve <= 0.15:
-        return _return_validated_baseline(reason="insufficient_budget_after_baseline")
+        return _fallback_or_abort(reason="insufficient_budget_after_baseline")
 
     # ------------------------------------------------------------------
     # STEP 2: Approach B Phase 1 (Vehicle-Free Stages 1 -> 2 -> 3A)
@@ -1970,14 +2236,14 @@ def solve_hybrid_staged_consistency(
             num_search_workers=effective_workers,
         )
         if stage1_status_code not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
-            return _return_validated_baseline(
+            return _fallback_or_abort(
                 reason=f"stage_1_{_status_name_clean(stage1_status_code).lower()}",
                 stage1_st=_status_name_clean(stage1_status_code),
                 stage1_opt=False,
             )
         best_u_s1 = round(stage1_solver.ObjectiveValue())
-        if best_u_s1 > base_p1_open_total:
-            return _return_validated_baseline(
+        if baseline_verified and best_u_s1 > base_p1_open_total:
+            return _fallback_or_abort(
                 reason=(
                     f"stage_1_coverage_worse_than_baseline "
                     f"({best_u_s1} > {base_p1_open_total})"
@@ -1985,14 +2251,20 @@ def solve_hybrid_staged_consistency(
                 stage1_st=_status_name_clean(stage1_status_code),
                 stage1_opt=(stage1_status_code == cp_model.OPTIMAL),
             )
-        core1.model.add(sum(core1.unfilled_all) <= min(best_u_s1, base_p1_open_total))
+        s1_total_cap = (
+            min(best_u_s1, base_p1_open_total) if baseline_verified else best_u_s1
+        )
+        core1.model.add(sum(core1.unfilled_all) <= s1_total_cap)
         for s in _SHIFTS_TUPLE:
             s_vars = core1.unfilled_by_shift[s]
             if s_vars:
                 s1_s_val = sum(stage1_solver.Value(v) for v in s_vars)
-                core1.model.add(
-                    sum(s_vars) <= min(s1_s_val, int(base_p1_open_by_shift.get(s, 0)))
+                s_cap = (
+                    min(s1_s_val, int(base_p1_open_by_shift.get(s, 0)))
+                    if baseline_verified
+                    else s1_s_val
                 )
+                core1.model.add(sum(s_vars) <= s_cap)
 
     stage1_st_name = _status_name_clean(stage1_status_code)
     stage1_proven_opt = stage1_status_code == cp_model.OPTIMAL
@@ -2087,15 +2359,15 @@ def solve_hybrid_staged_consistency(
                 num_search_workers=effective_workers,
             )
             if stage2_status_code not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
-                return _return_validated_baseline(
+                return _fallback_or_abort(
                     reason=f"stage_2_{_status_name_clean(stage2_status_code).lower()}",
                     stage1_st=stage1_st_name,
                     stage1_opt=stage1_proven_opt,
                     stage2_st=_status_name_clean(stage2_status_code),
                 )
             best_wknd_s2 = round(stage2_solver.ObjectiveValue())
-            if best_wknd_s2 > base_wknd_slack:
-                return _return_validated_baseline(
+            if baseline_verified and best_wknd_s2 > base_wknd_slack:
+                return _fallback_or_abort(
                     reason=(
                         f"stage_2_weekend_rest_worse_than_baseline "
                         f"({best_wknd_s2} > {base_wknd_slack})"
@@ -2104,7 +2376,12 @@ def solve_hybrid_staged_consistency(
                     stage1_opt=stage1_proven_opt,
                     stage2_st=_status_name_clean(stage2_status_code),
                 )
-            core1.model.add(sum(wknd_vars_p1) <= min(best_wknd_s2, base_wknd_slack))
+            wknd_cap_s2 = (
+                min(best_wknd_s2, base_wknd_slack)
+                if baseline_verified
+                else best_wknd_s2
+            )
+            core1.model.add(sum(wknd_vars_p1) <= wknd_cap_s2)
 
     stage2_st_name = _status_name_clean(stage2_status_code)
 
@@ -2114,7 +2391,7 @@ def solve_hybrid_staged_consistency(
     # ------------------------------------------------------------------
     s3a_rem = _remaining() - pass2_reserve
     if s3a_rem <= 0.10:
-        return _return_validated_baseline(
+        return _fallback_or_abort(
             reason="stage_3a_timeout_no_budget",
             stage1_st=stage1_st_name,
             stage1_opt=stage1_proven_opt,
@@ -2152,7 +2429,7 @@ def solve_hybrid_staged_consistency(
 
     # Amendment #2: Strictly reject UNKNOWN / INFEASIBLE / MODEL_INVALID (never fall back to Stage 2 counts!)
     if stage3a_status_code not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
-        return _return_validated_baseline(
+        return _fallback_or_abort(
             reason=f"stage_3a_{stage3a_st_name.lower()}",
             stage1_st=stage1_st_name,
             stage1_opt=stage1_proven_opt,
@@ -2179,12 +2456,20 @@ def solve_hybrid_staged_consistency(
         )
         s3a_weekly_counts[drv.name] = (w1, w2, w1 + w2)
 
-    # Amendment #2: Independently verify Stage 3A ranking compliance (mandatory especially on FEASIBLE!)
-    s3a_verified = True
-    s3a_verify_fail_reason = ""
-    if rank_mode_active and raw_snapshots:
-        s3a_grid = _map_work_s_to_vehicles_deterministic(
-            s3a_work_s,
+    def _materialize_s3a_post_pass2(
+        work_s_in: Mapping[tuple[int, int, str], int],
+    ) -> tuple[
+        dict[tuple[int, str, str], str],
+        ScheduleResult,
+        bool,
+        bool,
+        int,
+        dict[tuple[int, str], int],
+        dict[tuple[int, str], int],
+        dict[str, int],
+    ]:
+        p1_grid = _map_work_s_to_vehicles_deterministic(
+            work_s_in,
             fleet=fleet,
             drivers=drivers,
             cycle_dates=cycle_dates,
@@ -2195,13 +2480,59 @@ def solve_hybrid_staged_consistency(
             veh_crew_sizes=veh_crew_sizes,
             drv_qualified=drv_qualified,
         )
-        s3a_assigns, s3a_clean_grid, s3a_drv_lookup = (
-            _rebuild_assignments_and_lookups_from_grid(
-                s3a_grid, fleet, drivers, cycle_dates
+        p1_open_tot, p1_by_ds, p1_2c_by_ds, p1_by_shf = (
+            _extract_pass1_open_by_ds_from_grid(
+                p1_grid,
+                fleet=fleet,
+                num_days=num_days,
+                freeze_cutoff=freeze_cutoff,
+                seats_by_veh_day=seats_by_veh_day,
+                veh_crew_sizes=veh_crew_sizes,
             )
         )
-        s3a_virtual_res = ScheduleResult(
-            status=stage3a_st_name,
+        need_p2_eval = (
+            p1_open_tot > 0
+            and has_active_fill_ins
+            and ((not baseline_verified) or (p1_open_tot < base_p1_open_total))
+        )
+        p2_evaluated = need_p2_eval or (p1_open_tot == 0) or (not has_active_fill_ins)
+        p2_skip_s3a = False
+        p2_status_s3a: int | None = None
+        if need_p2_eval:
+            s3a_p2_cap = max(0.25, min(1.0, max(pass2_reserve, _remaining() * 0.45)))
+            post_grid, post_unfilled, p2_status_s3a, p2_skip_s3a, _p2_delta = (
+                run_pass2_fill_in(dict(p1_grid), s3a_p2_cap)
+            )
+        else:
+            post_grid = dict(p1_grid)
+            post_unfilled = p1_open_tot
+
+        s3a_assigns, s3a_clean_grid, s3a_drv_lookup = (
+            _rebuild_assignments_and_lookups_from_grid(
+                post_grid,
+                fleet,
+                drivers,
+                cycle_dates,
+                existing_driver_lookup=locked_existing_lookup,
+            )
+        )
+        s3a_all_opt = (
+            stage1_status_code == cp_model.OPTIMAL
+            and stage2_status_code == cp_model.OPTIMAL
+            and stage3a_status_code == cp_model.OPTIMAL
+            and not p2_skip_s3a
+            and (p2_status_s3a is None or p2_status_s3a == cp_model.OPTIMAL)
+        )
+        st_label = "OPTIMAL" if s3a_all_opt else "FEASIBLE"
+        if freeze_cutoff > 0:
+            st_label = f"{st_label} (Locked Days 0–{freeze_cutoff - 1})"
+        if post_unfilled > 0:
+            st_label = (
+                f"{st_label} ({post_unfilled} Open Seat"
+                f"{'s' if post_unfilled != 1 else ''})"
+            )
+        res_out = ScheduleResult(
+            status=st_label,
             objective_value=float(stage3a_solver.ObjectiveValue()),
             solve_time_seconds=0.0,
             fleet=fleet,
@@ -2213,8 +2544,158 @@ def solve_hybrid_staged_consistency(
             driver_lookup=s3a_drv_lookup,
             config=config,
         )
+        return (
+            p1_grid,
+            res_out,
+            p2_skip_s3a,
+            p2_evaluated,
+            p1_open_tot,
+            p1_by_ds,
+            p1_2c_by_ds,
+            p1_by_shf,
+        )
+
+    (
+        _s3a_p1_grid,
+        s3a_final_res,
+        s3a_p2_skipped,
+        s3a_p2_evaluated,
+        s3a_p1_open_total,
+        s3a_p1_open_by_ds,
+        s3a_p1_open_2crew_by_ds,
+        s3a_p1_open_by_shift,
+    ) = _materialize_s3a_post_pass2(s3a_work_s)
+    s3a_final_cov = compute_coverage_snapshot(s3a_final_res)
+
+    # Case 1B tie-protection: when Stage 3A genuinely improves post-Pass-2 final coverage over a
+    # verified baseline, avoid gratuitously perturbing unrelated shifts or symmetric driver splits!
+    if (
+        baseline_verified
+        and s3a_p2_evaluated
+        and s3a_final_cov.total_open_seats < base_final_cov.total_open_seats
+    ):
+        updated_s3a = False
+        if (
+            stage3a_status_code == cp_model.OPTIMAL
+            and s3a_terms
+            and (_remaining() - pass2_reserve) > 0.15
+        ):
+            best_s3a_obj = round(stage3a_solver.ObjectiveValue())
+            core1.model.add(sum(s3a_terms) >= best_s3a_obj)
+            l1_terms: list[cp_model.IntVar] = []
+            for d_idx, drv in enumerate(drivers):
+                if drv.status.strip().lower() != "active" or drv_fill_in.get(
+                    drv.name, False
+                ):
+                    continue
+                b_w1, b_w2, _ = base_weekly_counts.get(drv.name, (0, 0, 0))
+                dw1 = core1.model.new_int_var(0, 7, f"s3a_tie_dw1_d{d_idx}")
+                core1.model.add(dw1 >= core1.w1_exprs[d_idx] - int(b_w1))
+                core1.model.add(dw1 >= int(b_w1) - core1.w1_exprs[d_idx])
+                l1_terms.append(dw1)
+                if num_days > 7:
+                    dw2 = core1.model.new_int_var(0, 7, f"s3a_tie_dw2_d{d_idx}")
+                    core1.model.add(dw2 >= core1.w2_exprs[d_idx] - int(b_w2))
+                    core1.model.add(dw2 >= int(b_w2) - core1.w2_exprs[d_idx])
+                    l1_terms.append(dw2)
+            if l1_terms:
+                core1.model.clear_hints()
+                for key, var in core1.work_s.items():
+                    core1.model.add_hint(var, s3a_work_s[key])
+                core1.model.minimize(sum(l1_terms))
+                tie_cap = min(0.20, max(0.08, (_remaining() - pass2_reserve) * 0.25))
+                tie_st, tie_slv = _run_cp_sat_stage(
+                    "stage_3a_tiebreak",
+                    core1.model,
+                    time_limit_seconds=tie_cap,
+                    num_search_workers=effective_workers,
+                )
+                if tie_st in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+                    s3a_work_s = {
+                        key: int(tie_slv.Value(var))
+                        for key, var in core1.work_s.items()
+                    }
+                    updated_s3a = True
+
+        if bool(config.strict_shift_type):
+            for s_chk in _SHIFTS_TUPLE:
+                if s3a_final_cov.open_by_shift.get(
+                    s_chk, 0
+                ) == base_final_cov.open_by_shift.get(
+                    s_chk, 0
+                ) and s3a_p1_open_by_shift.get(s_chk, 0) == int(
+                    base_p1_open_by_shift.get(s_chk, 0)
+                ):
+                    for d_idx, drv in enumerate(drivers):
+                        if (
+                            drv.status.strip().lower() == "active"
+                            and not drv_fill_in.get(drv.name, False)
+                            and normalize_raw_shift(drv.shift_type) == s_chk
+                        ):
+                            for t in range(num_days):
+                                s3a_work_s[(d_idx, t, s_chk)] = int(
+                                    base_p1_work_s.get((d_idx, t, s_chk), 0)
+                                )
+                            updated_s3a = True
+
+        if updated_s3a:
+            for d_idx, drv in enumerate(drivers):
+                if drv.status.strip().lower() != "active" or drv_fill_in.get(
+                    drv.name, False
+                ):
+                    continue
+                w1 = sum(
+                    s3a_work_s[(d_idx, t, "Morning")]
+                    + s3a_work_s[(d_idx, t, "Afternoon")]
+                    for t in range(min(7, num_days))
+                )
+                w2 = sum(
+                    s3a_work_s[(d_idx, t, "Morning")]
+                    + s3a_work_s[(d_idx, t, "Afternoon")]
+                    for t in range(7, num_days)
+                )
+                s3a_weekly_counts[drv.name] = (w1, w2, w1 + w2)
+            (
+                _s3a_p1_grid,
+                s3a_final_res,
+                s3a_p2_skipped,
+                s3a_p2_evaluated,
+                s3a_p1_open_total,
+                s3a_p1_open_by_ds,
+                s3a_p1_open_2crew_by_ds,
+                s3a_p1_open_by_shift,
+            ) = _materialize_s3a_post_pass2(s3a_work_s)
+            s3a_final_cov = compute_coverage_snapshot(s3a_final_res)
+
+    # Amendment #2 & R-4: Independently verify post-Pass-2 Stage 3A hard guardrails & ranking compliance
+    s3a_verified = True
+    s3a_verify_fail_reason = ""
+    s3a_hard_viols = _check_hard_schedule_guardrails(
+        s3a_final_res,
+        baseline_res if base_is_hard_compliant else s3a_final_res,
+        locked_state=locked_state,
+    )
+    if s3a_hard_viols:
+        s3a_verified = False
+        s3a_verify_fail_reason = (
+            f"stage_3a_hard_guardrail_violation: {s3a_hard_viols[0]}"
+        )
+    elif s3a_p2_skipped and s3a_final_cov.total_open_seats > 0 and has_active_fill_ins:
+        s3a_verified = False
+        s3a_verify_fail_reason = "stage_3a_pass2_skipped_budget"
+    elif (
+        baseline_verified
+        and s3a_p2_evaluated
+        and s3a_final_cov.total_open_seats > base_final_cov.total_open_seats
+    ):
+        s3a_verified = False
+        s3a_verify_fail_reason = (
+            f"stage_3a_final_coverage_worse_than_baseline "
+            f"({s3a_final_cov.total_open_seats} > {base_final_cov.total_open_seats})"
+        )
+    elif rank_mode_active and raw_snapshots:
         s3a_audit = audit_ranking_and_attendance_compliance(
-            s3a_virtual_res, raw_snapshots, locked_state=locked_state
+            s3a_final_res, raw_snapshots, locked_state=locked_state
         )
         s3a_score = _evaluate_stage_3a_score_from_counts(
             s3a_weekly_counts,
@@ -2231,6 +2712,26 @@ def solve_hybrid_staged_consistency(
         if s3a_audit.hard_ceiling_violations > 0:
             s3a_verified = False
             s3a_verify_fail_reason = "stage_3a_hard_ceiling_violation"
+        elif (
+            (not baseline_verified)
+            or (
+                s3a_p2_evaluated
+                and s3a_final_cov.total_open_seats < base_final_cov.total_open_seats
+            )
+            or (s3a_p1_open_total < base_p1_open_total)
+        ):
+            if s3a_audit.illegitimate_inversions:
+                s3a_verified = False
+                s3a_verify_fail_reason = "stage_3a_illegitimate_rank_inversion"
+            elif (
+                stage3a_status_code == cp_model.FEASIBLE
+                and base_is_hard_compliant
+                and s3a_final_cov.total_open_seats == base_final_cov.total_open_seats
+                and s3a_p1_open_total == base_p1_open_total
+                and s3a_score < base_s3a_score
+            ):
+                s3a_verified = False
+                s3a_verify_fail_reason = "stage_3a_feasible_suboptimal_vs_baseline"
         elif base_rank_audit is not None:
             if s3a_audit.tier2_excess > base_rank_audit.tier2_excess:
                 s3a_verified = False
@@ -2267,7 +2768,7 @@ def solve_hybrid_staged_consistency(
                     s3a_verify_fail_reason = "stage_3a_feasible_suboptimal_vs_baseline"
 
     if not s3a_verified:
-        return _return_validated_baseline(
+        return _fallback_or_abort(
             reason=s3a_verify_fail_reason or "stage_3a_feasible_unverified",
             stage1_st=stage1_st_name,
             stage1_opt=stage1_proven_opt,
@@ -2277,35 +2778,71 @@ def solve_hybrid_staged_consistency(
         )
 
     # ------------------------------------------------------------------
-    # Amendment #3: Detect Stage 3A vs. Unmodified Baseline Allocation Diffs
-    # Do NOT quietly bundle ranking-policy changes; preserve baseline individual
-    # (w1, w2) allocations via hybrid lock while explicitly reporting any anomaly!
-    # Exception: if Stage 1 achieved STRICTLY MORE coverage than a timed-out FEASIBLE
-    # baseline (`best_u_s1 < base_p1_open_total`), never re-introduce vacancies to match
-    # the incomplete baseline — keep Stage 3A's strictly higher-coverage allocations.
+    # Amendment #3 + R-4 (F-21 & F-22): Post-Pass-2 Coverage & Verified Baseline Lock
+    # Compare FINAL post-Pass-2 coverage (`s3a_final_cov` vs `base_final_cov`) and `baseline_verified`:
+    #   • Case 1A (`baseline_verified` and equal final coverage, even when Fill-In covered Pass 1 open seat):
+    #     lock compliant `base_weekly_counts` (`enforce_baseline_allocation_parity=True`).
+    #   • Case 1B (`baseline_verified` and strictly better post-Pass-2 final coverage):
+    #     lock verified Stage 3A `(w1, w2)` counts (with unaffected shifts preserved) & log diffs.
+    #   • Case 3A / R-4 (`not baseline_verified`, e.g. unranked baseline or noncompliant legacy reference):
+    #     NEVER overwrite verified Stage 3A with unverified baseline counts!
     # ------------------------------------------------------------------
-    stage1_improved_coverage = best_u_s1 < base_p1_open_total
-    s3a_vs_base_diffs = diff_driver_allocations(
-        base_weekly_counts,
-        s3a_weekly_counts,
-        drivers,
-        ranking_snapshots=raw_snapshots if rank_mode_active else None,
-        classification=(
-            "coverage_improvement_over_feasible_baseline"
-            if stage1_improved_coverage
-            else "stage3a_vs_baseline_anomaly"
-        ),
-        notes=(
-            "Stage 1 proved strictly better coverage than the time-limited FEASIBLE baseline."
-            if stage1_improved_coverage
-            else "Pure Stage 3A diverged from unmodified existing solver (typically due to "
-            "existing Stage 3 preference/consecutive-day leakage). Preserving existing "
-            "baseline weekly allocations per Amendment #3 until separately approved."
-        ),
+    post_pass2_improved_coverage = (
+        baseline_verified
+        and s3a_p2_evaluated
+        and s3a_final_cov.total_open_seats < base_final_cov.total_open_seats
     )
-    if stage1_improved_coverage:
-        allocation_lock_source = "stage_3a_improved_coverage"
+    use_stage3a_reference = (not baseline_verified) or post_pass2_improved_coverage
+
+    if not baseline_verified:
+        s3a_diff_classification = (
+            "noncompliant_reference_replaced_by_stage3a"
+            if not base_is_hard_compliant
+            else "unranked_baseline_replaced_by_stage3a"
+        )
+        s3a_diff_notes = (
+            "Baseline/reference schedule failed hard requirement guardrails; adopting "
+            "independently verified compliant Stage 3A allocations."
+            if not base_is_hard_compliant
+            else "Baseline solver did not produce a verified ranked Stage 3 schedule; "
+            "adopting independently verified ranked Stage 3A allocations."
+        )
+    elif post_pass2_improved_coverage:
+        s3a_diff_classification = "coverage_improvement_over_feasible_baseline"
+        s3a_diff_notes = (
+            "Post-Pass-2 final coverage strictly improved over the time-limited FEASIBLE "
+            "baseline while preserving unaffected shift allocations."
+        )
+    else:
+        s3a_diff_classification = "stage3a_vs_baseline_anomaly"
+        s3a_diff_notes = (
+            "Pure Stage 3A diverged from unmodified existing solver at equal post-Pass-2 "
+            "final coverage. Preserving verified baseline weekly allocations per Amendment #3."
+        )
+
+    s3a_vs_base_diffs = (
+        diff_driver_allocations(
+            base_weekly_counts,
+            s3a_weekly_counts,
+            drivers,
+            ranking_snapshots=raw_snapshots if rank_mode_active else None,
+            classification=s3a_diff_classification,
+            notes=s3a_diff_notes,
+        )
+        if base_is_solution
+        else ()
+    )
+
+    if not baseline_verified:
+        allocation_lock_source = "stage_3a_verified_over_unverified_baseline"
         locked_w1_w2: dict[str, tuple[int, int]] = {
+            drv_name: (counts[0], counts[1])
+            for drv_name, counts in s3a_weekly_counts.items()
+        }
+        phase2_warm_work_s = s3a_work_s
+    elif post_pass2_improved_coverage:
+        allocation_lock_source = "stage_3a_improved_coverage"
+        locked_w1_w2 = {
             drv_name: (counts[0], counts[1])
             for drv_name, counts in s3a_weekly_counts.items()
         }
@@ -2318,8 +2855,8 @@ def solve_hybrid_staged_consistency(
         }
         phase2_warm_work_s = base_p1_work_s
         logger.info(
-            "Detected %d Stage 3A vs. unmodified baseline weekly allocation difference(s); "
-            "enforcing hybrid baseline allocation lock per Amendment #3.",
+            "Detected %d Stage 3A vs. verified baseline weekly allocation difference(s) at equal "
+            "final coverage; enforcing hybrid baseline allocation lock per Amendment #3 / R-4.",
             len(s3a_vs_base_diffs),
         )
     else:
@@ -2330,16 +2867,31 @@ def solve_hybrid_staged_consistency(
         }
         phase2_warm_work_s = base_p1_work_s
 
+    target_p1_open_total = (
+        s3a_p1_open_total if use_stage3a_reference else base_p1_open_total
+    )
+    target_p1_open_by_ds = (
+        s3a_p1_open_by_ds if use_stage3a_reference else base_p1_open_by_ds
+    )
+    target_p1_open_2crew_by_ds = (
+        s3a_p1_open_2crew_by_ds if use_stage3a_reference else base_p1_open_2crew_by_ds
+    )
+    target_wknd_slack = best_wknd_s2 if not baseline_verified else base_wknd_slack
+    protection_reference_res = s3a_final_res if use_stage3a_reference else baseline_res
+
+    if has_active_fill_ins and target_p1_open_total > 0 and pass2_reserve == 0.0:
+        pass2_reserve = min(1.0, max(0.35, total_time_budget * 0.15))
+
     # ------------------------------------------------------------------
     # STEP 3: Approach B Phase 2 — Stage 3B Week-to-Week Consistency
     # Fresh clean vehicle-free CpModel (ZERO dev_sq vars) with:
-    #   • Per-(date, shift, crew) coverage <= baseline Pass 1 open seats (Amendment #1)
-    #   • Weekend rest slack <= baseline weekend rest slack
-    #   • Exact individual (w1, w2) == locked_w1_w2 for every regular driver (Amendment #3)
+    #   • Per-(date, shift, crew) coverage <= target Pass 1 open seats
+    #   • Weekend rest slack <= target weekend rest slack
+    #   • Exact individual (w1, w2) == locked_w1_w2 for every regular driver
     # ------------------------------------------------------------------
     s3b_rem = _remaining() - pass2_reserve
     if s3b_rem <= 0.10:
-        return _return_validated_baseline(
+        return _fallback_or_abort(
             reason="stage_3b_timeout_no_budget",
             stage1_st=stage1_st_name,
             stage1_opt=stage1_proven_opt,
@@ -2349,6 +2901,9 @@ def solve_hybrid_staged_consistency(
             stage3b_st="TIMEOUT",
             alloc_source=allocation_lock_source,
             s3a_diffs=s3a_vs_base_diffs,
+            verified_s3a_fallback=s3a_final_res,
+            diff_classification=s3a_diff_classification,
+            diff_notes=s3a_diff_notes,
         )
 
     core2 = _build_vehicle_free_core_model(
@@ -2366,21 +2921,21 @@ def solve_hybrid_staged_consistency(
     )
 
     # Hard Amendment #1 per-(date, shift, crew) coverage locks
-    if stage1_improved_coverage:
-        core2.model.add(sum(core2.unfilled_all) <= int(best_u_s1))
+    if use_stage3a_reference:
+        core2.model.add(sum(core2.unfilled_all) <= int(target_p1_open_total))
     for t in range(freeze_cutoff, num_days):
         for s in _SHIFTS_TUPLE:
             core2.model.add(
                 core2.u_1[(t, s)] + core2.u_2[(t, s)]
-                <= int(base_p1_open_by_ds.get((t, s), 0))
+                <= int(target_p1_open_by_ds.get((t, s), 0))
             )
             core2.model.add(
-                core2.u_2[(t, s)] <= int(base_p1_open_2crew_by_ds.get((t, s), 0))
+                core2.u_2[(t, s)] <= int(target_p1_open_2crew_by_ds.get((t, s), 0))
             )
 
     # Hard weekend rest lock
     if core2.wknd_slack_vars:
-        core2.model.add(sum(core2.wknd_slack_vars) <= int(base_wknd_slack))
+        core2.model.add(sum(core2.wknd_slack_vars) <= int(target_wknd_slack))
 
     # Hard Amendment #3 exact individual weekly allocation locks
     for d_idx, drv in enumerate(drivers):
@@ -2407,7 +2962,7 @@ def solve_hybrid_staged_consistency(
     if s3b_terms:
         core2.model.maximize(sum(s3b_terms))
 
-    # Guaranteed-feasible warm-start from unmodified baseline's Pass 1 work_s
+    # Guaranteed-feasible warm-start from locked reference Pass 1 work_s
     for key, var in core2.work_s.items():
         core2.model.add_hint(var, int(phase2_warm_work_s.get(key, 0)))
     for (d_idx, t1), sd_var in s3b_same_day.items():
@@ -2429,7 +2984,7 @@ def solve_hybrid_staged_consistency(
     stage3b_st_name = _status_name_clean(stage3b_status_code)
 
     if stage3b_status_code not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
-        return _return_validated_baseline(
+        return _fallback_or_abort(
             reason=f"stage_3b_{stage3b_st_name.lower()}",
             stage1_st=stage1_st_name,
             stage1_opt=stage1_proven_opt,
@@ -2439,6 +2994,9 @@ def solve_hybrid_staged_consistency(
             stage3b_st=stage3b_st_name,
             alloc_source=allocation_lock_source,
             s3a_diffs=s3a_vs_base_diffs,
+            verified_s3a_fallback=s3a_final_res,
+            diff_classification=s3a_diff_classification,
+            diff_notes=s3a_diff_notes,
         )
 
     best_3b_score = round(stage3b_solver.ObjectiveValue()) if s3b_terms else 0
@@ -2508,9 +3066,9 @@ def solve_hybrid_staged_consistency(
             rank_pos_by_driver=rank_pos_by_driver,
             affinity_profile=affinity_profile,
             slot_weights=slot_weights,
-            base_p1_open_by_ds=base_p1_open_by_ds,
-            base_p1_open_2crew_by_ds=base_p1_open_2crew_by_ds,
-            max_wknd_slack=base_wknd_slack,
+            base_p1_open_by_ds=target_p1_open_by_ds,
+            base_p1_open_2crew_by_ds=target_p1_open_2crew_by_ds,
+            max_wknd_slack=target_wknd_slack,
             locked_w1_w2=locked_w1_w2,
             min_consistency_score=best_3b_score,
             incumbent_x=x_3c1,
@@ -2555,15 +3113,6 @@ def solve_hybrid_staged_consistency(
         )
     )
 
-    locked_existing_lookup = (
-        {
-            (drv_k, int(day_k)): val
-            for (drv_k, day_k), val in prev_result.driver_lookup.items()
-            if 0 <= int(day_k) < freeze_cutoff
-        }
-        if prev_result is not None and freeze_cutoff > 0
-        else None
-    )
     assignments, clean_grid, driver_lookup = _rebuild_assignments_and_lookups_from_grid(
         final_raw_grid,
         fleet,
@@ -2572,9 +3121,9 @@ def solve_hybrid_staged_consistency(
         existing_driver_lookup=locked_existing_lookup,
     )
 
-    # Honest status: OPTIMAL only if EVERY executed stage (including baseline, 1, 2, 3A, 3B, 3C, Pass 2) reached OPTIMAL
+    # Honest status: OPTIMAL only if EVERY executed stage (including verified baseline if relied on, 1, 2, 3A, 3B, 3C, Pass 2) reached OPTIMAL
     all_optimal = (
-        baseline_res.status.startswith("OPTIMAL")
+        (baseline_res.status.startswith("OPTIMAL") if baseline_verified else True)
         and stage1_status_code == cp_model.OPTIMAL
         and stage2_status_code == cp_model.OPTIMAL
         and stage3a_status_code == cp_model.OPTIMAL
@@ -2608,20 +3157,39 @@ def solve_hybrid_staged_consistency(
     )
 
     # ------------------------------------------------------------------
-    # STEP 6 (Amendments #1, #2, #3): Enforceable Post-Pass-2 Final Verification Gate
+    # STEP 6 (Amendments #1, #2, #3 + R-4): Enforceable Post-Pass-2 Final Verification Gate
     # ------------------------------------------------------------------
     verification = verify_final_schedule_protection(
         candidate_res,
-        baseline_res,
+        protection_reference_res,
         ranking_snapshots=raw_snapshots if rank_mode_active else None,
         locked_state=locked_state,
         expected_w1_w2=locked_w1_w2,
         pass2_skipped_budget=pass2_skipped,
-        enforce_baseline_allocation_parity=not stage1_improved_coverage,
+        enforce_baseline_allocation_parity=True,
     )
-    if not verification.passed:
-        return _return_validated_baseline(
-            reason=f"final_protection_gate_failed: {'; '.join(verification.violations[:3])}",
+    extra_gate_viols: list[str] = list(verification.violations)
+    if freeze_cutoff > 0 and base_is_solution and use_stage3a_reference:
+        for (t_k, v_k, s_k), b_occ in baseline_res.grid_lookup.items():
+            if 0 <= int(t_k) < freeze_cutoff:
+                c_occ = candidate_res.grid_lookup.get((t_k, v_k, s_k))
+                if str(c_occ or "").strip() != str(b_occ or "").strip():
+                    extra_gate_viols.append(
+                        f"Locked slot mutated at day={t_k} van={v_k} shift={s_k}"
+                    )
+    if post_pass2_improved_coverage and (
+        verification.coverage_candidate.total_open_seats
+        >= base_final_cov.total_open_seats
+    ):
+        extra_gate_viols.append(
+            f"Expected post-Pass-2 coverage improvement lost: "
+            f"candidate_open={verification.coverage_candidate.total_open_seats} >= "
+            f"baseline_open={base_final_cov.total_open_seats}"
+        )
+
+    if extra_gate_viols:
+        return _fallback_or_abort(
+            reason=f"final_protection_gate_failed: {'; '.join(extra_gate_viols[:3])}",
             stage1_st=stage1_st_name,
             stage1_opt=stage1_proven_opt,
             stage2_st=stage2_st_name,
@@ -2634,8 +3202,24 @@ def solve_hybrid_staged_consistency(
             alloc_source=allocation_lock_source,
             s3a_diffs=s3a_vs_base_diffs,
             c_score=best_3b_score,
-            violations=verification.violations,
+            violations=tuple(extra_gate_viols),
+            verified_s3a_fallback=s3a_final_res,
+            diff_classification=s3a_diff_classification,
+            diff_notes=s3a_diff_notes,
         )
+
+    final_vs_base_diffs = (
+        diff_driver_allocations(
+            base_weekly_counts,
+            compute_driver_weekly_counts(candidate_res, regular_only=True),
+            drivers,
+            ranking_snapshots=raw_snapshots if rank_mode_active else None,
+            classification=s3a_diff_classification,
+            notes=s3a_diff_notes,
+        )
+        if (use_stage3a_reference and base_is_solution)
+        else verification.allocation_diffs
+    )
 
     cand_shortfalls = compute_requirement_limited_shortfalls(
         candidate_res, locked_state=locked_state
@@ -2663,13 +3247,13 @@ def solve_hybrid_staged_consistency(
         ),
         allocation_lock_source=allocation_lock_source,
         stage3a_vs_baseline_diffs=s3a_vs_base_diffs,
-        final_vs_baseline_diffs=verification.allocation_diffs,
+        final_vs_baseline_diffs=final_vs_base_diffs,
         fallback_triggered=False,
         fallback_reason="",
         reference_cycle_starts=affinity_profile.reference_cycle_starts,
         is_same_cycle_preservation=affinity_profile.is_same_cycle_preservation,
         consistency_score_3b=best_3b_score,
-        coverage_baseline_final=verification.coverage_baseline,
+        coverage_baseline_final=base_final_cov if base_is_solution else None,
         coverage_returned_final=verification.coverage_candidate,
         protection_violations=(),
         requirement_shortfall_notes=cand_shortfalls,
