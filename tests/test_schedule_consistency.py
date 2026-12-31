@@ -35,6 +35,8 @@ from src.schedule_consistency import (
     STATUS_RANKING_INCOMPLETE,
     STATUS_RANKING_INVALID,
     STATUS_RANKING_UNAVAILABLE,
+    _driver_could_take_extra_day_in_week,
+    audit_per_driver_weekly_weekend_slack,
     audit_ranking_and_attendance_compliance,
     build_weekday_affinity_profile,
     compute_consistency_comparison,
@@ -1153,3 +1155,403 @@ def test_r7_guardrails_and_ranking_audit_enforce_weekend_rest_and_no_gaps_blocks
         )
         == []
     )
+
+
+def test_task9_f24_per_driver_weekly_weekend_rest_non_regression_rejects_slack_transfer() -> (
+    None
+):
+    """Task 9 (F-24 / R-5): `verify_final_schedule_protection` enforces per-driver, per-week weekend non-regression."""
+    from src.mid_cycle_freeze import extract_locked_cycle_state
+
+    start_dt = date(2026, 11, 8)  # Sunday (day 0=Sun, day 6=Sat, day 7=Sun, day 13=Sat)
+    fleet = [
+        VehicleSpec(vehicle_id="101", status="Active"),
+        VehicleSpec(vehicle_id="102", status="Active"),
+    ]
+    drv_a = DriverProfile(
+        name="DrvA",
+        shift_type="Morning",
+        status="Active",
+        avail_days_per_wk=7,
+        min_wkly=2,
+        max_wkly=5,
+        hard_min_wkly=1,
+        target_2wk=4,
+        target_w1=2,
+        target_w2=2,
+        available_weekdays=[0, 1, 2, 3, 4, 5, 6],
+        min_weekend_days_off=1,
+    )
+    drv_b = DriverProfile(
+        name="DrvB",
+        shift_type="Morning",
+        status="Active",
+        avail_days_per_wk=7,
+        min_wkly=2,
+        max_wkly=5,
+        hard_min_wkly=1,
+        target_2wk=4,
+        target_w1=2,
+        target_w2=2,
+        available_weekdays=[0, 1, 2, 3, 4, 5, 6],
+        min_weekend_days_off=1,
+    )
+    fill_c = DriverProfile(
+        name="FillC",
+        shift_type="Morning",
+        status="Active",
+        is_fill_in=True,
+        avail_days_per_wk=7,
+        min_wkly=0,
+        max_wkly=5,
+        hard_min_wkly=0,
+        target_2wk=0,
+        target_w1=0,
+        target_w2=0,
+        available_weekdays=[0, 1, 2, 3, 4, 5, 6],
+        min_weekend_days_off=1,
+    )
+    drivers = [drv_a, drv_b, fill_c]
+
+    # 1. Cross-driver weekend slack transfer (DrvA W1 slack 1->0, DrvB W1 slack 0->1; equal aggregate slack 1 == 1):
+    #    Keep exact identical seat coverage per (day, shift) and identical weekly shift counts (2, 2) for both!
+    base_grid = {
+        (0, "101", "Morning"): "DrvA",
+        (0, "102", "Morning"): "DrvB",
+        (1, "101", "Morning"): "DrvB",
+        (6, "101", "Morning"): "DrvA",
+        (8, "101", "Morning"): "DrvA",
+        (9, "101", "Morning"): "DrvA",
+        (8, "102", "Morning"): "DrvB",
+        (9, "102", "Morning"): "DrvB",
+    }
+    cand_swap_grid = {
+        (0, "101", "Morning"): "DrvA",
+        (0, "102", "Morning"): "DrvB",
+        (1, "101", "Morning"): "DrvA",
+        (6, "101", "Morning"): "DrvB",
+        (8, "101", "Morning"): "DrvA",
+        (9, "101", "Morning"): "DrvA",
+        (8, "102", "Morning"): "DrvB",
+        (9, "102", "Morning"): "DrvB",
+    }
+    base_res = _make_simple_schedule(
+        start_dt, drivers=drivers, fleet=fleet, grid=base_grid
+    )
+    cand_swap_res = _make_simple_schedule(
+        start_dt, drivers=drivers, fleet=fleet, grid=cand_swap_grid
+    )
+    assert compute_weekend_rest_slack(
+        base_res, regular_only=True
+    ) == compute_weekend_rest_slack(cand_swap_res, regular_only=True)
+    ver_swap = verify_final_schedule_protection(cand_swap_res, base_res)
+    assert not ver_swap.passed
+    assert any(
+        "Per-driver weekend rest regressed for DrvB in W1" in v
+        for v in ver_swap.violations
+    )
+
+    # 2. Intra-driver cross-week slack shift (DrvA frozen W1 slack=1 -> candidate shifts slack to W2, aggregate 1 == 1):
+    cand_w2_grid = {
+        (0, "101", "Morning"): "DrvA",
+        (0, "102", "Morning"): "DrvB",
+        (1, "101", "Morning"): "DrvA",
+        (6, "101", "Morning"): "FillC",
+        (7, "101", "Morning"): "DrvA",
+        (13, "101", "Morning"): "DrvA",
+        (8, "102", "Morning"): "DrvB",
+        (9, "102", "Morning"): "DrvB",
+    }
+    base_w2_compare_grid = {
+        (0, "101", "Morning"): "DrvA",
+        (0, "102", "Morning"): "DrvB",
+        (1, "101", "Morning"): "FillC",
+        (6, "101", "Morning"): "DrvA",
+        (7, "101", "Morning"): "DrvA",
+        (13, "101", "Morning"): "FillC",
+        (8, "102", "Morning"): "DrvB",
+        (9, "102", "Morning"): "DrvB",
+    }
+    base_w2_res = _make_simple_schedule(
+        start_dt, drivers=drivers, fleet=fleet, grid=base_w2_compare_grid
+    )
+    cand_w2_res = _make_simple_schedule(
+        start_dt, drivers=drivers, fleet=fleet, grid=cand_w2_grid
+    )
+    assert compute_weekend_rest_slack(
+        base_w2_res, regular_only=True
+    ) == compute_weekend_rest_slack(cand_w2_res, regular_only=True)
+    ver_w2 = verify_final_schedule_protection(
+        cand_w2_res, base_w2_res, enforce_baseline_allocation_parity=False
+    )
+    assert not ver_w2.passed
+    assert any(
+        "Per-driver weekend rest regressed for DrvA in W2" in v
+        for v in ver_w2.violations
+    )
+
+    # 3. Frozen historical W1 slack preserved (`(1, 0)` in W1, `(0, 0)` in W2) passes cleanly!
+    frz_cfg = SolverConfig(freeze_before_day_idx=7)
+    frz_res = _make_simple_schedule(
+        start_dt, drivers=drivers, fleet=fleet, grid=base_grid, config=frz_cfg
+    )
+    frz_locked = extract_locked_cycle_state(
+        frz_res,
+        fleet,
+        drivers,
+        14,
+        7,
+        cycle_dates=frz_res.cycle_dates,
+    )
+    wk_audit = audit_per_driver_weekly_weekend_slack(
+        frz_res, locked_state=frz_locked, regular_only=False
+    )
+    assert wk_audit[("DrvA", 1)] == (1, 0)
+    assert wk_audit[("DrvA", 2)] == (0, 0)
+    assert wk_audit[("DrvB", 1)] == (0, 0)
+    ver_frz = verify_final_schedule_protection(
+        frz_res, frz_res, locked_state=frz_locked
+    )
+    assert ver_frz.passed, f"Unexpected violations: {ver_frz.violations}"
+
+
+def test_task9_f11_tier2_spillover_against_tier1_and_higher_tier2_and_donor_nogaps_refusal() -> (
+    None
+):
+    """Task 9 (F-11 / R-5): Catches Tier 2 spillover vs Tier 1 or higher-ranked Tier 2 headroom, and refuses No-Gaps donor splits."""
+    from src.ranking_engine import DriverRankOverride
+
+    start_dt = date(2026, 11, 8)
+    fleet = [
+        VehicleSpec(vehicle_id="101", status="Active"),
+        VehicleSpec(vehicle_id="102", status="Active"),
+    ]
+
+    # --- Case 1: Tier 2 spilling over (3 > eff_max=2) while higher-ranked Tier 1 has headroom (4 < 5, t1_cnt >= t2_cnt) ---
+    t1_high = DriverProfile(
+        name="T1High",
+        shift_type="Morning",
+        status="Active",
+        avail_days_per_wk=7,
+        min_wkly=4,
+        max_wkly=5,
+        hard_min_wkly=2,
+        target_2wk=8,
+        target_w1=4,
+        target_w2=4,
+        available_weekdays=[0, 1, 2, 3, 4, 5, 6],
+    )
+    t2_low = DriverProfile(
+        name="T2Low",
+        shift_type="Morning",
+        status="Active",
+        avail_days_per_wk=7,
+        min_wkly=4,
+        max_wkly=5,
+        hard_min_wkly=2,
+        target_2wk=8,
+        target_w1=4,
+        target_w2=4,
+        available_weekdays=[0, 1, 2, 3, 4, 5, 6],
+    )
+    att_1 = {
+        "T1High": DriverAttendanceSummary(
+            driver_name="T1High",
+            total_scheduled_shifts=16,
+            unexcused_callouts=0,
+        ),
+        "T2Low": DriverAttendanceSummary(
+            driver_name="T2Low",
+            total_scheduled_shifts=16,
+            unexcused_callouts=8,  # Tier 2 floor -> eff_max_wkly == hard_min_wkly == 2
+        ),
+    }
+    snaps_1 = evaluate_driver_rankings(
+        [t1_high, t2_low],
+        attendance_by_driver=att_1,
+        metrics=get_default_builtin_metrics(),
+        overrides=[
+            DriverRankOverride(
+                driver_name="T1High", manual_rank=1, override_reason="top"
+            )
+        ],
+        policy=RankingPolicyConfig(),
+    )
+    assert snaps_1["T1High"].tier == 1 and snaps_1["T1High"].eff_max_wkly == 5
+    assert snaps_1["T2Low"].tier == 2 and snaps_1["T2Low"].eff_max_wkly == 2
+
+    # T1High works 4 shifts [Mon..Thu]; T2Low works 3 shifts [Mon, Tue, Fri] (spilling over eff_max=2 while T1High is free Fri!)
+    grid_case1 = {
+        (1, "101", "Morning"): "T1High",
+        (2, "101", "Morning"): "T1High",
+        (3, "101", "Morning"): "T1High",
+        (4, "101", "Morning"): "T1High",
+        (1, "102", "Morning"): "T2Low",
+        (2, "102", "Morning"): "T2Low",
+        (5, "102", "Morning"): "T2Low",
+    }
+    res_case1 = _make_simple_schedule(
+        start_dt, drivers=[t1_high, t2_low], fleet=fleet, grid=grid_case1
+    )
+    audit_case1 = audit_ranking_and_attendance_compliance(res_case1, snaps_1)
+    assert len(audit_case1.illegitimate_inversions) == 1
+    assert audit_case1.illegitimate_inversions[0].higher_driver == "T1High"
+    assert audit_case1.illegitimate_inversions[0].lower_driver == "T2Low"
+
+    # Also verify `verify_final_schedule_protection` catches this new spillover even though lower_shifts (3) <= higher_shifts (4)!
+    grid_case1_clean = dict(grid_case1)
+    grid_case1_clean[(5, "102", "Morning")] = "T1High"
+    res_case1_clean = _make_simple_schedule(
+        start_dt, drivers=[t1_high, t2_low], fleet=fleet, grid=grid_case1_clean
+    )
+    ver_case1 = verify_final_schedule_protection(
+        res_case1,
+        res_case1_clean,
+        ranking_snapshots=snaps_1,
+        enforce_baseline_allocation_parity=False,
+    )
+    assert not ver_case1.passed
+    assert len(ver_case1.new_illegitimate_inversions) == 1
+
+    # --- Case 2: Tier 2 manually pinned to Rank #1 (D-013c) spilling over (3 > 2) while Rank #2 Tier 1 has headroom (3 < 5) ---
+    snaps_2 = evaluate_driver_rankings(
+        [t1_high, t2_low],
+        attendance_by_driver=att_1,
+        metrics=get_default_builtin_metrics(),
+        overrides=[
+            DriverRankOverride(
+                driver_name="T2Low", manual_rank=1, override_reason="pin rank only"
+            )
+        ],
+        policy=RankingPolicyConfig(),
+    )
+    assert snaps_2["T2Low"].final_shift_rank == 1 and snaps_2["T2Low"].tier == 2
+    assert snaps_2["T1High"].final_shift_rank == 2 and snaps_2["T1High"].tier == 1
+    grid_case2 = {
+        (1, "101", "Morning"): "T1High",
+        (2, "101", "Morning"): "T1High",
+        (3, "101", "Morning"): "T1High",
+        (1, "102", "Morning"): "T2Low",
+        (2, "102", "Morning"): "T2Low",
+        (5, "102", "Morning"): "T2Low",
+    }
+    res_case2 = _make_simple_schedule(
+        start_dt, drivers=[t1_high, t2_low], fleet=fleet, grid=grid_case2
+    )
+    audit_case2 = audit_ranking_and_attendance_compliance(res_case2, snaps_2)
+    assert len(audit_case2.illegitimate_inversions) == 1
+    assert audit_case2.illegitimate_inversions[0].higher_driver == "T1High"
+    assert audit_case2.illegitimate_inversions[0].lower_driver == "T2Low"
+
+    # --- Case 3: Lower-ranked Tier 2 spilling over while higher-ranked Tier 2 has headroom below max_wkly ---
+    # 3A: T2High=1 (eff_max=1, max=5), T2Low=2 (eff_max=1, max=5) -> T2High should take Tue(2)!
+    t2_hi = deepcopy(t1_high)
+    t2_hi.name = "T2High"
+    t2_hi.hard_min_wkly = 1
+    t2_low_floor1 = deepcopy(t2_low)
+    t2_low_floor1.hard_min_wkly = 1
+    att_3a = {
+        "T2High": DriverAttendanceSummary(
+            driver_name="T2High", total_scheduled_shifts=16, unexcused_callouts=8
+        ),
+        "T2Low": DriverAttendanceSummary(
+            driver_name="T2Low", total_scheduled_shifts=16, unexcused_callouts=8
+        ),
+    }
+    snaps_3a = evaluate_driver_rankings(
+        [t2_hi, t2_low_floor1],
+        attendance_by_driver=att_3a,
+        metrics=get_default_builtin_metrics(),
+        overrides=[
+            DriverRankOverride(
+                driver_name="T2High", manual_rank=1, override_reason="higher t2"
+            )
+        ],
+        policy=RankingPolicyConfig(),
+    )
+    assert snaps_3a["T2High"].tier == 2 and snaps_3a["T2High"].eff_max_wkly == 1
+    assert snaps_3a["T2Low"].tier == 2 and snaps_3a["T2Low"].eff_max_wkly == 1
+    grid_3a = {
+        (1, "101", "Morning"): "T2High",
+        (1, "102", "Morning"): "T2Low",
+        (2, "102", "Morning"): "T2Low",
+    }
+    res_3a = _make_simple_schedule(
+        start_dt, drivers=[t2_hi, t2_low_floor1], fleet=fleet, grid=grid_3a
+    )
+    audit_3a = audit_ranking_and_attendance_compliance(res_3a, snaps_3a)
+    assert len(audit_3a.illegitimate_inversions) == 1
+    assert audit_3a.illegitimate_inversions[0].higher_driver == "T2High"
+    assert audit_3a.illegitimate_inversions[0].lower_driver == "T2Low"
+
+    # 3B: Equal shift counts `t2_hi_cnt == t2_lo_cnt == 3` where both have eff_max=2, max=5 and T2High is free Thu(4)!
+    t2_hi_floor2 = deepcopy(t2_hi)
+    t2_hi_floor2.hard_min_wkly = 2
+    att_3b = {
+        "T2High": DriverAttendanceSummary(
+            driver_name="T2High", total_scheduled_shifts=16, unexcused_callouts=8
+        ),
+        "T2Low": DriverAttendanceSummary(
+            driver_name="T2Low", total_scheduled_shifts=16, unexcused_callouts=8
+        ),
+    }
+    snaps_3b = evaluate_driver_rankings(
+        [t2_hi_floor2, t2_low],
+        attendance_by_driver=att_3b,
+        metrics=get_default_builtin_metrics(),
+        overrides=[
+            DriverRankOverride(
+                driver_name="T2High", manual_rank=1, override_reason="higher t2"
+            )
+        ],
+        policy=RankingPolicyConfig(),
+    )
+    assert snaps_3b["T2High"].eff_max_wkly == 2 and snaps_3b["T2Low"].eff_max_wkly == 2
+    grid_3b = {
+        (1, "101", "Morning"): "T2High",
+        (2, "101", "Morning"): "T2High",
+        (3, "101", "Morning"): "T2High",
+        (1, "102", "Morning"): "T2Low",
+        (2, "102", "Morning"): "T2Low",
+        (4, "102", "Morning"): "T2Low",
+    }
+    res_3b = _make_simple_schedule(
+        start_dt, drivers=[t2_hi_floor2, t2_low], fleet=fleet, grid=grid_3b
+    )
+    audit_3b = audit_ranking_and_attendance_compliance(res_3b, snaps_3b)
+    assert len(audit_3b.illegitimate_inversions) == 1
+    assert audit_3b.illegitimate_inversions[0].higher_driver == "T2High"
+    assert audit_3b.illegitimate_inversions[0].lower_driver == "T2Low"
+
+    # --- Case 4: Donor `No Gaps` split refusal ---
+    # T2Low (`require_consecutive_days=True`, eff_max=2) works [Mon(1), Tue(2), Wed(3)] (1 contiguous block).
+    # T1High is ONLY available on Tue(2) (`available_weekdays=[2]`), so taking Tue(2) would split T2Low into [Mon] + [Wed] (2 blocks)!
+    t1_only_tue = deepcopy(t1_high)
+    t1_only_tue.available_weekdays = [2]
+    t1_only_tue.avail_days_per_wk = 1
+    t2_nogaps_donor = deepcopy(t2_low)
+    t2_nogaps_donor.require_consecutive_days = True
+    grid_4 = {
+        (1, "102", "Morning"): "T2Low",
+        (2, "102", "Morning"): "T2Low",
+        (3, "102", "Morning"): "T2Low",
+    }
+    res_4 = _make_simple_schedule(
+        start_dt,
+        drivers=[t1_only_tue, t2_nogaps_donor],
+        fleet=fleet,
+        grid=grid_4,
+    )
+    assert (
+        _driver_could_take_extra_day_in_week(
+            res_4,
+            t1_only_tue,
+            t2_nogaps_donor,
+            range(7),
+            freeze_cutoff=0,
+            prior_streak=0,
+        )
+        is False
+    )
+    audit_4 = audit_ranking_and_attendance_compliance(res_4, snaps_1)
+    assert audit_4.illegitimate_inversions == ()

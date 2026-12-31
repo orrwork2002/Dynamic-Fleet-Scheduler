@@ -70,6 +70,7 @@ from src.schedule_consistency import (
     STATUS_RANKING_INCOMPLETE,
     STATUS_RANKING_INVALID,
     STATUS_RANKING_UNAVAILABLE,
+    audit_per_driver_weekly_weekend_slack,
     compute_consistency_comparison,
     compute_coverage_snapshot,
     compute_driver_weekly_counts,
@@ -4732,3 +4733,104 @@ def test_task8_f22_unranked_baseline_never_overwrites_valid_stage3a_and_dual_fai
     assert res_abort.assignments == []
     assert res_abort.consistency_diagnostics is not None
     assert res_abort.consistency_diagnostics.stage3a_verified is False
+
+
+def test_task9_f06_mid_cycle_w2_freeze_with_locked_w1_weekend_slack_enforces_zero_w2_slack_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Task 9 (F-06 / R-5): Mid-cycle W2 freeze (`freeze_before_day_idx=7`) with locked W1 weekend slack (`1`) caps unlocked W2 weekend slack at `0`."""
+    monkeypatch.setenv("SCHEDULE_CONSISTENCY_ENABLED", "true")
+    fleet, drivers, snaps, cd = _task8_two_shift_fixture()
+    # Configure Reg1 & Reg2 with min_weekend_days_off=1 (max 1 weekend shift per week)
+    for d in drivers:
+        if not d.is_fill_in:
+            d.min_weekend_days_off = 1
+
+    # Construct historical `previous_result` where frozen W1 (days 0..6) has Reg1 locked on BOTH Sun(0) & Sat(6) -> locked_wknd_slack = 1!
+    prev_grid: dict[tuple[int, str, str], str] = {}
+    for t in (0, 1, 2, 6):
+        prev_grid[(t, "101", "Morning")] = "Reg1"
+    for t in (3, 4, 5):
+        prev_grid[(t, "101", "Morning")] = "Reg2"
+    for t in (0, 1, 2, 3):
+        prev_grid[(t, "101", "Afternoon")] = "Reg3"
+    for t in (4, 5, 6):
+        prev_grid[(t, "101", "Afternoon")] = "Reg4"
+    # Valid unlocked W2 days in previous_result
+    for t in (7, 8, 9, 10):
+        prev_grid[(t, "101", "Morning")] = "Reg1"
+        prev_grid[(t, "101", "Afternoon")] = "Reg3"
+    for t in (11, 12, 13):
+        prev_grid[(t, "101", "Morning")] = "Reg2"
+        prev_grid[(t, "101", "Afternoon")] = "Reg4"
+
+    frz_cfg = SolverConfig(
+        time_limit_seconds=3.0,
+        freeze_before_day_idx=7,
+        preserve_existing_schedule=True,
+        enable_schedule_consistency=True,
+    )
+    prev_res = _build_result_from_grid(
+        prev_grid,
+        fleet=fleet,
+        drivers=drivers,
+        cd=cd,
+        cfg=frz_cfg,
+        status="OPTIMAL",
+    )
+
+    observed_unlocked_wknd_caps: dict[str, list[int]] = {}
+    orig_run = sc_mod._run_cp_sat_stage
+
+    def _spy_stage(
+        stage_name: str, model: cp_model.CpModel, **kwargs: Any
+    ) -> tuple[int, cp_model.CpSolver]:
+        if stage_name in ("stage_3b", "stage_3c2"):
+            proto = model.Clone().Proto()
+            wknd_var_idxs = {
+                idx for idx, v_p in enumerate(proto.variables) if "wknd_w" in v_p.name
+            }
+            caps_found: list[int] = []
+            for ct in proto.constraints:
+                if ct.has_linear() and len(ct.linear.vars) > 0:
+                    c_vars = set(ct.linear.vars)
+                    if c_vars and c_vars.issubset(wknd_var_idxs):
+                        # Pure upper-bound constraint `sum(unlocked_wknd_slack_vars) <= cap`
+                        caps_found.append(int(list(ct.linear.domain)[-1]))
+            observed_unlocked_wknd_caps[stage_name] = caps_found
+        return orig_run(stage_name, model, **kwargs)
+
+    monkeypatch.setattr(sc_mod, "_run_cp_sat_stage", _spy_stage)
+
+    res = solve_schedule(
+        drivers=drivers,
+        fleet=fleet,
+        cycle_dates=cd,
+        config=frz_cfg,
+        previous_result=prev_res,
+        ranking_snapshots=snaps,
+    )
+    assert is_solution_status(res.status)
+    assert res.consistency_diagnostics is not None
+    assert res.consistency_diagnostics.fallback_triggered is False
+
+    # F-06 invariant: locked W1 weekend slack (1) MUST be subtracted from base_wknd_slack (1), capping unlocked W2 slack at 0!
+    assert "stage_3b" in observed_unlocked_wknd_caps
+    assert observed_unlocked_wknd_caps["stage_3b"] == [0], (
+        f"Expected unlocked W2 weekend slack cap [0] in stage_3b, got {observed_unlocked_wknd_caps['stage_3b']}"
+    )
+    if "stage_3c2" in observed_unlocked_wknd_caps:
+        assert observed_unlocked_wknd_caps["stage_3c2"] == [0]
+
+    locked_state = extract_locked_cycle_state(
+        prev_res, fleet, drivers, 14, 7, cycle_dates=cd
+    )
+    wk_audit = audit_per_driver_weekly_weekend_slack(
+        res, locked_state=locked_state, regular_only=False
+    )
+    assert wk_audit[("Reg1", 1)] == (1, 0)
+    assert wk_audit[("Reg1", 2)] == (0, 0)
+    for d in drivers:
+        if d.name != "Reg1":
+            assert wk_audit[(d.name, 1)] == (0, 0)
+            assert wk_audit[(d.name, 2)] == (0, 0)

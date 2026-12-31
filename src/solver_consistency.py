@@ -432,11 +432,17 @@ def _build_vehicle_free_core_model(
                 if len(w1_wknd_days) > max_wknd_work and any(
                     t >= freeze_cutoff for t in w1_wknd_days
                 ):
+                    locked_wknd_w1 = sum(
+                        int(locked_state.locked_driver_work.get((drv.name, t), 0))
+                        for t in w1_wknd_days
+                        if t < freeze_cutoff
+                    )
                     w1_slk = model.new_int_var(
                         0, len(w1_wknd_days), f"vf_wknd_w1_d{d_idx}"
                     )
                     model.add(
-                        sum(work[(d_idx, t)] for t in w1_wknd_days) - max_wknd_work
+                        sum(work[(d_idx, t)] for t in w1_wknd_days)
+                        - max(max_wknd_work, locked_wknd_w1)
                         <= w1_slk
                     )
                     wknd_slack_vars.append(w1_slk)
@@ -449,11 +455,17 @@ def _build_vehicle_free_core_model(
                     if len(w2_wknd_days) > max_wknd_work and any(
                         t >= freeze_cutoff for t in w2_wknd_days
                     ):
+                        locked_wknd_w2 = sum(
+                            int(locked_state.locked_driver_work.get((drv.name, t), 0))
+                            for t in w2_wknd_days
+                            if t < freeze_cutoff
+                        )
                         w2_slk = model.new_int_var(
                             0, len(w2_wknd_days), f"vf_wknd_w2_d{d_idx}"
                         )
                         model.add(
-                            sum(work[(d_idx, t)] for t in w2_wknd_days) - max_wknd_work
+                            sum(work[(d_idx, t)] for t in w2_wknd_days)
+                            - max(max_wknd_work, locked_wknd_w2)
                             <= w2_slk
                         )
                         wknd_slack_vars.append(w2_slk)
@@ -1336,7 +1348,7 @@ def _solve_stage_3c2_joint_polish(
         if num_days > 7:
             model.add(w2_sum == int(exp_w2))
 
-        # Weekend rest slack
+        # Unlocked weekend rest slack (excluding historical frozen weekend slack, F-06 / R-5)
         wknd_off_req = max(0, min(2, int(drv.min_weekend_days_off)))
         if wknd_off_req > 0:
             max_wknd_work = 2 - wknd_off_req
@@ -1348,9 +1360,16 @@ def _solve_stage_3c2_joint_polish(
             if len(w1_wknd) > max_wknd_work and any(
                 t >= freeze_cutoff for t in w1_wknd
             ):
+                locked_wknd_w1 = sum(
+                    int(locked_state.locked_driver_work.get((drv.name, t), 0))
+                    for t in w1_wknd
+                    if t < freeze_cutoff
+                )
                 slk1 = model.new_int_var(0, len(w1_wknd), f"c2_wknd_w1_d{d_idx}")
                 model.add(
-                    sum(work[(d_idx, t)] for t in w1_wknd) - max_wknd_work <= slk1
+                    sum(work[(d_idx, t)] for t in w1_wknd)
+                    - max(max_wknd_work, locked_wknd_w1)
+                    <= slk1
                 )
                 wknd_slack_vars.append(slk1)
             if num_days > 7:
@@ -1362,9 +1381,16 @@ def _solve_stage_3c2_joint_polish(
                 if len(w2_wknd) > max_wknd_work and any(
                     t >= freeze_cutoff for t in w2_wknd
                 ):
+                    locked_wknd_w2 = sum(
+                        int(locked_state.locked_driver_work.get((drv.name, t), 0))
+                        for t in w2_wknd
+                        if t < freeze_cutoff
+                    )
                     slk2 = model.new_int_var(0, len(w2_wknd), f"c2_wknd_w2_d{d_idx}")
                     model.add(
-                        sum(work[(d_idx, t)] for t in w2_wknd) - max_wknd_work <= slk2
+                        sum(work[(d_idx, t)] for t in w2_wknd)
+                        - max(max_wknd_work, locked_wknd_w2)
+                        <= slk2
                     )
                     wknd_slack_vars.append(slk2)
 
@@ -1673,17 +1699,51 @@ def _unpack_baseline_bundle(
     return bundle[0], bundle[1], bool(bundle[2]), True
 
 
+def _compute_locked_weekend_rest_slack(
+    drivers: Sequence[DriverProfile],
+    drv_fill_in: Mapping[str, bool],
+    cycle_dates: CycleDateConfig,
+    locked_state: LockedCycleState,
+) -> int:
+    """Computes historical regular weekend-rest slack locked on frozen days (`t < freeze_cutoff`, F-06)."""
+    num_days = int(cycle_dates.cycle_length_days)
+    freeze_cutoff = locked_state.freeze_cutoff
+    if freeze_cutoff <= 0:
+        return 0
+    start_dt = cycle_dates.week1_start
+    locked_slack = 0
+    for drv in drivers:
+        if drv.status.strip().lower() != "active" or drv_fill_in.get(drv.name, False):
+            continue
+        wknd_off_req = max(0, min(2, int(drv.min_weekend_days_off)))
+        if wknd_off_req <= 0:
+            continue
+        max_wknd_work = 2 - wknd_off_req
+        for wk_start in range(0, num_days, 7):
+            wk_days = range(wk_start, min(wk_start + 7, num_days))
+            wknd_days = [
+                t for t in wk_days if calendar_weekday_idx(start_dt, t) in (0, 6)
+            ]
+            locked_wknd = sum(
+                int(locked_state.locked_driver_work.get((drv.name, t), 0))
+                for t in wknd_days
+                if t < freeze_cutoff
+            )
+            locked_slack += max(0, locked_wknd - max_wknd_work)
+    return locked_slack
+
+
 def _is_amendment3_tier1_preference_tiebreak(
     inv: RankInversionFinding,
     result: ScheduleResult,
     snap_lookup: Mapping[str, DriverRankingSnapshot],
     scaled_targets: Mapping[str, tuple[int, int, int]] | None = None,
 ) -> bool:
-    """Returns True ONLY for a 1-shift Tier-1-vs-Tier-1 preference/consecutive-day tie-break
+    """Returns True ONLY for a 1-shift Tier-1-vs-Tier-1 preference/consecutive-day/scaled-target tie-break
     in a completed Stage 3 solve where the higher-ranked driver already met their effective
-    scaled weekly target and hard floor (`D-016` Amendment #3).
-    Never excuses unranked Stage 1/2 fallbacks, Tier 2 spillover, below-target/min inversions,
-    or multi-shift inversions (`F-22`).
+    scaled weekly target (or `eff_tgt - 1` on grounded supply-shortage weeks) and hard floor (`D-016` Amendment #3).
+    Never excuses unranked Stage 1/2 fallbacks, Tier 2 spillover, below-hard-floor inversions,
+    or multi-shift inversions (`F-22`, `F-11`).
     """
     if inv.is_legitimate_exception:
         return True
@@ -1704,6 +1764,8 @@ def _is_amendment3_tier1_preference_tiebreak(
         return False
     if h_snap.tier != 1 or l_snap.tier != 1:
         return False
+    if inv.higher_shifts < int(h_snap.hard_min_wkly):
+        return False
     h_raw_tgt = (
         int(h_drv.target_w1)
         if inv.week_num == 1
@@ -1718,7 +1780,34 @@ def _is_amendment3_tier1_preference_tiebreak(
         int(h_snap.hard_min_wkly),
         min(int(h_snap.eff_min_wkly), h_eff_tgt),
     )
-    return inv.higher_shifts >= req_threshold
+    if inv.higher_shifts >= req_threshold:
+        return True
+    # On grounded/supply-constrained weeks where shift supply < sum(eff_min_wkly), non-rank-aware
+    # target scaling can assign `h_eff_tgt - 1` (>= hard_min_wkly) to a manually pinned Tier 1 rank.
+    num_days = int(result.cycle_dates.cycle_length_days)
+    wk_days = range(min(7, num_days)) if inv.week_num == 1 else range(7, num_days)
+    shift_supply = sum(
+        int(getattr(v, "crew_size", 1) or 1)
+        for v in result.fleet
+        for t in wk_days
+        if v.is_active_on_day(t)
+    )
+    shift_eff_min_sum = 0
+    for d_o in result.driver_profiles:
+        if (
+            d_o.status.strip().lower() == "active"
+            and not bool(getattr(d_o, "is_fill_in", False))
+            and d_o.shift_type == inv.shift_type
+        ):
+            s_o = snap_lookup.get(
+                normalize_driver_name(d_o.name).strip().lower()
+            ) or snap_lookup.get(d_o.name.strip().lower())
+            shift_eff_min_sum += (
+                int(s_o.eff_min_wkly) if s_o is not None else int(d_o.min_wkly)
+            )
+    if shift_supply < shift_eff_min_sum:
+        return inv.higher_shifts >= max(int(h_snap.hard_min_wkly), h_eff_tgt - 1)
+    return False
 
 
 def solve_hybrid_staged_consistency(
@@ -1914,6 +2003,10 @@ def solve_hybrid_staged_consistency(
         if base_is_solution
         else 0
     )
+    locked_wknd_slack = _compute_locked_weekend_rest_slack(
+        drivers, drv_fill_in, cycle_dates, locked_state
+    )
+    unlocked_base_wknd_slack = max(0, base_wknd_slack - locked_wknd_slack)
     (
         base_p1_open_total,
         base_p1_open_by_ds,
@@ -2269,7 +2362,7 @@ def solve_hybrid_staged_consistency(
     stage1_st_name = _status_name_clean(stage1_status_code)
     stage1_proven_opt = stage1_status_code == cp_model.OPTIMAL
 
-    # Stage 2: Weekend Rest (inject weekend slack variables ONLY now)
+    # Stage 2: Weekend Rest (inject unlocked weekend slack variables ONLY now, F-06 / R-5)
     wknd_vars_p1: list[cp_model.IntVar] = []
     for d_idx, drv in enumerate(drivers):
         if drv.status.strip().lower() != "active" or drv_fill_in.get(drv.name, False):
@@ -2284,9 +2377,16 @@ def solve_hybrid_staged_consistency(
             if calendar_weekday_idx(cycle_dates.week1_start, t) in (0, 6)
         ]
         if len(w1_wknd) > max_wknd_work and any(t >= freeze_cutoff for t in w1_wknd):
+            locked_wknd_w1 = sum(
+                int(locked_state.locked_driver_work.get((drv.name, t), 0))
+                for t in w1_wknd
+                if t < freeze_cutoff
+            )
             slk1 = core1.model.new_int_var(0, len(w1_wknd), f"p1_wknd_w1_d{d_idx}")
             core1.model.add(
-                sum(core1.work[(d_idx, t)] for t in w1_wknd) - max_wknd_work <= slk1
+                sum(core1.work[(d_idx, t)] for t in w1_wknd)
+                - max(max_wknd_work, locked_wknd_w1)
+                <= slk1
             )
             wknd_vars_p1.append(slk1)
         if num_days > 7:
@@ -2298,9 +2398,16 @@ def solve_hybrid_staged_consistency(
             if len(w2_wknd) > max_wknd_work and any(
                 t >= freeze_cutoff for t in w2_wknd
             ):
+                locked_wknd_w2 = sum(
+                    int(locked_state.locked_driver_work.get((drv.name, t), 0))
+                    for t in w2_wknd
+                    if t < freeze_cutoff
+                )
                 slk2 = core1.model.new_int_var(0, len(w2_wknd), f"p1_wknd_w2_d{d_idx}")
                 core1.model.add(
-                    sum(core1.work[(d_idx, t)] for t in w2_wknd) - max_wknd_work <= slk2
+                    sum(core1.work[(d_idx, t)] for t in w2_wknd)
+                    - max(max_wknd_work, locked_wknd_w2)
+                    <= slk2
                 )
                 wknd_vars_p1.append(slk2)
 
@@ -2308,7 +2415,7 @@ def solve_hybrid_staged_consistency(
     stage2_solver = stage1_solver
     best_wknd_s2 = 0
     if wknd_vars_p1:
-        # Check whether Stage 1 solution already achieves 0 weekend slack
+        # Check whether Stage 1 solution already achieves 0 unlocked weekend slack
         s1_wknd_est: int | None = None
         if stage1_solver is not None:
             est_val = 0
@@ -2333,10 +2440,15 @@ def solve_hybrid_staged_consistency(
                     if len(wd_list) > max_wknd_work and any(
                         t >= freeze_cutoff for t in wd_list
                     ):
+                        locked_wd = sum(
+                            int(locked_state.locked_driver_work.get((drv.name, t), 0))
+                            for t in wd_list
+                            if t < freeze_cutoff
+                        )
                         w_cnt = sum(
                             stage1_solver.Value(core1.work[(d_idx, t)]) for t in wd_list
                         )
-                        est_val += max(0, w_cnt - max_wknd_work)
+                        est_val += max(0, w_cnt - max(max_wknd_work, locked_wd))
             s1_wknd_est = est_val
 
         if s1_wknd_est == 0:
@@ -2366,18 +2478,18 @@ def solve_hybrid_staged_consistency(
                     stage2_st=_status_name_clean(stage2_status_code),
                 )
             best_wknd_s2 = round(stage2_solver.ObjectiveValue())
-            if baseline_verified and best_wknd_s2 > base_wknd_slack:
+            if baseline_verified and best_wknd_s2 > unlocked_base_wknd_slack:
                 return _fallback_or_abort(
                     reason=(
                         f"stage_2_weekend_rest_worse_than_baseline "
-                        f"({best_wknd_s2} > {base_wknd_slack})"
+                        f"({best_wknd_s2} > {unlocked_base_wknd_slack})"
                     ),
                     stage1_st=stage1_st_name,
                     stage1_opt=stage1_proven_opt,
                     stage2_st=_status_name_clean(stage2_status_code),
                 )
             wknd_cap_s2 = (
-                min(best_wknd_s2, base_wknd_slack)
+                min(best_wknd_s2, unlocked_base_wknd_slack)
                 if baseline_verified
                 else best_wknd_s2
             )
@@ -2743,6 +2855,10 @@ def solve_hybrid_staged_consistency(
                 s3a_verified = False
                 s3a_verify_fail_reason = "stage_3a_soft_min_regression"
             else:
+                base_illegit_keys = {
+                    (b_inv.higher_driver, b_inv.lower_driver, b_inv.week_num)
+                    for b_inv in base_rank_audit.illegitimate_inversions
+                }
                 new_illegit = []
                 for inv in s3a_audit.illegitimate_inversions:
                     base_h_cnt = base_weekly_counts.get(inv.higher_driver, (0, 0, 0))[
@@ -2751,9 +2867,14 @@ def solve_hybrid_staged_consistency(
                     base_l_cnt = base_weekly_counts.get(inv.lower_driver, (0, 0, 0))[
                         inv.week_num - 1
                     ]
-                    if (base_l_cnt <= base_h_cnt) or (
-                        (inv.lower_shifts - inv.higher_shifts)
-                        > (base_l_cnt - base_h_cnt)
+                    inv_key = (inv.higher_driver, inv.lower_driver, inv.week_num)
+                    if (
+                        (inv_key not in base_illegit_keys)
+                        or (
+                            (inv.lower_shifts - inv.higher_shifts)
+                            > (base_l_cnt - base_h_cnt)
+                        )
+                        or (inv.lower_shifts > base_l_cnt)
                     ):
                         new_illegit.append(inv)
                 if new_illegit:
@@ -2876,7 +2997,11 @@ def solve_hybrid_staged_consistency(
     target_p1_open_2crew_by_ds = (
         s3a_p1_open_2crew_by_ds if use_stage3a_reference else base_p1_open_2crew_by_ds
     )
-    target_wknd_slack = best_wknd_s2 if not baseline_verified else base_wknd_slack
+    unlocked_target_wknd_slack = (
+        best_wknd_s2
+        if not baseline_verified
+        else max(0, base_wknd_slack - locked_wknd_slack)
+    )
     protection_reference_res = s3a_final_res if use_stage3a_reference else baseline_res
 
     if has_active_fill_ins and target_p1_open_total > 0 and pass2_reserve == 0.0:
@@ -2933,9 +3058,9 @@ def solve_hybrid_staged_consistency(
                 core2.u_2[(t, s)] <= int(target_p1_open_2crew_by_ds.get((t, s), 0))
             )
 
-    # Hard weekend rest lock
+    # Hard unlocked weekend rest lock (`sum(unlocked_wknd_slack_vars) <= max(0, base_wknd_slack - locked_wknd_slack)`, F-06 / R-5)
     if core2.wknd_slack_vars:
-        core2.model.add(sum(core2.wknd_slack_vars) <= int(target_wknd_slack))
+        core2.model.add(sum(core2.wknd_slack_vars) <= int(unlocked_target_wknd_slack))
 
     # Hard Amendment #3 exact individual weekly allocation locks
     for d_idx, drv in enumerate(drivers):
@@ -3068,7 +3193,7 @@ def solve_hybrid_staged_consistency(
             slot_weights=slot_weights,
             base_p1_open_by_ds=target_p1_open_by_ds,
             base_p1_open_2crew_by_ds=target_p1_open_2crew_by_ds,
-            max_wknd_slack=target_wknd_slack,
+            max_wknd_slack=unlocked_target_wknd_slack,
             locked_w1_w2=locked_w1_w2,
             min_consistency_score=best_3b_score,
             incumbent_x=x_3c1,

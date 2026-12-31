@@ -1069,9 +1069,13 @@ def _driver_could_take_extra_day_in_week(
     week_days: range,
     *,
     freeze_cutoff: int,
-    prior_streak: int,
+    prior_streak: int = 0,
+    eff_locked: LockedCycleState | None = None,
 ) -> bool:
-    """Returns True if `higher` could feasibly absorb at least one unlocked worked day of `lower`."""
+    """Returns True if `higher` could feasibly absorb at least one unlocked worked day of `lower`
+    without violating hard safety, availability, 2-crew, weekend-rest, or No-Gaps constraints for
+    EITHER recipient (`higher`) OR donor (`lower`).
+    """
     num_days = int(result.cycle_dates.cycle_length_days)
     start_dt = result.cycle_dates.week1_start
     higher_avail = set(higher.available_weekdays)
@@ -1084,13 +1088,90 @@ def _driver_could_take_extra_day_in_week(
         else 0
         for t in range(num_days)
     ]
+    lower_worked = [
+        1
+        if is_worked_driver_lookup_entry(
+            result.driver_lookup.get((lower.name, t), ("OFF", "—"))
+        )
+        else 0
+        for t in range(num_days)
+    ]
+    higher_locked_flags = [
+        (
+            int(eff_locked.locked_driver_work.get((higher.name, t), 0))
+            if eff_locked is not None
+            else (higher_worked[t] if t < freeze_cutoff else 0)
+        )
+        for t in range(num_days)
+    ]
+    lower_locked_flags = [
+        (
+            int(eff_locked.locked_driver_work.get((lower.name, t), 0))
+            if eff_locked is not None
+            else (lower_worked[t] if t < freeze_cutoff else 0)
+        )
+        for t in range(num_days)
+    ]
+    eff_higher_streak = (
+        int(eff_locked.prior_cycle_trailing_streak.get(higher.name, prior_streak))
+        if eff_locked is not None
+        else prior_streak
+    )
+    higher_worked_yest = (
+        1
+        if (
+            int(
+                eff_locked.worked_day_before_cycle.get(
+                    higher.name, 1 if eff_higher_streak > 0 else 0
+                )
+            )
+            > 0
+            if eff_locked is not None
+            else (eff_higher_streak > 0)
+        )
+        else 0
+    )
+    lower_prior_streak = (
+        int(eff_locked.prior_cycle_trailing_streak.get(lower.name, 0))
+        if eff_locked is not None
+        else 0
+    )
+    lower_worked_yest = (
+        1
+        if (
+            eff_locked is not None
+            and int(
+                eff_locked.worked_day_before_cycle.get(
+                    lower.name, 1 if lower_prior_streak > 0 else 0
+                )
+            )
+            > 0
+        )
+        else 0
+    )
+
     wknd_off_req = max(0, min(2, int(higher.min_weekend_days_off)))
     max_wknd_work = 2 - wknd_off_req
+    higher_locked_wknd = sum(
+        higher_locked_flags[t]
+        for t in week_days
+        if t < freeze_cutoff and calendar_weekday_idx(start_dt, t) in (0, 6)
+    )
+    allowed_higher_wknd = max(max_wknd_work, higher_locked_wknd)
     week_wknd_worked = sum(
         higher_worked[t]
         for t in week_days
         if calendar_weekday_idx(start_dt, t) in (0, 6)
     )
+
+    lower_wknd_off_req = max(0, min(2, int(lower.min_weekend_days_off)))
+    lower_max_wknd_work = 2 - lower_wknd_off_req
+    lower_locked_wknd = sum(
+        lower_locked_flags[t]
+        for t in week_days
+        if t < freeze_cutoff and calendar_weekday_idx(start_dt, t) in (0, 6)
+    )
+    allowed_lower_wknd = max(lower_max_wknd_work, lower_locked_wknd)
 
     high_is_2crew_qual = _is_driver_two_person_qualified(higher, result=result)
     low_is_2crew_qual = _is_driver_two_person_qualified(lower, result=result)
@@ -1105,7 +1186,7 @@ def _driver_could_take_extra_day_in_week(
     for t in week_days:
         if t < freeze_cutoff:
             continue
-        if higher_worked[t] == 1:
+        if higher_worked[t] == 1 or lower_worked[t] == 0:
             continue
         low_entry = result.driver_lookup.get((lower.name, t), ("OFF", "—"))
         if not is_worked_driver_lookup_entry(low_entry):
@@ -1141,12 +1222,16 @@ def _driver_could_take_extra_day_in_week(
         wkday = calendar_weekday_idx(start_dt, t)
         if wkday not in higher_avail or t in higher_unavail:
             continue
-        if wknd_off_req > 0 and wkday in (0, 6) and week_wknd_worked >= max_wknd_work:
+        if (
+            wknd_off_req > 0
+            and wkday in (0, 6)
+            and week_wknd_worked >= allowed_higher_wknd
+        ):
             continue
-        # Check 6-day consecutive limit (including prior cycle streak)
+        # Check recipient 6-day consecutive limit (including prior cycle streak)
         trial = list(higher_worked)
         trial[t] = 1
-        streak = prior_streak
+        streak = eff_higher_streak
         exceeds_6 = False
         for d_t in range(num_days):
             if trial[d_t] == 1:
@@ -1158,18 +1243,39 @@ def _driver_could_take_extra_day_in_week(
                 streak = 0
         if exceeds_6:
             continue
-        if higher.require_consecutive_days:
-            rec_yest = 1 if prior_streak > 0 else 0
-            if (
-                _violates_no_gaps_block_limit(
-                    trial,
-                    num_days=num_days,
-                    freeze_cutoff=freeze_cutoff,
-                    worked_yesterday=rec_yest,
-                    locked_flags=higher_worked,
-                )
-                is not None
-            ):
+        if higher.require_consecutive_days and (
+            _violates_no_gaps_block_limit(
+                trial,
+                num_days=num_days,
+                freeze_cutoff=freeze_cutoff,
+                worked_yesterday=higher_worked_yest,
+                locked_flags=higher_locked_flags,
+            )
+            is not None
+        ):
+            continue
+
+        # Donor (`lower`) hard-requirement feasibility after giving up unlocked day `t` (`F-11` / `R-5`)
+        trial_donor = list(lower_worked)
+        trial_donor[t] = 0
+        if lower.require_consecutive_days and (
+            _violates_no_gaps_block_limit(
+                trial_donor,
+                num_days=num_days,
+                freeze_cutoff=freeze_cutoff,
+                worked_yesterday=lower_worked_yest,
+                locked_flags=lower_locked_flags,
+            )
+            is not None
+        ):
+            continue
+        if lower_wknd_off_req > 0:
+            donor_wknd_after = sum(
+                trial_donor[wt]
+                for wt in week_days
+                if calendar_weekday_idx(start_dt, wt) in (0, 6)
+            )
+            if donor_wknd_after > allowed_lower_wknd:
                 continue
         return True
     return False
@@ -1247,7 +1353,20 @@ def audit_ranking_and_attendance_compliance(
             if cnt < smin_req:
                 soft_min_shortfall += smin_req - cnt
 
-    # Same-shift, same-week rank inversion audit
+    eff_locked_for_audit = (
+        locked_state
+        if locked_state is not None
+        else extract_locked_cycle_state(
+            lock_source=None,
+            fleet=result.fleet,
+            drivers=result.driver_profiles,
+            num_days=num_days,
+            freeze_before_day_idx=freeze_cutoff,
+            cycle_dates=result.cycle_dates,
+        )
+    )
+
+    # Same-shift, same-week Tier 2 spillover & rank inversion audit (`D-013a`, `D-013c`, `F-11`)
     for s in ("Morning", "Afternoon"):
         shift_drvs = [d for d in active_regulars if d.shift_type == s]
         ranked_pairs: list[tuple[DriverProfile, DriverRankingSnapshot]] = []
@@ -1266,65 +1385,180 @@ def audit_ranking_and_attendance_compliance(
             week_ranges.append((2, range(7, num_days)))
 
         for wk_num, wk_range in week_ranges:
+            cnt_by_drv: dict[str, int] = {}
+            locked_by_drv: dict[str, int] = {}
+            usable_cap_by_drv: dict[str, int] = {}
+            eff_max_by_drv: dict[str, int] = {}
+            soft_cap_by_drv: dict[str, int] = {}
+            prior_streak_by_drv: dict[str, int] = {}
+
+            for d_item, snap_item in ranked_pairs:
+                d_cnt = weekly_counts.get(d_item.name, (0, 0, 0))[wk_num - 1]
+                d_locked = int(
+                    (
+                        eff_locked_for_audit.locked_w1_counts
+                        if wk_num == 1
+                        else eff_locked_for_audit.locked_w2_counts
+                    ).get(d_item.name, 0)
+                )
+                d_usable = d_locked + _compute_weekly_usable_unlocked_days(
+                    drv=d_item,
+                    week_days=wk_range,
+                    freeze_cutoff=freeze_cutoff,
+                    fleet=result.fleet,
+                    locked_state=eff_locked_for_audit,
+                    cycle_dates=result.cycle_dates,
+                )
+                b_max = max(0, int(d_item.max_wkly))
+                h_min = max(0, min(b_max, int(snap_item.hard_min_wkly)))
+                e_min = max(h_min, min(b_max, int(snap_item.eff_min_wkly)))
+                e_max = max(e_min, min(b_max, int(snap_item.eff_max_wkly)))
+                cnt_by_drv[d_item.name] = d_cnt
+                locked_by_drv[d_item.name] = d_locked
+                usable_cap_by_drv[d_item.name] = d_usable
+                eff_max_by_drv[d_item.name] = e_max
+                soft_cap_by_drv[d_item.name] = max(e_max, d_locked)
+                prior_streak_by_drv[d_item.name] = int(
+                    eff_locked_for_audit.prior_cycle_trailing_streak.get(d_item.name, 0)
+                )
+
+            emitted_pairs: set[tuple[str, str]] = set()
+
+            # 1. F-11 (D-013a Tier 1 > Tier 2 spillover): Any Tier 2 spilling over `max(eff_max_wkly, locked)`
+            #    while ANY Tier 1 driver (regardless of manual rank pin or `t1_cnt >= t2_cnt`) has headroom
+            #    below `min(t1.max_wkly, t1.eff_max_wkly)` and can feasibly take one of Tier 2's unlocked days.
+            for t2_d, t2_snap in ranked_pairs:
+                if t2_snap.tier != 2:
+                    continue
+                t2_cnt = cnt_by_drv[t2_d.name]
+                if t2_cnt <= soft_cap_by_drv[t2_d.name]:
+                    continue
+                for t1_d, t1_snap in ranked_pairs:
+                    if t1_snap.tier != 1:
+                        continue
+                    t1_cnt = cnt_by_drv[t1_d.name]
+                    t1_cap = min(max(0, int(t1_d.max_wkly)), eff_max_by_drv[t1_d.name])
+                    if t1_cnt >= t1_cap:
+                        continue
+                    t1_usable = usable_cap_by_drv[t1_d.name]
+                    sp_reason = ""
+                    if t1_cnt >= t1_usable:
+                        sp_reason = (
+                            f"{t1_d.name} at weekly usable cap "
+                            f"(usable={t1_usable}, eff_max={t1_snap.eff_max_wkly}, max={t1_d.max_wkly})"
+                        )
+                    elif not _driver_could_take_extra_day_in_week(
+                        result,
+                        t1_d,
+                        t2_d,
+                        wk_range,
+                        freeze_cutoff=freeze_cutoff,
+                        prior_streak=prior_streak_by_drv[t1_d.name],
+                        eff_locked=eff_locked_for_audit,
+                    ):
+                        sp_reason = (
+                            f"{t1_d.name} cannot feasibly cover {t2_d.name}'s unlocked shifts "
+                            "(availability, PTO, weekend rest, No Gaps, 6-day cap, or 2-crew qualification)"
+                        )
+                    inversions.append(
+                        RankInversionFinding(
+                            shift_type=s,
+                            week_num=wk_num,
+                            higher_driver=t1_d.name,
+                            higher_rank=t1_snap.final_shift_rank,
+                            higher_shifts=t1_cnt,
+                            lower_driver=t2_d.name,
+                            lower_rank=t2_snap.final_shift_rank,
+                            lower_shifts=t2_cnt,
+                            is_legitimate_exception=bool(sp_reason),
+                            exception_reason=sp_reason
+                            or (
+                                f"Illegitimate Tier 2 spillover: {t2_d.name} ({t2_cnt} > "
+                                f"eff_max={t2_snap.eff_max_wkly}) while Tier 1 {t1_d.name} "
+                                f"({t1_cnt} < cap={t1_cap}) has headroom"
+                            ),
+                        )
+                    )
+                    emitted_pairs.add((t1_d.name, t2_d.name))
+
+            # 2. F-11 (D-013a rank order among spilling Tier 2 drivers): Any lower-ranked Tier 2 spilling over
+            #    `max(eff_max_wkly, locked)` while a higher-ranked Tier 2 (even `t2_hi_cnt >= t2_lo_cnt`) has
+            #    headroom below `t2_hi.max_wkly` and can feasibly take that excess unlocked day.
+            for i in range(len(ranked_pairs)):
+                t2_hi_d, t2_hi_snap = ranked_pairs[i]
+                if t2_hi_snap.tier != 2:
+                    continue
+                t2_hi_cnt = cnt_by_drv[t2_hi_d.name]
+                t2_hi_max = max(0, int(t2_hi_d.max_wkly))
+                if t2_hi_cnt >= t2_hi_max:
+                    continue
+                for j in range(i + 1, len(ranked_pairs)):
+                    t2_lo_d, t2_lo_snap = ranked_pairs[j]
+                    if t2_lo_snap.tier != 2:
+                        continue
+                    t2_lo_cnt = cnt_by_drv[t2_lo_d.name]
+                    if t2_lo_cnt <= soft_cap_by_drv[t2_lo_d.name]:
+                        continue
+                    if (t2_hi_d.name, t2_lo_d.name) in emitted_pairs:
+                        continue
+                    t2_hi_usable = usable_cap_by_drv[t2_hi_d.name]
+                    t2_reason = ""
+                    if t2_hi_cnt >= t2_hi_usable:
+                        t2_reason = (
+                            f"{t2_hi_d.name} at weekly usable cap "
+                            f"(usable={t2_hi_usable}, max={t2_hi_max})"
+                        )
+                    elif not _driver_could_take_extra_day_in_week(
+                        result,
+                        t2_hi_d,
+                        t2_lo_d,
+                        wk_range,
+                        freeze_cutoff=freeze_cutoff,
+                        prior_streak=prior_streak_by_drv[t2_hi_d.name],
+                        eff_locked=eff_locked_for_audit,
+                    ):
+                        t2_reason = (
+                            f"{t2_hi_d.name} cannot feasibly cover {t2_lo_d.name}'s unlocked shifts "
+                            "(availability, PTO, weekend rest, No Gaps, 6-day cap, or 2-crew qualification)"
+                        )
+                    inversions.append(
+                        RankInversionFinding(
+                            shift_type=s,
+                            week_num=wk_num,
+                            higher_driver=t2_hi_d.name,
+                            higher_rank=t2_hi_snap.final_shift_rank,
+                            higher_shifts=t2_hi_cnt,
+                            lower_driver=t2_lo_d.name,
+                            lower_rank=t2_lo_snap.final_shift_rank,
+                            lower_shifts=t2_lo_cnt,
+                            is_legitimate_exception=bool(t2_reason),
+                            exception_reason=t2_reason
+                            or (
+                                f"Illegitimate Tier 2 spillover order: {t2_lo_d.name} "
+                                f"({t2_lo_cnt} > eff_max={t2_lo_snap.eff_max_wkly}) while "
+                                f"higher-ranked Tier 2 {t2_hi_d.name} ({t2_hi_cnt} < max={t2_hi_max}) has headroom"
+                            ),
+                        )
+                    )
+                    emitted_pairs.add((t2_hi_d.name, t2_lo_d.name))
+
+            # 3. Standard pairwise rank inversion audit (`l_cnt > h_cnt`) for remaining pairs
             for i in range(len(ranked_pairs)):
                 high_d, high_snap = ranked_pairs[i]
-                h_cnt = weekly_counts.get(high_d.name, (0, 0, 0))[wk_num - 1]
-                h_locked = (
-                    int(
-                        (
-                            locked_state.locked_w1_counts
-                            if wk_num == 1
-                            else locked_state.locked_w2_counts
-                        ).get(high_d.name, 0)
-                    )
-                    if locked_state is not None
-                    else 0
-                )
-                h_prior_streak = (
-                    int(locked_state.prior_cycle_trailing_streak.get(high_d.name, 0))
-                    if locked_state is not None
-                    else 0
-                )
+                h_cnt = cnt_by_drv[high_d.name]
+                h_locked = locked_by_drv[high_d.name]
+                h_prior_streak = prior_streak_by_drv[high_d.name]
+                h_usable_wk_cap = usable_cap_by_drv[high_d.name]
 
                 for j in range(i + 1, len(ranked_pairs)):
                     low_d, low_snap = ranked_pairs[j]
-                    l_cnt = weekly_counts.get(low_d.name, (0, 0, 0))[wk_num - 1]
+                    if (high_d.name, low_d.name) in emitted_pairs:
+                        continue
+                    l_cnt = cnt_by_drv[low_d.name]
                     if l_cnt <= h_cnt:
                         continue
-                    l_locked = (
-                        int(
-                            (
-                                locked_state.locked_w1_counts
-                                if wk_num == 1
-                                else locked_state.locked_w2_counts
-                            ).get(low_d.name, 0)
-                        )
-                        if locked_state is not None
-                        else 0
-                    )
+                    l_locked = locked_by_drv[low_d.name]
 
-                    # Classify whether a legitimate operational constraint explains l_cnt > h_cnt
-                    # First check day-placement-independent weekly usable capacity for higher driver
-                    eff_locked_for_audit = (
-                        locked_state
-                        if locked_state is not None
-                        else extract_locked_cycle_state(
-                            lock_source=None,
-                            fleet=result.fleet,
-                            drivers=result.driver_profiles,
-                            num_days=num_days,
-                            freeze_before_day_idx=freeze_cutoff,
-                            cycle_dates=result.cycle_dates,
-                        )
-                    )
-                    h_usable_wk_cap = h_locked + _compute_weekly_usable_unlocked_days(
-                        drv=high_d,
-                        week_days=wk_range,
-                        freeze_cutoff=freeze_cutoff,
-                        fleet=result.fleet,
-                        locked_state=eff_locked_for_audit,
-                        cycle_dates=result.cycle_dates,
-                    )
                     reason = ""
                     if h_cnt >= min(
                         high_d.max_wkly, high_snap.eff_max_wkly, h_usable_wk_cap
@@ -1353,10 +1587,11 @@ def audit_ranking_and_attendance_compliance(
                         wk_range,
                         freeze_cutoff=freeze_cutoff,
                         prior_streak=h_prior_streak,
+                        eff_locked=eff_locked_for_audit,
                     ):
                         reason = (
                             f"{high_d.name} cannot feasibly cover {low_d.name}'s unlocked shifts "
-                            "(availability, PTO, weekend rest, 6-day cap, or 2-crew qualification)"
+                            "(availability, PTO, weekend rest, No Gaps, 6-day cap, or 2-crew qualification)"
                         )
                     elif h_locked > 0 and h_cnt == h_locked:
                         reason = f"{high_d.name} constrained by locked days"
@@ -1695,13 +1930,29 @@ def verify_final_schedule_protection(
                 "Pass 2 fill-in solve was skipped due to exhausted time budget while open seats remained."
             )
 
-    # 2. Weekend rest protection (regulars + total)
+    # 2. Weekend rest protection (aggregate + per-driver, per-week non-regression across all active drivers, F-24 / R-5)
     base_wknd = compute_weekend_rest_slack(baseline, regular_only=True)
     cand_wknd = compute_weekend_rest_slack(candidate, regular_only=True)
     if cand_wknd > base_wknd:
         violations.append(
             f"Regular weekend rest regressed: candidate_slack={cand_wknd} > baseline_slack={base_wknd}"
         )
+    base_per_drv_wknd = audit_per_driver_weekly_weekend_slack(
+        baseline, locked_state=locked_state, regular_only=False
+    )
+    cand_per_drv_wknd = audit_per_driver_weekly_weekend_slack(
+        candidate, locked_state=locked_state, regular_only=False
+    )
+    for (drv_name, wk_num), (cand_hist, cand_new) in sorted(cand_per_drv_wknd.items()):
+        base_hist, base_new = base_per_drv_wknd.get((drv_name, wk_num), (0, 0))
+        cand_tot_slk = cand_hist + cand_new
+        base_tot_slk = base_hist + base_new
+        if cand_tot_slk > base_tot_slk or cand_new > base_new:
+            violations.append(
+                f"Per-driver weekend rest regressed for {drv_name} in W{wk_num}: "
+                f"candidate_slack={cand_tot_slk} (unlocked={cand_new}) > "
+                f"baseline_slack={base_tot_slk} (unlocked={base_new})"
+            )
 
     # 3. Amendment #3 — Exact individual regular driver weekly allocation protection
     base_counts = compute_driver_weekly_counts(baseline, regular_only=True)
@@ -1757,19 +2008,23 @@ def verify_final_schedule_protection(
             violations.append(
                 f"Hard weekly ceiling violations: {cand_rank_audit.hard_ceiling_violations}"
             )
+        base_illegit_keys = {
+            (b_inv.higher_driver, b_inv.lower_driver, b_inv.week_num)
+            for b_inv in base_rank_audit.illegitimate_inversions
+        }
         for inv in cand_rank_audit.illegitimate_inversions:
             base_h_cnt = base_counts.get(inv.higher_driver, (0, 0, 0))[inv.week_num - 1]
             base_l_cnt = base_counts.get(inv.lower_driver, (0, 0, 0))[inv.week_num - 1]
-            # Only flag as a NEW illegitimate inversion when candidate created or widened
-            # the shift-count gap relative to baseline (preserving identical baseline counts
-            # cannot introduce a new inversion even if weekday placements differ).
-            if (base_l_cnt <= base_h_cnt) or (
-                (inv.lower_shifts - inv.higher_shifts) > (base_l_cnt - base_h_cnt)
+            inv_key = (inv.higher_driver, inv.lower_driver, inv.week_num)
+            if (
+                (inv_key not in base_illegit_keys)
+                or ((inv.lower_shifts - inv.higher_shifts) > (base_l_cnt - base_h_cnt))
+                or (inv.lower_shifts > base_l_cnt)
             ):
                 new_illegit.append(inv)
                 violations.append(
                     f"New illegitimate rank inversion ({inv.shift_type} W{inv.week_num}): "
-                    f"#{inv.lower_rank} {inv.lower_driver} ({inv.lower_shifts}) > "
+                    f"#{inv.lower_rank} {inv.lower_driver} ({inv.lower_shifts}) vs "
                     f"#{inv.higher_rank} {inv.higher_driver} ({inv.higher_shifts})"
                 )
 
