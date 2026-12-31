@@ -1250,3 +1250,107 @@ def test_r7_usable_weekly_days_and_scaled_targets_clamp_no_gaps_blocks() -> None
         use_rank_priority_mode=True,
     )
     assert scaled_carry["FriMonRepeat"] == (8, 4, 4)
+
+
+def test_r7_monday_start_w2_nogaps_rejects_weekend_forbidden_prev_day_carryin() -> None:
+    """Verifier-2 Defect #1 (R-7): On a Monday-start cycle, W2 (`first_t=7`) never fabricates No-Gaps carry-in
+    from Sunday `prev_t=6` when `min_weekend_days_off` forbids working `prev_t=6` (either `max_wknd_work == 0`
+    or prior-week `locked_wknd >= max_wknd_work`).
+    """
+    from src.mid_cycle_freeze import _compute_weekly_usable_unlocked_days
+    from src.models import SolverConfig
+    from src.solver import solve_schedule
+
+    # Monday start: t=5 is Saturday (wkday=6), t=6 is Sunday (wkday=0), t=7 is Monday (wkday=1), t=9 is W2 Wednesday
+    mon_cd = CycleDateConfig(week1_start=date(2026, 11, 23), cycle_length_days=14)
+    fleet = [
+        VehicleSpec(vehicle_id="101", status="Active", shifts_per_day=1, crew_size=1)
+    ]
+
+    # Case A: `min_weekend_days_off=2` (`max_wknd_work=0`) + W2 Wed PTO (`unavailable_days=[9]`) + `require_consecutive_days=True`
+    # True W2 single-block capacity is 2 (`[7, 8]` Mon-Tue OR `[10, 11]` Thu-Fri; `t=12, 13` are W2 Sat/Sun forbidden!).
+    drv_no_wknd = _make_driver(
+        "MonStartNoWknd",
+        avail_weekdays=[0, 1, 2, 3, 4, 5, 6],
+        min_wkly=4,
+        max_wkly=5,
+        target_2wk=8,
+        target_w1=4,
+        target_w2=4,
+    )
+    drv_no_wknd.unavailable_days = [9]
+    drv_no_wknd.hard_min_wkly = 2
+    drv_no_wknd.min_weekend_days_off = 2
+    drv_no_wknd.require_consecutive_days = True
+
+    empty_locked = extract_locked_cycle_state(
+        None, fleet, [drv_no_wknd], 14, 0, cycle_dates=mon_cd
+    )
+    usable_w2_a = _compute_weekly_usable_unlocked_days(
+        drv=drv_no_wknd,
+        week_days=range(7, 14),
+        freeze_cutoff=0,
+        fleet=fleet,
+        locked_state=empty_locked,
+        cycle_dates=mon_cd,
+    )
+    assert usable_w2_a == 2
+
+    scaled_a = compute_crew_aware_scaled_targets(
+        fleet=fleet,
+        drivers=[drv_no_wknd],
+        veh_crew_sizes={"101": 1},
+        locked_state=empty_locked,
+        num_days=14,
+        cycle_dates=mon_cd,
+    )
+    assert scaled_a["MonStartNoWknd"][2] == 2
+
+    res_a = solve_schedule(
+        drivers=[drv_no_wknd],
+        fleet=fleet,
+        cycle_dates=mon_cd,
+        config=SolverConfig(time_limit_seconds=3.0, num_search_workers=1),
+    )
+    assert any(
+        "MonStartNoWknd" in note and "W2" in note
+        for note in res_a.requirement_shortfall_notes
+    )
+
+    # Case B: `min_weekend_days_off=1` (`max_wknd_work=1`) with Saturday `t=5` ALREADY locked worked (`freeze_before_day_idx=6`),
+    # so unlocked Sunday `prev_t=6` cannot be worked (`locked_wknd_prev_wk=1 >= max_wknd_work=1`)!
+    # In W2 (`7..13`), with `unavailable_days=[9, 12, 13]` (Wed + W2 weekend unavailable), max single block in W2 is 2 (`[7,8]` or `[10,11]`).
+    drv_sat_locked = _make_driver(
+        "MonStartSatLocked",
+        avail_weekdays=[0, 1, 2, 3, 4, 5, 6],
+        min_wkly=4,
+        max_wkly=5,
+        target_2wk=8,
+        target_w1=4,
+        target_w2=4,
+    )
+    drv_sat_locked.unavailable_days = [9, 12, 13]
+    drv_sat_locked.hard_min_wkly = 2
+    drv_sat_locked.min_weekend_days_off = 1
+    drv_sat_locked.require_consecutive_days = True
+
+    sat_grid = {(5, "101", "Morning"): "MonStartSatLocked"}
+    sat_lookup: dict[tuple[str, int], tuple[str, str]] = {
+        ("MonStartSatLocked", t): ("Morning", "101") if t == 5 else ("OFF", "—")
+        for t in range(14)
+    }
+    sat_prev = _make_schedule_result(
+        fleet, [drv_sat_locked], sat_grid, sat_lookup, cycle_dates=mon_cd
+    )
+    sat_locked = extract_locked_cycle_state(
+        sat_prev, fleet, [drv_sat_locked], 14, 6, cycle_dates=mon_cd
+    )
+    usable_w2_b = _compute_weekly_usable_unlocked_days(
+        drv=drv_sat_locked,
+        week_days=range(7, 14),
+        freeze_cutoff=6,
+        fleet=fleet,
+        locked_state=sat_locked,
+        cycle_dates=mon_cd,
+    )
+    assert usable_w2_b == 2

@@ -587,7 +587,16 @@ def _compute_weekly_usable_unlocked_days(
                 possible_prev_states = [(1 if s_cnt > 0 else 0, s_cnt)]
             else:
                 possible_prev_states = [(0, 0)]
-                if _is_unlocked_day_eligible(prev_t):
+                prev_wknd_blocked = False
+                if wknd_off_req > 0 and _wkday(prev_t) in (0, 6):
+                    locked_wknd_prev_wk = sum(
+                        int(locked_state.locked_driver_work.get((drv.name, k), 0))
+                        for k in range(max(0, first_t - 7), first_t)
+                        if k < freeze_cutoff and _wkday(k) in (0, 6)
+                    )
+                    if max_wknd_work == 0 or locked_wknd_prev_wk >= max_wknd_work:
+                        prev_wknd_blocked = True
+                if not prev_wknd_blocked and _is_unlocked_day_eligible(prev_t):
                     min_enter = 1 + (pre_streak if prev_t == freeze_cutoff else 0)
                     if min_enter <= MAX_CONSECUTIVE_DAYS_LIMIT:
                         possible_prev_states.append((1, min_enter))

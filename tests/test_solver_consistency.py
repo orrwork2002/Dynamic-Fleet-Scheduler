@@ -4398,10 +4398,97 @@ def test_task8_r4_consistency_on_10_vs_9_seats_and_equal_coverage_rank_win(
         enable_schedule_consistency=True,
     )
 
-    # 1. 10 compliant seats vs 9: Active Morning demand on days 0..4 (W1: 5 seats) and 7..11 (W2: 5 seats) = 10 seats
-    #    (ground van on Fri/Sat via unavailable_days=[5,6,12,13] on all drivers so max possible seats = 10).
-    #    Rank #1 has No Gaps + Tue blackout (can only cover [0,1] = 2 OR [3,4] = 2 per week -> max 4/2wk);
-    #    Rank #2 is available all 5 days [0..4] with max_wkly=3 (up to 6/2wk). Together 4 + 6 = 10 compliant seats!
+    # 1. Genuine 10-vs-9 compliant coverage trade-off (`TopRank1` vs `BlockRank2` under `enable_schedule_consistency=True`):
+    #    5-day cycle (Sun..Thu = 5 Morning + 5 Afternoon = 10 seats). Only `BlockRank2` (`require_consecutive_days=True`,
+    #    `avail=[0, 1, 2, 3]`) can cover days 0 AND 3; covering both in 1 unbroken block requires `BlockRank2` to work `[0, 1, 2, 3]`,
+    #    leaving Rank #1 `TopRank1` (`avail=[1, 2]`) with 0 shifts -> 10 compliant seats! Giving `TopRank1` `[1, 2]` breaks
+    #    `BlockRank2`'s block and drops total coverage to 9 seats — 10 compliant seats MUST beat 9 even under consistency ON!
+    fleet_2s = [
+        VehicleSpec(vehicle_id="101", status="Active", shifts_per_day=2, crew_size=1)
+    ]
+    cd_5d = CycleDateConfig(week1_start=date(2026, 11, 22), cycle_length_days=5)
+    top_r1 = DriverProfile(
+        name="TopRank1",
+        shift_type="Morning",
+        status="Active",
+        avail_days_per_wk=2,
+        min_wkly=2,
+        max_wkly=2,
+        hard_min_wkly=2,
+        target_2wk=2,
+        target_w1=2,
+        target_w2=0,
+        available_weekdays=[1, 2],
+    )
+    blk_r2 = DriverProfile(
+        name="BlockRank2",
+        shift_type="Morning",
+        status="Active",
+        avail_days_per_wk=4,
+        min_wkly=3,
+        max_wkly=4,
+        hard_min_wkly=2,
+        target_2wk=4,
+        target_w1=4,
+        target_w2=0,
+        available_weekdays=[0, 1, 2, 3],
+        require_consecutive_days=True,
+    )
+    tail_r3 = DriverProfile(
+        name="TailRank3",
+        shift_type="Morning",
+        status="Active",
+        avail_days_per_wk=1,
+        min_wkly=1,
+        max_wkly=1,
+        hard_min_wkly=1,
+        target_2wk=1,
+        target_w1=1,
+        target_w2=0,
+        available_weekdays=[4],
+    )
+    pm_full = DriverProfile(
+        name="PmFull",
+        shift_type="Afternoon",
+        status="Active",
+        avail_days_per_wk=5,
+        min_wkly=5,
+        max_wkly=5,
+        hard_min_wkly=2,
+        target_2wk=5,
+        target_w1=5,
+        target_w2=0,
+        available_weekdays=[0, 1, 2, 3, 4],
+    )
+    roster_10v9 = [top_r1, blk_r2, tail_r3, pm_full]
+    snaps_tradeoff = _make_rankings(
+        roster_10v9,
+        overrides=[
+            DriverRankOverride(
+                driver_name="TopRank1", manual_rank=1, override_reason="top"
+            ),
+            DriverRankOverride(
+                driver_name="BlockRank2", manual_rank=2, override_reason="second"
+            ),
+            DriverRankOverride(
+                driver_name="TailRank3", manual_rank=3, override_reason="third"
+            ),
+        ],
+    )
+    res_tradeoff = solve_schedule(
+        drivers=roster_10v9,
+        fleet=fleet_2s,
+        cycle_dates=cd_5d,
+        config=cfg,
+        ranking_snapshots=snaps_tradeoff,
+    )
+    assert is_solution_status(res_tradeoff.status)
+    assert len(res_tradeoff.assignments) == 10
+    cnts_tradeoff = compute_driver_weekly_counts(res_tradeoff, regular_only=True)
+    assert cnts_tradeoff["BlockRank2"] == (4, 0, 4)
+    assert cnts_tradeoff["TopRank1"] == (0, 0, 0)
+
+    # Also verify 14-day restricted No-Gaps + flex pair fills 10 seats cleanly:
     d_r1 = DriverProfile(
         name="Rank1Restricted",
         shift_type="Morning",
@@ -4834,3 +4921,121 @@ def test_task9_f06_mid_cycle_w2_freeze_with_locked_w1_weekend_slack_enforces_zer
         if d.name != "Reg1":
             assert wk_audit[(d.name, 1)] == (0, 0)
             assert wk_audit[(d.name, 2)] == (0, 0)
+
+
+def test_verifier2_stage3_hint_map_feasibility_guard_and_vf_budget_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verifier-2 Defect #3 (Task 8 / R-4):
+    1. `_solve_rank_priority_lexicographic` rejects `stage3_hint_map` when it violates locked Stage 1 `best_unfilled`
+       or Stage 2 `best_wknd` bounds, falling back to `best_solver`'s guaranteed-feasible hints.
+    2. `vf_s1` sub-solves in `_solve_existing_pipeline` clamp their time limits to remaining `pipeline_time_budget`.
+    """
+    from src.solver import _solve_rank_priority_lexicographic
+
+    # 1A. Infeasible `stage3_hint_map` on `unfilled_vars` (`u=1 > best_unfilled=0`) must NOT overwrite Stage 1 `u=0` hint!
+    m = cp_model.CpModel()
+    x_v = m.new_bool_var("x_v")
+    u_v = m.new_bool_var("u_v")
+    w_slk = m.new_int_var(0, 1, "w_slk")
+    m.add(x_v + u_v == 1)
+
+    recorded_s3_hints: list[dict[str, int]] = []
+    orig_clear = m.clear_hints
+    orig_add_hint = m.add_hint
+    cur_hints: dict[str, int] = {}
+
+    def _spy_clear() -> None:
+        cur_hints.clear()
+        recorded_s3_hints.append(cur_hints)
+        orig_clear()
+
+    def _spy_add_hint(var: cp_model.IntVar, val: int) -> None:
+        cur_hints[var.Name()] = int(val)
+        orig_add_hint(var, val)
+
+    monkeypatch.setattr(m, "clear_hints", _spy_clear)
+    monkeypatch.setattr(m, "add_hint", _spy_add_hint)
+
+    st_code, _slv = _solve_rank_priority_lexicographic(
+        m,
+        unfilled_vars=[u_v],
+        wknd_slack_vars=[w_slk],
+        lower_terms=[x_v * 10],
+        hint_vars=[x_v, u_v, w_slk],
+        total_time_budget=1.0,
+        effective_workers=1,
+        stage3_hint_map={x_v: 0, u_v: 1, w_slk: 0},  # Violates u_v <= 0!
+    )
+    assert st_code == cp_model.OPTIMAL
+    assert recorded_s3_hints, "Expected Stage 3 to populate hints"
+    assert recorded_s3_hints[-1]["u_v"] == 0
+    assert recorded_s3_hints[-1]["x_v"] == 1
+
+    # 1B. Infeasible `stage3_hint_map` on `wknd_slack_vars` (`w_slk=1 > best_wknd=0`) must also be rejected!
+    m2 = cp_model.CpModel()
+    x2 = m2.new_bool_var("x2")
+    u2 = m2.new_bool_var("u2")
+    w2 = m2.new_int_var(0, 1, "w2")
+    m2.add(x2 + u2 == 1)
+    cur_hints2: dict[str, int] = {}
+    orig_clear2 = m2.clear_hints
+    orig_add2 = m2.add_hint
+
+    def _spy_clear2() -> None:
+        cur_hints2.clear()
+        orig_clear2()
+
+    def _spy_add2(var: cp_model.IntVar, val: int) -> None:
+        cur_hints2[var.Name()] = int(val)
+        orig_add2(var, val)
+
+    monkeypatch.setattr(m2, "clear_hints", _spy_clear2)
+    monkeypatch.setattr(m2, "add_hint", _spy_add2)
+
+    st2, _ = _solve_rank_priority_lexicographic(
+        m2,
+        unfilled_vars=[u2],
+        wknd_slack_vars=[w2],
+        lower_terms=[x2 * 10],
+        hint_vars=[x2, u2, w2],
+        total_time_budget=1.0,
+        effective_workers=1,
+        stage3_hint_map={x2: 1, u2: 0, w2: 1},  # Violates w2 <= 0!
+    )
+    assert st2 == cp_model.OPTIMAL
+    assert cur_hints2["w2"] == 0
+
+    # 2. Tight `time_limit_seconds=1.0` budget on `has_hard_rest_or_nogaps` fixture: `vf_s1` sub-solves must scale to
+    #    <= 35% of `pipeline_time_budget` (`<= 0.35s` total, never the old unguarded `0.15 + 0.18 + 0.25 = 0.58s` floor)!
+    fleet, drivers, snaps, cd = _task8_two_shift_fixture()
+    drivers[0].min_weekend_days_off = 1
+    observed_vf_limits: list[float] = []
+    orig_solve = cp_model.CpSolver.Solve
+
+    def _spy_cp_solve(
+        self: cp_model.CpSolver, model: cp_model.CpModel, *a: Any, **kw: Any
+    ) -> Any:
+        p_vars = model.Proto().variables
+        vnames = [p_vars[i].name for i in range(min(4, len(p_vars)))]
+        if any(n.startswith(("vf_", "c1_x_")) for n in vnames):
+            observed_vf_limits.append(float(self.parameters.max_time_in_seconds))
+        return orig_solve(self, model, *a, **kw)
+
+    monkeypatch.setattr(cp_model.CpSolver, "Solve", _spy_cp_solve)
+    solve_schedule(
+        drivers=drivers,
+        fleet=fleet,
+        cycle_dates=cd,
+        config=SolverConfig(
+            time_limit_seconds=1.0,
+            num_search_workers=1,
+            use_rank_priority_mode=True,
+            enable_schedule_consistency=False,
+        ),
+        ranking_snapshots=snaps,
+    )
+    assert observed_vf_limits
+    assert sum(observed_vf_limits) <= 0.35 + 1e-9, (
+        f"Expected total vf_s1 warm-start sub-solve limits <= 0.35s on 1.0s budget, got {observed_vf_limits}"
+    )

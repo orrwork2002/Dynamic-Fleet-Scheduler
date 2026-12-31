@@ -947,15 +947,16 @@ def compute_requirement_limited_shortfalls(
     if not is_solution_status(result.status):
         return ()
     num_days = int(result.cycle_dates.cycle_length_days)
+    eff_freeze = max(0, int(result.config.freeze_before_day_idx))
     eff_locked = (
         locked_state
         if locked_state is not None
         else extract_locked_cycle_state(
-            lock_source=None,
+            lock_source=result if eff_freeze > 0 else None,
             fleet=result.fleet,
             drivers=result.driver_profiles,
             num_days=num_days,
-            freeze_before_day_idx=0,
+            freeze_before_day_idx=eff_freeze,
             cycle_dates=result.cycle_dates,
         )
     )
@@ -1290,11 +1291,20 @@ def audit_ranking_and_attendance_compliance(
     """Independently audits Tier 2 soft caps, Hard Floors, Soft Mins, ceilings, and rank order."""
     snap_lookup = _build_ranking_snapshot_lookup(ranking_snapshots)
     num_days = int(result.cycle_dates.cycle_length_days)
-    freeze_cutoff = (
-        locked_state.freeze_cutoff
+    eff_freeze = max(0, int(result.config.freeze_before_day_idx))
+    eff_locked_for_audit = (
+        locked_state
         if locked_state is not None
-        else max(0, int(result.config.freeze_before_day_idx))
+        else extract_locked_cycle_state(
+            lock_source=result if eff_freeze > 0 else None,
+            fleet=result.fleet,
+            drivers=result.driver_profiles,
+            num_days=num_days,
+            freeze_before_day_idx=eff_freeze,
+            cycle_dates=result.cycle_dates,
+        )
     )
+    freeze_cutoff = eff_locked_for_audit.freeze_cutoff
     weekly_counts = compute_driver_weekly_counts(result, regular_only=True)
 
     tier2_excess = 0
@@ -1315,16 +1325,8 @@ def audit_ranking_and_attendance_compliance(
             normalize_driver_name(drv.name).strip().lower()
         ) or snap_lookup.get(drv.name.strip().lower())
         w1, w2, _ = weekly_counts.get(drv.name, (0, 0, 0))
-        locked_w1 = (
-            int(locked_state.locked_w1_counts.get(drv.name, 0))
-            if locked_state is not None
-            else 0
-        )
-        locked_w2 = (
-            int(locked_state.locked_w2_counts.get(drv.name, 0))
-            if locked_state is not None
-            else 0
-        )
+        locked_w1 = int(eff_locked_for_audit.locked_w1_counts.get(drv.name, 0))
+        locked_w2 = int(eff_locked_for_audit.locked_w2_counts.get(drv.name, 0))
         base_max = max(0, int(drv.max_wkly))
         if snap is not None:
             hard_min = max(0, min(base_max, int(snap.hard_min_wkly)))
@@ -1352,19 +1354,6 @@ def audit_ranking_and_attendance_compliance(
             smin_req = min(eff_min, hard_ceil)
             if cnt < smin_req:
                 soft_min_shortfall += smin_req - cnt
-
-    eff_locked_for_audit = (
-        locked_state
-        if locked_state is not None
-        else extract_locked_cycle_state(
-            lock_source=None,
-            fleet=result.fleet,
-            drivers=result.driver_profiles,
-            num_days=num_days,
-            freeze_before_day_idx=freeze_cutoff,
-            cycle_dates=result.cycle_dates,
-        )
-    )
 
     # Same-shift, same-week Tier 2 spillover & rank inversion audit (`D-013a`, `D-013c`, `F-11`)
     for s in ("Morning", "Afternoon"):

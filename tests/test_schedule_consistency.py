@@ -42,6 +42,7 @@ from src.schedule_consistency import (
     compute_consistency_comparison,
     compute_coverage_snapshot,
     compute_driver_weekly_counts,
+    compute_requirement_limited_shortfalls,
     compute_weekend_rest_slack,
     is_solution_status,
     is_valid_historical_reference_schedule,
@@ -1555,3 +1556,88 @@ def test_task9_f11_tier2_spillover_against_tier1_and_higher_tier2_and_donor_noga
     )
     audit_4 = audit_ranking_and_attendance_compliance(res_4, snaps_1)
     assert audit_4.illegitimate_inversions == ()
+
+
+def test_r7_r5_omitted_locked_state_derives_freeze_from_result_config() -> None:
+    """Verifier-2 Defect #2 (R-5, R-7): Calling `audit_ranking_and_attendance_compliance` or
+    `compute_requirement_limited_shortfalls` with `locked_state=None` on a frozen `ScheduleResult`
+    (`config.freeze_before_day_idx > 0`) honors the frozen prefix instead of wiping `freeze_cutoff` to `0`.
+    """
+    start_dt = date(2026, 11, 8)
+    fleet = [
+        VehicleSpec(vehicle_id="101", status="Active"),
+        VehicleSpec(vehicle_id="102", status="Active"),
+    ]
+    d_locked_t2 = DriverProfile(
+        name="LockedT2",
+        shift_type="Morning",
+        status="Active",
+        avail_days_per_wk=7,
+        min_wkly=3,
+        max_wkly=5,
+        hard_min_wkly=2,
+        target_2wk=8,
+        target_w1=4,
+        target_w2=4,
+        available_weekdays=[0, 1, 2, 3, 4, 5, 6],
+    )
+    d_nogaps_frz = DriverProfile(
+        name="NoGapsFrozen",
+        shift_type="Morning",
+        status="Active",
+        avail_days_per_wk=7,
+        min_wkly=4,
+        max_wkly=5,
+        hard_min_wkly=2,
+        target_2wk=8,
+        target_w1=4,
+        target_w2=4,
+        available_weekdays=[0, 1, 2, 3, 4, 5, 6],
+        require_consecutive_days=True,
+    )
+    drivers = [d_locked_t2, d_nogaps_frz]
+    att = {
+        "LockedT2": DriverAttendanceSummary(
+            driver_name="LockedT2", total_scheduled_shifts=16, unexcused_callouts=8
+        ),
+        "NoGapsFrozen": DriverAttendanceSummary(
+            driver_name="NoGapsFrozen", total_scheduled_shifts=16, unexcused_callouts=0
+        ),
+    }
+    snaps = evaluate_driver_rankings(
+        drivers,
+        attendance_by_driver=att,
+        metrics=get_default_builtin_metrics(),
+        policy=RankingPolicyConfig(),
+    )
+    assert snaps["LockedT2"].tier == 2 and snaps["LockedT2"].eff_max_wkly == 2
+
+    # Frozen prefix `0..3` (`freeze_before_day_idx=4`):
+    # - LockedT2 worked days 0, 1, 2 (3 locked shifts > eff_max=2, 0 unlocked shifts -> tier2_excess MUST be 0!)
+    # - NoGapsFrozen worked days 0 and 2 (2 separated locked starts, day 3 OFF -> unlocked days 4..6 cannot start a 3rd block -> W1 cap=2 < 4!)
+    frozen_grid = {
+        (0, "101", "Morning"): "LockedT2",
+        (1, "101", "Morning"): "LockedT2",
+        (2, "101", "Morning"): "LockedT2",
+        (0, "102", "Morning"): "NoGapsFrozen",
+        (2, "102", "Morning"): "NoGapsFrozen",
+        (7, "102", "Morning"): "NoGapsFrozen",
+        (8, "102", "Morning"): "NoGapsFrozen",
+        (9, "102", "Morning"): "NoGapsFrozen",
+        (10, "102", "Morning"): "NoGapsFrozen",
+        (7, "101", "Morning"): "LockedT2",
+        (8, "101", "Morning"): "LockedT2",
+    }
+    frozen_res = _make_simple_schedule(
+        start_dt,
+        drivers=drivers,
+        fleet=fleet,
+        grid=frozen_grid,
+        config=SolverConfig(freeze_before_day_idx=4),
+    )
+
+    audit_no_arg = audit_ranking_and_attendance_compliance(frozen_res, snaps)
+    assert audit_no_arg.tier2_excess == 0
+
+    shortfalls_no_arg = compute_requirement_limited_shortfalls(frozen_res)
+    assert any("NoGapsFrozen" in n and "W1" in n for n in shortfalls_no_arg)
