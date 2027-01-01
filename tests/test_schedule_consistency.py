@@ -8,6 +8,7 @@ from typing import Any, Self
 
 import pandas as pd
 import pytest
+from ortools.sat.python import cp_model
 
 from src.auth import AuthContext
 from src.default_data import generate_synthetic_drivers, generate_synthetic_fleet
@@ -1825,3 +1826,135 @@ def test_task11_r9_f25_separate_threshold_and_raw_grid_requirement_diagnostics()
     assert cmp.weekend_unlocked_shortfalls_proposed == 1
     assert len(cmp.weekend_unlocked_shortfalls) == 1
     assert "BlockDrv" in cmp.weekend_unlocked_shortfalls[0]
+
+
+@pytest.mark.parametrize(
+    "injected_p2_status",
+    [
+        cp_model.UNKNOWN,
+        cp_model.INFEASIBLE,
+        cp_model.MODEL_INVALID,
+    ],
+)
+def test_task13_pass2_fill_in_error_preserves_pass1_without_optimal_and_protection_catches_regression(
+    monkeypatch: pytest.MonkeyPatch,
+    injected_p2_status: Any,
+) -> None:
+    """Task 13 (R-6): When Pass 2 Fill-In CP-SAT returns UNKNOWN, INFEASIBLE, or MODEL_INVALID,
+    Pass 1 assignments are preserved cleanly without claiming OPTIMAL, and
+    `verify_final_schedule_protection` catches any resulting post-Pass-2 coverage regression.
+    """
+    from src.solver import solve_schedule
+
+    fleet = [VehicleSpec(vehicle_id="101", status="Active", crew_size=1)]
+    drivers = [
+        DriverProfile(
+            name="RegAM",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=3,
+            min_wkly=3,
+            max_wkly=3,
+            hard_min_wkly=0,
+            target_2wk=6,
+            target_w1=3,
+            target_w2=3,
+            available_weekdays=[0, 1, 2],
+        ),
+        DriverProfile(
+            name="FillAM",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=4,
+            min_wkly=0,
+            max_wkly=4,
+            hard_min_wkly=0,
+            target_2wk=0,
+            target_w1=0,
+            target_w2=0,
+            available_weekdays=[3, 4, 5, 6],
+            is_fill_in=True,
+        ),
+        DriverProfile(
+            name="RegPM",
+            shift_type="Afternoon",
+            status="Active",
+            avail_days_per_wk=5,
+            min_wkly=5,
+            max_wkly=5,
+            hard_min_wkly=0,
+            target_2wk=10,
+            target_w1=5,
+            target_w2=5,
+            available_weekdays=[0, 1, 2, 3, 4],
+        ),
+    ]
+    cd = CycleDateConfig(week1_start=date(2026, 11, 8))
+    cfg = SolverConfig(
+        time_limit_seconds=4.0,
+        num_search_workers=1,
+        use_rank_priority_mode=False,
+        enable_schedule_consistency=False,
+    )
+
+    # First run clean baseline where Pass 2 Fill-In fills RegAM's 8 remaining Morning seats
+    baseline_clean = solve_schedule(
+        drivers=drivers, fleet=fleet, cycle_dates=cd, config=cfg
+    )
+    assert baseline_clean.status.startswith("OPTIMAL")
+    clean_fill_count = sum(
+        1 for occ in baseline_clean.grid_lookup.values() if occ == "FillAM"
+    )
+    assert clean_fill_count == 8
+
+    # Now inject Pass 2 CP-SAT failure (`UNKNOWN` / `INFEASIBLE` / `MODEL_INVALID`)
+    # while keeping Pass 1 untouched (Pass 2 is the 2nd CpSolver.Solve call in Fair-Share mode).
+    orig_solve = cp_model.CpSolver.Solve
+    call_counter = {"n": 0}
+
+    def _fail_second_solve(self: Any, model: Any, *args: Any, **kwargs: Any) -> Any:
+        call_counter["n"] += 1
+        if call_counter["n"] == 2:
+            return injected_p2_status
+        return orig_solve(self, model, *args, **kwargs)
+
+    monkeypatch.setattr(cp_model.CpSolver, "Solve", _fail_second_solve)
+    res_p2_err = solve_schedule(
+        drivers=drivers, fleet=fleet, cycle_dates=cd, config=cfg
+    )
+
+    # 1. Pass 1 assignments (RegAM's 6 shifts + RegPM's 10 shifts) are preserved cleanly
+    reg_am_days = [
+        t
+        for t in range(14)
+        if res_p2_err.grid_lookup.get((t, "101", "Morning")) == "RegAM"
+    ]
+    reg_pm_days = [
+        t
+        for t in range(14)
+        if res_p2_err.grid_lookup.get((t, "101", "Afternoon")) == "RegPM"
+    ]
+    assert len(reg_am_days) == 6
+    assert len(reg_pm_days) == 10
+    assert all(occ != "FillAM" for occ in res_p2_err.grid_lookup.values()), (
+        "Failed Pass 2 must not assign FillAM"
+    )
+    assert sum(
+        1 for occ in res_p2_err.grid_lookup.values() if occ == OPEN_SHIFT_LABEL
+    ) > sum(1 for occ in baseline_clean.grid_lookup.values() if occ == OPEN_SHIFT_LABEL)
+    # 2. Must NOT claim OPTIMAL when Pass 2 failed
+    assert not res_p2_err.status.startswith("OPTIMAL"), (
+        f"Failed Pass 2 ({injected_p2_status}) must not claim OPTIMAL, got {res_p2_err.status!r}"
+    )
+    # 3. `verify_final_schedule_protection` catches the Pass 2 coverage regression!
+    ver = verify_final_schedule_protection(
+        res_p2_err,
+        baseline_clean,
+        ranking_snapshots=None,
+        locked_state=None,
+        enforce_baseline_allocation_parity=True,
+    )
+    assert ver.passed is False
+    assert any(
+        "open seat" in v.lower() or "coverage" in v.lower() for v in ver.violations
+    )

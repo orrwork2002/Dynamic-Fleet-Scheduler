@@ -113,6 +113,7 @@ def _solve_rank_priority_lexicographic(
     stage1_optimal_out: list[bool] | None = None,
     stage3_succeeded_out: list[bool] | None = None,
     stage3_hint_map: Mapping[cp_model.IntVar, int] | None = None,
+    random_seed: int | None = None,
 ) -> tuple[int, cp_model.CpSolver]:
     """Enforces D-013a schedule-wide priority via staged lexicographic CP-SAT optimization.
 
@@ -159,7 +160,11 @@ def _solve_rank_priority_lexicographic(
         slv.parameters.max_time_in_seconds = time_limit
         slv.parameters.num_search_workers = effective_workers
         do_interleave = use_interleave if interleave is None else interleave
-        if do_interleave:
+        if random_seed is not None:
+            slv.parameters.random_seed = int(random_seed)
+            if do_interleave and effective_workers > 1:
+                slv.parameters.interleave_search = True
+        elif do_interleave:
             slv.parameters.random_seed = 42
             slv.parameters.interleave_search = True
         return slv
@@ -483,6 +488,7 @@ class FleetScheduleSolver:
         consistency_reference_blocks: Sequence[ScheduleResult] | None = None,
         ranking_policy_disabled: bool = False,
         ranking_load_error: str | None = None,
+        random_seed: int | None = None,
     ):
         raw_fleet = (
             list(fleet)
@@ -538,6 +544,9 @@ class FleetScheduleSolver:
         self.ranking_policy_disabled: bool = bool(ranking_policy_disabled)
         self.ranking_load_error: str | None = (
             str(ranking_load_error) if ranking_load_error else None
+        )
+        self.random_seed: int | None = (
+            int(random_seed) if random_seed is not None else None
         )
         self.last_consistency_diagnostics: ConsistencySolveDiagnostics | None = None
 
@@ -1512,6 +1521,10 @@ class FleetScheduleSolver:
                 0.05, float(pass2_time_budget)
             )
             cp_solver2.parameters.num_search_workers = effective_workers
+            if self.random_seed is not None:
+                cp_solver2.parameters.random_seed = int(self.random_seed)
+                if effective_workers > 1:
+                    cp_solver2.parameters.interleave_search = True
             p2_status = cp_solver2.Solve(model2)
 
             if p2_status in (cp_model.OPTIMAL, cp_model.FEASIBLE):
@@ -2244,7 +2257,9 @@ class FleetScheduleSolver:
                             max(0.05, pipeline_time_budget * 0.12),
                         )
                         vf_solver.parameters.num_search_workers = 1
-                        if effective_workers > 1:
+                        if self.random_seed is not None:
+                            vf_solver.parameters.random_seed = int(self.random_seed)
+                        elif effective_workers > 1:
                             vf_solver.parameters.random_seed = 42
                         if cp_model.CpSolver.Solve is _ORIG_CP_SOLVER_SOLVE:
                             vf_status = int(
@@ -2418,7 +2433,13 @@ class FleetScheduleSolver:
                                 vf_solver3.parameters.num_search_workers = (
                                     effective_workers
                                 )
-                                if effective_workers > 1:
+                                if self.random_seed is not None:
+                                    vf_solver3.parameters.random_seed = int(
+                                        self.random_seed
+                                    )
+                                    if effective_workers > 1:
+                                        vf_solver3.parameters.interleave_search = True
+                                elif effective_workers > 1:
                                     vf_solver3.parameters.random_seed = 42
                                     vf_solver3.parameters.interleave_search = True
                                 vf_st3 = int(vf_solver3.Solve(vf_s1.model))
@@ -2539,6 +2560,7 @@ class FleetScheduleSolver:
                     stage1_optimal_out=s1_opt_flag,
                     stage3_succeeded_out=s3_ok_flag,
                     stage3_hint_map=s3_ranked_hints if s3_ranked_hints else None,
+                    random_seed=self.random_seed,
                 )
                 stage3_succeeded = bool(s3_ok_flag and s3_ok_flag[0])
             else:
@@ -2549,6 +2571,10 @@ class FleetScheduleSolver:
                     pass1_time_budget - (time.perf_counter() - t_pipe_start),
                 )
                 cp_solver.parameters.num_search_workers = effective_workers
+                if self.random_seed is not None:
+                    cp_solver.parameters.random_seed = int(self.random_seed)
+                    if effective_workers > 1:
+                        cp_solver.parameters.interleave_search = True
                 solve_status = int(cp_solver.Solve(model))
                 s1_opt_flag.append(solve_status == cp_model.OPTIMAL)
                 stage3_succeeded = solve_status in (cp_model.OPTIMAL, cp_model.FEASIBLE)
@@ -2819,6 +2845,7 @@ def solve_schedule(
     ranking_snapshots: Mapping[str, DriverRankingSnapshot] | None = None,
     consistency_reference_blocks: Sequence[ScheduleResult] | None = None,
     shadow_evaluation: bool = False,
+    random_seed: int | None = None,
 ) -> ScheduleResult:
     """
     Pure, headless CP-SAT solver entrypoint decoupled from Streamlit UI state.
@@ -2836,6 +2863,7 @@ def solve_schedule(
         preceding_published_block=preceding_published_block,
         ranking_snapshots=ranking_snapshots,
         consistency_reference_blocks=consistency_reference_blocks,
+        random_seed=random_seed,
     ).solve(
         anchor_to_reference=anchor_to_reference,
         shadow_evaluation=shadow_evaluation,
@@ -2865,6 +2893,7 @@ def run_consistency_shadow_comparison(
     ranking_snapshots: Mapping[str, DriverRankingSnapshot] | None = None,
     anchor_to_reference: bool = False,
     auth_context: AuthContext | None = None,
+    random_seed: int | None = None,
 ) -> ConsistencyShadowComparisonBundle:
     """Manager-only read-only shadow comparison executing Existing vs. Proposed in isolated memory.
 
@@ -2892,6 +2921,7 @@ def run_consistency_shadow_comparison(
         preceding_published_block=preceding_published_block,
         ranking_snapshots=ranking_snapshots,
         consistency_reference_blocks=ref_list,
+        random_seed=random_seed,
     )
     shared_baseline_budget = compute_consistency_baseline_budget(
         max(1.0, float(config.time_limit_seconds))
@@ -2923,6 +2953,7 @@ def run_consistency_shadow_comparison(
         preceding_published_block=preceding_published_block,
         ranking_snapshots=ranking_snapshots,
         consistency_reference_blocks=ref_list,
+        random_seed=random_seed,
     )
     proposed_res = proposed_solver.solve(
         anchor_to_reference=anchor_to_reference,
