@@ -6677,3 +6677,161 @@ def test_high1_frozen_cross_cycle_7day_streak_blocks_unlocked_day_consistency_on
     assert not is_worked_driver_lookup_entry(
         res_on.driver_lookup.get(("StreakDrv", 2), ("OFF", "—"))
     )
+
+
+def test_high2_stage_3c1_conserves_2crew_open_seats_when_3c2_times_out(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """High #2: Stage 3C-1 must enforce per-(date, shift) max_open_2crew_by_ds so a
+    top-ranked 2-crew-qualified driver preferring a solo van ('101') cannot regress
+    2-crew coverage ('201') and trigger a spurious Step 6 fallback when Stage 3C-2
+    times out (UNKNOWN).
+    """
+    monkeypatch.setenv("SCHEDULE_CONSISTENCY_ENABLED", "true")
+    cd_c1 = CycleDateConfig(week1_start=date(2026, 11, 8), cycle_length_days=14)
+    cd_c2 = CycleDateConfig(week1_start=date(2026, 11, 22), cycle_length_days=14)
+    fleet = [
+        VehicleSpec(vehicle_id="201", status="Active", shifts_per_day=2, crew_size=2),
+        VehicleSpec(vehicle_id="101", status="Active", shifts_per_day=2, crew_size=1),
+    ]
+    drivers = [
+        DriverProfile(
+            name="TopQual",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=3,
+            min_wkly=2,
+            max_wkly=2,
+            hard_min_wkly=2,
+            target_2wk=4,
+            target_w1=2,
+            target_w2=2,
+            available_weekdays=[0, 1, 3],
+            preferred_vehicles=["101"],
+            two_person_qualified=True,
+        ),
+        DriverProfile(
+            name="OtherQual",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=3,
+            min_wkly=2,
+            max_wkly=2,
+            hard_min_wkly=2,
+            target_2wk=4,
+            target_w1=2,
+            target_w2=2,
+            available_weekdays=[1, 3, 4],
+            preferred_vehicles=[],
+            two_person_qualified=True,
+        ),
+        DriverProfile(
+            name="PM1",
+            shift_type="Afternoon",
+            status="Active",
+            avail_days_per_wk=6,
+            min_wkly=4,
+            max_wkly=5,
+            hard_min_wkly=0,
+            target_2wk=10,
+            target_w1=5,
+            target_w2=5,
+            available_weekdays=[0, 1, 2, 3, 4, 5, 6],
+            two_person_qualified=True,
+        ),
+        DriverProfile(
+            name="PM2",
+            shift_type="Afternoon",
+            status="Active",
+            avail_days_per_wk=6,
+            min_wkly=4,
+            max_wkly=5,
+            hard_min_wkly=0,
+            target_2wk=10,
+            target_w1=5,
+            target_w2=5,
+            available_weekdays=[0, 1, 2, 3, 4, 5, 6],
+            two_person_qualified=True,
+        ),
+    ]
+    snaps = _make_rankings(
+        drivers,
+        overrides=[
+            DriverRankOverride(
+                driver_name="TopQual", manual_rank=1, override_reason="rank1"
+            ),
+            DriverRankOverride(
+                driver_name="OtherQual", manual_rank=2, override_reason="rank2"
+            ),
+        ],
+    )
+
+    # Prior cycle C1: TopQual worked [0, 3] & [7, 10]; OtherQual worked [1, 4] & [8, 11].
+    # Baseline (without consistency) prefers consecutive [0, 1] for TopQual (on '101')
+    # and [3, 4] for OtherQual (on '201' -> open_2crew=1 on Day 3 & Day 10 Morning).
+    # Stage 3B swaps them back to [0, 3] (TopQual) and [1, 4] (OtherQual), putting
+    # TopQual alone on Day 3 & Day 10 Morning where open_2crew must stay <= 1.
+    c1_grid: dict[tuple[int, str, str], str] = {}
+    for w_off in (0, 7):
+        c1_grid[(w_off + 0, "101", "Morning")] = "TopQual"
+        c1_grid[(w_off + 3, "201", "Morning")] = "TopQual"
+        c1_grid[(w_off + 1, "201", "Morning")] = "OtherQual"
+        c1_grid[(w_off + 4, "201", "Morning")] = "OtherQual"
+    for t in range(14):
+        c1_grid[(t, "201", "Afternoon")] = "PM1" if t % 2 == 0 else "PM2"
+    prev_c1 = _build_result_from_grid(
+        c1_grid,
+        fleet=fleet,
+        drivers=drivers,
+        cd=cd_c1,
+        cfg=SolverConfig(time_limit_seconds=3.0),
+        status="OPTIMAL",
+    )
+
+    real_run_stage = sc_mod._run_cp_sat_stage
+
+    def _force_3c2_timeout(
+        stage_name: str,
+        model: cp_model.CpModel,
+        *,
+        time_limit_seconds: float,
+        num_search_workers: int,
+        random_seed: int = 42,
+    ) -> tuple[int, cp_model.CpSolver]:
+        if stage_name == "stage_3c2":
+            return int(cp_model.UNKNOWN), cp_model.CpSolver()
+        return real_run_stage(
+            stage_name,
+            model,
+            time_limit_seconds=time_limit_seconds,
+            num_search_workers=num_search_workers,
+            random_seed=random_seed,
+        )
+
+    monkeypatch.setattr(sc_mod, "_run_cp_sat_stage", _force_3c2_timeout)
+
+    res = solve_schedule(
+        drivers=drivers,
+        fleet=fleet,
+        cycle_dates=cd_c2,
+        config=SolverConfig(
+            time_limit_seconds=5.0,
+            num_search_workers=1,
+            use_rank_priority_mode=True,
+            enable_schedule_consistency=True,
+            weight_preferred_vehicle=12000,
+        ),
+        preceding_published_block=prev_c1,
+        consistency_reference_blocks=[prev_c1],
+        ranking_snapshots=snaps,
+        random_seed=42,
+    )
+    assert res.consistency_diagnostics is not None
+    assert res.consistency_diagnostics.stage3b_status in ("OPTIMAL", "FEASIBLE")
+    assert res.consistency_diagnostics.fallback_triggered is False, (
+        f"Unexpected fallback: {res.consistency_diagnostics.fallback_reason} / "
+        f"{res.consistency_diagnostics.protection_violations}"
+    )
+    # Day 3 & Day 10 Morning must place TopQual on 2-crew Van '201' (open_2crew <= 1):
+    for day_t in (3, 10):
+        assert res.driver_lookup.get(("TopQual", day_t)) == ("Morning", "201")

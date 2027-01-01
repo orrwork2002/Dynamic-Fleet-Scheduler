@@ -1190,6 +1190,7 @@ def _solve_stage_3c1_vehicle_assignment(
     slot_weights: Mapping[tuple[int, int, int, str], int],
     time_limit_seconds: float,
     num_search_workers: int,
+    max_open_2crew_by_ds: Mapping[tuple[int, str], int] | None = None,
 ) -> tuple[
     int, dict[tuple[int, str, str], str], dict[tuple[int, int, int, str, int], int]
 ]:
@@ -1240,6 +1241,24 @@ def _solve_stage_3c1_vehicle_assignment(
                 ]
                 if s_vars:
                     model.add(sum(s_vars) <= 1)
+
+            if max_open_2crew_by_ds is not None and (t, s) in max_open_2crew_by_ds:
+                two_crew_slots = [
+                    (v_idx, seat) for v_idx, seat, c_size in active_slots if c_size == 2
+                ]
+                if two_crew_slots:
+                    two_crew_vars = [
+                        x_sub[(d_idx, v_idx, t, s, seat)]
+                        for d_idx in working_d_idxs
+                        for v_idx, seat in two_crew_slots
+                        if (d_idx, v_idx, t, s, seat) in x_sub
+                    ]
+                    min_filled_2crew = max(
+                        0,
+                        len(two_crew_slots) - int(max_open_2crew_by_ds[(t, s)]),
+                    )
+                    if min_filled_2crew > 0:
+                        model.add(sum(two_crew_vars) >= min_filled_2crew)
 
     if obj_terms:
         model.maximize(sum(obj_terms))
@@ -3563,6 +3582,7 @@ def solve_hybrid_staged_consistency(
         slot_weights=slot_weights,
         time_limit_seconds=s3c1_cap,
         num_search_workers=effective_workers,
+        max_open_2crew_by_ds=target_p1_open_2crew_by_ds,
     )
 
     chosen_p1_grid = grid_3c1
