@@ -104,6 +104,17 @@ def _status_name_clean(status_code: int) -> str:
     return f"STATUS_{status_code}"
 
 
+def compute_consistency_baseline_budget(total_time_budget: float) -> float:
+    """Computes the shared baseline solver budget for both live and shadow consistency runs (`F-08`).
+
+    Reserves at least 45% of `total_time_budget` (capped at `8.25s` baseline on `>= 15s` runs)
+    for fast vehicle-free Stages 1–3B, Stage 3C polish, and Pass 2 Fill-In so total wall-clock
+    strictly tracks `config.time_limit_seconds` without inventing extra post-baseline seconds.
+    """
+    clean_total = max(0.2, float(total_time_budget))
+    return round(min(clean_total * 0.55, 8.25), 3)
+
+
 def _run_cp_sat_stage(
     stage_name: str,
     model: cp_model.CpModel,
@@ -1235,8 +1246,10 @@ def _solve_stage_3c2_joint_polish(
     incumbent_work: Mapping[tuple[int, int], int],
     time_limit_seconds: float,
     num_search_workers: int,
+    max_total_open: int | None = None,
 ) -> tuple[int, dict[tuple[int, str, str], str] | None, float]:
     """Step 3C-2: Joint secondary polish optimizing preferred vans & consecutive days with C* locked."""
+    t_3c2_start = time.perf_counter()
     num_days = int(cycle_dates.cycle_length_days)
     model = cp_model.CpModel()
     x: dict[tuple[int, int, int, str, int], cp_model.IntVar] = {}
@@ -1427,6 +1440,8 @@ def _solve_stage_3c2_joint_polish(
                         sum(ds_2crew_u_vars)
                         <= int(base_p1_open_2crew_by_ds.get((t, s), 0))
                     )
+    if max_total_open is not None:
+        model.add(sum(unfilled.values()) <= int(max_total_open))
 
     # 3. Hard individual (w1, w2) locks (Amendment #3), weekend rest lock, 6-day consecutive cap, secondary objective
     wknd_slack_vars: list[cp_model.IntVar] = []
@@ -1655,10 +1670,13 @@ def _solve_stage_3c2_joint_polish(
     if sec_terms:
         model.maximize(sum(sec_terms))
 
+    eff_3c2_limit = max(
+        0.05, float(time_limit_seconds) - (time.perf_counter() - t_3c2_start)
+    )
     status, solver = _run_cp_sat_stage(
         "stage_3c2",
         model,
-        time_limit_seconds=time_limit_seconds,
+        time_limit_seconds=eff_3c2_limit,
         num_search_workers=num_search_workers,
     )
     if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
@@ -2058,12 +2076,11 @@ def solve_hybrid_staged_consistency(
     )
 
     # ------------------------------------------------------------------
-    # STEP 1 (Amendments #1 & #3): Independent Unmodified Existing-Solver Baseline
+    # STEP 1 (Amendments #1 & #3 + F-08): Shared Baseline Budget & Strict Wall-Clock Parity
     # ------------------------------------------------------------------
-    # Operational coverage and allocation parity take priority over runtime (Amendments #1 & #3):
-    # give the unmodified baseline up to min(total_time_budget, 10.0s) so Stage 1 coverage is
-    # never starved even on 6s budgets, and grant a dedicated bounded consistency window for
-    # fast vehicle-free Stages 1–3B, Stage 3C polish, and Pass 2 Fill-In.
+    # Both live consistency solves and `run_consistency_shadow_comparison` allocate the exact
+    # same `compute_consistency_baseline_budget(total_time_budget)` to the unmodified baseline
+    # and restrict post-baseline Stages 1–3C + Pass 2 strictly to the remaining wall-clock budget.
     if precomputed_baseline_bundle is not None:
         (
             raw_base_res,
@@ -2073,17 +2090,10 @@ def solve_hybrid_staged_consistency(
         ) = _unpack_baseline_bundle(precomputed_baseline_bundle)
         baseline_res = deepcopy(raw_base_res)
         baseline_p1_grid = dict(raw_base_p1)
-        baseline_elapsed = float(baseline_res.solve_time_seconds)
-        post_baseline_budget = max(
-            min(3.5, total_time_budget * 0.55),
-            total_time_budget - min(baseline_elapsed, 10.0),
-        )
+        baseline_elapsed = max(0.0, float(baseline_res.solve_time_seconds))
+        post_baseline_budget = max(0.0, total_time_budget - baseline_elapsed)
     else:
-        baseline_budget = (
-            min(total_time_budget, 10.0)
-            if total_time_budget >= 3.0
-            else max(0.5, total_time_budget)
-        )
+        baseline_budget = compute_consistency_baseline_budget(total_time_budget)
         t_base_start = time.perf_counter()
         (
             baseline_res,
@@ -2092,12 +2102,7 @@ def solve_hybrid_staged_consistency(
             baseline_stage3_succeeded,
         ) = _unpack_baseline_bundle(run_existing_baseline(baseline_budget))
         baseline_elapsed = time.perf_counter() - t_base_start
-        # Dedicated post-baseline budget keeps 15s runs <= 15s while preventing 6s baseline runs
-        # from starving fast vehicle-free Stages 1–3B, Stage 3C, and Pass 2 Fill-In.
-        post_baseline_budget = max(
-            min(3.5, total_time_budget * 0.55),
-            total_time_budget - baseline_elapsed,
-        )
+        post_baseline_budget = max(0.0, total_time_budget - baseline_elapsed)
     t_post_start = time.perf_counter()
 
     def _remaining() -> float:
@@ -2436,7 +2441,11 @@ def solve_hybrid_staged_consistency(
         for d in drivers
     )
     pass2_reserve = (
-        min(1.0, max(0.35, total_time_budget * 0.15))
+        min(
+            1.0,
+            max(0.25, total_time_budget * 0.12),
+            max(0.0, post_baseline_budget * 0.35),
+        )
         if (
             has_active_fill_ins
             and (
@@ -2448,7 +2457,10 @@ def solve_hybrid_staged_consistency(
         else 0.0
     )
 
-    if _remaining() - pass2_reserve <= 0.15:
+    def _rem_before_p2() -> float:
+        return max(0.0, _remaining() - pass2_reserve)
+
+    if _rem_before_p2() <= 0.15:
         return _fallback_or_abort(reason="insufficient_budget_after_baseline")
 
     # ------------------------------------------------------------------
@@ -2471,12 +2483,17 @@ def solve_hybrid_staged_consistency(
     # Stage 1: Coverage (no consistency, no weekend rest, no preferences)
     stage1_status_code: int = int(cp_model.OPTIMAL)
     stage1_solver: cp_model.CpSolver | None = None
+    s1_violated_base_shift_cap = False
     best_u_s1 = 0
     if core1.unfilled_all:
+        s1_avail = _rem_before_p2()
+        if s1_avail <= 0.05:
+            return _fallback_or_abort(reason="insufficient_budget_after_baseline")
         core1.model.minimize(sum(core1.unfilled_all))
         s1_cap = min(
-            max(0.75, post_baseline_budget * 0.25),
-            max(0.15, _remaining() - pass2_reserve),
+            _remaining(),
+            s1_avail,
+            max(0.50, post_baseline_budget * 0.25),
         )
         stage1_status_code, stage1_solver = _run_cp_sat_stage(
             "stage_1",
@@ -2504,16 +2521,27 @@ def solve_hybrid_staged_consistency(
             min(best_u_s1, base_p1_open_total) if baseline_verified else best_u_s1
         )
         core1.model.add(sum(core1.unfilled_all) <= s1_total_cap)
-        for s in _SHIFTS_TUPLE:
-            s_vars = core1.unfilled_by_shift[s]
-            if s_vars:
-                s1_s_val = sum(stage1_solver.Value(v) for v in s_vars)
-                s_cap = (
-                    min(s1_s_val, int(base_p1_open_by_shift.get(s, 0)))
-                    if baseline_verified
-                    else s1_s_val
-                )
-                core1.model.add(sum(s_vars) <= s_cap)
+        if bool(config.strict_shift_type):
+            if stage1_status_code == cp_model.OPTIMAL:
+                for s in _SHIFTS_TUPLE:
+                    s_vars = core1.unfilled_by_shift[s]
+                    if s_vars:
+                        s1_s_val = sum(stage1_solver.Value(v) for v in s_vars)
+                        s_cap = (
+                            min(s1_s_val, int(base_p1_open_by_shift.get(s, 0)))
+                            if baseline_verified
+                            else s1_s_val
+                        )
+                        core1.model.add(sum(s_vars) <= s_cap)
+            elif baseline_verified and best_u_s1 == base_p1_open_total:
+                for s in _SHIFTS_TUPLE:
+                    s_vars = core1.unfilled_by_shift[s]
+                    if s_vars:
+                        b_s_cap = int(base_p1_open_by_shift.get(s, 0))
+                        s1_s_val = sum(stage1_solver.Value(v) for v in s_vars)
+                        if s1_s_val > b_s_cap:
+                            s1_violated_base_shift_cap = True
+                        core1.model.add(sum(s_vars) <= b_s_cap)
 
     stage1_st_name = _status_name_clean(stage1_status_code)
     stage1_proven_opt = stage1_status_code == cp_model.OPTIMAL
@@ -2568,12 +2596,15 @@ def solve_hybrid_staged_consistency(
                 wknd_vars_p1.append(slk2)
 
     stage2_status_code: int = int(cp_model.OPTIMAL)
-    stage2_solver = stage1_solver
+    stage2_solver = None if s1_violated_base_shift_cap else stage1_solver
     best_wknd_s2 = 0
     if wknd_vars_p1:
         # Check whether Stage 1 solution already achieves 0 unlocked weekend slack
         s1_wknd_est: int | None = None
-        if stage1_solver is not None:
+        if s1_violated_base_shift_cap and baseline_verified:
+            if unlocked_base_wknd_slack == 0:
+                s1_wknd_est = 0
+        elif stage1_solver is not None:
             est_val = 0
             for d_idx, drv in enumerate(drivers):
                 if drv.status.strip().lower() != "active" or drv_fill_in.get(
@@ -2611,14 +2642,27 @@ def solve_hybrid_staged_consistency(
             core1.model.add(sum(wknd_vars_p1) == 0)
             best_wknd_s2 = 0
         else:
-            if stage1_solver is not None:
+            s2_avail = _rem_before_p2()
+            if s2_avail <= 0.05:
+                return _fallback_or_abort(
+                    reason="stage_2_timeout_no_budget",
+                    stage1_st=stage1_st_name,
+                    stage1_opt=stage1_proven_opt,
+                    stage2_st="TIMEOUT",
+                )
+            if s1_violated_base_shift_cap and baseline_verified:
+                core1.model.clear_hints()
+                for key, var in core1.work_s.items():
+                    core1.model.add_hint(var, int(base_p1_work_s.get(key, 0)))
+            elif stage1_solver is not None:
                 core1.model.clear_hints()
                 for var in core1.work_s.values():
                     core1.model.add_hint(var, stage1_solver.Value(var))
             core1.model.minimize(sum(wknd_vars_p1))
             s2_cap = min(
-                max(0.35, total_time_budget * 0.12),
-                max(0.10, _remaining() - pass2_reserve),
+                _remaining(),
+                s2_avail,
+                max(0.30, post_baseline_budget * 0.18),
             )
             stage2_status_code, stage2_solver = _run_cp_sat_stage(
                 "stage_2",
@@ -2683,10 +2727,19 @@ def solve_hybrid_staged_consistency(
         core1.model.clear_hints()
         for var in core1.work_s.values():
             core1.model.add_hint(var, stage2_solver.Value(var))
+    elif s1_violated_base_shift_cap and baseline_verified:
+        core1.model.clear_hints()
+        for key, var in core1.work_s.items():
+            core1.model.add_hint(var, int(base_p1_work_s.get(key, 0)))
     if s3a_terms:
         core1.model.maximize(sum(s3a_terms))
 
-    s3a_cap = min(max(0.60, total_time_budget * 0.20), max(0.10, s3a_rem * 0.50))
+    s3a_cap = min(
+        _remaining(),
+        s3a_rem,
+        max(0.45, post_baseline_budget * 0.28),
+        max(0.10, s3a_rem * 0.50),
+    )
     stage3a_status_code, stage3a_solver = _run_cp_sat_stage(
         "stage_3a",
         core1.model,
@@ -2767,7 +2820,7 @@ def solve_hybrid_staged_consistency(
         p2_skip_s3a = False
         p2_status_s3a: int | None = None
         if need_p2_eval:
-            s3a_p2_cap = max(0.25, min(1.0, max(pass2_reserve, _remaining() * 0.45)))
+            s3a_p2_cap = min(_remaining(), 1.0, max(0.06, _remaining() * 0.35))
             post_grid, post_unfilled, p2_status_s3a, p2_skip_s3a, _p2_delta = (
                 run_pass2_fill_in(dict(p1_grid), s3a_p2_cap)
             )
@@ -2871,7 +2924,12 @@ def solve_hybrid_staged_consistency(
                 for key, var in core1.work_s.items():
                     core1.model.add_hint(var, s3a_work_s[key])
                 core1.model.minimize(sum(l1_terms))
-                tie_cap = min(0.20, max(0.08, (_remaining() - pass2_reserve) * 0.25))
+                tie_cap = min(
+                    _remaining(),
+                    _rem_before_p2(),
+                    0.20,
+                    max(0.08, _rem_before_p2() * 0.25),
+                )
                 tie_st, tie_slv = _run_cp_sat_stage(
                     "stage_3a_tiebreak",
                     core1.model,
@@ -3161,7 +3219,11 @@ def solve_hybrid_staged_consistency(
     protection_reference_res = s3a_final_res if use_stage3a_reference else baseline_res
 
     if has_active_fill_ins and target_p1_open_total > 0 and pass2_reserve == 0.0:
-        pass2_reserve = min(1.0, max(0.35, total_time_budget * 0.15))
+        pass2_reserve = min(
+            1.0,
+            max(0.25, total_time_budget * 0.12),
+            max(0.0, _remaining() * 0.35),
+        )
 
     # ------------------------------------------------------------------
     # STEP 3: Approach B Phase 2 — Stage 3B Week-to-Week Consistency
@@ -3255,7 +3317,12 @@ def solve_hybrid_staged_consistency(
         ) + phase2_warm_work_s.get((d_idx, t1 + 7, "Afternoon"), 0)
         core2.model.add_hint(sd_var, 1 if w1_h == w2_h else 0)
 
-    s3b_cap = min(max(0.60, total_time_budget * 0.22), max(0.10, s3b_rem * 0.50))
+    s3b_cap = min(
+        _remaining(),
+        s3b_rem,
+        max(0.45, post_baseline_budget * 0.30),
+        max(0.10, s3b_rem * 0.50),
+    )
     stage3b_status_code, stage3b_solver = _run_cp_sat_stage(
         "stage_3b",
         core2.model,
@@ -3307,7 +3374,7 @@ def solve_hybrid_staged_consistency(
         anchor_to_reference=anchor_to_reference,
     )
 
-    s3c1_cap = min(0.50, max(0.10, _remaining() - pass2_reserve))
+    s3c1_cap = min(_remaining(), 0.50, max(0.05, _rem_before_p2()))
     s3c1_status_code, grid_3c1, x_3c1 = _solve_stage_3c1_vehicle_assignment(
         s3b_work_s,
         fleet=fleet,
@@ -3328,9 +3395,9 @@ def solve_hybrid_staged_consistency(
     stage3c_status_code = s3c1_status_code
     final_obj_val = float(best_3b_score)
 
-    s3c2_rem = _remaining() - pass2_reserve
+    s3c2_rem = min(_remaining(), _rem_before_p2()) - 0.05
     if s3c2_rem > 0.20:
-        s3c2_cap = s3c2_rem
+        s3c2_cap = min(_remaining(), s3c2_rem)
         s3c2_status_code, grid_3c2, s3c2_obj = _solve_stage_3c2_joint_polish(
             fleet=fleet,
             drivers=drivers,
@@ -3349,6 +3416,7 @@ def solve_hybrid_staged_consistency(
             slot_weights=slot_weights,
             base_p1_open_by_ds=target_p1_open_by_ds,
             base_p1_open_2crew_by_ds=target_p1_open_2crew_by_ds,
+            max_total_open=target_p1_open_total,
             max_wknd_slack=unlocked_target_wknd_slack,
             locked_w1_w2=locked_w1_w2,
             min_consistency_score=best_3b_score,
@@ -3376,7 +3444,7 @@ def solve_hybrid_staged_consistency(
     # ------------------------------------------------------------------
     # STEP 5: Pass 2 Fill-In Drivers (Unchanged Isolation + Reserved Budget)
     # ------------------------------------------------------------------
-    pass2_budget = max(pass2_reserve, _remaining())
+    pass2_budget = _remaining()
     (
         final_raw_grid,
         final_unfilled_cnt,

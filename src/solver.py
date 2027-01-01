@@ -84,6 +84,7 @@ from src.solver_consistency import (
     _map_work_s_to_vehicles_deterministic,
     _solve_stage_3c1_vehicle_assignment,
     add_hard_driver_weekend_and_no_gaps_constraints,
+    compute_consistency_baseline_budget,
     solve_hybrid_staged_consistency,
 )
 
@@ -166,9 +167,8 @@ def _solve_rank_priority_lexicographic(
     # Stage 1: Minimize unfilled vehicle seats (Coverage first)
     if unfilled_vars:
         model.minimize(sum(unfilled_vars))
-        solver1 = _new_seeded_solver(
-            max(0.25, total_time_budget * 0.3), interleave=False
-        )
+        s1_limit = max(0.05, min(_remaining(), max(0.25, total_time_budget * 0.3)))
+        solver1 = _new_seeded_solver(s1_limit, interleave=False)
         m_proto = model.Proto()
         m_vars = m_proto.variables
         all_u_nonneg = True
@@ -214,7 +214,8 @@ def _solve_rank_priority_lexicographic(
                 _apply_hints(best_solver)
             model.minimize(sum(wknd_slack_vars))
             rem_s2 = _remaining() if best_solver is not None else total_time_budget
-            solver2 = _new_seeded_solver(max(0.25, rem_s2 * 0.45))
+            s2_limit = max(0.05, min(rem_s2, max(0.25, rem_s2 * 0.45)))
+            solver2 = _new_seeded_solver(s2_limit)
             status2 = int(solver2.Solve(model))
             if status2 in (cp_model.OPTIMAL, cp_model.FEASIBLE):
                 best_solver = solver2
@@ -257,7 +258,7 @@ def _solve_rank_priority_lexicographic(
         model.maximize(sum(lower_terms))
         rem_s3 = _remaining() if best_solver is not None else total_time_budget
         solver3 = _new_seeded_solver(
-            max(0.25, rem_s3),
+            max(0.05, min(rem_s3, total_time_budget)),
             interleave=use_s3_map and effective_workers > 1,
         )
         status3 = int(solver3.Solve(model))
@@ -961,6 +962,7 @@ class FleetScheduleSolver:
             | tuple[ScheduleResult, dict[tuple[int, str, str], str], bool, bool]
             | None
         ) = None,
+        _pipeline_budget_override: float | None = None,
     ) -> ScheduleResult:
         """
         OR-Tools CP-SAT Solver supporting selective 2-person vehicle crews (`Crew Size = 1 vs 2`),
@@ -1506,7 +1508,9 @@ class FleetScheduleSolver:
             model2.maximize(sum(obj2_terms))
 
             cp_solver2 = cp_model.CpSolver()
-            cp_solver2.parameters.max_time_in_seconds = max(0.1, pass2_time_budget)
+            cp_solver2.parameters.max_time_in_seconds = max(
+                0.05, float(pass2_time_budget)
+            )
             cp_solver2.parameters.num_search_workers = effective_workers
             p2_status = cp_solver2.Solve(model2)
 
@@ -1545,6 +1549,12 @@ class FleetScheduleSolver:
         ) -> tuple[ScheduleResult, dict[tuple[int, str, str], str], bool, bool]:
             """Executes the unmodified existing Pass 1 + Pass 2 CP-SAT solver verbatim."""
             t_pipe_start = time.perf_counter()
+            p2_reserve_base = (
+                min(0.75, max(0.25, pipeline_time_budget * 0.12))
+                if (active_fill_in_drivers and pipeline_time_budget >= 1.0)
+                else 0.0
+            )
+            pass1_time_budget = max(0.20, pipeline_time_budget - p2_reserve_base)
             model = cp_model.CpModel()
             self.model = model
 
@@ -2209,14 +2219,14 @@ class FleetScheduleSolver:
                     for d in drivers
                 )
 
-                vf_total_cap = max(0.0, pipeline_time_budget * 0.35)
+                vf_total_cap = max(0.0, pass1_time_budget * 0.35)
                 t_vf_start = time.perf_counter()
 
                 def _vf_rem() -> float:
                     return max(
                         0.0,
                         min(
-                            pipeline_time_budget - (time.perf_counter() - t_pipe_start),
+                            pass1_time_budget - (time.perf_counter() - t_pipe_start),
                             vf_total_cap - (time.perf_counter() - t_vf_start),
                         ),
                     )
@@ -2526,8 +2536,8 @@ class FleetScheduleSolver:
                     lower_terms=obj_terms,
                     hint_vars=hint_vars,
                     total_time_budget=max(
-                        0.25,
-                        pipeline_time_budget - (time.perf_counter() - t_pipe_start),
+                        0.05,
+                        pass1_time_budget - (time.perf_counter() - t_pipe_start),
                     ),
                     effective_workers=effective_workers,
                     stage1_optimal_out=s1_opt_flag,
@@ -2538,7 +2548,10 @@ class FleetScheduleSolver:
             else:
                 model.maximize(sum(obj_terms))
                 cp_solver = cp_model.CpSolver()
-                cp_solver.parameters.max_time_in_seconds = pipeline_time_budget
+                cp_solver.parameters.max_time_in_seconds = max(
+                    0.05,
+                    pass1_time_budget - (time.perf_counter() - t_pipe_start),
+                )
                 cp_solver.parameters.num_search_workers = effective_workers
                 solve_status = int(cp_solver.Solve(model))
                 s1_opt_flag.append(solve_status == cp_model.OPTIMAL)
@@ -2781,12 +2794,17 @@ class FleetScheduleSolver:
             return res_consistent
 
         self.last_consistency_diagnostics = None
+        effective_pipeline_budget = (
+            max(0.1, min(total_time_budget, float(_pipeline_budget_override)))
+            if _pipeline_budget_override is not None
+            else total_time_budget
+        )
         (
             existing_res,
             existing_p1_grid,
             existing_s1_opt,
             existing_s3_ok,
-        ) = _solve_existing_pipeline(total_time_budget)
+        ) = _solve_existing_pipeline(effective_pipeline_budget)
         self._last_existing_p1_grid = existing_p1_grid
         self._last_existing_stage1_optimal = existing_s1_opt
         self._last_existing_stage3_succeeded = existing_s3_ok
@@ -2879,7 +2897,13 @@ def run_consistency_shadow_comparison(
         ranking_snapshots=ranking_snapshots,
         consistency_reference_blocks=ref_list,
     )
-    baseline_res = baseline_solver.solve(anchor_to_reference=anchor_to_reference)
+    shared_baseline_budget = compute_consistency_baseline_budget(
+        max(1.0, float(config.time_limit_seconds))
+    )
+    baseline_res = baseline_solver.solve(
+        anchor_to_reference=anchor_to_reference,
+        _pipeline_budget_override=shared_baseline_budget,
+    )
     pre_base_grid = getattr(baseline_solver, "_last_existing_p1_grid", None)
     pre_base_s1_opt = bool(
         getattr(baseline_solver, "_last_existing_stage1_optimal", False)

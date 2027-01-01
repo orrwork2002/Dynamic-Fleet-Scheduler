@@ -5039,3 +5039,579 @@ def test_verifier2_stage3_hint_map_feasibility_guard_and_vf_budget_cap(
     assert sum(observed_vf_limits) <= 0.35 + 1e-9, (
         f"Expected total vf_s1 warm-start sub-solve limits <= 0.35s on 1.0s budget, got {observed_vf_limits}"
     )
+
+
+# ==============================================================================
+# WAVE 2 / CHAT 2B — TASK 10: F-07 (FLEXIBLE SHIFTS & 3C-2 CAP) & F-08 (BUDGET PARITY)
+# ==============================================================================
+
+
+def test_task10_f07_strict_shift_type_false_and_nonoptimal_stage1_bounds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Task 10 (F-07 / R-5 / A5):
+    1. Under `strict_shift_type=False`, Stage 1 must NOT lock per-shift `min(s1_s_val, base_p1_open_by_shift[s])`
+       when baseline and Stage 1 distribute equal total open seats differently across Morning vs Afternoon.
+    2. Under `strict_shift_type=True` with non-optimal `stage1_status_code == cp_model.FEASIBLE` and
+       `best_u_s1 == base_p1_open_total`, `core1` caps per-shift open seats by `base_p1_open_by_shift[s]`
+       without intersecting with a non-optimal `s1_s_val`.
+    """
+    monkeypatch.setenv("SCHEDULE_CONSISTENCY_ENABLED", "true")
+
+    # 1. Zero-mock live solve with `strict_shift_type=False` and `preserve_existing_schedule=True`:
+    #    1 van * 2 shifts * 14 days = 28 seats; 3 flexible drivers * max_wkly=4 * 2 wks = 24 capacity -> 4 open seats.
+    #    `prev_res` places all 24 worked shifts on Afternoon (so baseline keeps 14 PM filled -> 4 AM open, 0 PM open),
+    #    whereas `core1` Stage 1 (no `prev_res` weights) fills Morning first (0 AM open, 4 PM open).
+    fleet = [
+        VehicleSpec(vehicle_id="101", status="Active", shifts_per_day=2, crew_size=1)
+    ]
+    flex_drivers = [
+        DriverProfile(
+            name="FlexA",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=7,
+            min_wkly=3,
+            max_wkly=4,
+            hard_min_wkly=2,
+            target_2wk=8,
+            target_w1=4,
+            target_w2=4,
+            preferred_vehicles=["101"],
+        ),
+        DriverProfile(
+            name="FlexB",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=7,
+            min_wkly=3,
+            max_wkly=4,
+            hard_min_wkly=2,
+            target_2wk=8,
+            target_w1=4,
+            target_w2=4,
+            preferred_vehicles=["101"],
+        ),
+        DriverProfile(
+            name="FlexC",
+            shift_type="Afternoon",
+            status="Active",
+            avail_days_per_wk=7,
+            min_wkly=3,
+            max_wkly=4,
+            hard_min_wkly=2,
+            target_2wk=8,
+            target_w1=4,
+            target_w2=4,
+            preferred_vehicles=["101"],
+        ),
+    ]
+    snaps_flex = _make_rankings(
+        flex_drivers,
+        custom_scores={"FlexA": 99.0, "FlexB": 92.0, "FlexC": 95.0},
+    )
+    cd = CycleDateConfig(week1_start=date(2026, 11, 8), cycle_length_days=14)
+    prev_grid: dict[tuple[int, str, str], str] = {}
+    # 14 Afternoon seats + 10 Morning seats = 24 shifts (FlexA=8, FlexB=8, FlexC=8), leaving 4 Morning seats OPEN
+    for t in (0, 1, 2, 3, 7, 8, 9, 10):
+        prev_grid[(t, "101", "Afternoon")] = "FlexC"
+    for t in (4, 5, 6, 11, 12, 13):
+        prev_grid[(t, "101", "Afternoon")] = "FlexA"
+    for t in (0, 7):
+        prev_grid[(t, "101", "Morning")] = "FlexA"
+    for t in (1, 2, 3, 4, 8, 9, 10, 11):
+        prev_grid[(t, "101", "Morning")] = "FlexB"
+
+    flex_cfg = SolverConfig(
+        time_limit_seconds=4.0,
+        num_search_workers=1,
+        strict_shift_type=False,
+        preserve_existing_schedule=True,
+        use_rank_priority_mode=True,
+        enable_schedule_consistency=True,
+    )
+    prev_res = _build_result_from_grid(
+        prev_grid,
+        fleet=fleet,
+        drivers=flex_drivers,
+        cd=cd,
+        cfg=flex_cfg,
+        status="OPTIMAL (4 Open Seats)",
+    )
+
+    res_flex = solve_schedule(
+        drivers=flex_drivers,
+        fleet=fleet,
+        cycle_dates=cd,
+        config=flex_cfg,
+        previous_result=prev_res,
+        ranking_snapshots=snaps_flex,
+    )
+    assert is_solution_status(res_flex.status)
+    assert res_flex.consistency_diagnostics is not None
+    assert res_flex.consistency_diagnostics.fallback_triggered is False, (
+        f"Expected strict_shift_type=False solve without fallback, got: "
+        f"{res_flex.consistency_diagnostics.fallback_reason}"
+    )
+    assert res_flex.consistency_diagnostics.stage3a_verified is True
+    assert res_flex.consistency_diagnostics.stage3b_status in ("OPTIMAL", "FEASIBLE")
+    assert compute_coverage_snapshot(res_flex).total_open_seats == 4
+
+    # 2. Under `strict_shift_type=True` with non-optimal `stage1_status_code == cp_model.FEASIBLE`:
+    #    Suppose Morning and Afternoon each have capacity for 14 shifts, baseline timed out in Stage 1
+    #    with (2 AM, 0 PM) open (`base_p1_open_total == 2`), and `core1` Stage 1 also timed out at FEASIBLE
+    #    with (0 AM, 2 PM) open (`best_u_s1 == 2`). Intersecting `min(s1_s_val, base_p1_open_by_shift[s])`
+    #    would artificially lock (0 AM, 0 PM) instead of `base_p1_open_by_shift` (2 AM, 0 PM)!
+    fleet_s, drvs_s, snaps_s, cd_s = _task8_two_shift_fixture(include_fill_in=False)
+    for d in drvs_s:
+        d.min_wkly = 2
+        d.max_wkly = 4
+        d.target_w1 = 3
+        d.target_w2 = 3
+        d.target_2wk = 6
+    snaps_s = _make_rankings(
+        drvs_s,
+        custom_scores={"Reg1": 99.0, "Reg2": 90.0, "Reg3": 98.0, "Reg4": 89.0},
+    )
+    strict_cfg = SolverConfig(
+        time_limit_seconds=4.0,
+        num_search_workers=1,
+        strict_shift_type=True,
+        use_rank_priority_mode=True,
+        enable_schedule_consistency=True,
+    )
+    # Valid ranked baseline with 2 AM open (Reg1=(3,3), Reg2=(3,3)) and 0 PM open (Reg3=(4,4), Reg4=(3,3))
+    base_strict_p1: dict[tuple[int, str, str], str] = {}
+    for t in (0, 1, 2, 7, 8, 9):
+        base_strict_p1[(t, "101", "Morning")] = "Reg1"
+    for t in (3, 4, 5, 10, 11, 12):
+        base_strict_p1[(t, "101", "Morning")] = "Reg2"
+    base_strict_p1[(6, "101", "Morning")] = "OPEN (Unfilled)"
+    base_strict_p1[(13, "101", "Morning")] = "OPEN (Unfilled)"
+    for t in (0, 1, 2, 3, 7, 8, 9, 10):
+        base_strict_p1[(t, "101", "Afternoon")] = "Reg3"
+    for t in (4, 5, 6, 11, 12, 13):
+        base_strict_p1[(t, "101", "Afternoon")] = "Reg4"
+    base_strict_res = _build_result_from_grid(
+        base_strict_p1,
+        fleet=fleet_s,
+        drivers=drvs_s,
+        cd=cd_s,
+        cfg=strict_cfg,
+        status="FEASIBLE (2 Open Seats)",
+    )
+
+    orig_run_stage = sc_mod._run_cp_sat_stage
+
+    observed_s3a_shift_caps: dict[str, list[int]] = {}
+
+    def _feasible_s1_shifted(
+        stage_name: str, model: cp_model.CpModel, **kwargs: Any
+    ) -> tuple[int, cp_model.CpSolver]:
+        if stage_name == "stage_1":
+            # Simulate non-optimal FEASIBLE Stage 1 stopping at (0 AM open, 2 PM open) -> objective 2 == base_p1_open_total
+            m_clone = model.clone()
+            p_vars = m_clone.Proto().variables
+            am_u = [
+                idx
+                for idx, vp in enumerate(p_vars)
+                if "_Morning" in vp.name and vp.name.startswith("vf_u")
+            ]
+            pm_u = [
+                idx
+                for idx, vp in enumerate(p_vars)
+                if "_Afternoon" in vp.name and vp.name.startswith("vf_u")
+            ]
+            if am_u and pm_u:
+                ct_am = m_clone.Proto().constraints.add()
+                ct_am.linear.vars.extend(am_u)
+                ct_am.linear.coeffs.extend([1] * len(am_u))
+                ct_am.linear.domain.extend([0, 0])
+                ct_pm = m_clone.Proto().constraints.add()
+                ct_pm.linear.vars.extend(pm_u)
+                ct_pm.linear.coeffs.extend([1] * len(pm_u))
+                ct_pm.linear.domain.extend([2, 2])
+            _st, slv = orig_run_stage(stage_name, m_clone, **kwargs)
+            return int(cp_model.FEASIBLE), slv
+        if stage_name == "stage_3a":
+            proto = model.Proto()
+            am_u_set = {
+                idx
+                for idx, vp in enumerate(proto.variables)
+                if "_Morning" in vp.name and vp.name.startswith("vf_u")
+            }
+            pm_u_set = {
+                idx
+                for idx, vp in enumerate(proto.variables)
+                if "_Afternoon" in vp.name and vp.name.startswith("vf_u")
+            }
+            for label, var_set in (("Morning", am_u_set), ("Afternoon", pm_u_set)):
+                caps: list[int] = []
+                for ct in proto.constraints:
+                    if ct.has_linear() and set(ct.linear.vars) == var_set:
+                        caps.append(int(list(ct.linear.domain)[-1]))
+                observed_s3a_shift_caps[label] = caps
+        return orig_run_stage(stage_name, model, **kwargs)
+
+    monkeypatch.setattr(sc_mod, "_run_cp_sat_stage", _feasible_s1_shifted)
+    solver_s = FleetScheduleSolver(
+        fleet=fleet_s,
+        drivers=drvs_s,
+        system_params=SystemConstraintParams(),
+        cycle_dates=cd_s,
+        config=strict_cfg,
+        ranking_snapshots=snaps_s,
+    )
+    res_s = solver_s.solve(
+        _precomputed_baseline_bundle=(base_strict_res, base_strict_p1, False, True)
+    )
+    assert is_solution_status(res_s.status)
+    assert res_s.consistency_diagnostics is not None
+    assert res_s.consistency_diagnostics.fallback_triggered is False
+    # `core1` capped Morning by `base_p1_open_by_shift["Morning"] == 2` (NOT intersected with non-optimal `s1_s_val == 0`!)
+    assert observed_s3a_shift_caps == {"Morning": [2], "Afternoon": [0]}
+    cov_s = compute_coverage_snapshot(res_s)
+    assert cov_s.open_by_shift["Morning"] <= 2
+    assert cov_s.open_by_shift["Afternoon"] == 0
+
+
+def test_task10_f07_stage_3c2_enforces_max_total_open(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Task 10 (F-07): `_solve_stage_3c2_joint_polish` accepts and enforces `max_total_open`,
+    and `solve_hybrid_staged_consistency` passes `max_total_open=target_p1_open_total`.
+    """
+    import inspect
+
+    monkeypatch.setenv("SCHEDULE_CONSISTENCY_ENABLED", "true")
+    sig = inspect.signature(sc_mod._solve_stage_3c2_joint_polish)
+    assert "max_total_open" in sig.parameters, (
+        "Expected `max_total_open` keyword parameter on `_solve_stage_3c2_joint_polish`"
+    )
+
+    fleet = [
+        VehicleSpec(vehicle_id="101", status="Active", shifts_per_day=1, crew_size=1)
+    ]
+    drivers = [
+        DriverProfile(
+            name="SoloA",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=7,
+            min_wkly=1,
+            max_wkly=3,
+            hard_min_wkly=1,
+            target_2wk=1,
+            target_w1=1,
+            target_w2=0,
+        )
+    ]
+    cd = CycleDateConfig(week1_start=date(2026, 11, 8), cycle_length_days=2)
+    cfg = SolverConfig(time_limit_seconds=2.0, num_search_workers=1)
+    locked_state = extract_locked_cycle_state(
+        None, fleet, drivers, 2, 0, cycle_dates=cd
+    )
+    affinity = sc_mod.build_weekday_affinity_profile(drivers, cd)
+    seats_by_veh_day = {(0, 0): (1,), (0, 1): (1,)}
+
+    # 2 active Morning slots (day 0, day 1) + 2 active Afternoon slots (day 0, day 1) = 4 slots;
+    # SoloA locked_w1_w2=(1, 0) -> 3 unfilled slots required across the 2 days.
+    # Give loose per-(t, s) caps summing to 4, then test max_total_open=2 (INFEASIBLE) vs max_total_open=3 (OPTIMAL).
+    loose_by_ds = {
+        (0, "Morning"): 1,
+        (0, "Afternoon"): 1,
+        (1, "Morning"): 1,
+        (1, "Afternoon"): 1,
+    }
+    zero_2c = dict.fromkeys(loose_by_ds, 0)
+
+    st_infeas, grid_infeas, _ = sc_mod._solve_stage_3c2_joint_polish(
+        fleet=fleet,
+        drivers=drivers,
+        cycle_dates=cd,
+        config=cfg,
+        freeze_cutoff=0,
+        locked_state=locked_state,
+        prev_result=None,
+        seats_by_veh_day=seats_by_veh_day,
+        veh_crew_sizes={"101": 1},
+        drv_qualified={"SoloA": False},
+        drv_fill_in={"SoloA": False},
+        rank_mode_active=False,
+        rank_pos_by_driver={"SoloA": (1, 1)},
+        affinity_profile=affinity,
+        slot_weights={},
+        base_p1_open_by_ds=loose_by_ds,
+        base_p1_open_2crew_by_ds=zero_2c,
+        max_total_open=2,
+        max_wknd_slack=0,
+        locked_w1_w2={"SoloA": (1, 0)},
+        min_consistency_score=0,
+        incumbent_x={(0, 0, 0, "Morning", 1): 1},
+        incumbent_work={(0, 0): 1, (0, 1): 0},
+        time_limit_seconds=1.0,
+        num_search_workers=1,
+    )
+    assert st_infeas == cp_model.INFEASIBLE
+    assert grid_infeas is None
+
+    st_opt, grid_opt, _ = sc_mod._solve_stage_3c2_joint_polish(
+        fleet=fleet,
+        drivers=drivers,
+        cycle_dates=cd,
+        config=cfg,
+        freeze_cutoff=0,
+        locked_state=locked_state,
+        prev_result=None,
+        seats_by_veh_day=seats_by_veh_day,
+        veh_crew_sizes={"101": 1},
+        drv_qualified={"SoloA": False},
+        drv_fill_in={"SoloA": False},
+        rank_mode_active=False,
+        rank_pos_by_driver={"SoloA": (1, 1)},
+        affinity_profile=affinity,
+        slot_weights={},
+        base_p1_open_by_ds=loose_by_ds,
+        base_p1_open_2crew_by_ds=zero_2c,
+        max_total_open=3,
+        max_wknd_slack=0,
+        locked_w1_w2={"SoloA": (1, 0)},
+        min_consistency_score=0,
+        incumbent_x={(0, 0, 0, "Morning", 1): 1},
+        incumbent_work={(0, 0): 1, (0, 1): 0},
+        time_limit_seconds=1.0,
+        num_search_workers=1,
+    )
+    assert st_opt == cp_model.OPTIMAL
+    assert grid_opt is not None
+
+    # Verify live consistency pipeline forwards `max_total_open == target_p1_open_total`
+    captured_max_open: list[int | None] = []
+    orig_3c2 = sc_mod._solve_stage_3c2_joint_polish
+
+    def _spy_3c2(*args: Any, **kwargs: Any) -> Any:
+        captured_max_open.append(kwargs.get("max_total_open"))
+        return orig_3c2(*args, **kwargs)
+
+    monkeypatch.setattr(sc_mod, "_solve_stage_3c2_joint_polish", _spy_3c2)
+    fleet_s, drvs_s, snaps_s, cd_s = _task8_two_shift_fixture(include_fill_in=False)
+    drvs_s[1].min_wkly = 2
+    drvs_s[1].hard_min_wkly = 2
+    drvs_s[1].max_wkly = 2  # Leaves 2 Pass 1 open seats on Morning
+    drvs_s[1].target_w1 = 2
+    drvs_s[1].target_w2 = 2
+    drvs_s[1].target_2wk = 4
+    snaps_s = _make_rankings(drvs_s)
+    res_short = solve_schedule(
+        drivers=drvs_s,
+        fleet=fleet_s,
+        cycle_dates=cd_s,
+        config=SolverConfig(
+            time_limit_seconds=3.0,
+            num_search_workers=1,
+            use_rank_priority_mode=True,
+            enable_schedule_consistency=True,
+        ),
+        ranking_snapshots=snaps_s,
+    )
+    assert is_solution_status(res_short.status)
+    assert captured_max_open == [2]
+
+
+def test_task10_f08_pass2_fill_in_budget_reserved_inside_existing_pipeline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Task 10 (F-08): `_solve_existing_pipeline` reserves `p2_reserve_base = min(0.75, max(0.25, budget * 0.12))`
+    whenever `active_fill_in_drivers` is non-empty and `pipeline_time_budget >= 1.0`, so Pass 2 Fill-In
+    is never starved even if Pass 1 consumes 100% of its allotted Pass 1 budget.
+    """
+    import src.solver as solver_mod
+
+    fleet, drivers, snaps, cd = _task8_two_shift_fixture(include_fill_in=True)
+    # Trim Reg2 max_wkly=2 so Pass 1 leaves 2 Morning seats open that Fill1 (max_wkly=3) MUST cover in Pass 2!
+    drivers[1].max_wkly = 2
+    drivers[1].min_wkly = 2
+    drivers[1].hard_min_wkly = 2
+    drivers[1].target_w1 = 2
+    drivers[1].target_w2 = 2
+    drivers[1].target_2wk = 4
+    snaps = _make_rankings(drivers)
+
+    real_perf = solver_mod.time.perf_counter
+    clock_shift = {"offset": 0.0}
+
+    def _shifted_perf() -> float:
+        return real_perf() + clock_shift["offset"]
+
+    monkeypatch.setattr(solver_mod.time, "perf_counter", _shifted_perf)
+
+    observed_p1_budgets: list[float] = []
+    orig_lex = solver_mod._solve_rank_priority_lexicographic
+
+    def _exhaust_p1_lex(*args: Any, **kwargs: Any) -> Any:
+        p1_b = float(kwargs["total_time_budget"])
+        observed_p1_budgets.append(p1_b)
+        t0 = _shifted_perf()
+        out = orig_lex(*args, **kwargs)
+        actual_spent = _shifted_perf() - t0
+        # Advance clock so Pass 1 consumes 100% of the budget it was given!
+        if actual_spent < p1_b:
+            clock_shift["offset"] += p1_b - actual_spent
+        return out
+
+    monkeypatch.setattr(
+        solver_mod, "_solve_rank_priority_lexicographic", _exhaust_p1_lex
+    )
+
+    budget = 3.0
+    expected_reserve = min(0.75, max(0.25, budget * 0.12))  # 0.36s
+    res = solve_schedule(
+        drivers=drivers,
+        fleet=fleet,
+        cycle_dates=cd,
+        config=SolverConfig(
+            time_limit_seconds=budget,
+            num_search_workers=1,
+            use_rank_priority_mode=True,
+            enable_schedule_consistency=False,
+        ),
+        ranking_snapshots=snaps,
+    )
+    assert observed_p1_budgets, "Expected Pass 1 lexicographic solver call"
+    assert observed_p1_budgets[0] <= (budget - expected_reserve) + 1e-6, (
+        f"Expected Pass 1 budget <= {budget - expected_reserve:.3f}s (reserving {expected_reserve:.3f}s for Pass 2), "
+        f"got {observed_p1_budgets[0]:.3f}s"
+    )
+    # Even after Pass 1 consumed 100% of its budget, Pass 2 Fill-In ran and filled all open seats!
+    assert compute_coverage_snapshot(res).total_open_seats == 0
+    assert any(a.driver == "Fill1" for a in res.assignments)
+
+
+def test_task10_f08_live_vs_shadow_baseline_budget_parity_and_strict_wall_clock_6s_12s_15s(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Task 10 (F-08 / R-5 / A5):
+    - Single shared `compute_consistency_baseline_budget(total_time_budget)` used identically in both
+      live `solve_schedule(..., enable_schedule_consistency=True)` and `run_consistency_shadow_comparison`.
+    - `shadow.baseline_result.config.time_limit_seconds` stays unmodified.
+    - Paired `6s`, `12s`, and `15s` live and shadow runs strictly respect `time_limit_seconds`
+      without inventing extra post-baseline seconds.
+    """
+    import time as std_time
+
+    import src.solver as solver_mod
+
+    monkeypatch.setenv("SCHEDULE_CONSISTENCY_ENABLED", "true")
+    assert hasattr(sc_mod, "compute_consistency_baseline_budget"), (
+        "Expected shared `compute_consistency_baseline_budget` helper in `src.solver_consistency`"
+    )
+    budget_fn = sc_mod.compute_consistency_baseline_budget
+    assert budget_fn(6.0) == pytest.approx(3.3, abs=1e-3)
+    assert budget_fn(12.0) == pytest.approx(6.6, abs=1e-3)
+    assert budget_fn(15.0) == pytest.approx(8.25, abs=1e-3)
+
+    fleet, drivers, snaps = _standard_fixture(active_vans=7)
+    c1 = _get_cached_cycle1(7, 6.0, fleet, drivers, snaps)
+    c2_cd = CycleDateConfig(week1_start=date(2026, 11, 22))
+    mgr = AuthContext.manager("mgr@example.com")
+
+    live_base_budgets: dict[float, float] = {}
+    shadow_base_budgets: dict[float, float] = {}
+
+    orig_hybrid = solver_mod.solve_hybrid_staged_consistency
+    orig_solve_method = FleetScheduleSolver.solve
+
+    for b in (6.0, 12.0, 15.0):
+        # 1. Live consistency run
+        def _spy_live_hybrid(*args: Any, _b: float = b, **kwargs: Any) -> Any:
+            orig_cb = kwargs["run_existing_baseline"]
+
+            def _wrapped_cb(base_b: float) -> Any:
+                live_base_budgets[_b] = float(base_b)
+                return orig_cb(base_b)
+
+            kwargs["run_existing_baseline"] = _wrapped_cb
+            return orig_hybrid(*args, **kwargs)
+
+        monkeypatch.setattr(
+            solver_mod, "solve_hybrid_staged_consistency", _spy_live_hybrid
+        )
+        t_live_0 = std_time.perf_counter()
+        live_res = solve_schedule(
+            drivers=drivers,
+            fleet=fleet,
+            cycle_dates=c2_cd,
+            config=SolverConfig(
+                time_limit_seconds=b,
+                use_rank_priority_mode=True,
+                enable_schedule_consistency=True,
+            ),
+            preceding_published_block=c1,
+            consistency_reference_blocks=[c1],
+            ranking_snapshots=snaps,
+        )
+        live_wall = std_time.perf_counter() - t_live_0
+        monkeypatch.setattr(solver_mod, "solve_hybrid_staged_consistency", orig_hybrid)
+
+        # 2. Shadow comparison run
+        def _spy_shadow_solve(
+            self: FleetScheduleSolver,
+            *args: Any,
+            _b: float = b,
+            **kwargs: Any,
+        ) -> ScheduleResult:
+            if not bool(self.config.enable_schedule_consistency):
+                override_val = kwargs.get("_pipeline_budget_override")
+                shadow_base_budgets[_b] = (
+                    float(override_val)
+                    if override_val is not None
+                    else float(self.config.time_limit_seconds)
+                )
+            return orig_solve_method(self, *args, **kwargs)
+
+        monkeypatch.setattr(FleetScheduleSolver, "solve", _spy_shadow_solve)
+        t_sh_0 = std_time.perf_counter()
+        shadow_bundle = run_consistency_shadow_comparison(
+            fleet=fleet,
+            drivers=drivers,
+            system_params=SystemConstraintParams(),
+            cycle_dates=c2_cd,
+            config=SolverConfig(
+                time_limit_seconds=b,
+                use_rank_priority_mode=True,
+                enable_schedule_consistency=False,
+            ),
+            preceding_published_block=c1,
+            consistency_reference_blocks=[c1],
+            ranking_snapshots=snaps,
+            auth_context=mgr,
+        )
+        shadow_wall = std_time.perf_counter() - t_sh_0
+        monkeypatch.setattr(FleetScheduleSolver, "solve", orig_solve_method)
+
+        expected_b = budget_fn(b)
+        assert live_base_budgets[b] == pytest.approx(expected_b, abs=1e-6)
+        assert shadow_base_budgets[b] == pytest.approx(expected_b, abs=1e-6)
+        assert shadow_bundle.baseline_result.config.time_limit_seconds == b
+        assert shadow_bundle.proposed_result.config.time_limit_seconds == b
+
+        assert is_solution_status(live_res.status)
+        assert live_res.consistency_diagnostics is not None
+        assert live_res.consistency_diagnostics.fallback_triggered is False
+        assert is_solution_status(shadow_bundle.proposed_result.status)
+        assert shadow_bundle.diagnostics is not None
+        assert shadow_bundle.diagnostics.fallback_triggered is False
+
+        # Strict wall-clock adherence (zero invented 3.5s extra window; allow only < 1.0s Python/C++ teardown slack)
+        assert live_res.solve_time_seconds <= b + 1.0, (
+            f"Live solve_time_seconds ({live_res.solve_time_seconds:.2f}s) exceeded budget {b:.1f}s"
+        )
+        assert live_wall <= b + 1.0, (
+            f"Live wall-clock ({live_wall:.2f}s) exceeded budget {b:.1f}s"
+        )
+        assert shadow_bundle.proposed_result.solve_time_seconds <= b + 1.0, (
+            f"Shadow proposed solve_time_seconds ({shadow_bundle.proposed_result.solve_time_seconds:.2f}s) exceeded budget {b:.1f}s"
+        )
+        assert shadow_wall <= b + 1.0, (
+            f"Shadow wall-clock ({shadow_wall:.2f}s) exceeded budget {b:.1f}s"
+        )
