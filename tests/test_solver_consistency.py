@@ -6190,3 +6190,59 @@ def test_task11_a10_r9_workday_and_shift_window_beat_preferred_and_usual_vehicle
         assert hinted_cnt == total_vars, (
             f"Stage 3C-2 must hint 100% of CP-SAT variables, got {hinted_cnt}/{total_vars}"
         )
+
+
+def test_task10_f08_multiworker_tight_6_van_baseline_uses_vf_warm_start_and_hits_zero_open(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Task 10 (F-08 / T02[6.0]): Multi-worker (`num_search_workers >= 2`) ranked baseline solves
+    under the `3.30s` shared baseline budget MUST execute the deterministic vehicle-free `vf_s1`
+    warm-start even when `min_weekend_days_off == 0` and `require_consecutive_days is False`,
+    preventing cold-start Stage 1 starvation (`1 Open Seat` + spurious `final_vs_baseline_diffs`) on tight 6-van schedules.
+    """
+    import src.solver as solver_mod
+
+    monkeypatch.setenv("SCHEDULE_CONSISTENCY_ENABLED", "true")
+    monkeypatch.setenv("SOLVER_NUM_WORKERS", "4")
+    fleet, drivers, snaps = _standard_fixture(active_vans=6)
+    assert not any(
+        int(d.min_weekend_days_off) > 0 or bool(d.require_consecutive_days)
+        for d in drivers
+    )
+    c1 = _get_cached_cycle1(6, 6.0, fleet, drivers, snaps)
+    c2_cd = CycleDateConfig(week1_start=date(2026, 11, 22))
+
+    captured_s3_hint_maps: list[int] = []
+    orig_lex = solver_mod._solve_rank_priority_lexicographic
+
+    def _spy_lex(*args: Any, **kwargs: Any) -> Any:
+        h_map = kwargs.get("stage3_hint_map")
+        captured_s3_hint_maps.append(len(h_map) if h_map else 0)
+        return orig_lex(*args, **kwargs)
+
+    monkeypatch.setattr(solver_mod, "_solve_rank_priority_lexicographic", _spy_lex)
+
+    prop_c2 = solve_schedule(
+        drivers=drivers,
+        fleet=fleet,
+        cycle_dates=c2_cd,
+        config=SolverConfig(
+            time_limit_seconds=6.0,
+            num_search_workers=4,
+            use_rank_priority_mode=True,
+            enable_schedule_consistency=True,
+        ),
+        preceding_published_block=c1,
+        consistency_reference_blocks=[c1],
+        ranking_snapshots=snaps,
+    )
+    assert captured_s3_hint_maps and captured_s3_hint_maps[0] > 0, (
+        f"Expected multi-worker tight 6-van baseline (`3.30s` cap) to populate `vf_s1` warm-start hints, "
+        f"got hint counts {captured_s3_hint_maps}"
+    )
+    diag = prop_c2.consistency_diagnostics
+    assert diag is not None
+    assert diag.fallback_triggered is False
+    assert diag.coverage_baseline_final is not None
+    assert diag.coverage_baseline_final.total_open_seats == 0
+    assert len(diag.final_vs_baseline_diffs) == 0

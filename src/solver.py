@@ -2209,16 +2209,6 @@ class FleetScheduleSolver:
             s1_opt_flag: list[bool] = []
             if rank_mode_active:
                 s3_ranked_hints: dict[cp_model.IntVar, int] = {}
-                has_hard_rest_or_nogaps = any(
-                    d.status.strip().lower() == "active"
-                    and not drv_fill_in.get(d.name, False)
-                    and (
-                        int(d.min_weekend_days_off) > 0
-                        or bool(d.require_consecutive_days)
-                    )
-                    for d in drivers
-                )
-
                 vf_total_cap = max(0.0, pass1_time_budget * 0.35)
                 t_vf_start = time.perf_counter()
 
@@ -2231,11 +2221,7 @@ class FleetScheduleSolver:
                         ),
                     )
 
-                if (
-                    (has_hard_rest_or_nogaps or effective_workers == 1)
-                    and unfilled
-                    and _vf_rem() > 0.01
-                ):
+                if unfilled and _vf_rem() > 0.01:
                     vf_s1 = _build_vehicle_free_core_model(
                         fleet=fleet,
                         drivers=drivers,
@@ -2260,10 +2246,20 @@ class FleetScheduleSolver:
                         vf_solver.parameters.num_search_workers = 1
                         if effective_workers > 1:
                             vf_solver.parameters.random_seed = 42
-                        vf_status = int(vf_solver.Solve(vf_s1.model))
+                        if cp_model.CpSolver.Solve is _ORIG_CP_SOLVER_SOLVE:
+                            vf_status = int(
+                                vf_solver.Solve(
+                                    vf_s1.model, _ZeroObjectiveStopCallback()
+                                )
+                            )
+                        else:
+                            vf_status = int(vf_solver.Solve(vf_s1.model))
                         if vf_status in (cp_model.OPTIMAL, cp_model.FEASIBLE):
                             vf_best_u = round(vf_solver.ObjectiveValue())
-                            if vf_status == cp_model.OPTIMAL and vf_best_u > 0:
+                            vf_is_opt = (vf_status == cp_model.OPTIMAL) or (
+                                vf_best_u == 0
+                            )
+                            if vf_is_opt and vf_best_u > 0:
                                 model.add(sum(unfilled.values()) >= vf_best_u)
                             vf_s1.model.add(sum(vf_s1.unfilled_all) <= vf_best_u)
                             vf_slot_weights = _compute_driver_vehicle_slot_weights(
