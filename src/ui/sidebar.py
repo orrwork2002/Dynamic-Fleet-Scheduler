@@ -34,16 +34,26 @@ from src.models import (
     SolverConfig,
     VehicleSpec,
     _get_vehicle_crew_size,
+    _is_driver_fill_in,
     _set_vehicle_crew_size_attr,
+    is_schedule_consistency_env_enabled,
+)
+from src.schedule_consistency import (
+    is_solution_status,
+    is_valid_historical_reference_schedule,
+    resolve_consistency_reference_blocks,
 )
 from src.schedule_manager import (
+    RankingLoadResult,
     _add_or_update_stacked_schedule_block,
     _apply_imported_excel_schedule,
+    _coerce_ranking_load_result,
     _get_published_schedule_blocks,
     _load_live_ranking_snapshots_for_solve_async,
     _reconcile_driver_profiles_with_active_roster,
     _refresh_session_cache_from_db,
     _resolve_grounded_from_day_idx,
+    _unpack_ranking_load_for_solver,
 )
 from src.serialization import (
     _deserialize_schedule_result,
@@ -107,6 +117,7 @@ def _compute_schedule_revision_token(res: ScheduleResult) -> str:
             int(d.last_30_days_shifts),
             str(d.custom_notes),
             bool(d.two_person_qualified),
+            bool(_is_driver_fill_in(d, result=res)),
         )
         for d in res.driver_profiles
     )
@@ -127,6 +138,7 @@ def _compute_schedule_revision_token(res: ScheduleResult) -> str:
         "status": str(res.status),
         "freeze_before_day_idx": int(res.config.freeze_before_day_idx),
         "use_rank_priority_mode": bool(res.config.use_rank_priority_mode),
+        "enable_schedule_consistency": bool(res.config.enable_schedule_consistency),
         "grid": grid_items,
         "driver_lookup": driver_lookup_items,
         "fleet": fleet_items,
@@ -377,6 +389,19 @@ def render_sidebar(
                     "rank (`D-013c`)."
                 ),
             )
+            consistency_live_unlocked = is_schedule_consistency_env_enabled()
+            if consistency_live_unlocked:
+                enable_schedule_consistency = st.checkbox(
+                    "Stabilize Week-to-Week Working Days (Stage 3B)",
+                    value=bool(st.session_state.config.enable_schedule_consistency),
+                    key="sidebar_enable_schedule_consistency",
+                    help=(
+                        "Optimizes week-to-week calendar-weekday consistency AFTER locking "
+                        "coverage, weekend rest, and individual weekly shift allocations (`D-016`)."
+                    ),
+                )
+            else:
+                enable_schedule_consistency = False
             anchor_ref = st.checkbox(
                 "Anchor Tie-Breaker to Reference Rotation", value=False
             )
@@ -477,6 +502,9 @@ def render_sidebar(
                             "enforce_exact_weekly_targets": bool(strict_weekly),
                             "preserve_existing_schedule": bool(preserve_existing),
                             "use_rank_priority_mode": bool(use_rank_priority_mode),
+                            "enable_schedule_consistency": bool(
+                                enable_schedule_consistency
+                            ),
                             "freeze_before_day_idx": int(selected_freeze_idx),
                         }
                     )
@@ -516,14 +544,66 @@ def render_sidebar(
                                 base_for_draft.cycle_dates,
                                 published_blocks,
                             )
-                            draft_ranking_snapshots = (
-                                run_async(
-                                    _load_live_ranking_snapshots_for_solve_async(
-                                        base_for_draft.driver_profiles,
-                                        auth_context=auth_ctx,
+                            draft_consistency_refs = (
+                                resolve_consistency_reference_blocks(
+                                    base_for_draft.cycle_dates,
+                                    published_blocks,
+                                    archive_snapshots_map=st.session_state.get(
+                                        "archive_snapshots_map"
+                                    ),
+                                )
+                            )
+                            draft_rank_load: RankingLoadResult | None = None
+                            if bool(updated_cfg.use_rank_priority_mode):
+                                try:
+                                    raw_sb_rank = run_async(
+                                        _load_live_ranking_snapshots_for_solve_async(
+                                            base_for_draft.driver_profiles,
+                                            auth_context=auth_ctx,
+                                            return_load_result=True,
+                                        )
+                                    )
+                                    draft_rank_load = _coerce_ranking_load_result(
+                                        raw_sb_rank
+                                    )
+                                except (
+                                    SQLAlchemyError,
+                                    DatabaseConfigurationError,
+                                    OSError,
+                                    TimeoutError,
+                                    RuntimeError,
+                                    ValueError,
+                                    TypeError,
+                                    KeyError,
+                                    ArithmeticError,
+                                ) as exc:
+                                    logger.warning(
+                                        "Ranking snapshots unavailable in Sidebar draft solve: %s",
+                                        exc,
+                                    )
+                                    draft_rank_load = RankingLoadResult(
+                                        policy_enabled=None,
+                                        snapshots=None,
+                                        error=str(exc),
+                                    )
+                            (
+                                draft_ranking_snapshots,
+                                draft_policy_off,
+                                draft_ranking_err,
+                            ) = _unpack_ranking_load_for_solver(
+                                updated_cfg, draft_rank_load
+                            )
+                            prev_ref_for_draft = (
+                                base_for_draft
+                                if (
+                                    int(updated_cfg.freeze_before_day_idx) > 0
+                                    or (
+                                        preserve_existing
+                                        and is_valid_historical_reference_schedule(
+                                            base_for_draft
+                                        )
                                     )
                                 )
-                                if bool(updated_cfg.use_rank_priority_mode)
                                 else None
                             )
                             solver = FleetScheduleSolver(
@@ -532,43 +612,60 @@ def render_sidebar(
                                 system_params=base_for_draft.system_params,
                                 cycle_dates=base_for_draft.cycle_dates,
                                 config=updated_cfg,
-                                previous_result=base_for_draft
-                                if preserve_existing
-                                else None,
+                                previous_result=prev_ref_for_draft,
                                 preceding_published_block=preceding_blk,
                                 ranking_snapshots=draft_ranking_snapshots,
+                                consistency_reference_blocks=draft_consistency_refs,
+                                ranking_policy_disabled=draft_policy_off,
+                                ranking_load_error=draft_ranking_err,
                             )
                             solved_draft = solver.solve(anchor_to_reference=anchor_ref)
-                            solved_draft.status = f"DRAFT — {solved_draft.status}"
-                            run_async(
-                                _save_draft_bundle_to_db(
-                                    _serialize_schedule_result(
-                                        solved_draft,
-                                        block_label=f"Draft: {solved_draft.cycle_dates.window_summary}",
-                                        notes="Solved in Draft Sandbox",
-                                    ),
-                                    auth_context=auth_ctx,
+                            if not is_solution_status(solved_draft.status):
+                                st.error(
+                                    f"Draft solve did not produce a verified solution ({solved_draft.status}); "
+                                    "existing Draft Sandbox was preserved."
                                 )
-                            )
-                            _refresh_session_cache_from_db(auth_context=auth_ctx)
-                            st.success(
-                                f"Solved in Draft Sandbox ({solved_draft.status})! "
-                                "Open the 🧪 Draft Sandbox tab to fine-tune or publish."
-                            )
-                            st.rerun()
+                            else:
+                                solved_draft.status = f"DRAFT — {solved_draft.status}"
+                                run_async(
+                                    _save_draft_bundle_to_db(
+                                        _serialize_schedule_result(
+                                            solved_draft,
+                                            block_label=f"Draft: {solved_draft.cycle_dates.window_summary}",
+                                            notes="Solved in Draft Sandbox",
+                                        ),
+                                        auth_context=auth_ctx,
+                                    )
+                                )
+                                _refresh_session_cache_from_db(auth_context=auth_ctx)
+                                st.success(
+                                    f"Solved in Draft Sandbox ({solved_draft.status})! "
+                                    "Open the 🧪 Draft Sandbox tab to fine-tune or publish."
+                                )
+                                st.rerun()
                         else:
-                            _persist_and_sync_state(
+                            solved_res = _persist_and_sync_state(
                                 re_solve=True,
                                 anchor_ref=anchor_ref,
                                 config_update=updated_cfg,
                                 auth_context=auth_ctx,
                             )
-                            res_solve = st.session_state.schedule_result
-                            if "INFEASIBLE" in res_solve.status:
-                                st.error(
-                                    "No feasible schedule found! Check if you have enough "
-                                    "available drivers on every day to cover all Active vehicles."
-                                )
+                            res_solve = (
+                                solved_res
+                                if solved_res is not None
+                                else st.session_state.schedule_result
+                            )
+                            if not is_solution_status(res_solve.status):
+                                if "INFEASIBLE" in res_solve.status:
+                                    st.error(
+                                        "No feasible schedule found! Check if you have enough "
+                                        "available drivers on every day to cover all Active vehicles."
+                                    )
+                                else:
+                                    st.error(
+                                        f"Live schedule solve did not produce a verified solution ({res_solve.status}); "
+                                        "live schedule and settings were preserved untouched."
+                                    )
                             else:
                                 st.success(
                                     f"Solved ({res_solve.status}) & saved to PostgreSQL!"

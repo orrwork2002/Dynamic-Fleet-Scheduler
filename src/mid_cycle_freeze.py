@@ -19,6 +19,7 @@ from src.models import (
     ScheduleResult,
     VehicleSpec,
     _is_called_out_cell,
+    _is_called_out_label,
     _is_driver_fill_in,
     _is_open_or_unassigned_cell,
     _normalize_crew_size,
@@ -57,6 +58,7 @@ class LockedCycleState:
     locked_2wk_counts: dict[str, int] = field(default_factory=dict)
     prior_cycle_trailing_streak: dict[str, int] = field(default_factory=dict)
     pre_cutoff_consecutive_streak: dict[str, int] = field(default_factory=dict)
+    worked_day_before_cycle: dict[str, int] = field(default_factory=dict)
 
 
 def _is_valid_worked_occupant(
@@ -119,6 +121,44 @@ def find_immediately_preceding_published_block(
     return None
 
 
+def _driver_actually_worked_on_block_day(
+    block: ScheduleResult,
+    driver_name: str,
+    day_idx: int,
+) -> bool:
+    """Returns True iff `driver_name` actually worked on `day_idx` in `block` (excluding CALLED OUT)."""
+    norm_drv = normalize_driver_name(driver_name)
+    norm_low = norm_drv.lower()
+
+    if (driver_name, day_idx) in block.driver_lookup:
+        shf_p, veh_p = block.driver_lookup[(driver_name, day_idx)]
+        if _is_called_out_label(shf_p):
+            return False
+        return is_worked_driver_lookup_entry(shf_p, veh_p)
+    if norm_drv != driver_name and (norm_drv, day_idx) in block.driver_lookup:
+        shf_p, veh_p = block.driver_lookup[(norm_drv, day_idx)]
+        if _is_called_out_label(shf_p):
+            return False
+        return is_worked_driver_lookup_entry(shf_p, veh_p)
+
+    # Fallback for archive/grid-only schedules where `driver_lookup` was omitted
+    for (t_k, _v_k, _s_k), occ_val in block.grid_lookup.items():
+        if int(t_k) != day_idx:
+            continue
+        occ_str = str(occ_val or "").strip()
+        if (
+            not occ_str
+            or occ_str.upper() == "GROUNDED"
+            or _is_open_or_unassigned_cell(occ_str)
+            or _is_called_out_cell(occ_str)
+            or is_synthetic_slot_status(occ_str)
+        ):
+            continue
+        if normalize_driver_name(occ_str).lower() == norm_low:
+            return True
+    return False
+
+
 def extract_locked_cycle_state(
     lock_source: ScheduleResult | None,
     fleet: Sequence[VehicleSpec],
@@ -126,10 +166,13 @@ def extract_locked_cycle_state(
     num_days: int,
     freeze_before_day_idx: int,
     preceding_block: ScheduleResult | None = None,
+    *,
+    cycle_dates: CycleDateConfig | None = None,
+    reference_blocks: Sequence[ScheduleResult] = (),
 ) -> LockedCycleState:
     """
     Extracts locked shift assignments and cumulative worked shift counts for `0 <= d < freeze_cutoff`
-    from `lock_source`, plus trailing consecutive work streaks entering `freeze_cutoff`.
+    from `lock_source`, plus real-date-verified trailing consecutive work streaks entering `freeze_cutoff`.
     """
     freeze_cutoff = max(0, min(int(freeze_before_day_idx), int(num_days)))
     if lock_source is None:
@@ -150,6 +193,7 @@ def extract_locked_cycle_state(
         locked_2wk_counts={d.name: 0 for d in drivers},
         prior_cycle_trailing_streak={d.name: 0 for d in drivers},
         pre_cutoff_consecutive_streak={d.name: 0 for d in drivers},
+        worked_day_before_cycle={d.name: 0 for d in drivers},
     )
 
     for d in drivers:
@@ -157,20 +201,50 @@ def extract_locked_cycle_state(
             state.locked_driver_work[(d.name, t)] = 0
             state.locked_driver_shift_veh[(d.name, t)] = ("OFF", "—")
 
-    # 1. Compute trailing consecutive streak from the immediately preceding 2-week cycle (if any)
+    # 1. Compute trailing consecutive streak from an adjacent prior block covering `yesterday`
+    target_start: date | None = (
+        cycle_dates.week1_start
+        if cycle_dates is not None
+        else (lock_source.cycle_dates.week1_start if lock_source is not None else None)
+    )
+    prior_candidates: list[ScheduleResult] = []
     if preceding_block is not None:
+        prior_candidates.append(preceding_block)
+    for ref_blk in reference_blocks:
+        if ref_blk is not None and all(ref_blk is not ex for ex in prior_candidates):
+            prior_candidates.append(ref_blk)
+
+    if target_start is not None:
+        yesterday = target_start - timedelta(days=1)
+        matched_prior: tuple[ScheduleResult, int] | None = None
+        for cand_blk in prior_candidates:
+            prev_len = int(cand_blk.cycle_dates.cycle_length_days)
+            y_idx = (yesterday - cand_blk.cycle_dates.week1_start).days
+            if 0 <= y_idx < prev_len:
+                matched_prior = (cand_blk, y_idx)
+                break
+        if matched_prior is not None:
+            adj_blk, y_idx = matched_prior
+            for d in drivers:
+                streak = 0
+                for t in range(y_idx, -1, -1):
+                    if _driver_actually_worked_on_block_day(adj_blk, d.name, t):
+                        streak += 1
+                    else:
+                        break
+                state.prior_cycle_trailing_streak[d.name] = streak
+                state.worked_day_before_cycle[d.name] = 1 if streak > 0 else 0
+    elif preceding_block is not None:
         prev_len = int(preceding_block.cycle_dates.cycle_length_days)
         for d in drivers:
             streak = 0
             for t in range(prev_len - 1, -1, -1):
-                shf_p, veh_p = preceding_block.driver_lookup.get(
-                    (d.name, t), ("OFF", "—")
-                )
-                if is_worked_driver_lookup_entry(shf_p, veh_p):
+                if _driver_actually_worked_on_block_day(preceding_block, d.name, t):
                     streak += 1
                 else:
                     break
             state.prior_cycle_trailing_streak[d.name] = streak
+            state.worked_day_before_cycle[d.name] = 1 if streak > 0 else 0
 
     if freeze_cutoff <= 0 or lock_source is None:
         for d in drivers:
@@ -450,7 +524,7 @@ def _compute_weekly_usable_unlocked_days(
     locked_state: LockedCycleState,
     cycle_dates: CycleDateConfig | None,
 ) -> int:
-    """Computes unlocked usable days in `week_days` clamped by availability, active fleet, 6-day streak, and weekend rest."""
+    """Computes unlocked usable days in `week_days` clamped by availability, active fleet, 6-day streak, weekend rest, and No Gaps."""
     if not week_days:
         return 0
 
@@ -464,37 +538,135 @@ def _compute_weekly_usable_unlocked_days(
             return calendar_weekday_idx(cycle_dates.week1_start, day_t)
         return day_t % 7
 
+    def _is_unlocked_day_eligible(day_t: int) -> bool:
+        if day_t < freeze_cutoff:
+            return False
+        if has_fleet and not any(v.is_active_on_day(day_t) for v in fleet):
+            return False
+        if day_t == freeze_cutoff and pre_streak >= MAX_CONSECUTIVE_DAYS_LIMIT:
+            return False
+        w_idx = _wkday(day_t)
+        return w_idx in avail_wkdays and day_t not in unavail_days
+
+    wknd_off_req = max(0, min(2, int(drv.min_weekend_days_off)))
+    max_wknd_work = 2 - wknd_off_req
+    wknd_days = [t for t in week_days if _wkday(t) in (0, 6)]
+    locked_wknd_worked = sum(
+        int(locked_state.locked_driver_work.get((drv.name, t), 0))
+        for t in wknd_days
+        if t < freeze_cutoff
+    )
+
+    if bool(drv.require_consecutive_days):
+        first_t = week_days[0]
+        if first_t == 0:
+            p_streak = int(locked_state.prior_cycle_trailing_streak.get(drv.name, 0))
+            worked_yest = int(
+                locked_state.worked_day_before_cycle.get(
+                    drv.name, 1 if p_streak > 0 else 0
+                )
+            )
+            possible_prev_states: list[tuple[int, int]] = [
+                (1 if worked_yest > 0 else 0, p_streak if worked_yest > 0 else 0)
+            ]
+        else:
+            prev_t = first_t - 1
+            if prev_t < freeze_cutoff:
+                s_cnt = 0
+                hit_zero = True
+                for k in range(prev_t, -1, -1):
+                    if int(locked_state.locked_driver_work.get((drv.name, k), 0)) == 1:
+                        s_cnt += 1
+                    else:
+                        hit_zero = False
+                        break
+                if hit_zero:
+                    s_cnt += int(
+                        locked_state.prior_cycle_trailing_streak.get(drv.name, 0)
+                    )
+                possible_prev_states = [(1 if s_cnt > 0 else 0, s_cnt)]
+            else:
+                possible_prev_states = [(0, 0)]
+                prev_wknd_blocked = False
+                if wknd_off_req > 0 and _wkday(prev_t) in (0, 6):
+                    locked_wknd_prev_wk = sum(
+                        int(locked_state.locked_driver_work.get((drv.name, k), 0))
+                        for k in range(max(0, first_t - 7), first_t)
+                        if k < freeze_cutoff and _wkday(k) in (0, 6)
+                    )
+                    if max_wknd_work == 0 or locked_wknd_prev_wk >= max_wknd_work:
+                        prev_wknd_blocked = True
+                if not prev_wknd_blocked and _is_unlocked_day_eligible(prev_t):
+                    min_enter = 1 + (pre_streak if prev_t == freeze_cutoff else 0)
+                    if min_enter <= MAX_CONSECUTIVE_DAYS_LIMIT:
+                        possible_prev_states.append((1, min_enter))
+
+        unlocked_elig = [
+            t for t in week_days if t >= freeze_cutoff and _is_unlocked_day_eligible(t)
+        ]
+        allowed_wknd = max(max_wknd_work, locked_wknd_worked)
+        best_unlocked = 0
+
+        for mask in range(1 << len(unlocked_elig)):
+            if mask.bit_count() <= best_unlocked:
+                continue
+            chosen_set = {
+                unlocked_elig[i] for i in range(len(unlocked_elig)) if (mask >> i) & 1
+            }
+            w_map = {
+                t: (
+                    int(locked_state.locked_driver_work.get((drv.name, t), 0))
+                    if t < freeze_cutoff
+                    else (1 if t in chosen_set else 0)
+                )
+                for t in week_days
+            }
+            if (
+                wknd_off_req > 0
+                and wknd_days
+                and sum(w_map[t] for t in wknd_days) > allowed_wknd
+            ):
+                continue
+
+            for prev_w0, enter_streak in possible_prev_states:
+                streak = enter_streak
+                exceeds_6 = False
+                prev_w = prev_w0
+                locked_starts = 0
+                total_starts = 0
+                for t in week_days:
+                    wt = w_map[t]
+                    if wt == 1:
+                        streak += 1
+                        if t >= freeze_cutoff and streak > MAX_CONSECUTIVE_DAYS_LIMIT:
+                            exceeds_6 = True
+                            break
+                    else:
+                        streak = 0
+                    st = 1 if (wt == 1 and prev_w == 0) else 0
+                    total_starts += st
+                    if t < freeze_cutoff:
+                        locked_starts += st
+                    prev_w = wt
+                if not exceeds_6 and total_starts <= max(1, locked_starts):
+                    best_unlocked = mask.bit_count()
+                    break
+
+        return best_unlocked
+
     avail_unlocked_weekday = 0
     avail_unlocked_weekend = 0
     for t in week_days:
-        if t < freeze_cutoff:
+        if not _is_unlocked_day_eligible(t):
             continue
-        if has_fleet and not any(v.is_active_on_day(t) for v in fleet):
-            continue
-        if t == freeze_cutoff and pre_streak >= MAX_CONSECUTIVE_DAYS_LIMIT:
-            continue
-        w_idx = _wkday(t)
-        if w_idx not in avail_wkdays or t in unavail_days:
-            continue
-        if w_idx in (0, 6):
+        if _wkday(t) in (0, 6):
             avail_unlocked_weekend += 1
         else:
             avail_unlocked_weekday += 1
 
-    wknd_off_req = max(0, min(2, int(drv.min_weekend_days_off)))
-    if wknd_off_req > 0:
-        max_wknd_work = 2 - wknd_off_req
-        wknd_days = [t for t in week_days if _wkday(t) in (0, 6)]
-        if len(wknd_days) > max_wknd_work:
-            locked_wknd_worked = sum(
-                int(locked_state.locked_driver_work.get((drv.name, t), 0))
-                for t in wknd_days
-                if t < freeze_cutoff
-            )
-            rem_wknd_allowance = max(0, max_wknd_work - locked_wknd_worked)
-            return avail_unlocked_weekday + min(
-                avail_unlocked_weekend, rem_wknd_allowance
-            )
+    if wknd_off_req > 0 and wknd_days:
+        rem_wknd_allowance = max(0, max_wknd_work - locked_wknd_worked)
+        return avail_unlocked_weekday + min(avail_unlocked_weekend, rem_wknd_allowance)
 
     return avail_unlocked_weekday + avail_unlocked_weekend
 
@@ -802,28 +974,50 @@ def compute_crew_aware_scaled_targets(
             avail_wkdays = set(d.available_weekdays)
             unavail_days = set(d.unavailable_days)
 
-            rem_avail_w1 = sum(
-                1
-                for t in range(min(7, freeze_cutoff), min(7, num_days))
-                if (
-                    calendar_weekday_idx(cycle_dates.week1_start, t)
-                    if cycle_dates is not None
-                    else (t % 7)
+            if bool(d.require_consecutive_days) or int(d.min_weekend_days_off) > 0:
+                rem_avail_w1 = _compute_weekly_usable_unlocked_days(
+                    drv=d,
+                    week_days=range(min(7, num_days)),
+                    freeze_cutoff=freeze_cutoff,
+                    fleet=fleet,
+                    locked_state=locked_state,
+                    cycle_dates=cycle_dates,
                 )
-                in avail_wkdays
-                and t not in unavail_days
-            )
-            rem_avail_w2 = sum(
-                1
-                for t in range(max(7, freeze_cutoff), num_days)
-                if (
-                    calendar_weekday_idx(cycle_dates.week1_start, t)
-                    if cycle_dates is not None
-                    else (t % 7)
+                rem_avail_w2 = (
+                    _compute_weekly_usable_unlocked_days(
+                        drv=d,
+                        week_days=range(7, num_days),
+                        freeze_cutoff=freeze_cutoff,
+                        fleet=fleet,
+                        locked_state=locked_state,
+                        cycle_dates=cycle_dates,
+                    )
+                    if num_days > 7
+                    else 0
                 )
-                in avail_wkdays
-                and t not in unavail_days
-            )
+            else:
+                rem_avail_w1 = sum(
+                    1
+                    for t in range(min(7, freeze_cutoff), min(7, num_days))
+                    if (
+                        calendar_weekday_idx(cycle_dates.week1_start, t)
+                        if cycle_dates is not None
+                        else (t % 7)
+                    )
+                    in avail_wkdays
+                    and t not in unavail_days
+                )
+                rem_avail_w2 = sum(
+                    1
+                    for t in range(max(7, freeze_cutoff), num_days)
+                    if (
+                        calendar_weekday_idx(cycle_dates.week1_start, t)
+                        if cycle_dates is not None
+                        else (t % 7)
+                    )
+                    in avail_wkdays
+                    and t not in unavail_days
+                )
 
             cap_w1 = max(l_w1, min(int(d.max_wkly), l_w1 + rem_avail_w1))
             cap_w2 = max(l_w2, min(int(d.max_wkly), l_w2 + rem_avail_w2))

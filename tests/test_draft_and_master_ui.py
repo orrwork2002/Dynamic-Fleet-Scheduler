@@ -2478,3 +2478,650 @@ def test_draft_sandbox_preview_passes_cycle_dates_for_non_sunday_mid_cycle_freez
     drv_df = captured_editors["draft_drivers_editor"]
     wk_row = drv_df.loc[drv_df["Driver Name"] == "WkDrv"].iloc[0]
     assert int(wk_row["Scaled 2-Wk Target"]) == 2
+
+
+def test_consistency_shadow_comparison_ui_rbac_and_zero_publish_controls(
+    monkeypatch: pytest.MonkeyPatch,
+    isolated_session_state: Any,
+) -> None:
+    """Verifies Draft Sandbox shadow comparison enforces Manager RBAC and exposes zero publish buttons."""
+    from src.ranking_engine import evaluate_driver_rankings
+    from src.ui import draft_sandbox_tab as draft_mod
+
+    cd = CycleDateConfig(week1_start=date(2026, 11, 8))
+    fleet = [VehicleSpec(vehicle_id="101", status="Active", crew_size=1)]
+    drivers = [
+        _make_driver("Al", shift_type="Morning"),
+        _make_driver("Alex", shift_type="Morning"),
+        _make_driver("Bob", shift_type="Afternoon"),
+        _make_driver("Carl", shift_type="Afternoon"),
+    ]
+    draft_res = ScheduleResult(
+        status="DRAFT — OPTIMAL",
+        objective_value=0.0,
+        solve_time_seconds=0.1,
+        fleet=fleet,
+        system_params=SystemConstraintParams(),
+        cycle_dates=cd,
+        driver_profiles=drivers,
+        assignments=[],
+        grid_lookup={},
+        driver_lookup={},
+        config=SolverConfig(time_limit_seconds=2.0, use_rank_priority_mode=True),
+    )
+
+    monkeypatch.delenv("SCHEDULE_CONSISTENCY_ENABLED", raising=False)
+    rendered_buttons: list[str] = []
+    rendered_dfs: list[pd.DataFrame] = []
+    _install_draft_fake_widgets(monkeypatch)
+    monkeypatch.setattr(
+        st,
+        "button",
+        lambda label, *, key=None, **_kw: (
+            rendered_buttons.append(str(label))
+            or (key == "draft_consistency_run_shadow_btn")
+        ),
+    )
+    monkeypatch.setattr(st, "metric", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        st,
+        "dataframe",
+        lambda data, **_kw: rendered_dfs.append(
+            data if isinstance(data, pd.DataFrame) else pd.DataFrame(data)
+        ),
+    )
+    monkeypatch.setattr(
+        draft_mod,
+        "_load_ranking_snapshots_safe",
+        lambda drvs, **_kw: evaluate_driver_rankings(drvs),
+    )
+
+    # 1. Non-manager (Driver) cannot render or invoke shadow comparison
+    draft_mod._render_consistency_shadow_comparison_section(
+        draft_res=draft_res,
+        published_blocks=[],
+        lock_source_res=None,
+        auth_context=AuthContext.driver(passcode_version=1, driver_name="Al"),
+        db_degraded=False,
+    )
+    assert rendered_buttons == []
+    assert "draft_consistency_shadow_result" not in isolated_session_state
+
+    # 2. Manager can execute isolated-memory shadow comparison with ZERO publish/save buttons
+    draft_mod._render_consistency_shadow_comparison_section(
+        draft_res=draft_res,
+        published_blocks=[],
+        lock_source_res=None,
+        auth_context=AuthContext.manager("mgr@example.com"),
+        db_degraded=False,
+    )
+    assert len(rendered_buttons) == 1
+    assert "Shadow Comparison" in rendered_buttons[0]
+    assert not any(
+        tok in lbl.lower()
+        for lbl in rendered_buttons
+        for tok in ("publish", "promote", "stack", "activate", "save")
+    )
+    assert "draft_consistency_shadow_result" in isolated_session_state
+    assert len(rendered_dfs) >= 1
+
+
+def test_f03_initialize_new_draft_rejects_failed_immediate_solve(
+    async_db_engine: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    isolated_session_state: Any,
+) -> None:
+    """Task 2 (F-03 / A1): `_initialize_new_draft_result(mode='next_block', solve_immediately=True)`
+    running through real SQLite `async_db_engine` (zero `src/` service mocks) must raise
+    `ValueError` on non-solution status (`RANKING_UNAVAILABLE` / `INFEASIBLE`), preserving
+    any existing `ActiveScheduleMetadataORM(id=2)` draft payload, while keeping
+    `solve_immediately=False` and `mode='clone_active'` intact.
+    """
+    import asyncio
+    from contextlib import asynccontextmanager
+
+    from ortools.sat.python import cp_model
+    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+    import src.schedule_manager as sm_mod
+    import src.state_persistence as sp_mod
+    import src.ui.draft_sandbox_tab as draft_mod
+    from src.database import (
+        DRAFT_SANDBOX_META_ID,
+        ActiveScheduleMetadataORM,
+    )
+    from src.schedule_consistency import STATUS_RANKING_UNAVAILABLE
+
+    factory = async_sessionmaker(
+        async_db_engine, class_=AsyncSession, expire_on_commit=False
+    )
+
+    @asynccontextmanager
+    async def _db_ctx() -> Any:
+        async with factory() as sess:
+            yield sess
+
+    async def _noop_init() -> None:
+        return None
+
+    existing_draft_marker = {"preserved_draft": "VALID_EXISTING_DRAFT"}
+
+    from sqlalchemy import text
+
+    async def _seed_db() -> None:
+        async with factory() as sess:
+            sess.add(
+                ActiveScheduleMetadataORM(
+                    id=DRAFT_SANDBOX_META_ID,
+                    status="DRAFT — OPTIMAL",
+                    objective_value=5.0,
+                    solve_time_seconds=0.1,
+                    grid_lookup_serialized=dict(existing_draft_marker),
+                    driver_lookup_serialized={},
+                )
+            )
+            await sess.execute(text("DROP TABLE ranking_policy_configs"))
+            await sess.commit()
+
+    asyncio.run(_seed_db())
+
+    fleet = [VehicleSpec("101", "Active", 2)]
+    drivers = [
+        DriverProfile(
+            name="Al",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=5,
+            min_wkly=4,
+            max_wkly=5,
+            target_2wk=8,
+            target_w1=4,
+            target_w2=4,
+            available_weekdays=[0, 1, 2, 3, 4],
+        ),
+        DriverProfile(
+            name="Bo",
+            shift_type="Afternoon",
+            status="Active",
+            avail_days_per_wk=5,
+            min_wkly=4,
+            max_wkly=5,
+            target_2wk=8,
+            target_w1=4,
+            target_w2=4,
+            available_weekdays=[0, 1, 2, 3, 4],
+        ),
+    ]
+    c1_cd = CycleDateConfig(week1_start=date(2026, 11, 8))
+    prim_res = ScheduleResult(
+        status="OPTIMAL",
+        objective_value=1.0,
+        solve_time_seconds=0.1,
+        fleet=fleet,
+        system_params=SystemConstraintParams(),
+        cycle_dates=c1_cd,
+        driver_profiles=drivers,
+        assignments=[],
+        grid_lookup={(0, "101", "Morning"): "Al", (0, "101", "Afternoon"): "Bo"},
+        driver_lookup={("Al", 0): ("Morning", "101"), ("Bo", 0): ("Afternoon", "101")},
+        config=SolverConfig(
+            time_limit_seconds=2.0,
+            use_rank_priority_mode=True,
+            enable_schedule_consistency=True,
+        ),
+    )
+    isolated_session_state["schedule_result"] = prim_res
+    isolated_session_state["fleet"] = fleet
+    isolated_session_state["drivers"] = drivers
+    isolated_session_state["system_params"] = SystemConstraintParams()
+    isolated_session_state["cycle_dates"] = c1_cd
+    isolated_session_state["config"] = prim_res.config
+    isolated_session_state["stacked_blocks"] = []
+
+    mgr_ctx = AuthContext.manager("mgr@example.com")
+    monkeypatch.setenv("SCHEDULE_CONSISTENCY_ENABLED", "true")
+    monkeypatch.setattr(sm_mod, "get_db_session", _db_ctx)
+    monkeypatch.setattr(sm_mod, "init_db", _noop_init)
+    monkeypatch.setattr(sm_mod, "run_async", lambda coro: asyncio.run(coro))
+    monkeypatch.setattr(sp_mod, "get_db_session", _db_ctx)
+    monkeypatch.setattr(sp_mod, "init_db", _noop_init)
+    monkeypatch.setattr(sp_mod, "run_async", lambda coro: asyncio.run(coro))
+
+    # 1. Real SQLite DB ranking load failure -> RANKING_UNAVAILABLE -> ValueError; id=2 draft preserved
+    with pytest.raises(ValueError, match=STATUS_RANKING_UNAVAILABLE):
+        draft_mod._initialize_new_draft_result(
+            mode="next_block",
+            custom_start_date=date(2026, 11, 22),
+            solve_immediately=True,
+            auth_context=mgr_ctx,
+        )
+
+    async def _read_draft_row() -> ActiveScheduleMetadataORM | None:
+        async with factory() as sess:
+            return await sess.get(ActiveScheduleMetadataORM, DRAFT_SANDBOX_META_ID)
+
+    draft_after_rank_fail = asyncio.run(_read_draft_row())
+    assert draft_after_rank_fail is not None
+    assert draft_after_rank_fail.grid_lookup_serialized == existing_draft_marker
+
+    # 2. CP-SAT INFEASIBLE -> ValueError; id=2 draft still preserved
+    prim_res.config = SolverConfig(
+        time_limit_seconds=2.0,
+        use_rank_priority_mode=False,
+        enable_schedule_consistency=False,
+    )
+    isolated_session_state["config"] = prim_res.config
+    monkeypatch.setattr(
+        cp_model.CpSolver, "Solve", lambda _self, _model: cp_model.INFEASIBLE
+    )
+    with pytest.raises(ValueError, match="INFEASIBLE"):
+        draft_mod._initialize_new_draft_result(
+            mode="next_block",
+            custom_start_date=date(2026, 11, 22),
+            solve_immediately=True,
+            auth_context=mgr_ctx,
+        )
+    draft_after_infeas = asyncio.run(_read_draft_row())
+    assert draft_after_infeas is not None
+    assert draft_after_infeas.grid_lookup_serialized == existing_draft_marker
+
+    # 3. solve_immediately=False and mode="clone_active" still work cleanly
+    baseline_draft, _, _ = draft_mod._initialize_new_draft_result(
+        mode="next_block",
+        custom_start_date=date(2026, 11, 22),
+        solve_immediately=False,
+        auth_context=mgr_ctx,
+    )
+    assert baseline_draft.status == "DRAFT (Baseline — Click Solve to Optimize)"
+
+    cloned_draft, _, _ = draft_mod._initialize_new_draft_result(
+        mode="clone_active",
+        auth_context=mgr_ctx,
+    )
+    assert cloned_draft.status.startswith("DRAFT (Cloned from")
+
+
+def test_f12_shadow_ui_abort_banners_and_stale_revision_invalidation(
+    monkeypatch: pytest.MonkeyPatch,
+    isolated_session_state: Any,
+) -> None:
+    """Task 12 (F-12 / R-6 / A6): Shadow UI enforces Manager RBAC, displays explicit
+    abort banners with protection_violations (0 metrics, 0 dataframes) on non-solution
+    statuses, invalidates cached shadow results on any Draft edit or ranking error,
+    surfaces R-9/F-25 raw-grid diagnostics on valid runs, and exposes zero publish controls.
+    """
+    from src.ranking_engine import evaluate_driver_rankings
+    from src.schedule_consistency import (
+        STATUS_CONSISTENCY_ABORTED,
+        STATUS_RANKING_UNAVAILABLE,
+        ConsistencyComparisonMetrics,
+        ConsistencySolveDiagnostics,
+        CoverageSnapshot,
+    )
+    from src.schedule_manager import RankingLoadResult
+    from src.solver import ConsistencyShadowComparisonBundle
+    from src.ui import draft_sandbox_tab as draft_mod
+
+    cd = CycleDateConfig(week1_start=date(2026, 11, 8))
+    fleet = [VehicleSpec(vehicle_id="101", status="Active", crew_size=1)]
+    drivers = [
+        _make_driver("Al", shift_type="Morning"),
+        _make_driver("Alex", shift_type="Morning"),
+        _make_driver("Bob", shift_type="Afternoon"),
+        _make_driver("Carl", shift_type="Afternoon"),
+    ]
+
+    def _make_draft() -> ScheduleResult:
+        return ScheduleResult(
+            status="DRAFT — OPTIMAL",
+            objective_value=0.0,
+            solve_time_seconds=0.1,
+            fleet=deepcopy(fleet),
+            system_params=SystemConstraintParams(),
+            cycle_dates=cd,
+            driver_profiles=deepcopy(drivers),
+            assignments=[],
+            grid_lookup={(0, "101", "Morning"): "Al"},
+            driver_lookup={("Al", 0): ("Morning", "101")},
+            config=SolverConfig(
+                time_limit_seconds=2.0,
+                use_rank_priority_mode=True,
+                preserve_existing_schedule=False,
+                enforce_exact_weekly_targets=False,
+                strict_shift_type=True,
+            ),
+        )
+
+    def _make_bundle(
+        *,
+        baseline_status: str = "OPTIMAL",
+        proposed_status: str = "OPTIMAL",
+        protection_violations: tuple[str, ...] = (),
+        fallback_reason: str = "",
+        pref_flag: bool = False,
+        consec_flag: bool = False,
+        no_gaps_viols: tuple[str, ...] = (),
+        wknd_shortfalls: tuple[str, ...] = (),
+    ) -> ConsistencyShadowComparisonBundle:
+        draft_base = _make_draft()
+        base_res = deepcopy(draft_base)
+        base_res.status = baseline_status
+        prop_res = deepcopy(draft_base)
+        prop_res.status = proposed_status
+        cov_empty = CoverageSnapshot(
+            total_active_seats=4,
+            total_filled_seats=4,
+            total_open_seats=0,
+            open_by_date={},
+            open_by_date_shift={},
+            open_by_shift={"Morning": 0, "Afternoon": 0},
+            open_2crew_total=0,
+            open_2crew_by_date_shift={},
+            max_open_on_single_date=0,
+            max_open_on_single_date_shift=0,
+            vacant_dates_count=0,
+        )
+        metrics = ConsistencyComparisonMetrics(
+            coverage_baseline=cov_empty,
+            coverage_proposed=cov_empty,
+            open_delta_total=0,
+            date_shift_coverage_regressions=(),
+            weekend_rest_slack_baseline=0,
+            weekend_rest_slack_proposed=0,
+            allocation_diffs=(),
+            ranking_audit_baseline=None,
+            ranking_audit_proposed=None,
+            same_weekday_shift_retention_baseline_pct=50.0,
+            same_weekday_shift_retention_proposed_pct=80.0,
+            intra_cycle_retention_baseline_pct=50.0,
+            intra_cycle_retention_proposed_pct=80.0,
+            whole_week_retention_baseline_pct=40.0,
+            whole_week_retention_proposed_pct=75.0,
+            avoidable_changes_baseline=4,
+            avoidable_changes_proposed=1,
+            unavoidable_changes_lower_bound=1,
+            top_half_churn_baseline_pct=20.0,
+            bottom_half_churn_baseline_pct=30.0,
+            top_half_churn_proposed_pct=5.0,
+            bottom_half_churn_proposed_pct=10.0,
+            coaching_day_availability_baseline_pct=60.0,
+            coaching_day_availability_proposed_pct=90.0,
+            preferred_vehicle_rate_baseline_pct=80.0,
+            preferred_vehicle_rate_proposed_pct=76.0 if pref_flag else 80.0,
+            consecutive_day_pref_rate_baseline_pct=90.0,
+            consecutive_day_pref_rate_proposed_pct=85.0 if consec_flag else 90.0,
+            personal_consec_exceedances_baseline=0,
+            personal_consec_exceedances_proposed=0,
+            runtime_baseline_seconds=0.2,
+            runtime_proposed_seconds=0.3,
+            status_baseline=baseline_status,
+            status_proposed=proposed_status,
+            fallback_triggered=bool(fallback_reason),
+            fallback_reason=fallback_reason,
+            driver_rows=(),
+            preferred_vehicle_delta_pct=-4.0 if pref_flag else 0.0,
+            preferred_vehicle_2pt_threshold_flag=pref_flag,
+            consecutive_day_delta_pct=-5.0 if consec_flag else 0.0,
+            consecutive_day_3pt_threshold_flag=consec_flag,
+            no_gaps_block_violations_baseline=0,
+            no_gaps_block_violations_proposed=len(no_gaps_viols),
+            no_gaps_block_violations=no_gaps_viols,
+            weekend_unlocked_shortfalls_baseline=0,
+            weekend_unlocked_shortfalls_proposed=len(wknd_shortfalls),
+            weekend_unlocked_shortfalls=wknd_shortfalls,
+            weekend_historical_locked_shortfalls=0,
+        )
+        diag = ConsistencySolveDiagnostics(
+            consistency_enabled=True,
+            kill_switched=False,
+            rank_mode_active=True,
+            fallback_triggered=bool(fallback_reason),
+            fallback_reason=fallback_reason,
+            protection_violations=protection_violations,
+        )
+        return ConsistencyShadowComparisonBundle(
+            baseline_result=base_res,
+            proposed_result=prop_res,
+            metrics=metrics,
+            diagnostics=diag,
+        )
+
+    def _setup_widgets(
+        click_run: bool,
+    ) -> tuple[dict[str, list[Any]], list[str], list[pd.DataFrame]]:
+        rec = _install_draft_fake_widgets(
+            monkeypatch,
+            button_clicks={"draft_consistency_run_shadow_btn": click_run},
+        )
+        metrics_rendered: list[str] = []
+        dfs_rendered: list[pd.DataFrame] = []
+        monkeypatch.setattr(
+            st, "metric", lambda label, *_a, **_kw: metrics_rendered.append(str(label))
+        )
+        monkeypatch.setattr(
+            st,
+            "dataframe",
+            lambda data, **_kw: dfs_rendered.append(
+                data if isinstance(data, pd.DataFrame) else pd.DataFrame(data)
+            ),
+        )
+        return rec, metrics_rendered, dfs_rendered
+
+    mgr_ctx = AuthContext.manager("mgr@example.com")
+    drv_ctx = AuthContext.driver(passcode_version=1, driver_name="Al")
+    draft_res = _make_draft()
+
+    # 1. Driver denied — zero widgets, zero session writes
+    rec, m_list, df_list = _setup_widgets(click_run=True)
+    draft_mod._render_consistency_shadow_comparison_section(
+        draft_res=draft_res,
+        published_blocks=[],
+        lock_source_res=None,
+        auth_context=drv_ctx,
+        db_degraded=False,
+    )
+    assert rec["buttons"] == []
+    assert m_list == []
+    assert df_list == []
+    assert "draft_consistency_shadow_result" not in isolated_session_state
+
+    # 2. Manager: proposed_result = RANKING_UNAVAILABLE -> explicit st.error with violations, 0 metrics, 0 dfs
+    monkeypatch.setattr(
+        draft_mod,
+        "_load_ranking_snapshots_safe",
+        lambda drvs, **_kw: evaluate_driver_rankings(drvs),
+    )
+    monkeypatch.setattr(
+        draft_mod,
+        "run_consistency_shadow_comparison",
+        lambda **_kw: _make_bundle(
+            proposed_status=STATUS_RANKING_UNAVAILABLE,
+            protection_violations=("Missing ranking snapshot for Al",),
+            fallback_reason="ranking_validation_failed",
+        ),
+    )
+    rec, m_list, df_list = _setup_widgets(click_run=True)
+    draft_mod._render_consistency_shadow_comparison_section(
+        draft_res=draft_res,
+        published_blocks=[],
+        lock_source_res=None,
+        auth_context=mgr_ctx,
+        db_degraded=False,
+    )
+    assert m_list == []
+    assert df_list == []
+    assert any(
+        STATUS_RANKING_UNAVAILABLE in e and "Missing ranking snapshot for Al" in e
+        for e in rec["errors"]
+    )
+
+    # 3. Manager: proposed_result = CONSISTENCY_ABORTED -> explicit st.error with protection_violations, 0 metrics, 0 dfs
+    monkeypatch.setattr(
+        draft_mod,
+        "run_consistency_shadow_comparison",
+        lambda **_kw: _make_bundle(
+            proposed_status=STATUS_CONSISTENCY_ABORTED,
+            protection_violations=("Dual ranking failure: baseline & 3A unverified",),
+            fallback_reason="dual_ranking_failure",
+        ),
+    )
+    rec, m_list, df_list = _setup_widgets(click_run=True)
+    draft_mod._render_consistency_shadow_comparison_section(
+        draft_res=draft_res,
+        published_blocks=[],
+        lock_source_res=None,
+        auth_context=mgr_ctx,
+        db_degraded=False,
+    )
+    assert m_list == []
+    assert df_list == []
+    assert any(
+        STATUS_CONSISTENCY_ABORTED in e
+        and "Dual ranking failure: baseline & 3A unverified" in e
+        for e in rec["errors"]
+    )
+
+    # 4. Manager: baseline_result = INFEASIBLE -> explicit st.error, 0 metrics, 0 dfs
+    monkeypatch.setattr(
+        draft_mod,
+        "run_consistency_shadow_comparison",
+        lambda **_kw: _make_bundle(
+            baseline_status="INFEASIBLE",
+            proposed_status="OPTIMAL",
+            fallback_reason="baseline_infeasible",
+        ),
+    )
+    rec, m_list, df_list = _setup_widgets(click_run=True)
+    draft_mod._render_consistency_shadow_comparison_section(
+        draft_res=draft_res,
+        published_blocks=[],
+        lock_source_res=None,
+        auth_context=mgr_ctx,
+        db_degraded=False,
+    )
+    assert m_list == []
+    assert df_list == []
+    assert any("INFEASIBLE" in e for e in rec["errors"])
+
+    # 5. Valid run with R-9/F-25 diagnostics -> renders metrics, dataframe, diagnostic warnings, zero publish buttons
+    monkeypatch.setattr(
+        draft_mod,
+        "run_consistency_shadow_comparison",
+        lambda **_kw: _make_bundle(
+            baseline_status="OPTIMAL",
+            proposed_status="OPTIMAL",
+            pref_flag=True,
+            consec_flag=True,
+            no_gaps_viols=("Al:W1:2 blocks",),
+            wknd_shortfalls=("Bob:W2:shortfall=1",),
+        ),
+    )
+    rec, m_list, df_list = _setup_widgets(click_run=True)
+    draft_mod._render_consistency_shadow_comparison_section(
+        draft_res=draft_res,
+        published_blocks=[],
+        lock_source_res=None,
+        auth_context=mgr_ctx,
+        db_degraded=False,
+    )
+    assert len(m_list) == 4
+    assert len(df_list) >= 1
+    assert rec["errors"] == []
+    assert not any(
+        tok in str(b["key"]).lower()
+        for b in rec["buttons"]
+        for tok in ("publish", "promote", "stack", "activate", "save")
+    )
+    combined_warnings = " ".join(rec["warnings"]).lower()
+    assert "preferred vehicle" in combined_warnings
+    assert "consecutive" in combined_warnings
+    assert "no-gaps" in combined_warnings or "no gaps" in combined_warnings
+    assert "weekend" in combined_warnings
+    assert "draft_consistency_shadow_result" in isolated_session_state
+
+    # 6. Pre-solve ranking load error clears any previously cached shadow result
+    monkeypatch.setattr(
+        draft_mod,
+        "_load_ranking_snapshots_safe",
+        lambda _drvs, **_kw: RankingLoadResult(
+            policy_enabled=None,
+            snapshots=None,
+            error="DB connection refused",
+        ),
+    )
+    rec, m_list, df_list = _setup_widgets(click_run=True)
+    draft_mod._render_consistency_shadow_comparison_section(
+        draft_res=draft_res,
+        published_blocks=[],
+        lock_source_res=None,
+        auth_context=mgr_ctx,
+        db_degraded=False,
+    )
+    assert "draft_consistency_shadow_result" not in isolated_session_state
+    assert m_list == []
+    assert df_list == []
+    assert any(STATUS_RANKING_UNAVAILABLE in e for e in rec["errors"])
+
+    # 7. Re-populate valid cache, then verify every Draft mutation invalidates it
+    monkeypatch.setattr(
+        draft_mod,
+        "_load_ranking_snapshots_safe",
+        lambda drvs, **_kw: evaluate_driver_rankings(drvs),
+    )
+    mutations: list[tuple[str, Any]] = [
+        (
+            "fleet",
+            lambda r: r.fleet.append(
+                VehicleSpec(vehicle_id="102", status="Active", crew_size=1)
+            ),
+        ),
+        ("driver_pto", lambda r: r.driver_profiles[0].unavailable_days.append(3)),
+        (
+            "driver_fill_in",
+            lambda r: setattr(
+                r.driver_profiles[0],
+                "is_fill_in",
+                not bool(r.driver_profiles[0].is_fill_in),
+            ),
+        ),
+        (
+            "assignment",
+            lambda r: r.grid_lookup.__setitem__((1, "101", "Morning"), "Alex"),
+        ),
+        (
+            "config_time_limit",
+            lambda r: setattr(r.config, "time_limit_seconds", 12.0),
+        ),
+        (
+            "config_strict_shift",
+            lambda r: setattr(r.config, "strict_shift_type", False),
+        ),
+    ]
+    for label, mutate in mutations:
+        fresh_draft = _make_draft()
+        rec, m_list, df_list = _setup_widgets(click_run=True)
+        draft_mod._render_consistency_shadow_comparison_section(
+            draft_res=fresh_draft,
+            published_blocks=[],
+            lock_source_res=None,
+            auth_context=mgr_ctx,
+            db_degraded=False,
+        )
+        assert "draft_consistency_shadow_result" in isolated_session_state, label
+        assert len(m_list) == 4, label
+
+        # Now mutate Draft and re-render without clicking Run -> stale cache must clear!
+        mutate(fresh_draft)
+        _rec2, m_list2, df_list2 = _setup_widgets(click_run=False)
+        draft_mod._render_consistency_shadow_comparison_section(
+            draft_res=fresh_draft,
+            published_blocks=[],
+            lock_source_res=None,
+            auth_context=mgr_ctx,
+            db_degraded=False,
+        )
+        assert "draft_consistency_shadow_result" not in isolated_session_state, (
+            f"Expected stale shadow cache cleared after mutation '{label}'"
+        )
+        assert m_list2 == [], label
+        assert df_list2 == [], label

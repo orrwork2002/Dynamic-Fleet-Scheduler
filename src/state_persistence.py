@@ -14,6 +14,7 @@ import streamlit as st
 from sqlalchemy import and_, delete, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
@@ -29,6 +30,7 @@ from src.database import (
     ActiveScheduleMetadataORM,
     AssignmentRecordORM,
     CycleDateConfigORM,
+    DatabaseConfigurationError,
     DriverAvailableWeekdayORM,
     DriverPreferredVehicleORM,
     DriverProfileORM,
@@ -42,6 +44,7 @@ from src.database import (
     init_db,
 )
 from src.history_store import run_async
+from src.mid_cycle_freeze import find_immediately_preceding_published_block
 from src.models import (
     ALL_VEHICLES,
     DRIVER_EMAILS,
@@ -71,7 +74,12 @@ from src.schedule_block_windows import (
     find_overlapping_block_windows,
     format_primary_overlap_error,
 )
+from src.schedule_consistency import (
+    is_solution_status,
+    resolve_consistency_reference_blocks,
+)
 from src.serialization import (
+    _deserialize_schedule_result,
     _rebuild_assignments_and_lookups_from_grid,
     _serialize_schedule_result,
 )
@@ -253,6 +261,7 @@ async def _upsert_email_settings_in_session(
     vehicle_crew_sizes: dict[str, int] | None = None,
     driver_two_person_qualified: dict[str, bool] | None = None,
     driver_fill_in: dict[str, bool] | None = None,
+    enable_schedule_consistency: bool | None = None,
     email_updates: dict[str, str] | None = None,
     qual_updates: dict[str, bool] | None = None,
     fill_in_updates: dict[str, bool] | None = None,
@@ -361,12 +370,19 @@ async def _upsert_email_settings_in_session(
     for rem_drv in remove_drivers:
         fill_in_final.pop(rem_drv, None)
 
+    enable_consistency_final = (
+        bool(enable_schedule_consistency)
+        if enable_schedule_consistency is not None
+        else bool(base_bundle.get("enable_schedule_consistency", False))
+    )
+
     payload: dict[str, Any] = {
         "custom_driver_emails": emails_final,
         "smtp_config": smtp_final,
         "vehicle_crew_sizes": crew_final,
         "driver_two_person_qualified": qual_final,
         "driver_fill_in": fill_in_final,
+        "enable_schedule_consistency": enable_consistency_final,
     }
     status_label = (
         f"SETTINGS ({len(emails_final)} drivers, "
@@ -1122,10 +1138,21 @@ async def _persist_and_sync_state_async(
     solved_res: ScheduleResult | None = None
     if re_solve:
         ranking_snapshots: dict[str, DriverRankingSnapshot] | None = None
-        # Short read-only session to snapshot prior assignments/metadata, then CLOSE before solve
+        ranking_policy_disabled = False
+        ranking_load_error: str | None = None
+        preceding_published_block: ScheduleResult | None = None
+        consistency_reference_blocks: list[ScheduleResult] = []
+        # Short read-only session to snapshot prior assignments/metadata/history, then CLOSE before solve
         async with _persist_session_scope(session_factory) as read_session:
             prev_meta = await read_session.get(
                 ActiveScheduleMetadataORM, PRIMARY_ACTIVE_META_ID
+            )
+            prev_cd_orm = await read_session.get(CycleDateConfigORM, 1)
+            stacked_meta = await read_session.get(
+                ActiveScheduleMetadataORM, STACKED_BLOCKS_META_ID
+            )
+            archive_meta = await read_session.get(
+                ActiveScheduleMetadataORM, ARCHIVE_SNAPSHOTS_META_ID
             )
             prev_assigns = (
                 (
@@ -1145,33 +1172,224 @@ async def _persist_and_sync_state_async(
             for row in prev_assigns:
                 read_session.expunge(row)
 
-            if bool(target_config.use_rank_priority_mode):
-                ranking_policy = await _execute_get_ranking_policy(
-                    read_session, auth_context=ctx, seed_if_missing=False
+            # Reconstruct published & archived schedule blocks for cross-cycle fatigue & consistency
+            published_candidates: list[tuple[str, str, ScheduleResult, bool]] = []
+            if (
+                prev_meta is not None
+                and prev_cd_orm is not None
+                and prev_meta.grid_lookup_serialized
+                and prev_cd_orm.week1_start < target_cycle_dates.week1_start
+            ):
+                prev_cd_dom = prev_cd_orm.to_domain()
+                prev_grid_tuples = _parse_grid_serialized_to_tuples(
+                    dict(prev_meta.grid_lookup_serialized)
                 )
-                if ranking_policy.enabled:
-                    ranking_snapshots = await compute_live_ranking_snapshots_db(
-                        read_session,
-                        target_drivers,
-                        auth_context=ctx,
-                        policy_override=ranking_policy,
+                prev_drv_tuples = _parse_driver_serialized_to_tuples(
+                    dict(prev_meta.driver_lookup_serialized or {})
+                )
+                for a_orm in prev_assigns:
+                    t_idx = int(a_orm.day_idx)
+                    prev_grid_tuples[(t_idx, a_orm.vehicle, a_orm.shift)] = a_orm.driver
+                    prev_drv_tuples[(a_orm.driver, t_idx)] = (
+                        a_orm.shift,
+                        a_orm.vehicle,
                     )
 
+                prev_inferred_crew_sizes: dict[str, int] = {}
+                prev_active_vids: set[str] = set()
+                for (_t_k, v_k, s_k), occ_val in prev_grid_tuples.items():
+                    if str(s_k).endswith(SEAT_2_SUFFIX):
+                        prev_inferred_crew_sizes[v_k] = 2
+                    else:
+                        prev_inferred_crew_sizes.setdefault(v_k, 1)
+                    occ_clean = str(occ_val or "").strip().upper()
+                    if occ_clean not in ("", "GROUNDED", "—"):
+                        prev_active_vids.add(v_k)
+
+                known_vids = {v.vehicle_id for v in target_fleet}
+                prev_fleet: list[VehicleSpec] = [
+                    VehicleSpec(
+                        vehicle_id=v.vehicle_id,
+                        status=(
+                            "Active" if v.vehicle_id in prev_active_vids else v.status
+                        ),
+                        shifts_per_day=v.shifts_per_day,
+                        grounded_from_day_idx=(
+                            None
+                            if v.vehicle_id in prev_active_vids
+                            else v.grounded_from_day_idx
+                        ),
+                        crew_size=prev_inferred_crew_sizes.get(v.vehicle_id, 1),
+                    )
+                    for v in target_fleet
+                ]
+                for extra_vid in sorted(prev_active_vids - known_vids):
+                    prev_fleet.append(
+                        VehicleSpec(
+                            vehicle_id=extra_vid,
+                            status="Active",
+                            shifts_per_day=2,
+                            crew_size=prev_inferred_crew_sizes.get(extra_vid, 1),
+                        )
+                    )
+
+                p_assigns, p_clean_grid, p_drv_lookup = (
+                    _rebuild_assignments_and_lookups_from_grid(
+                        prev_grid_tuples,
+                        prev_fleet,
+                        list(target_drivers),
+                        prev_cd_dom,
+                        vehicle_crew_sizes=prev_inferred_crew_sizes,
+                        existing_driver_lookup=prev_drv_tuples,
+                    )
+                )
+                published_candidates.append(
+                    (
+                        "primary",
+                        f"Primary ({prev_cd_dom.window_summary})",
+                        ScheduleResult(
+                            status=str(prev_meta.status or "OPTIMAL"),
+                            objective_value=float(prev_meta.objective_value or 0.0),
+                            solve_time_seconds=float(
+                                prev_meta.solve_time_seconds or 0.0
+                            ),
+                            fleet=prev_fleet,
+                            system_params=target_sys_params,
+                            cycle_dates=prev_cd_dom,
+                            driver_profiles=list(target_drivers),
+                            assignments=p_assigns,
+                            grid_lookup=p_clean_grid,
+                            driver_lookup=p_drv_lookup,
+                            config=target_config,
+                        ),
+                        True,
+                    )
+                )
+
+            def _unpack_meta_payload(
+                meta_row: ActiveScheduleMetadataORM | None,
+            ) -> dict[str, Any]:
+                if meta_row is None or not meta_row.grid_lookup_serialized:
+                    return {}
+                raw_m = dict(meta_row.grid_lookup_serialized)
+                if PAYLOAD_JSON_KEY in raw_m:
+                    try:
+                        decoded = json.loads(raw_m[PAYLOAD_JSON_KEY])
+                        return decoded if isinstance(decoded, dict) else {}
+                    except (TypeError, json.JSONDecodeError):
+                        return {}
+                return raw_m
+
+            stk_payload = _unpack_meta_payload(stacked_meta)
+            raw_stk_blocks = stk_payload.get("blocks")
+            if isinstance(raw_stk_blocks, list):
+                for b_idx, raw_blk in enumerate(raw_stk_blocks):
+                    if not isinstance(raw_blk, dict):
+                        continue
+                    try:
+                        blk_res = _deserialize_schedule_result(raw_blk)
+                        published_candidates.append(
+                            (
+                                str(raw_blk.get("block_id") or f"stacked-{b_idx}"),
+                                str(raw_blk.get("block_label") or "Stacked Block"),
+                                blk_res,
+                                False,
+                            )
+                        )
+                    except (ValueError, TypeError, KeyError):
+                        continue
+
+            arch_payload = _unpack_meta_payload(archive_meta)
+            raw_arch_snaps = arch_payload.get("snapshots")
+            arch_map: dict[str, Any] = (
+                dict(raw_arch_snaps) if isinstance(raw_arch_snaps, dict) else {}
+            )
+
+            preceding_published_block = find_immediately_preceding_published_block(
+                target_cycle_dates, published_candidates
+            )
+            consistency_reference_blocks = resolve_consistency_reference_blocks(
+                target_cycle_dates,
+                published_candidates,
+                archive_snapshots_map=arch_map,
+            )
+
+            if bool(target_config.use_rank_priority_mode):
+                try:
+                    ranking_policy = await _execute_get_ranking_policy(
+                        read_session, auth_context=ctx, seed_if_missing=False
+                    )
+                    if not ranking_policy.enabled:
+                        ranking_policy_disabled = True
+                        ranking_snapshots = None
+                    else:
+                        ranking_snapshots = await compute_live_ranking_snapshots_db(
+                            read_session,
+                            target_drivers,
+                            auth_context=ctx,
+                            policy_override=ranking_policy,
+                        )
+                except (
+                    SQLAlchemyError,
+                    DatabaseConfigurationError,
+                    OSError,
+                    TimeoutError,
+                    RuntimeError,
+                    ValueError,
+                    TypeError,
+                    KeyError,
+                    ArithmeticError,
+                ) as exc:
+                    logger.warning(
+                        "Failed to load live ranking policy/snapshots during re-solve: %s",
+                        exc,
+                    )
+                    ranking_snapshots = None
+                    ranking_load_error = str(exc)
+
         # DB session is now CLOSED; execute CPU-bound CP-SAT solve off the async event loop
+        is_roll_forward = (
+            prev_cd_orm is not None
+            and prev_cd_orm.week1_start != target_cycle_dates.week1_start
+        )
+        effective_previous_result = (
+            None
+            if (
+                is_roll_forward
+                or (
+                    previous_result is not None
+                    and previous_result.cycle_dates.week1_start
+                    != target_cycle_dates.week1_start
+                )
+            )
+            else previous_result
+        )
         solver = FleetScheduleSolver(
             fleet=list(target_fleet),
             drivers=list(target_drivers),
             system_params=target_sys_params,
             cycle_dates=target_cycle_dates,
             config=target_config,
-            previous_result=previous_result,
-            previous_assignments=prev_assigns if prev_assigns else None,
-            previous_metadata=prev_meta,
+            previous_result=effective_previous_result,
+            previous_assignments=(
+                None if is_roll_forward else (prev_assigns if prev_assigns else None)
+            ),
+            previous_metadata=None if is_roll_forward else prev_meta,
+            preceding_published_block=preceding_published_block,
             ranking_snapshots=ranking_snapshots,
+            consistency_reference_blocks=consistency_reference_blocks,
+            ranking_policy_disabled=ranking_policy_disabled,
+            ranking_load_error=ranking_load_error,
         )
         solved_res = await asyncio.to_thread(
             solver.solve, anchor_to_reference=anchor_ref
         )
+        if solved_res is not None and not is_solution_status(solved_res.status):
+            logger.warning(
+                "Aborting live persistence transaction before DB write after non-solution solve status=%s.",
+                solved_res.status,
+            )
+            return solved_res
 
     now_utc = datetime.now(UTC)
     async with _persist_session_scope(session_factory) as session:
@@ -1489,7 +1707,7 @@ async def _persist_and_sync_state_async(
         freeze_cutoff = max(0, int(target_config.freeze_before_day_idx))
 
         if re_solve and solved_res is not None:
-            if solved_res.status.startswith(("OPTIMAL", "FEASIBLE")):
+            if is_solution_status(solved_res.status):
                 await session.execute(delete(AssignmentRecordORM))
                 await session.flush()
 
@@ -1643,6 +1861,7 @@ async def _persist_and_sync_state_async(
             vehicle_crew_sizes=updated_crew_sizes,
             driver_two_person_qualified=updated_driver_qual,
             driver_fill_in=effective_driver_fill_in,
+            enable_schedule_consistency=bool(target_config.enable_schedule_consistency),
         )
 
         # 8. Optional custom ranking metric upserts/deletes inside the same atomic commit
@@ -1673,7 +1892,7 @@ def _persist_and_sync_state(
     ranking_value_upserts: Mapping[tuple[str, str], float] | None = None,
     ranking_value_deletes: Sequence[tuple[str, str]] | None = None,
     session_factory: SessionFactory | None = None,
-) -> None:
+) -> ScheduleResult | None:
     """
     Synchronizes modified fleet specs, driver profiles, system constraint parameters,
     cycle dates, solver config, active schedule metadata, and optional custom ranking
@@ -1716,7 +1935,7 @@ def _persist_and_sync_state(
     }
     updated_driver_fill_in = {d.name: _is_driver_fill_in(d) for d in target_drivers}
 
-    run_async(
+    solved_res = run_async(
         _persist_and_sync_state_async(
             re_solve=re_solve,
             anchor_ref=anchor_ref,
@@ -1737,6 +1956,13 @@ def _persist_and_sync_state(
         )
     )
 
+    if (
+        re_solve
+        and solved_res is not None
+        and not is_solution_status(solved_res.status)
+    ):
+        return solved_res
+
     st.session_state["vehicle_crew_sizes"] = updated_crew_sizes
     st.session_state["driver_two_person_qualified"] = updated_driver_qual
     st.session_state["driver_fill_in"] = updated_driver_fill_in
@@ -1747,3 +1973,5 @@ def _persist_and_sync_state(
         _refresh_session_cache_from_db(auth_context=ctx)
     else:
         st.session_state["drivers"] = list(target_drivers)
+
+    return solved_res

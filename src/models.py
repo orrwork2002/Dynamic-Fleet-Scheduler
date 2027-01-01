@@ -300,6 +300,17 @@ class DriverProfile:
 DEFAULT_SOLVER_WORKERS_CAP: int = 4
 
 
+def is_schedule_consistency_env_enabled() -> bool:
+    """Returns True ONLY when `SCHEDULE_CONSISTENCY_ENABLED` is explicitly truthy (default False)."""
+    raw = os.environ.get("SCHEDULE_CONSISTENCY_ENABLED", "").strip().lower()
+    return raw in {"1", "true", "yes", "on"}
+
+
+def is_schedule_consistency_kill_switched() -> bool:
+    """Returns True when `SCHEDULE_CONSISTENCY_ENABLED` is unset or non-truthy (fail-closed live gate)."""
+    return not is_schedule_consistency_env_enabled()
+
+
 def get_solver_num_workers_limit() -> int:
     """Returns the upper bound on CP-SAT search workers from `SOLVER_NUM_WORKERS` or a laptop-safe CPU cap."""
     raw_env = os.environ.get("SOLVER_NUM_WORKERS", "").strip()
@@ -338,6 +349,7 @@ class SolverConfig:
     weight_hard_floor_shortfall: int = 80000
     weight_soft_min_shortfall: int = 35000
     weight_rank_priority_bonus: int = 4000
+    enable_schedule_consistency: bool = False
 
     def __post_init__(self) -> None:
         worker_limit = get_solver_num_workers_limit()
@@ -347,6 +359,7 @@ class SolverConfig:
             requested = worker_limit
         self.num_search_workers = max(1, min(requested, worker_limit))
         self.use_rank_priority_mode = bool(self.use_rank_priority_mode)
+        self.enable_schedule_consistency = bool(self.enable_schedule_consistency)
         for attr, default_val in (
             ("weight_tier2_soft_max_excess", 180000),
             ("weight_hard_floor_shortfall", 80000),
@@ -401,6 +414,8 @@ class ScheduleResult:
     grid_lookup: dict[tuple[int, str, str], str]
     driver_lookup: dict[tuple[str, int], tuple[str, str]]
     config: SolverConfig
+    consistency_diagnostics: Any | None = None
+    requirement_shortfall_notes: tuple[str, ...] = ()
 
     @property
     def active_vehicle_ids(self) -> list[str]:

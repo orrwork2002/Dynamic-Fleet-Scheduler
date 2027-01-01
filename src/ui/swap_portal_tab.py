@@ -4,7 +4,7 @@ import html
 import logging
 import time
 from collections.abc import Mapping
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Any, Literal
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
@@ -84,6 +84,7 @@ from src.schedule_manager import (
     _get_published_schedule_blocks,
     _refresh_session_cache_from_db,
 )
+from src.serialization import _deserialize_schedule_result
 from src.swap_routes import (
     SwapConflictError,
     SwapRequestCreatePayload,
@@ -597,21 +598,107 @@ def _swap_request_fingerprint(
     )
 
 
+def _collect_adjacent_archive_blocks_for_streak(
+    target_res: ScheduleResult,
+    blocks_list: list[tuple[str, str, ScheduleResult, bool]],
+    archive_snapshots_map: Mapping[str, Any] | None,
+) -> list[tuple[str, str, ScheduleResult, bool]]:
+    """Deserializes archived cycle snapshots overlapping `target_res`'s +/-6d streak boundary."""
+    if not isinstance(archive_snapshots_map, Mapping) or not archive_snapshots_map:
+        return []
+    nested = archive_snapshots_map.get("snapshots")
+    entries: Mapping[str, Any] = (
+        nested if isinstance(nested, Mapping) else archive_snapshots_map
+    )
+    live_ids = {b[0] for b in blocks_list}
+    win_start = target_res.cycle_dates.week1_start - timedelta(
+        days=MAX_CONSECUTIVE_DAYS_LIMIT
+    )
+    win_end = target_res.cycle_dates.week1_start + timedelta(
+        days=int(target_res.cycle_dates.cycle_length_days) + MAX_CONSECUTIVE_DAYS_LIMIT
+    )
+    out: list[tuple[str, str, ScheduleResult, bool]] = []
+    seen_ids: set[str] = set()
+    for snap in entries.values():
+        if isinstance(snap, ScheduleResult):
+            snap_start = snap.cycle_dates.week1_start
+            snap_id = snap_start.isoformat()
+            if snap_id in live_ids or snap_id in seen_ids:
+                continue
+            snap_end = snap_start + timedelta(
+                days=max(0, int(snap.cycle_dates.cycle_length_days) - 1)
+            )
+            if snap_end < win_start or snap_start > win_end:
+                continue
+            seen_ids.add(snap_id)
+            out.append((snap_id, f"Archive {snap_id}", snap, False))
+            continue
+        if not isinstance(snap, Mapping):
+            continue
+        cd_raw = snap.get("cycle_dates")
+        if not isinstance(cd_raw, Mapping):
+            continue
+        raw_start = str(cd_raw.get("week1_start") or "").strip()[:10]
+        try:
+            snap_start = date.fromisoformat(raw_start)
+        except ValueError:
+            continue
+        snap_id = snap_start.isoformat()
+        if snap_id in live_ids or snap_id in seen_ids:
+            continue
+        try:
+            snap_len = int(cd_raw.get("cycle_length_days", 14) or 14)
+        except (ValueError, TypeError) as exc:
+            logger.warning(
+                "Skipping corrupt archive snapshot %s with invalid cycle_length_days: %s",
+                snap_id,
+                exc,
+            )
+            continue
+        snap_end = snap_start + timedelta(days=max(0, snap_len - 1))
+        if snap_end < win_start or snap_start > win_end:
+            continue
+        try:
+            snap_res = _deserialize_schedule_result(
+                dict(snap), include_grid_former_drivers=True
+            )
+        except (ValueError, TypeError, KeyError) as exc:
+            logger.warning(
+                "Skipping corrupt archive snapshot %s during pickup streak check: %s",
+                snap_id,
+                exc,
+            )
+            continue
+        seen_ids.add(snap_id)
+        out.append((snap_id, f"Archive {snap_id}", snap_res, False))
+    return out
+
+
 def _evaluate_queue_request_eligibility(
     req: SwapRequestResponse,
     all_requests: list[SwapRequestResponse],
     blocks_list: list[tuple[str, str, ScheduleResult, bool]],
     *,
     hub_today: date,
+    session_drivers: list[DriverProfile] | None = None,
+    archive_snapshots_map: Mapping[str, Any] | None = None,
+    driver_two_person_qualified: Mapping[str, bool] | None = None,
 ) -> tuple[bool, bool, str]:
     """
     Evaluates a queued request's live block presence, shift date freshness, duplicate status,
-    and live slot ownership.
+    live slot ownership, and (for Pending pickups) server-aligned safety gates (2-crew
+    qualification, >6 consecutive working days, approved PTO/blackout, active vehicle/Seat-2,
+    same-day conflict, and active driver status).
     Returns `(is_live_block, can_approve, status_summary)`.
     """
     target_res = _resolve_target_block_for_request(req.weekOf, blocks_list)
     if target_res is None:
         return (False, False, "📦 Archived / Not Live Block")
+
+    is_primary_target = any(
+        b_res is target_res and is_prim for _b_id, _b_lbl, b_res, is_prim in blocks_list
+    )
+    is_pickup = (req.requestKind == "pickup") or (req.openShiftRequestMode == "pickup")
 
     iso_by_day: dict[int, str] = {
         int(d_idx): str(iso_dt)[:10]
@@ -627,7 +714,7 @@ def _evaluate_queue_request_eligibility(
         d1_idx = _resolve_req_day_idx(req.driver1DayIdx, req.driver1Day, target_res)
         if d1_idx is not None:
             ref_day_indices.append(d1_idx)
-    elif req.openShiftRequestMode == "pickup":
+    elif is_pickup:
         vacated_map = {}
         d2_idx = _resolve_req_day_idx(req.driver2DayIdx, req.driver2Day, target_res)
         if d2_idx is not None:
@@ -681,6 +768,7 @@ def _evaluate_queue_request_eligibility(
     d1_norm = normalize_driver_name(req.driver1).strip().lower()
     d2_norm = normalize_driver_name(req.driver2).strip().lower()
     ownership_mismatch = False
+    pickup_safety_blocked = False
     if _is_time_off_request(req):
         for v_day_idx, (v_shf, v_vid) in vacated_map.items():
             occ = _grid_slot_occupant(target_res, v_day_idx, v_vid, v_shf)
@@ -694,13 +782,201 @@ def _evaluate_queue_request_eligibility(
             occ = _grid_slot_occupant(target_res, d1_idx, v1, req.driver1Shift)
             if normalize_driver_name(occ).strip().lower() != d1_norm:
                 ownership_mismatch = True
-    elif req.openShiftRequestMode == "pickup":
+    elif is_pickup:
         d2_idx = _resolve_req_day_idx(req.driver2DayIdx, req.driver2Day, target_res)
         v2 = str(req.driver2Vehicle or "").strip()
+        base_shf, seat_num = _parse_shift_and_seat(req.driver2Shift)
+        s_key = _shift_key_for_seat(base_shf, seat_num)
+        c_size = _get_vehicle_crew_size(v2, result=target_res) if v2 else 1
+        seat2_key = f"{base_shf}{SEAT_2_SUFFIX}"
+        has_seat2_in_grid = bool(
+            d2_idx is not None
+            and v2
+            and (d2_idx, v2, seat2_key) in target_res.grid_lookup
+        )
         if d2_idx is not None and v2:
+            if target_res.fleet:
+                matched_v = next(
+                    (v for v in target_res.fleet if v.vehicle_id == v2), None
+                )
+                if matched_v is None or not matched_v.is_active_on_day(d2_idx):
+                    ownership_mismatch = True
+            if (
+                seat_num == 2
+                and c_size != 2
+                and (d2_idx, v2, s_key) not in target_res.grid_lookup
+            ):
+                ownership_mismatch = True
             occ = _grid_slot_occupant(target_res, d2_idx, v2, req.driver2Shift)
             if not _is_open_or_unassigned_cell(occ):
                 ownership_mismatch = True
+
+        # Server-aligned safety gates for Pending pickups (`R-8` / Gap E);
+        # normal weekday-off & shift-window warnings remain advisory and approvable.
+        d2_iso = iso_by_day.get(d2_idx) if d2_idx is not None else None
+        if (
+            d2_iso
+            and _find_driver_worked_entry_on_iso_date(req.driver1, d2_iso, blocks_list)
+            is not None
+        ):
+            issues.append("🚫 Same-Day Shift Conflict")
+            pickup_safety_blocked = True
+
+        sess_list = (
+            session_drivers
+            if session_drivers is not None
+            else list(st.session_state.get("drivers") or [])
+        )
+        sess_prof = next(
+            (
+                d
+                for d in sess_list
+                if normalize_driver_name(d.name).strip().lower() == d1_norm
+            ),
+            None,
+        )
+        blk_prof = next(
+            (
+                d
+                for d in target_res.driver_profiles
+                if normalize_driver_name(d.name).strip().lower() == d1_norm
+            ),
+            None,
+        )
+
+        # 2-crew qualification check (live `id=5` `driver_two_person_qualified` first, matching server)
+        requires_two_person = bool(
+            v2 and (c_size == 2 or has_seat2_in_grid or seat_num == 2)
+        )
+        if requires_two_person:
+            eff_qual_map = (
+                driver_two_person_qualified
+                if driver_two_person_qualified is not None
+                else st.session_state.get("driver_two_person_qualified")
+            )
+            is_qualified: bool | None = None
+            if isinstance(eff_qual_map, Mapping) and eff_qual_map:
+                for q_k, q_v in eff_qual_map.items():
+                    if normalize_driver_name(str(q_k)).strip().lower() == d1_norm:
+                        is_qualified = bool(q_v)
+                        break
+            if is_qualified is None:
+                if is_primary_target and sess_prof is not None:
+                    is_qualified = bool(sess_prof.two_person_qualified)
+                elif blk_prof is not None:
+                    is_qualified = bool(blk_prof.two_person_qualified)
+                elif sess_prof is not None:
+                    is_qualified = bool(sess_prof.two_person_qualified)
+            if not bool(is_qualified):
+                issues.append(
+                    f"🚫 Qualification Alert: {req.driver1} is not flagged as 2-Person Qualified for Van {v2}"
+                )
+                pickup_safety_blocked = True
+
+        # >6 consecutive working days check (server parity: live blocks + adjacent archives,
+        # handles `driver2DayIdx=None`, blocks iff `d2_iso` lies inside an over-limit streak)
+        if d2_idx is not None and d2_iso:
+            eff_archive_map = (
+                archive_snapshots_map
+                if archive_snapshots_map is not None
+                else st.session_state.get("archive_snapshots_map")
+            )
+            streak_blocks = list(blocks_list) + (
+                _collect_adjacent_archive_blocks_for_streak(
+                    target_res, blocks_list, eff_archive_map
+                )
+                if isinstance(eff_archive_map, Mapping)
+                else []
+            )
+            _max_s, over_streaks = _evaluate_driver_consecutive_streak(
+                req.driver1,
+                streak_blocks,
+                target_block_week_of=target_res.cycle_dates.week1_start.isoformat(),
+                extra_work_days_in_target=[int(d2_idx)],
+            )
+            for streak_start_iso, streak_end_iso in over_streaks:
+                if streak_start_iso <= d2_iso <= streak_end_iso:
+                    streak_days = (
+                        date.fromisoformat(streak_end_iso)
+                        - date.fromisoformat(streak_start_iso)
+                    ).days + 1
+                    issues.append(
+                        f"🚨 >6 Consecutive Days ({req.driver1}: {streak_days}d streak "
+                        f"{streak_start_iso} to {streak_end_iso})"
+                    )
+                    pickup_safety_blocked = True
+                    break
+
+        active_check_prof = sess_prof if (is_primary_target and sess_prof) else blk_prof
+        if (
+            active_check_prof is not None
+            and str(active_check_prof.status or "").strip().lower() != "active"
+        ):
+            issues.append(f"🚫 Inactive Driver ({active_check_prof.status})")
+            pickup_safety_blocked = True
+
+        if d2_idx is not None and d2_iso:
+            blackout_isos: set[str] = set()
+            for other in all_requests:
+                if other.status != "Approved" or not _is_time_off_request(other):
+                    continue
+                o_drv = (
+                    other.driver2
+                    if _is_time_off_request(other.driver1)
+                    else other.driver1
+                )
+                if normalize_driver_name(o_drv).strip().lower() != d1_norm:
+                    continue
+                o_days, _ = _extract_pto_days_and_slots(other)
+                if not o_days and other.driver1DayIdx is not None:
+                    o_days = [int(other.driver1DayIdx)]
+                o_wk_start: date | None
+                try:
+                    o_wk_start = date.fromisoformat(
+                        str(other.weekOf or "").strip()[:10]
+                    )
+                except ValueError:
+                    o_wk_start = None
+                for o_day in o_days:
+                    if o_wk_start is not None:
+                        blackout_isos.add(
+                            (o_wk_start + timedelta(days=int(o_day))).isoformat()
+                        )
+                    elif (
+                        str(other.weekOf or "").strip() == str(req.weekOf or "").strip()
+                    ):
+                        o_iso = iso_by_day.get(int(o_day))
+                        if o_iso:
+                            blackout_isos.add(o_iso)
+
+            for _b_id, _b_lbl, b_res, is_prim in blocks_list:
+                b_iso_by_day = {
+                    int(d_i): str(d_iso)[:10]
+                    for d_i, _wk, _lbl, d_iso in b_res.cycle_dates.day_labels
+                    if d_iso
+                }
+                b_prof = next(
+                    (
+                        d
+                        for d in b_res.driver_profiles
+                        if normalize_driver_name(d.name).strip().lower() == d1_norm
+                    ),
+                    None,
+                )
+                if b_prof is not None:
+                    for u_day in b_prof.unavailable_days:
+                        u_iso = b_iso_by_day.get(int(u_day))
+                        if u_iso:
+                            blackout_isos.add(u_iso)
+                if is_prim and sess_prof is not None:
+                    for u_day in sess_prof.unavailable_days:
+                        u_iso = b_iso_by_day.get(int(u_day))
+                        if u_iso:
+                            blackout_isos.add(u_iso)
+
+            if d2_iso in blackout_isos:
+                issues.append("🚫 Approved PTO / Blackout Day")
+                pickup_safety_blocked = True
     else:
         d1_idx = _resolve_req_day_idx(req.driver1DayIdx, req.driver1Day, target_res)
         d2_idx = _resolve_req_day_idx(req.driver2DayIdx, req.driver2Day, target_res)
@@ -721,7 +997,9 @@ def _evaluate_queue_request_eligibility(
     if ownership_mismatch:
         issues.append("⚠️ Slot Ownership Changed / No Longer Live")
 
-    can_approve = not (past_dates or stale_duplicate or ownership_mismatch)
+    can_approve = not (
+        past_dates or stale_duplicate or ownership_mismatch or pickup_safety_blocked
+    )
     summary = " • ".join(issues) if issues else "✅ Live & Eligible"
     return (True, can_approve, summary)
 
@@ -3307,12 +3585,10 @@ def _render_shift_swap_portal_tab(
         return
 
     try:
-        swap_list: list[SwapRequestResponse] = run_async(
+        all_swap_requests: list[SwapRequestResponse] = run_async(
             _execute_list_swaps(
-                status_filter=None
-                if queue_status_filter == "ALL"
-                else queue_status_filter,
-                week_of=None if queue_block_filter == "ALL" else queue_block_filter,
+                status_filter=None,
+                week_of=None,
                 auth_context=auth_ctx,
             )
         )
@@ -3328,6 +3604,11 @@ def _render_shift_swap_portal_tab(
             "Unable to load submitted swap requests right now. Please try refreshing in a moment."
         )
         return
+    swap_list: list[SwapRequestResponse] = list(all_swap_requests)
+    if queue_status_filter != "ALL":
+        swap_list = [r for r in swap_list if r.status == queue_status_filter]
+    if queue_block_filter != "ALL":
+        swap_list = [r for r in swap_list if r.weekOf == queue_block_filter]
     if queue_search.strip():
         q_low = queue_search.strip().lower()
         swap_list = [
@@ -3353,6 +3634,10 @@ def _render_shift_swap_portal_tab(
     can_approve_by_id: dict[str, bool] = {}
     queue_hub_today = get_hub_today()
     queue_session_roster = list(st.session_state.get("drivers") or [])
+    raw_arch_map = st.session_state.get("archive_snapshots_map")
+    queue_archive_map = raw_arch_map if isinstance(raw_arch_map, Mapping) else None
+    raw_qual_map = st.session_state.get("driver_two_person_qualified")
+    queue_qual_map = raw_qual_map if isinstance(raw_qual_map, Mapping) else None
     for r in swap_list:
         status_badge = (
             "✅ Approved"
@@ -3361,7 +3646,13 @@ def _render_shift_swap_portal_tab(
         )
         cycle_disp = block_label_by_week_of.get(r.weekOf, f"Cycle {r.weekOf}")
         is_live_blk, can_approve_req, elig_label = _evaluate_queue_request_eligibility(
-            r, swap_list, blocks_list, hub_today=queue_hub_today
+            r,
+            all_swap_requests,
+            blocks_list,
+            hub_today=queue_hub_today,
+            session_drivers=queue_session_roster,
+            archive_snapshots_map=queue_archive_map,
+            driver_two_person_qualified=queue_qual_map,
         )
         can_approve_by_id[r.id] = can_approve_req
         elig_summary_by_id[r.id] = elig_label

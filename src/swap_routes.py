@@ -7,8 +7,8 @@ import logging
 import re
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
-from dataclasses import dataclass
-from datetime import UTC, date, datetime
+from dataclasses import dataclass, field
+from datetime import UTC, date, datetime, timedelta
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
@@ -30,6 +30,7 @@ from src.auth import (
     verify_session_passcode_current,
 )
 from src.database import (
+    ARCHIVE_SNAPSHOTS_META_ID,
     EMAIL_SETTINGS_META_ID,
     PRIMARY_ACTIVE_META_ID,
     STACKED_BLOCKS_META_ID,
@@ -51,6 +52,7 @@ except ImportError:
 
 from src.email_service import send_status_notification_email
 from src.guardrails import (
+    _evaluate_driver_consecutive_streak,
     _extract_pto_days_and_slots,
     _is_shift_giveaway_request,
     _is_time_off_request,
@@ -59,12 +61,16 @@ from src.models import (
     ALL_VEHICLES,  # noqa: F401
     DRIVER_EMAILS,
     DRIVER_NAME_ALIASES,  # noqa: F401
+    MAX_CONSECUTIVE_DAYS_LIMIT,
     OPEN_SHIFT_LABEL,
     OPEN_SHIFTS_KEY,
     SEAT_2_SUFFIX,
     TIME_OFF_PARTNER_KEY,
+    CycleDateConfig,
     DriverProfile,
     ScheduleResult,
+    SolverConfig,
+    SystemConstraintParams,
     VehicleSpec,
     _format_called_out_cell,
     _get_driver_exact_seat_key_on_day,
@@ -138,6 +144,20 @@ async def _enforce_db_version_rechecks(
             )
 
 
+async def _load_json_meta_row_fresh(
+    session: AsyncSession,
+    row_id: int,
+) -> dict[str, Any] | None:
+    """Reads `ActiveScheduleMetadataORM(id=row_id)` unlocked with `populate_existing=True`."""
+    stmt = (
+        select(ActiveScheduleMetadataORM)
+        .where(ActiveScheduleMetadataORM.id == row_id)
+        .execution_options(populate_existing=True)
+    )
+    meta_orm = (await session.execute(stmt)).scalars().first()
+    return _decode_meta_payload(meta_orm)
+
+
 async def _load_email_and_crew_snapshot_from_db(
     session: AsyncSession,
 ) -> tuple[dict[str, str], dict[str, Any], dict[str, int]]:
@@ -145,9 +165,7 @@ async def _load_email_and_crew_snapshot_from_db(
     Loads `(driver_email_map, persisted_smtp_config, vehicle_crew_sizes)` from PostgreSQL
     `EMAIL_SETTINGS_META_ID` (`id=5`) without touching `st.session_state` on `_bg_loop`.
     """
-    bundle = await _load_json_meta_row(
-        session, EMAIL_SETTINGS_META_ID, for_update=False
-    )
+    bundle = await _load_json_meta_row_fresh(session, EMAIL_SETTINGS_META_ID)
     driver_emails = dict(DRIVER_EMAILS)
     smtp_cfg: dict[str, Any] = {}
     crew_sizes: dict[str, int] = {}
@@ -727,6 +745,8 @@ async def _assert_slot_occupant_db(
     raw_shift: str,
     expected_entity: str,
     grid_serialized: dict[str, str],
+    *,
+    allow_called_out: bool = True,
 ) -> None:
     """
     Verifies the current occupant of `(day_idx, vehicle_id, raw_shift)` matches `expected_entity`
@@ -758,10 +778,15 @@ async def _assert_slot_occupant_db(
                 f"Slot day {day_idx} Van {vehicle_id} ({raw_shift}) is already occupied by "
                 f"'{existing_orm.driver}' and is no longer open."
             )
+        if not allow_called_out and _is_called_out_cell(cur_grid):
+            raise SwapConflictError(
+                f"Slot day {day_idx} Van {vehicle_id} ({raw_shift}) is marked '{cur_grid}' "
+                "and must be vacated to OPEN before pickup."
+            )
         if cur_grid and not (
             is_open_shift_entity(cur_grid)
             or _is_open_or_unassigned_cell(cur_grid)
-            or _is_called_out_cell(cur_grid)
+            or (allow_called_out and _is_called_out_cell(cur_grid))
         ):
             raise SwapConflictError(
                 f"Slot day {day_idx} Van {vehicle_id} ({raw_shift}) is currently '{cur_grid}' "
@@ -887,9 +912,10 @@ async def _load_roster_drivers_from_db(session: AsyncSession) -> list[DriverProf
             selectinload(DriverProfileORM.preferred_vehicle_rows),
         )
         .order_by(DriverProfileORM.roster_order, DriverProfileORM.name)
+        .execution_options(populate_existing=True)
     )
     d_rows = (await session.execute(d_stmt)).scalars().all()
-    email_wrapper = await _load_json_meta_row(session, EMAIL_SETTINGS_META_ID)
+    email_wrapper = await _load_json_meta_row_fresh(session, EMAIL_SETTINGS_META_ID)
     qual_map: dict[str, bool] = (
         {
             str(k): bool(v)
@@ -1329,6 +1355,7 @@ async def apply_swap_to_schedule_db(
             d2_exact_shift,
             OPEN_SHIFTS_KEY,
             grid_serialized,
+            allow_called_out=False,
         )
         await _assert_no_same_day_double_booking_db(
             session, target_day, swap_req.driver1
@@ -1824,6 +1851,17 @@ class _LiveBlockSnapshot:
     fleet: list[VehicleSpec]
     stacked_idx: int | None = None
     raw_stacked_dict: dict[str, Any] | None = None
+    driver_profiles: list[DriverProfile] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class _PickupValidationContext:
+    """Authoritative DB roster, 2-crew qualification, PTO, and archive streak context for pickups."""
+
+    roster_drivers: tuple[DriverProfile, ...] = ()
+    driver_two_person_qualified: Mapping[str, bool] = field(default_factory=dict)
+    approved_pto_iso_dates: frozenset[str] = frozenset()
+    archive_blocks_for_streak: tuple[tuple[str, str, ScheduleResult, bool], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1916,9 +1954,9 @@ async def _lock_and_load_live_blocks(
         v_rows = (
             (
                 await session.execute(
-                    select(VehicleSpecORM).order_by(
-                        VehicleSpecORM.display_order, VehicleSpecORM.vehicle_id
-                    )
+                    select(VehicleSpecORM)
+                    .order_by(VehicleSpecORM.display_order, VehicleSpecORM.vehicle_id)
+                    .execution_options(populate_existing=True)
                 )
             )
             .scalars()
@@ -1982,10 +2020,212 @@ async def _lock_and_load_live_blocks(
                 fleet=list(res.fleet),
                 stacked_idx=idx,
                 raw_stacked_dict=b,
+                driver_profiles=list(res.driver_profiles),
             )
         )
 
     return primary_meta, stacked_meta, raw_blocks, live_blocks
+
+
+def _resolve_block_vehicle_crew_size(
+    block: _LiveBlockSnapshot,
+    vehicle_id: str,
+    *,
+    db_crew_sizes: Mapping[str, int] | None = None,
+) -> int:
+    """Resolves effective crew size (`1` or `2`) for `vehicle_id` on `block`."""
+    matched_v = next((v for v in block.fleet if v.vehicle_id == vehicle_id), None)
+    if block.is_primary:
+        if db_crew_sizes and vehicle_id in db_crew_sizes:
+            return _normalize_crew_size(db_crew_sizes[vehicle_id])
+        return _get_vehicle_crew_size(matched_v) if matched_v is not None else 1
+    if matched_v is not None:
+        return _get_vehicle_crew_size(matched_v)
+    if db_crew_sizes and vehicle_id in db_crew_sizes:
+        return _normalize_crew_size(db_crew_sizes[vehicle_id])
+    return 1
+
+
+async def _load_pickup_validation_context_db(
+    session: AsyncSession,
+    driver_name: str,
+    target_block: _LiveBlockSnapshot,
+    live_blocks: Sequence[_LiveBlockSnapshot],
+) -> _PickupValidationContext:
+    """
+    Loads unlocked roster, 2-person qualification (`id=5`), approved `time_off` PTO dates,
+    and adjacent archived cycle snapshots (`id=4`) strictly AFTER `Meta(1) -> Meta(3)` locks
+    (preserving `D-008` ascending lock order).
+    """
+    norm_drv = normalize_driver_name(driver_name)
+    norm_low = norm_drv.strip().lower()
+
+    # 1. Roster drivers + id=5 qualification map (fresh read bypassing identity-map cache)
+    roster_drivers = await _load_roster_drivers_from_db(session)
+    email_wrapper = await _load_json_meta_row_fresh(session, EMAIL_SETTINGS_META_ID)
+    qual_map: dict[str, bool] = (
+        {
+            str(k): bool(v)
+            for k, v in email_wrapper["driver_two_person_qualified"].items()
+            if k
+        }
+        if isinstance(email_wrapper, dict)
+        and isinstance(email_wrapper.get("driver_two_person_qualified"), dict)
+        else {}
+    )
+
+    # 2. Approved `time_off` SwapRequest ISO dates covering `norm_drv`
+    approved_pto_isos: set[str] = set()
+    approved_rows = (
+        (
+            await session.execute(
+                select(SwapRequest)
+                .where(SwapRequest.status == "Approved")
+                .execution_options(populate_existing=True)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    block_by_id = {blk.block_id: blk for blk in live_blocks}
+    primary_blk = next((blk for blk in live_blocks if blk.is_primary), None)
+    for row in approved_rows:
+        if not (
+            _is_pto_or_time_off_entity(row) or _is_pto_or_time_off_entity(row.driver1)
+        ):
+            continue
+        target_drv = (
+            row.driver2 if _is_pto_or_time_off_entity(row.driver1) else row.driver1
+        )
+        if normalize_driver_name(target_drv).strip().lower() != norm_low:
+            continue
+        pto_days, _ = _extract_pto_days_and_slots(row)
+        row_week_str = str(row.weekOf or "").strip()
+        row_blk = (
+            _find_live_block(live_blocks, row_week_str) if row_week_str else primary_blk
+        )
+        if not pto_days:
+            fb1 = (
+                int(row.driver1DayIdx)
+                if row.driver1DayIdx is not None
+                else (
+                    _resolve_single_day_idx_from_text(
+                        row.driver1Day, day_labels=row_blk.day_labels
+                    )
+                    if row_blk is not None
+                    else None
+                )
+            )
+            fb2 = (
+                int(row.driver2DayIdx)
+                if row.driver2DayIdx is not None
+                else (
+                    _resolve_single_day_idx_from_text(
+                        row.driver2Day, day_labels=row_blk.day_labels
+                    )
+                    if row_blk is not None
+                    else None
+                )
+            )
+            pto_days = sorted(
+                {int(idx) for idx in (fb1, fb2) if idx is not None and int(idx) >= 0}
+            )
+        if not pto_days:
+            continue
+        wk_start: date | None
+        try:
+            wk_start = date.fromisoformat(row_week_str[:10])
+        except ValueError:
+            wk_start = row_blk.week1_start if row_blk is not None else None
+        if wk_start is None:
+            continue
+        for p_day in pto_days:
+            approved_pto_isos.add((wk_start + timedelta(days=int(p_day))).isoformat())
+
+    # 3. Adjacent archived cycle snapshots (`ARCHIVE_SNAPSHOTS_META_ID`, id=4) for cross-cycle streaks
+    archive_blocks: list[tuple[str, str, ScheduleResult, bool]] = []
+    archive_wrapper = await _load_json_meta_row_fresh(
+        session, ARCHIVE_SNAPSHOTS_META_ID
+    )
+    if isinstance(archive_wrapper, Mapping):
+        nested = archive_wrapper.get("snapshots")
+        entries: Mapping[str, Any] = (
+            nested if isinstance(nested, Mapping) else archive_wrapper
+        )
+        live_ids = set(block_by_id.keys())
+        win_start = target_block.week1_start - timedelta(
+            days=MAX_CONSECUTIVE_DAYS_LIMIT
+        )
+        win_end = target_block.week1_start + timedelta(
+            days=target_block.cycle_length_days + MAX_CONSECUTIVE_DAYS_LIMIT
+        )
+        for snap in entries.values():
+            if not isinstance(snap, Mapping):
+                continue
+            cd_raw = snap.get("cycle_dates")
+            if not isinstance(cd_raw, Mapping):
+                continue
+            raw_start = str(cd_raw.get("week1_start") or "").strip()[:10]
+            try:
+                snap_start = date.fromisoformat(raw_start)
+            except ValueError:
+                continue
+            snap_id = snap_start.isoformat()
+            if snap_id in live_ids:
+                continue
+            try:
+                snap_len = int(cd_raw.get("cycle_length_days", 14) or 14)
+                snap_end = snap_start + timedelta(days=max(0, snap_len - 1))
+                if snap_end < win_start or snap_start > win_end:
+                    continue
+                snap_res = _deserialize_schedule_result(
+                    dict(snap), include_grid_former_drivers=True
+                )
+            except (ValueError, TypeError, KeyError) as exc:
+                logger.warning(
+                    "Corrupt archive snapshot %s during pickup streak validation: %s",
+                    snap_id,
+                    exc,
+                )
+                raise SwapConflictError(
+                    "Unable to validate cross-cycle work streak because an adjacent "
+                    f"archived schedule ({snap_id}) is corrupt or unreadable."
+                ) from exc
+            archive_blocks.append((snap_id, f"Archive {snap_id}", snap_res, False))
+
+    return _PickupValidationContext(
+        roster_drivers=tuple(roster_drivers),
+        driver_two_person_qualified=qual_map,
+        approved_pto_iso_dates=frozenset(approved_pto_isos),
+        archive_blocks_for_streak=tuple(archive_blocks),
+    )
+
+
+def _build_streak_schedule_result_for_live_block(
+    blk: _LiveBlockSnapshot,
+    driver_name: str,
+) -> ScheduleResult:
+    """Builds a minimal `ScheduleResult` for `blk` whose `driver_lookup` reflects live worked grid cells."""
+    norm_drv = normalize_driver_name(driver_name)
+    drv_lookup: dict[tuple[str, int], tuple[str, str]] = {}
+    for (t_k, v_k, s_k), occ_k in blk.grid.items():
+        if _occupant_matches_driver(occ_k, norm_drv):
+            drv_lookup[(norm_drv, int(t_k))] = (s_k, v_k)
+    return ScheduleResult(
+        status="LIVE",
+        objective_value=0.0,
+        solve_time_seconds=0.0,
+        fleet=list(blk.fleet),
+        driver_profiles=list(blk.driver_profiles),
+        system_params=SystemConstraintParams(),
+        cycle_dates=CycleDateConfig(
+            week1_start=blk.week1_start, cycle_length_days=blk.cycle_length_days
+        ),
+        assignments=[],
+        grid_lookup=dict(blk.grid),
+        driver_lookup=drv_lookup,
+        config=SolverConfig(),
+    )
 
 
 def _find_live_block(
@@ -2077,11 +2317,9 @@ def _resolve_slot_on_block(
             )
         veh_id = fallback_veh
 
-    if db_crew_sizes and veh_id in db_crew_sizes:
-        c_size = _normalize_crew_size(db_crew_sizes[veh_id])
-    else:
-        matched_v = next((v for v in block.fleet if v.vehicle_id == veh_id), None)
-        c_size = _get_vehicle_crew_size(matched_v) if matched_v is not None else 1
+    c_size = _resolve_block_vehicle_crew_size(
+        block, veh_id, db_crew_sizes=db_crew_sizes
+    )
 
     seat2_key = f"{base_shf}{SEAT_2_SUFFIX}"
     has_seat2_in_grid = (day_idx, veh_id, seat2_key) in block.grid
@@ -2203,6 +2441,7 @@ def _validate_swap_for_live_blocks(
     live_blocks: Sequence[_LiveBlockSnapshot],
     effective_today: date,
     db_crew_sizes: Mapping[str, int] | None = None,
+    pickup_ctx: _PickupValidationContext | None = None,
     action_label: str = "submit",
 ) -> _ValidatedSwapSlots:
     """
@@ -2336,6 +2575,7 @@ def _validate_swap_for_live_blocks(
 
     if request_kind == "pickup":
         d1_norm = normalize_driver_name(d1_raw)
+        d1_low = d1_norm.strip().lower()
         day2 = (
             int(d2_day_idx)
             if d2_day_idx is not None
@@ -2354,8 +2594,180 @@ def _validate_swap_for_live_blocks(
             (d2_veh or "").strip(),
             db_crew_sizes=db_crew_sizes,
         )
-        _assert_slot_occupant_grid(target_block.grid, (day2, v2, s2), OPEN_SHIFTS_KEY)
+
+        # Gap D: Strict active-vehicle, grounded-vehicle, shift-window, and Seat-2 binding
+        if target_block.fleet:
+            matched_v = next(
+                (v for v in target_block.fleet if v.vehicle_id == v2), None
+            )
+            if matched_v is None:
+                raise SwapConflictError(
+                    f"Vehicle '{v2}' does not exist in the active fleet for cycle '{target_block.block_id}'."
+                )
+            if not matched_v.is_active_on_day(day2):
+                raise SwapConflictError(
+                    f"Vehicle '{v2}' is grounded or inactive on day {day2} ({d2_iso}) and cannot be picked up."
+                )
+            if (
+                matched_v.shifts_per_day == 1
+                and normalize_raw_shift(s2) == "Afternoon"
+                and (day2, v2, s2) not in target_block.grid
+            ):
+                raise SwapConflictError(
+                    f"Vehicle '{v2}' does not operate '{s2}' shifts on day {day2} ({d2_iso})."
+                )
+        elif (day2, v2, s2) not in target_block.grid:
+            raise SwapConflictError(
+                f"Slot day {day2} Van {v2} ({s2}) does not exist on schedule block '{target_block.block_id}'."
+            )
+
+        base_shf, _ = _parse_shift_and_seat(s2)
+        seat2_key = f"{base_shf}{SEAT_2_SUFFIX}"
+        c_size = _resolve_block_vehicle_crew_size(
+            target_block, v2, db_crew_sizes=db_crew_sizes
+        )
+        has_seat2_in_grid = (day2, v2, seat2_key) in target_block.grid
+        if s2.endswith(SEAT_2_SUFFIX) and c_size != 2 and not has_seat2_in_grid:
+            raise SwapConflictError(
+                f"Slot day {day2} Van {v2} ({s2}) is no longer an active 2-person crew Seat 2 slot "
+                f"on cycle '{target_block.block_id}'."
+            )
+
+        # Gap D: Strict OPEN seat (CALLED OUT cells must be vacated to OPEN first per D-009)
+        _assert_slot_occupant_grid(
+            target_block.grid,
+            (day2, v2, s2),
+            OPEN_SHIFTS_KEY,
+            allow_called_out=False,
+        )
+
+        # Gap D: Active roster membership (preserving bare fixtures where DriverProfileORM is empty)
+        roster_prof: DriverProfile | None = None
+        if pickup_ctx is not None and pickup_ctx.roster_drivers:
+            roster_prof = next(
+                (
+                    d
+                    for d in pickup_ctx.roster_drivers
+                    if normalize_driver_name(d.name).strip().lower() == d1_low
+                ),
+                None,
+            )
+            if roster_prof is None:
+                raise SwapConflictError(
+                    f"Driver '{d1_norm}' is not on the active roster and cannot pick up open shifts."
+                )
+            if str(roster_prof.status or "").strip().lower() != "active":
+                raise SwapConflictError(
+                    f"Driver '{d1_norm}' is marked '{roster_prof.status}' (not Active) "
+                    "and cannot pick up open shifts."
+                )
+        else:
+            blk_prof_check = next(
+                (
+                    d
+                    for d in target_block.driver_profiles
+                    if normalize_driver_name(d.name).strip().lower() == d1_low
+                ),
+                None,
+            )
+            if (
+                blk_prof_check is not None
+                and str(blk_prof_check.status or "").strip().lower() != "active"
+            ):
+                raise SwapConflictError(
+                    f"Driver '{d1_norm}' is marked '{blk_prof_check.status}' (not Active) "
+                    "and cannot pick up open shifts."
+                )
+
+        # Gap A: 2-Crew qualification enforcement on server (Primary & Stacked)
+        requires_two_person = (
+            c_size == 2 or has_seat2_in_grid or s2.endswith(SEAT_2_SUFFIX)
+        )
+        if requires_two_person:
+            is_qualified: bool | None = None
+            if pickup_ctx is not None and pickup_ctx.driver_two_person_qualified:
+                for q_k, q_v in pickup_ctx.driver_two_person_qualified.items():
+                    if normalize_driver_name(q_k).strip().lower() == d1_low:
+                        is_qualified = bool(q_v)
+                        break
+            if is_qualified is None and not target_block.is_primary:
+                stk_prof = next(
+                    (
+                        d
+                        for d in target_block.driver_profiles
+                        if normalize_driver_name(d.name).strip().lower() == d1_low
+                    ),
+                    None,
+                )
+                if stk_prof is not None:
+                    is_qualified = bool(stk_prof.two_person_qualified)
+            if not bool(is_qualified):
+                raise SwapConflictError(
+                    f"Driver '{d1_norm}' is not 2-Person Qualified for 2-crew Van {v2} on {d2_iso}."
+                )
+
+        # Gap B: Approved PTO / specific-date blackout enforcement (never blocks normal available_weekdays off)
+        blackout_isos: set[str] = set()
+        if pickup_ctx is not None:
+            blackout_isos.update(pickup_ctx.approved_pto_iso_dates)
+        for blk in live_blocks:
+            if blk.is_primary and roster_prof is not None:
+                for u_day in roster_prof.unavailable_days:
+                    u_iso = blk.day_iso_by_idx.get(int(u_day))
+                    if u_iso:
+                        blackout_isos.add(u_iso)
+            elif not blk.is_primary:
+                blk_prof = next(
+                    (
+                        d
+                        for d in blk.driver_profiles
+                        if normalize_driver_name(d.name).strip().lower() == d1_low
+                    ),
+                    None,
+                )
+                if blk_prof is not None:
+                    for u_day in blk_prof.unavailable_days:
+                        u_iso = blk.day_iso_by_idx.get(int(u_day))
+                        if u_iso:
+                            blackout_isos.add(u_iso)
+        if d2_iso in blackout_isos:
+            raise SwapConflictError(
+                f"Driver '{d1_norm}' has approved PTO / specific-date blackout on {d2_iso} "
+                "and cannot pick up this shift."
+            )
+
         _assert_no_cross_block_double_booking(live_blocks, d2_iso, d1_norm)
+
+        # Gap C: >6 consecutive working days safety cap across live blocks + preceding archived cycles (id=4)
+        streak_blocks: list[tuple[str, str, ScheduleResult, bool]] = [
+            (
+                blk.block_id,
+                f"Block {blk.block_id}",
+                _build_streak_schedule_result_for_live_block(blk, d1_norm),
+                blk.is_primary,
+            )
+            for blk in live_blocks
+        ]
+        if pickup_ctx is not None and pickup_ctx.archive_blocks_for_streak:
+            streak_blocks.extend(pickup_ctx.archive_blocks_for_streak)
+        _max_streak, over_streaks = _evaluate_driver_consecutive_streak(
+            d1_norm,
+            streak_blocks,
+            target_block_week_of=target_block.block_id,
+            extra_work_days_in_target=[day2],
+        )
+        for streak_start_iso, streak_end_iso in over_streaks:
+            if streak_start_iso <= d2_iso <= streak_end_iso:
+                streak_days = (
+                    date.fromisoformat(streak_end_iso)
+                    - date.fromisoformat(streak_start_iso)
+                ).days + 1
+                raise SwapConflictError(
+                    f"Driver '{d1_norm}' picking up {d2_iso} would work {streak_days} consecutive days "
+                    f"({streak_start_iso} to {streak_end_iso}), exceeding the "
+                    f"{MAX_CONSECUTIVE_DAYS_LIMIT}-day consecutive limit."
+                )
+
         return _ValidatedSwapSlots(
             request_kind="pickup",
             d1_norm=d1_norm,
@@ -2823,6 +3235,13 @@ async def submit_swap_request_db(
         d1_day_idx=payload.driver1DayIdx,
         d2_day_idx=payload.driver2DayIdx,
     )
+    pickup_ctx = (
+        await _load_pickup_validation_context_db(
+            session, d1_norm, target_block, live_blocks
+        )
+        if req_kind == "pickup"
+        else None
+    )
     validated = _validate_swap_for_live_blocks(
         request_kind=req_kind,
         d1_raw=d1_norm,
@@ -2841,6 +3260,7 @@ async def submit_swap_request_db(
         live_blocks=live_blocks,
         effective_today=effective_today,
         db_crew_sizes=db_crew_sizes,
+        pickup_ctx=pickup_ctx,
         action_label="submit",
     )
     await _assert_no_duplicate_pending_swap_db(session, target_week_of, validated)
@@ -3209,6 +3629,13 @@ async def update_swap_status_db(
             d1_day_idx=swap_orm.driver1DayIdx,
             d2_day_idx=swap_orm.driver2DayIdx,
         )
+        pickup_ctx = (
+            await _load_pickup_validation_context_db(
+                session, swap_orm.driver1, target_block, live_blocks
+            )
+            if req_kind == "pickup"
+            else None
+        )
         _validate_swap_for_live_blocks(
             request_kind=req_kind,
             d1_raw=swap_orm.driver1,
@@ -3227,6 +3654,7 @@ async def update_swap_status_db(
             live_blocks=live_blocks,
             effective_today=effective_today,
             db_crew_sizes=db_crew_sizes,
+            pickup_ctx=pickup_ctx,
             action_label="approve",
         )
         if target_block.is_primary:
@@ -3559,14 +3987,21 @@ def _assert_slot_occupant_grid(
     grid_mut: dict[tuple[int, str, str], str],
     slot: tuple[int, str, str],
     expected_entity: str,
+    *,
+    allow_called_out: bool = True,
 ) -> None:
     """Verifies `grid_mut[slot]` matches `expected_entity` before applying a mutation."""
     cur_occ = str(grid_mut.get(slot, OPEN_SHIFT_LABEL)).strip()
     if is_open_shift_entity(expected_entity):
+        if not allow_called_out and _is_called_out_cell(cur_occ):
+            raise SwapConflictError(
+                f"Slot day {slot[0]} Van {slot[1]} ({slot[2]}) is marked '{cur_occ}' "
+                "and must be vacated to OPEN before pickup."
+            )
         if cur_occ and not (
             is_open_shift_entity(cur_occ)
             or _is_open_or_unassigned_cell(cur_occ)
-            or _is_called_out_cell(cur_occ)
+            or (allow_called_out and _is_called_out_cell(cur_occ))
         ):
             raise SwapConflictError(
                 f"Slot day {slot[0]} Van {slot[1]} ({slot[2]}) is already occupied by '{cur_occ}' and is not open."
@@ -3732,7 +4167,9 @@ def _apply_swap_or_revert_on_schedule_result(
         )
         slot2 = (t_day, res_v2, res_s2_key)
         if not revert:
-            _assert_slot_occupant_grid(grid_mut, slot2, OPEN_SHIFTS_KEY)
+            _assert_slot_occupant_grid(
+                grid_mut, slot2, OPEN_SHIFTS_KEY, allow_called_out=False
+            )
             _assert_no_same_day_double_booking_grid(grid_mut, t_day, swap_req.driver1)
             grid_mut[slot2] = normalize_driver_name(swap_req.driver1)
         else:

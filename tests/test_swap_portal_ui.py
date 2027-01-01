@@ -3065,3 +3065,481 @@ def test_swap_portal_two_crew_seat_preserving_fingerprints_and_independent_appro
         if b["key"] == "btn_approve_swap_req_SWP-SEAT1-DUP"
     )
     assert btn_dup["disabled"] is True
+
+
+def test_r8_gap_e_queue_eligibility_blocks_incompatible_pickups_but_allows_voluntary_day_off_and_shift_window(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    R-8 Gap E + Verifier Findings 1 & 3 (real SQLite backing, zero `_execute_list_swaps` mock):
+    `_evaluate_queue_request_eligibility` and Manager Swap Portal queue MUST set `can_approve=False`
+    (disabling Approve while keeping Decline enabled) for Pending pickups failing:
+    - 2-crew qualification (including post-submission revocation on Stacked blocks via live `id=5` map),
+    - >6 consecutive working days (within-cycle, `driver2DayIdx=None`, AND cross-cycle via `archive_snapshots_map`),
+    - approved PTO/blackout (even when queue filter is set to `"Pending"`, hiding Approved rows from display),
+    - CALLED OUT cell, grounded van, stale Seat-2, or same-day conflict;
+    while keeping voluntary Saturday-off + opposite shift-window pickups AND pickups separated from
+    an unrelated >6-day streak elsewhere in the cycle approvable (`can_approve=True`).
+    """
+    import asyncio
+    from contextlib import asynccontextmanager
+
+    from src import swap_routes as swap_mod
+    from src.database import SwapRequestORM
+    from src.serialization import _serialize_schedule_result
+
+    st.session_state[SESSION_MANAGER_EMAIL_KEY] = "mgr@example.com"
+    cd = CycleDateConfig(week1_start=date(2026, 12, 6), cycle_length_days=14)
+    cd_arch = CycleDateConfig(week1_start=date(2026, 11, 22), cycle_length_days=14)
+    cd_stk = CycleDateConfig(week1_start=date(2026, 12, 20), cycle_length_days=14)
+    fleet = [
+        VehicleSpec(vehicle_id="101", status="Active", shifts_per_day=2, crew_size=1),
+        VehicleSpec(vehicle_id="201", status="Active", shifts_per_day=2, crew_size=2),
+        VehicleSpec(
+            vehicle_id="301",
+            status="Grounded",
+            shifts_per_day=2,
+            crew_size=1,
+            grounded_from_day_idx=5,
+        ),
+    ]
+    drivers = [
+        DriverProfile(
+            name="Alice",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=6,
+            min_wkly=3,
+            max_wkly=5,
+            target_2wk=8,
+            target_w1=4,
+            target_w2=4,
+            available_weekdays=[0, 1, 2, 3, 4, 5],  # Saturday (wkday=6) normally OFF
+            unavailable_days=[4],  # Specific-date blackout on Thu Dec 10
+            two_person_qualified=False,
+        ),
+        DriverProfile(
+            name="Bob",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=7,
+            min_wkly=3,
+            max_wkly=5,
+            target_2wk=8,
+            target_w1=4,
+            target_w2=4,
+            available_weekdays=[0, 1, 2, 3, 4, 5, 6],
+            unavailable_days=[],
+            two_person_qualified=True,
+        ),
+        DriverProfile(
+            name="Cara",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=7,
+            min_wkly=3,
+            max_wkly=5,
+            target_2wk=8,
+            target_w1=4,
+            target_w2=4,
+            available_weekdays=[0, 1, 2, 3, 4, 5, 6],
+            unavailable_days=[],
+            two_person_qualified=False,
+        ),
+    ]
+    # Primary:
+    # - Bob works days 0..5 (6 consecutive days) -> day 6 pickup makes 7d streak;
+    #   day 12 is isolated after rest days 7..11.
+    # - Cara worked archived Nov 22 trailing days 9..13 (Dec 1..5 = 5 days) + Primary day 0 (Dec 6) ->
+    #   day 1 (Dec 7) pickup makes 7d cross-cycle streak!
+    sched = ScheduleResult(
+        status="OPTIMAL",
+        objective_value=1.0,
+        solve_time_seconds=0.1,
+        assignments=[],
+        grid_lookup={
+            (0, "101", "Morning"): "Bob",
+            (1, "101", "Morning"): "Bob",
+            (2, "101", "Morning"): "Bob",
+            (3, "101", "Morning"): "Bob",
+            (4, "101", "Morning"): "Bob",
+            (5, "101", "Morning"): "Bob",
+            (0, "101", "Afternoon"): "Cara",
+            (1, "101", "Afternoon"): "OPEN (Unfilled)",
+            (4, "101", "Afternoon"): "OPEN (Unfilled)",
+            (5, "101", "Afternoon"): "OPEN (Unfilled)",
+            (5, "301", "Morning"): "OPEN (Unfilled)",
+            (6, "101", "Afternoon"): "OPEN (Unfilled)",
+            (6, "201", "Morning"): "OPEN (Unfilled)",
+            (6, "201", "Morning (Seat 2)"): "OPEN (Unfilled)",
+            (7, "101", "Morning"): "CALLED OUT: Bob",
+            (8, "101", "Morning"): "OPEN (Unfilled)",
+            (12, "101", "Morning"): "OPEN (Unfilled)",
+        },
+        driver_lookup={
+            **{("Bob", d): ("Morning", "101") for d in range(6)},
+            ("Cara", 0): ("Afternoon", "101"),
+        },
+        fleet=fleet,
+        driver_profiles=drivers,
+        system_params=SystemConstraintParams(),
+        cycle_dates=cd,
+        config=SolverConfig(),
+    )
+    # Archived cycle (Nov 22 - Dec 5): Cara worked trailing days 9..13 (5 days)
+    arch_res = ScheduleResult(
+        status="OPTIMAL",
+        objective_value=1.0,
+        solve_time_seconds=0.1,
+        assignments=[],
+        grid_lookup={(d, "101", "Morning"): "Cara" for d in range(9, 14)},
+        driver_lookup={("Cara", d): ("Morning", "101") for d in range(9, 14)},
+        fleet=fleet[:1],
+        driver_profiles=drivers,
+        system_params=SystemConstraintParams(),
+        cycle_dates=cd_arch,
+        config=SolverConfig(),
+    )
+    # Stacked cycle (Dec 20): serialized driver_profiles STILL has Bob.two_person_qualified=True,
+    # while live st.session_state["driver_two_person_qualified"] revokes Bob -> False!
+    stk_res = ScheduleResult(
+        status="OPTIMAL",
+        objective_value=1.0,
+        solve_time_seconds=0.1,
+        assignments=[],
+        grid_lookup={
+            (2, "201", "Morning"): "OPEN (Unfilled)",
+            (2, "201", "Morning (Seat 2)"): "OPEN (Unfilled)",
+        },
+        driver_lookup={},
+        fleet=fleet,
+        driver_profiles=drivers,
+        system_params=SystemConstraintParams(),
+        cycle_dates=cd_stk,
+        config=SolverConfig(),
+    )
+
+    st.session_state["schedule_result"] = sched
+    st.session_state["drivers"] = drivers
+    st.session_state["archive_snapshots_map"] = {
+        "cycle-2026-11-22": _serialize_schedule_result(arch_res, block_label="Nov 22")
+    }
+    st.session_state["driver_two_person_qualified"] = {
+        "Alice": False,
+        "Bob": False,  # Revoked post-submission!
+        "Cara": False,
+    }
+    blocks = [
+        (cd.week1_start.isoformat(), "Block 1", sched, True),
+        (cd_stk.week1_start.isoformat(), "Block 2", stk_res, False),
+    ]
+    hub_today = date(2026, 12, 6)
+
+    def _mk_pickup(
+        req_id: str,
+        driver: str,
+        day_idx: int | None,
+        veh: str,
+        shift: str = "Morning",
+        *,
+        week_of: str = "2026-12-06",
+        day_text: str | None = None,
+    ) -> SwapRequestResponse:
+        return SwapRequestResponse(
+            id=req_id,
+            weekOf=week_of,
+            driver1=driver,
+            driver2="OPEN SHIFTS",
+            driver1DayIdx=None,
+            driver1Day="Pick Up Only",
+            driver1Shift="Extra Shift Pickup",
+            driver1Vehicle="",
+            driver2DayIdx=day_idx,
+            driver2Day=day_text if day_text is not None else f"Day {day_idx}",
+            driver2Shift=shift,
+            driver2Vehicle=veh,
+            openShiftRequestMode="pickup",
+            requestKind="pickup",
+            notes="",
+            status="Pending",
+            submittedAt="2026-12-06",
+        )
+
+    approved_pto_day5 = SwapRequestResponse(
+        id="SWP-PTO-ALICE-D5",
+        weekOf="2026-12-06",
+        driver1="Alice",
+        driver2="TIME OFF / PTO",
+        driver1DayIdx=5,
+        driver1Day="Fri 11th (W1)",
+        driver1Shift="Time Off",
+        driver1Vehicle="",
+        driver2DayIdx=5,
+        driver2Day="PTO",
+        driver2Shift="PTO",
+        driver2Vehicle="",
+        openShiftRequestMode="swap",
+        requestKind="time_off",
+        ptoDayIndices=[5],
+        vacatedSlots=[],
+        notes="",
+        status="Approved",
+        submittedAt="2026-12-06",
+    )
+
+    req_unqual = _mk_pickup("SWP-Q-UNQUAL", "Alice", 6, "201", "Morning")
+    req_stk_revoked = _mk_pickup(
+        "SWP-Q-STK-REVOKED", "Bob", 2, "201", "Morning", week_of="2026-12-20"
+    )
+    req_7day = _mk_pickup("SWP-Q-7DAY", "Bob", 6, "101", "Afternoon")
+    req_7day_no_idx = _mk_pickup(
+        "SWP-Q-7DAY-TXT",
+        "Bob",
+        None,
+        "101",
+        "Afternoon",
+        day_text="Sat 12th (W1, 2026-12-12)",
+    )
+    req_arch_7day = _mk_pickup("SWP-Q-ARCH-7DAY", "Cara", 1, "101", "Afternoon")
+    req_pto_unavail = _mk_pickup("SWP-Q-PTO-UNAVAIL", "Alice", 4, "101", "Afternoon")
+    req_pto_req = _mk_pickup("SWP-Q-PTO-REQ", "Alice", 5, "101", "Afternoon")
+    req_callout = _mk_pickup("SWP-Q-CO", "Alice", 7, "101", "Morning")
+    req_grounded = _mk_pickup("SWP-Q-GRD", "Alice", 5, "301", "Morning")
+    req_stale_s2 = _mk_pickup("SWP-Q-S2", "Bob", 8, "101", "Morning (Seat 2)")
+    # Voluntary Saturday off + opposite shift window (Morning driver -> Afternoon open shift): ALLOWED!
+    req_voluntary_sat = _mk_pickup("SWP-Q-VOL-SAT", "Alice", 6, "101", "Afternoon")
+
+    all_reqs = [
+        approved_pto_day5,
+        req_unqual,
+        req_stk_revoked,
+        req_7day,
+        req_7day_no_idx,
+        req_arch_7day,
+        req_pto_unavail,
+        req_pto_req,
+        req_callout,
+        req_grounded,
+        req_stale_s2,
+        req_voluntary_sat,
+    ]
+
+    # 1. Direct `_evaluate_queue_request_eligibility` checks (including archive 7d, revoked stacked 2-crew,
+    #    driver2DayIdx=None text pickup, and unrelated >6d streak non-false-blocking!)
+    for bad_q in (req_unqual, req_stk_revoked):
+        is_live, can_app, summary = portal_mod._evaluate_queue_request_eligibility(
+            bad_q, all_reqs, blocks, hub_today=hub_today
+        )
+        assert is_live is True
+        assert can_app is False
+        assert "2-Person" in summary or "Qualified" in summary
+
+    for bad_streak in (req_7day, req_7day_no_idx, req_arch_7day):
+        is_live, can_app, summary = portal_mod._evaluate_queue_request_eligibility(
+            bad_streak, all_reqs, blocks, hub_today=hub_today
+        )
+        assert is_live is True
+        assert can_app is False
+        assert "Consecutive" in summary or "7d" in summary
+
+    for pto_r in (req_pto_unavail, req_pto_req):
+        is_live, can_app, summary = portal_mod._evaluate_queue_request_eligibility(
+            pto_r, all_reqs, blocks, hub_today=hub_today
+        )
+        assert is_live is True
+        assert can_app is False
+        assert "PTO" in summary or "Blackout" in summary
+
+    for bad_slot_r in (req_callout, req_grounded, req_stale_s2):
+        is_live, can_app, _summary = portal_mod._evaluate_queue_request_eligibility(
+            bad_slot_r, all_reqs, blocks, hub_today=hub_today
+        )
+        assert is_live is True
+        assert can_app is False
+
+    # Unrelated pre-existing 7d streak elsewhere in cycle (days 0..6) MUST NOT false-block day 12 pickup!
+    sched_unrel = ScheduleResult(
+        status="OPTIMAL",
+        objective_value=1.0,
+        solve_time_seconds=0.1,
+        assignments=[],
+        grid_lookup={
+            **{(d, "101", "Morning"): "Bob" for d in range(7)},
+            (12, "101", "Morning"): "OPEN (Unfilled)",
+        },
+        driver_lookup={("Bob", d): ("Morning", "101") for d in range(7)},
+        fleet=fleet,
+        driver_profiles=drivers,
+        system_params=SystemConstraintParams(),
+        cycle_dates=cd,
+        config=SolverConfig(),
+    )
+    req_unrel_ok = _mk_pickup("SWP-Q-UNREL-OK", "Bob", 12, "101", "Morning")
+    is_live, can_app, summary = portal_mod._evaluate_queue_request_eligibility(
+        req_unrel_ok,
+        [req_unrel_ok],
+        [(cd.week1_start.isoformat(), "Block 1", sched_unrel, True)],
+        hub_today=hub_today,
+    )
+    assert is_live is True
+    assert can_app is True
+    assert "Eligible" in summary
+
+    # Positive control: Voluntary Saturday off + Afternoon shift window stays approvable!
+    is_live, can_app, summary = portal_mod._evaluate_queue_request_eligibility(
+        req_voluntary_sat, all_reqs, blocks, hub_today=hub_today
+    )
+    assert is_live is True
+    assert can_app is True
+    assert "Eligible" in summary
+
+    # 2. Full Manager UI render backed by REAL SQLite (ZERO `_execute_list_swaps` mock!)
+    #    with `swap_queue_status_filter="Pending"` proving Approved PTO rows are NOT blinded by UI filter!
+    db_file = tmp_path / "swap_portal_gap_e.db"
+    engine, maker = _seed_portal_sqlite_db(db_file, sched)
+
+    async def _seed_queue_rows() -> None:
+        async with maker() as s:
+            for item in all_reqs:
+                s.add(
+                    SwapRequestORM(
+                        id=item.id,
+                        week_of=item.weekOf,
+                        driver1=item.driver1,
+                        driver2=item.driver2,
+                        driver1Day=item.driver1Day,
+                        driver1DayIdx=item.driver1DayIdx,
+                        driver1Shift=item.driver1Shift,
+                        driver1Vehicle=item.driver1Vehicle,
+                        driver2Day=item.driver2Day,
+                        driver2DayIdx=item.driver2DayIdx,
+                        driver2Shift=item.driver2Shift,
+                        driver2Vehicle=item.driver2Vehicle,
+                        openShiftRequestMode=item.openShiftRequestMode,
+                        request_kind=item.requestKind,
+                        pto_day_indices=item.ptoDayIndices,
+                        vacated_slots=item.vacatedSlots,
+                        notes=item.notes,
+                        status=item.status,
+                        submitted_at=item.submittedAt,
+                    )
+                )
+            await s.commit()
+
+    asyncio.run(_seed_queue_rows())
+
+    async def _noop_init() -> None:
+        return None
+
+    @asynccontextmanager
+    async def _fake_session() -> Any:
+        async with maker() as s:
+            yield s
+
+    monkeypatch.setattr(swap_mod, "init_db", _noop_init)
+    monkeypatch.setattr(swap_mod, "get_db_session", _fake_session)
+    monkeypatch.setattr(portal_mod, "run_async", lambda coro: asyncio.run(coro))
+    monkeypatch.setattr(portal_mod, "get_hub_today", lambda: hub_today)
+    monkeypatch.setattr(
+        portal_mod,
+        "_get_smtp_configuration",
+        lambda: {
+            "host": "smtp.gmail.com",
+            "port": 587,
+            "user": "",
+            "password": "",
+            "from_email": "",
+        },
+    )
+
+    try:
+        # Filter queue to "Pending" ONLY: SWP-PTO-ALICE-D5 (Approved) is hidden from table,
+        # yet SWP-Q-PTO-REQ MUST still have Approve disabled!
+        for target_id in ("SWP-Q-PTO-REQ", "SWP-Q-ARCH-7DAY", "SWP-Q-STK-REVOKED"):
+            rec_blk = _install_fake_widgets(
+                monkeypatch,
+                selectbox_overrides={
+                    "swap_queue_status_filter": "Pending",
+                    "swap_manager_target_id": target_id,
+                },
+            )
+            portal_mod._render_shift_swap_portal_tab(
+                result=sched, is_manager=True, published_blocks=blocks
+            )
+            qdf = rec_blk["dataframes"][0].data
+            assert "SWP-PTO-ALICE-D5" not in set(qdf["ID"])
+            btn_app = next(
+                b
+                for b in rec_blk["buttons"]
+                if b["key"] == f"btn_approve_swap_req_{target_id}"
+            )
+            btn_dec = next(
+                b
+                for b in rec_blk["buttons"]
+                if b["key"] == f"btn_decline_swap_req_{target_id}"
+            )
+            assert btn_app["disabled"] is True
+            assert btn_dec["disabled"] is False
+
+        # Voluntary Saturday off + Afternoon shift window stays ENABLED under "Pending" filter!
+        rec_vol = _install_fake_widgets(
+            monkeypatch,
+            selectbox_overrides={
+                "swap_queue_status_filter": "Pending",
+                "swap_manager_target_id": "SWP-Q-VOL-SAT",
+            },
+        )
+        portal_mod._render_shift_swap_portal_tab(
+            result=sched, is_manager=True, published_blocks=blocks
+        )
+        btn_app_vol = next(
+            b
+            for b in rec_vol["buttons"]
+            if b["key"] == "btn_approve_swap_req_SWP-Q-VOL-SAT"
+        )
+        assert btn_app_vol["disabled"] is False
+        assert any("Shift Window" in w for w in rec_vol["warnings"])
+        assert any("Availability" in w for w in rec_vol["warnings"])
+    finally:
+        asyncio.run(engine.dispose())
+
+
+def test_medium2_collect_adjacent_archive_blocks_skips_corrupt_snapshot_with_warning(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Medium #2: Corrupt adjacent archive snapshots in `ARCHIVE_SNAPSHOTS_META_ID`
+    must log a warning and be skipped cleanly instead of crashing Swap Portal queue
+    rendering, while valid adjacent snapshots are still returned.
+    """
+    from src.serialization import _serialize_schedule_result
+
+    target_res = _make_schedule()
+    target_res.cycle_dates = CycleDateConfig(
+        week1_start=date(2026, 10, 25), cycle_length_days=14
+    )
+    valid_prev_res = _make_schedule()
+    valid_prev_res.cycle_dates = CycleDateConfig(
+        week1_start=date(2026, 10, 11), cycle_length_days=14
+    )
+    valid_snap = _serialize_schedule_result(valid_prev_res)
+    corrupt_snap = {
+        "cycle_dates": {"week1_start": "2026-11-08", "cycle_length_days": 14},
+        "system_params": {"max_shifts_per_driver_day": "corrupt_non_int"},
+    }
+    archive_map = {
+        "2026-10-11": valid_snap,
+        "2026-11-08": corrupt_snap,
+    }
+
+    with caplog.at_level("WARNING", logger=portal_mod.__name__):
+        out = portal_mod._collect_adjacent_archive_blocks_for_streak(
+            target_res=target_res,
+            blocks_list=[("2026-10-25", "Live", target_res, True)],
+            archive_snapshots_map=archive_map,
+        )
+
+    returned_ids = [blk_id for blk_id, _lbl, _res, _is_cur in out]
+    assert "2026-10-11" in returned_ids
+    assert "2026-11-08" not in returned_ids
+    assert any("2026-11-08" in rec.getMessage() for rec in caplog.records)

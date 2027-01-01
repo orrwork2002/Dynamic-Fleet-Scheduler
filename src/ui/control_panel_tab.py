@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Sequence
+from typing import Literal, overload
 
 import pandas as pd
 import streamlit as st
@@ -33,13 +34,20 @@ from src.models import (
     is_worked_driver_lookup_entry,
 )
 from src.ranking_engine import DriverRankingSnapshot
+from src.schedule_consistency import (
+    is_solution_status,
+    resolve_consistency_reference_blocks,
+)
 from src.schedule_manager import (
+    RankingLoadResult,
     _add_or_update_stacked_schedule_block,
+    _coerce_ranking_load_result,
     _find_stack_window_conflict,
     _get_published_schedule_blocks,
     _load_live_ranking_snapshots_for_solve_async,
     _refresh_session_cache_from_db,
     _resolve_grounded_from_day_idx,
+    _unpack_ranking_load_for_solver,
 )
 from src.serialization import _serialize_schedule_result
 from src.solver import FleetScheduleSolver
@@ -61,17 +69,50 @@ from src.ui.rankings_tab import (
 logger = logging.getLogger(__name__)
 
 
+@overload
 def _load_ranking_snapshots_safe(
     drivers: Sequence[DriverProfile],
     *,
     auth_context: AuthContext,
     db_degraded: bool,
     use_rerun_cache: bool = True,
-) -> dict[str, DriverRankingSnapshot] | None:
-    """Loads live ranking snapshots for previews/solves, degrading gracefully if unavailable."""
+    return_load_result: Literal[False] = False,
+) -> dict[str, DriverRankingSnapshot] | None: ...
+
+
+@overload
+def _load_ranking_snapshots_safe(
+    drivers: Sequence[DriverProfile],
+    *,
+    auth_context: AuthContext,
+    db_degraded: bool,
+    use_rerun_cache: bool = True,
+    return_load_result: Literal[True],
+) -> RankingLoadResult: ...
+
+
+def _load_ranking_snapshots_safe(
+    drivers: Sequence[DriverProfile],
+    *,
+    auth_context: AuthContext,
+    db_degraded: bool,
+    use_rerun_cache: bool = True,
+    return_load_result: bool = False,
+) -> dict[str, DriverRankingSnapshot] | RankingLoadResult | None:
+    """Loads live ranking snapshots for previews (graceful) or solves (`return_load_result=True`)."""
     if db_degraded:
+        if return_load_result:
+            return RankingLoadResult(
+                policy_enabled=None,
+                snapshots=None,
+                error="Database is currently in degraded mode; ranking data unavailable.",
+            )
         return None
-    memo = st.session_state.get("_ranking_rerun_memo") if use_rerun_cache else None
+    memo = (
+        st.session_state.get("_ranking_rerun_memo")
+        if (use_rerun_cache and not return_load_result)
+        else None
+    )
     cache_key = (
         _ranking_rerun_cache_key(drivers, auth_context)
         if isinstance(memo, dict)
@@ -80,6 +121,13 @@ def _load_ranking_snapshots_safe(
     if isinstance(memo, dict) and cache_key in memo:
         return memo[cache_key]
     try:
+        if return_load_result:
+            raw_res = run_async(
+                _load_live_ranking_snapshots_for_solve_async(
+                    drivers, auth_context=auth_context, return_load_result=True
+                )
+            )
+            return _coerce_ranking_load_result(raw_res)
         result = run_async(
             _load_live_ranking_snapshots_for_solve_async(
                 drivers, auth_context=auth_context
@@ -94,8 +142,16 @@ def _load_ranking_snapshots_safe(
         OSError,
         TimeoutError,
         RuntimeError,
+        ValueError,
+        TypeError,
+        KeyError,
+        ArithmeticError,
     ) as exc:
         logger.warning("Ranking snapshots unavailable in Control Panel: %s", exc)
+        if return_load_result:
+            return RankingLoadResult(
+                policy_enabled=None, snapshots=None, error=str(exc)
+            )
         return None
 
 
@@ -462,21 +518,23 @@ def _render_control_panel_tab(
         }
         updated_fill_in = {d.name: _is_driver_fill_in(d) for d in new_drivers}
         try:
-            run_async(
-                _save_email_settings_and_log_to_db(
-                    custom_emails=updated_cp_emails,
-                    vehicle_crew_sizes=updated_crew_sizes,
-                    driver_two_person_qualified=updated_two_person_qualified,
-                    driver_fill_in=updated_fill_in,
-                    auth_context=auth_ctx,
+
+            def _commit_cp_id5_and_session() -> None:
+                run_async(
+                    _save_email_settings_and_log_to_db(
+                        custom_emails=updated_cp_emails,
+                        vehicle_crew_sizes=updated_crew_sizes,
+                        driver_two_person_qualified=updated_two_person_qualified,
+                        driver_fill_in=updated_fill_in,
+                        auth_context=auth_ctx,
+                    )
                 )
-            )
-            st.session_state["custom_driver_emails"] = updated_cp_emails
-            st.session_state["vehicle_crew_sizes"] = updated_crew_sizes
-            st.session_state["driver_two_person_qualified"] = (
-                updated_two_person_qualified
-            )
-            st.session_state["driver_fill_in"] = updated_fill_in
+                st.session_state["custom_driver_emails"] = updated_cp_emails
+                st.session_state["vehicle_crew_sizes"] = updated_crew_sizes
+                st.session_state["driver_two_person_qualified"] = (
+                    updated_two_person_qualified
+                )
+                st.session_state["driver_fill_in"] = updated_fill_in
 
             if solve_cp_and_stack:
                 published_now = _get_published_schedule_blocks()
@@ -487,15 +545,28 @@ def _render_control_panel_tab(
                 preceding_block = find_immediately_preceding_published_block(
                     stack_cd, published_now
                 )
-                stack_ranking_snapshots = (
-                    _load_ranking_snapshots_safe(
-                        new_drivers,
-                        auth_context=auth_ctx,
-                        db_degraded=db_degraded,
-                        use_rerun_cache=False,
+                stack_consistency_refs = resolve_consistency_reference_blocks(
+                    stack_cd,
+                    published_now,
+                    archive_snapshots_map=st.session_state.get("archive_snapshots_map"),
+                )
+                stack_rank_load = (
+                    _coerce_ranking_load_result(
+                        _load_ranking_snapshots_safe(
+                            new_drivers,
+                            auth_context=auth_ctx,
+                            db_degraded=db_degraded,
+                            use_rerun_cache=False,
+                            return_load_result=True,
+                        )
                     )
                     if bool(st.session_state.config.use_rank_priority_mode)
                     else None
+                )
+                stack_ranking_snapshots, stack_policy_off, stack_ranking_err = (
+                    _unpack_ranking_load_for_solver(
+                        st.session_state.config, stack_rank_load
+                    )
                 )
                 stack_solver = FleetScheduleSolver(
                     fleet=new_fleet,
@@ -506,32 +577,55 @@ def _render_control_panel_tab(
                     previous_result=None,
                     preceding_published_block=preceding_block,
                     ranking_snapshots=stack_ranking_snapshots,
+                    consistency_reference_blocks=stack_consistency_refs,
+                    ranking_policy_disabled=stack_policy_off,
+                    ranking_load_error=stack_ranking_err,
                 )
                 solved_stk = stack_solver.solve(anchor_to_reference=anchor_ref)
-                stacked_out = _add_or_update_stacked_schedule_block(
-                    solved_stk,
-                    block_label=f"Cycle: {stack_cd.window_summary}",
-                    notes="Solved & stacked from Control Panel",
-                    auth_context=auth_ctx,
-                )
-                st.success(
-                    f"Solved & stacked **{stacked_out.cycle_dates.window_summary}** on top of your schedule! Both 2-week blocks are now live."
-                )
-                st.rerun()
+                if not is_solution_status(solved_stk.status):
+                    st.error(
+                        f"Schedule solve did not produce a verified solution ({solved_stk.status}); "
+                        "live stacked schedules were not modified."
+                    )
+                else:
+                    _commit_cp_id5_and_session()
+                    stacked_out = _add_or_update_stacked_schedule_block(
+                        solved_stk,
+                        block_label=f"Cycle: {stack_cd.window_summary}",
+                        notes="Solved & stacked from Control Panel",
+                        auth_context=auth_ctx,
+                    )
+                    st.success(
+                        f"Solved & stacked **{stacked_out.cycle_dates.window_summary}** on top of your schedule! Both 2-week blocks are now live."
+                    )
+                    st.rerun()
             elif solve_cp_to_draft:
                 published_now = _get_published_schedule_blocks()
                 preceding_block = find_immediately_preceding_published_block(
                     new_cycle_dates, published_now
                 )
-                draft_ranking_snapshots = (
-                    _load_ranking_snapshots_safe(
-                        new_drivers,
-                        auth_context=auth_ctx,
-                        db_degraded=db_degraded,
-                        use_rerun_cache=False,
+                draft_consistency_refs = resolve_consistency_reference_blocks(
+                    new_cycle_dates,
+                    published_now,
+                    archive_snapshots_map=st.session_state.get("archive_snapshots_map"),
+                )
+                draft_rank_load = (
+                    _coerce_ranking_load_result(
+                        _load_ranking_snapshots_safe(
+                            new_drivers,
+                            auth_context=auth_ctx,
+                            db_degraded=db_degraded,
+                            use_rerun_cache=False,
+                            return_load_result=True,
+                        )
                     )
                     if bool(st.session_state.config.use_rank_priority_mode)
                     else None
+                )
+                draft_ranking_snapshots, draft_policy_off, draft_ranking_err = (
+                    _unpack_ranking_load_for_solver(
+                        st.session_state.config, draft_rank_load
+                    )
                 )
                 draft_solver = FleetScheduleSolver(
                     fleet=new_fleet,
@@ -542,26 +636,38 @@ def _render_control_panel_tab(
                     previous_result=None,
                     preceding_published_block=preceding_block,
                     ranking_snapshots=draft_ranking_snapshots,
+                    consistency_reference_blocks=draft_consistency_refs,
+                    ranking_policy_disabled=draft_policy_off,
+                    ranking_load_error=draft_ranking_err,
                 )
                 solved_d = draft_solver.solve(anchor_to_reference=anchor_ref)
-                solved_d.status = f"DRAFT — {solved_d.status}"
-                run_async(
-                    _save_draft_bundle_to_db(
-                        _serialize_schedule_result(
-                            solved_d,
-                            block_label=f"Draft: {new_cycle_dates.window_summary}",
-                            notes="Solved from Control Panel into Draft Sandbox",
-                        ),
-                        auth_context=auth_ctx,
+                if not is_solution_status(solved_d.status):
+                    st.error(
+                        f"Schedule solve did not produce a verified solution ({solved_d.status}); "
+                        "Draft Sandbox was not overwritten."
                     )
-                )
-                _refresh_session_cache_from_db(auth_context=auth_ctx)
-                st.success(
-                    f"Solved **{new_cycle_dates.window_summary}** into the **🧪 Draft Schedule Sandbox** without modifying the live schedule!"
-                )
-                st.rerun()
+                else:
+                    _commit_cp_id5_and_session()
+                    solved_d.status = f"DRAFT — {solved_d.status}"
+                    run_async(
+                        _save_draft_bundle_to_db(
+                            _serialize_schedule_result(
+                                solved_d,
+                                block_label=f"Draft: {new_cycle_dates.window_summary}",
+                                notes="Solved from Control Panel into Draft Sandbox",
+                            ),
+                            auth_context=auth_ctx,
+                        )
+                    )
+                    _refresh_session_cache_from_db(auth_context=auth_ctx)
+                    st.success(
+                        f"Solved **{new_cycle_dates.window_summary}** into the **🧪 Draft Schedule Sandbox** without modifying the live schedule!"
+                    )
+                    st.rerun()
             else:
-                _persist_and_sync_state(
+                if not save_cp_and_solve:
+                    _commit_cp_id5_and_session()
+                solved_live = _persist_and_sync_state(
                     re_solve=save_cp_and_solve,
                     anchor_ref=anchor_ref,
                     fleet_updates=new_fleet,
@@ -570,8 +676,22 @@ def _render_control_panel_tab(
                     cycle_dates_update=new_cycle_dates,
                     auth_context=auth_ctx,
                 )
-                st.success("Control Panel changes saved to PostgreSQL via SQL UPDATE!")
-                st.rerun()
+                if (
+                    save_cp_and_solve
+                    and solved_live is not None
+                    and not is_solution_status(solved_live.status)
+                ):
+                    st.error(
+                        f"Live schedule solve did not produce a verified solution ({solved_live.status}); "
+                        "Control Panel changes and live schedule were NOT saved."
+                    )
+                else:
+                    if save_cp_and_solve:
+                        _commit_cp_id5_and_session()
+                    st.success(
+                        "Control Panel changes saved to PostgreSQL via SQL UPDATE!"
+                    )
+                    st.rerun()
         except AuthorizationError:
             st.error("Manager access required to save or solve Control Panel changes.")
         except ValueError as exc:

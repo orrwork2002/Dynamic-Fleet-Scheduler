@@ -3908,3 +3908,68 @@ def test_daily_quick_log_overlapping_blocks_displays_source_block_label(
     bob_md = next(m for m in st_overlap.markdown_calls if m.startswith("**Bob**"))
     assert "Block Alpha" in alice_md
     assert "Block Beta" in bob_md
+
+
+def test_f02_availability_rules_failed_resolve_surfaces_error_and_preserves_staged_pto(
+    async_db_engine: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Task 1 (F-02 / A1): Clicking 'Save Availability & Rules + Re-Solve Schedule'
+    when CP-SAT returns a non-solution status (`INFEASIBLE`) via real SQLite persistence
+    must display `st.error`, keep staged PTO (`_PTO_STAGED_MAP_KEY`), and NOT show
+    `st.success` or call `st.rerun()`.
+    """
+    from contextlib import asynccontextmanager
+
+    from ortools.sat.python import cp_model
+    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+    import src.state_persistence as sp_mod
+
+    factory = async_sessionmaker(
+        async_db_engine, class_=AsyncSession, expire_on_commit=False
+    )
+
+    @asynccontextmanager
+    async def _db_ctx() -> Any:
+        async with factory() as sess:
+            yield sess
+
+    async def _noop_init() -> None:
+        return None
+
+    state, _ = _build_fixture_state()
+    state["config"] = SolverConfig(time_limit_seconds=2.0, use_rank_priority_mode=False)
+    staged_pto = {"Alice": [2, 3]}
+    state[rules_mod._PTO_STAGED_CYCLE_KEY] = state[
+        "cycle_dates"
+    ].week1_start.isoformat()
+    state[rules_mod._PTO_STAGED_MAP_KEY] = dict(staged_pto)
+    mgr_ctx = AuthContext.manager("fleet.manager@example.com", passcode_version=1)
+
+    st_rules = _FakeStreamlit(
+        state,
+        button_clicks={"Save Availability & Rules + Re-Solve Schedule": True},
+    )
+    reruns: list[bool] = []
+    st_rules.rerun = lambda: reruns.append(True)  # type: ignore[method-assign]
+
+    monkeypatch.setattr(rules_mod, "st", st_rules)
+    monkeypatch.setattr(sp_mod, "st", st_rules)
+    monkeypatch.setattr(rules_mod, "get_current_auth_context", lambda: mgr_ctx)
+    monkeypatch.setattr(
+        rules_mod, "_render_driver_roster_add_remove_email_manager", lambda **_k: None
+    )
+    monkeypatch.setattr(sp_mod, "get_db_session", _db_ctx)
+    monkeypatch.setattr(sp_mod, "init_db", _noop_init)
+    monkeypatch.setattr(sp_mod, "run_async", lambda coro: asyncio.run(coro))
+    monkeypatch.setattr(
+        cp_model.CpSolver, "Solve", lambda _self, _model: cp_model.INFEASIBLE
+    )
+
+    rules_mod._render_availability_rules_tab()
+
+    assert any("INFEASIBLE" in msg for msg in st_rules.errors)
+    assert st_rules.successes == []
+    assert reruns == []
+    assert state.get(rules_mod._PTO_STAGED_MAP_KEY) == staged_pto

@@ -6,7 +6,7 @@ import re
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from datetime import date, datetime, timedelta
-from typing import Any, cast
+from typing import Any, Literal, cast, overload
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -41,6 +41,7 @@ from src.models import (
     MAX_CONSECUTIVE_DAYS_LIMIT,
     OPEN_SHIFT_LABEL,
     SEAT_2_SUFFIX,
+    WEEKDAY_NAMES,
     CycleDateConfig,
     DriverProfile,
     ScheduleResult,
@@ -53,11 +54,20 @@ from src.models import (
     _normalize_crew_size,
     _set_driver_fill_in_attr,
     _set_driver_qualified_attr,
+    is_schedule_consistency_env_enabled,
     is_synthetic_slot_status,
     is_worked_driver_lookup_entry,
     normalize_driver_name,
 )
 from src.ranking_engine import DriverRankingSnapshot
+from src.schedule_consistency import (
+    STATUS_RANKING_UNAVAILABLE,
+    ConsistencyComparisonMetrics,
+    ConsistencySolveDiagnostics,
+    is_solution_status,
+    is_valid_historical_reference_schedule,
+    resolve_consistency_reference_blocks,
+)
 from src.schedule_diff import (
     DriverScheduleComparison,
     ScheduleDiffReport,
@@ -65,12 +75,15 @@ from src.schedule_diff import (
     compute_schedule_diff,
 )
 from src.schedule_manager import (
+    RankingLoadResult,
     _activate_schedule_result_as_primary,
     _add_or_update_stacked_schedule_block,
+    _coerce_ranking_load_result,
     _get_published_schedule_blocks,
     _load_live_ranking_snapshots_for_solve_async,
     _reconcile_driver_profiles_with_active_roster,
     _refresh_session_cache_from_db,
+    _unpack_ranking_load_for_solver,
     build_next_block_schedule_for_stack,
 )
 from src.serialization import (
@@ -78,7 +91,11 @@ from src.serialization import (
     _rebuild_assignments_and_lookups_from_grid,
     _serialize_schedule_result,
 )
-from src.solver import FleetScheduleSolver
+from src.solver import (
+    ConsistencyShadowComparisonBundle,
+    FleetScheduleSolver,
+    run_consistency_shadow_comparison,
+)
 from src.state_persistence import _save_draft_bundle_to_db
 from src.ui.board_dialogs import board_flash_notice_key
 from src.ui.components import (
@@ -292,17 +309,50 @@ def _default_grounding_day_label(
     return FULL_CYCLE_GROUNDING_OPTION
 
 
+@overload
 def _load_ranking_snapshots_safe(
     drivers: Sequence[DriverProfile],
     *,
     auth_context: AuthContext,
     db_degraded: bool,
     use_rerun_cache: bool = True,
-) -> dict[str, DriverRankingSnapshot] | None:
-    """Loads live ranking snapshots for Draft previews/solves, degrading gracefully if unavailable."""
+    return_load_result: Literal[False] = False,
+) -> dict[str, DriverRankingSnapshot] | None: ...
+
+
+@overload
+def _load_ranking_snapshots_safe(
+    drivers: Sequence[DriverProfile],
+    *,
+    auth_context: AuthContext,
+    db_degraded: bool,
+    use_rerun_cache: bool = True,
+    return_load_result: Literal[True],
+) -> RankingLoadResult: ...
+
+
+def _load_ranking_snapshots_safe(
+    drivers: Sequence[DriverProfile],
+    *,
+    auth_context: AuthContext,
+    db_degraded: bool,
+    use_rerun_cache: bool = True,
+    return_load_result: bool = False,
+) -> dict[str, DriverRankingSnapshot] | RankingLoadResult | None:
+    """Loads live ranking snapshots for Draft previews (graceful) or solves (`return_load_result=True`)."""
     if db_degraded:
+        if return_load_result:
+            return RankingLoadResult(
+                policy_enabled=None,
+                snapshots=None,
+                error="Database is currently in degraded mode; ranking data unavailable.",
+            )
         return None
-    memo = st.session_state.get("_ranking_rerun_memo") if use_rerun_cache else None
+    memo = (
+        st.session_state.get("_ranking_rerun_memo")
+        if (use_rerun_cache and not return_load_result)
+        else None
+    )
     cache_key = (
         _ranking_rerun_cache_key(drivers, auth_context)
         if isinstance(memo, dict)
@@ -311,6 +361,13 @@ def _load_ranking_snapshots_safe(
     if isinstance(memo, dict) and cache_key in memo:
         return memo[cache_key]
     try:
+        if return_load_result:
+            raw_res = run_async(
+                _load_live_ranking_snapshots_for_solve_async(
+                    drivers, auth_context=auth_context, return_load_result=True
+                )
+            )
+            return _coerce_ranking_load_result(raw_res)
         result = run_async(
             _load_live_ranking_snapshots_for_solve_async(
                 drivers, auth_context=auth_context
@@ -325,8 +382,16 @@ def _load_ranking_snapshots_safe(
         OSError,
         TimeoutError,
         RuntimeError,
+        ValueError,
+        TypeError,
+        KeyError,
+        ArithmeticError,
     ) as exc:
         logger.warning("Ranking snapshots unavailable in Draft Sandbox: %s", exc)
+        if return_load_result:
+            return RankingLoadResult(
+                policy_enabled=None, snapshots=None, error=str(exc)
+            )
         return None
 
 
@@ -494,6 +559,11 @@ def _initialize_new_draft_result(
         auth_context=auth_context,
     )
     if solve_immediately:
+        if not is_solution_status(draft_res.status):
+            raise ValueError(
+                f"Draft solve did not produce a verified solution ({draft_res.status}); "
+                "existing Draft Sandbox was preserved."
+            )
         draft_res.status = f"DRAFT — {draft_res.status}"
     else:
         draft_res.status = "DRAFT (Baseline — Click Solve to Optimize)"
@@ -954,6 +1024,346 @@ def _render_draft_comparison_section(
         )
 
     return report
+
+
+def _format_weekday_indices_short(weekdays: Sequence[int]) -> str:
+    """Formats Sun=0..Sat=6 weekday indices as a compact comma-separated label."""
+    if not weekdays:
+        return "—"
+    return ", ".join(WEEKDAY_NAMES[w] for w in weekdays if 0 <= int(w) <= 6)
+
+
+def _render_consistency_shadow_comparison_section(
+    *,
+    draft_res: ScheduleResult,
+    published_blocks: Sequence[tuple[str, str, ScheduleResult, bool]],
+    lock_source_res: ScheduleResult | None,
+    auth_context: AuthContext,
+    db_degraded: bool,
+) -> None:
+    """Manager-only read-only shadow comparison panel (Existing vs. Week-to-Week Consistency).
+
+    Runs strictly in isolated memory via `run_consistency_shadow_comparison` and NEVER
+    persists, promotes, or publishes experimental schedules (`D-016`).
+    """
+    try:
+        ctx = require_manager(auth_context)
+    except AuthorizationError:
+        return
+
+    with st.expander(
+        "🔬 Shadow Compare: Existing Solver vs. Week-to-Week Consistency (Read-Only Evaluation)",
+        expanded=False,
+    ):
+        st.info(
+            "Runs both the **Existing Production Scheduler** and the **Proposed Week-to-Week "
+            "Consistency Scheduler** side-by-side in isolated memory using identical Draft inputs. "
+            "**Read-only:** never writes to Primary Active, Draft, Stacked, or Archived schedules, "
+            "and cannot publish experimental schedules."
+        )
+        draft_cd = draft_res.cycle_dates
+        rev_token = (
+            f"{_compute_schedule_revision_token(draft_res)}"
+            f"|{float(draft_res.config.time_limit_seconds)}"
+            f"|{bool(draft_res.config.preserve_existing_schedule)}"
+            f"|{bool(draft_res.config.enforce_exact_weekly_targets)}"
+            f"|{bool(draft_res.config.strict_shift_type)}"
+        )
+        shadow_refs = resolve_consistency_reference_blocks(
+            draft_cd,
+            published_blocks,
+            archive_snapshots_map=st.session_state.get("archive_snapshots_map"),
+        )
+        if shadow_refs:
+            ref_labels = ", ".join(r.cycle_dates.window_summary for r in shadow_refs)
+            st.caption(f"**Historical Reference Cycles Loaded:** {ref_labels}")
+        else:
+            st.caption(
+                "**Historical Reference Cycles Loaded:** None (evaluates intra-cycle W1↔W2 consistency)"
+            )
+
+        run_shadow = st.button(
+            "🔬 Run Isolated Shadow Comparison",
+            key="draft_consistency_run_shadow_btn",
+            disabled=db_degraded,
+        )
+        if run_shadow:
+            try:
+                shadow_rank_load = (
+                    _coerce_ranking_load_result(
+                        _load_ranking_snapshots_safe(
+                            draft_res.driver_profiles,
+                            auth_context=ctx,
+                            db_degraded=db_degraded,
+                            use_rerun_cache=False,
+                            return_load_result=True,
+                        )
+                    )
+                    if bool(draft_res.config.use_rank_priority_mode)
+                    else None
+                )
+                shadow_ranking_snaps, shadow_policy_off, shadow_rank_err = (
+                    _unpack_ranking_load_for_solver(draft_res.config, shadow_rank_load)
+                )
+                if shadow_rank_err:
+                    st.session_state.pop("draft_consistency_shadow_result", None)
+                    st.error(
+                        f"Shadow comparison aborted ({STATUS_RANKING_UNAVAILABLE}): {shadow_rank_err}"
+                    )
+                    return
+                shadow_cfg = draft_res.config
+                if shadow_policy_off and bool(shadow_cfg.use_rank_priority_mode):
+                    shadow_cfg = deepcopy(draft_res.config)
+                    shadow_cfg.use_rank_priority_mode = False
+                shadow_preceding = find_immediately_preceding_published_block(
+                    draft_cd, published_blocks
+                )
+                shadow_cutoff = max(0, int(draft_res.config.freeze_before_day_idx))
+                shadow_prev: ScheduleResult | None = None
+                if shadow_cutoff > 0:
+                    shadow_prev = sync_locked_days_into_draft_grid(
+                        draft_res=draft_res,
+                        lock_source=lock_source_res,
+                        freeze_before_day_idx=shadow_cutoff,
+                    )
+                elif bool(
+                    draft_res.config.preserve_existing_schedule
+                ) and is_valid_historical_reference_schedule(draft_res):
+                    shadow_prev = draft_res
+
+                bundle = run_consistency_shadow_comparison(
+                    fleet=draft_res.fleet,
+                    drivers=draft_res.driver_profiles,
+                    system_params=draft_res.system_params,
+                    cycle_dates=draft_cd,
+                    config=shadow_cfg,
+                    previous_result=shadow_prev,
+                    preceding_published_block=shadow_preceding,
+                    consistency_reference_blocks=shadow_refs,
+                    ranking_snapshots=shadow_ranking_snaps,
+                    anchor_to_reference=False,
+                    auth_context=ctx,
+                )
+                st.session_state["draft_consistency_shadow_result"] = {
+                    "window_summary": draft_cd.window_summary,
+                    "revision_token": rev_token,
+                    "bundle": bundle,
+                }
+            except AuthorizationError as exc:
+                st.session_state.pop("draft_consistency_shadow_result", None)
+                st.error(str(exc))
+                return
+            except (
+                ValueError,
+                SQLAlchemyError,
+                DatabaseConfigurationError,
+                RuntimeError,
+            ):
+                st.session_state.pop("draft_consistency_shadow_result", None)
+                logger.exception("Consistency shadow comparison failed.")
+                st.error("Unable to complete the isolated shadow comparison right now.")
+                return
+
+        cached = st.session_state.get("draft_consistency_shadow_result")
+        if not isinstance(cached, dict):
+            return
+        if cached.get("revision_token") != rev_token:
+            st.session_state.pop("draft_consistency_shadow_result", None)
+            return
+        bundle_obj = cached.get("bundle")
+        if not isinstance(bundle_obj, ConsistencyShadowComparisonBundle):
+            return
+
+        metrics: ConsistencyComparisonMetrics = bundle_obj.metrics
+        diag: ConsistencySolveDiagnostics | None = bundle_obj.diagnostics
+        proposed_status = str(bundle_obj.proposed_result.status)
+        baseline_status = str(bundle_obj.baseline_result.status)
+        if not is_solution_status(proposed_status) or not is_solution_status(
+            baseline_status
+        ):
+            failed_parts: list[str] = []
+            if not is_solution_status(proposed_status):
+                failed_parts.append(f"Proposed status: `{proposed_status}`")
+            if not is_solution_status(baseline_status):
+                failed_parts.append(f"Baseline status: `{baseline_status}`")
+            detail_parts: list[str] = []
+            if diag is not None and diag.protection_violations:
+                detail_parts.append("; ".join(diag.protection_violations))
+            elif diag is not None and diag.fallback_reason:
+                detail_parts.append(diag.fallback_reason)
+            detail_suffix = f" — {' | '.join(detail_parts)}" if detail_parts else ""
+            st.error(
+                f"Shadow comparison aborted ({', '.join(failed_parts)}){detail_suffix}"
+            )
+            return
+
+        st.caption(
+            f"**Shadow Result Scope:** {cached.get('window_summary', draft_cd.window_summary)} "
+            f"(Read-only evaluation; no schedules modified)"
+        )
+
+        # 1. Protection Gate Verdicts
+        c1, c2, c3, c4 = st.columns(4)
+        with c1:
+            st.metric(
+                "Final Open Seats",
+                f"{metrics.coverage_proposed.total_open_seats}",
+                delta=f"{metrics.open_delta_total:+d} vs Baseline ({metrics.coverage_baseline.total_open_seats})",
+                delta_color="inverse",
+            )
+        with c2:
+            st.metric(
+                "Individual W1/W2 Diffs",
+                f"{len(metrics.allocation_diffs)}",
+                delta="Protected (0)"
+                if not metrics.allocation_diffs
+                else "Diff Detected",
+                delta_color="off",
+            )
+        with c3:
+            st.metric(
+                "Same-Weekday Retention",
+                f"{metrics.same_weekday_shift_retention_proposed_pct:.1f}%",
+                delta=f"{metrics.same_weekday_shift_retention_proposed_pct - metrics.same_weekday_shift_retention_baseline_pct:+.1f}pp",
+            )
+        with c4:
+            st.metric(
+                "Whole-Week Retention",
+                f"{metrics.whole_week_retention_proposed_pct:.1f}%",
+                delta=f"{metrics.whole_week_retention_proposed_pct - metrics.whole_week_retention_baseline_pct:+.1f}pp",
+            )
+
+        summary_rows = [
+            {
+                "Metric": "Final Open Seats (Total / AM / PM / 2-Crew)",
+                "Existing Solver": (
+                    f"{metrics.coverage_baseline.total_open_seats} "
+                    f"(AM {metrics.coverage_baseline.open_by_shift.get('Morning', 0)}, "
+                    f"PM {metrics.coverage_baseline.open_by_shift.get('Afternoon', 0)}, "
+                    f"2-Crew {metrics.coverage_baseline.open_2crew_total})"
+                ),
+                "Consistency Proposed": (
+                    f"{metrics.coverage_proposed.total_open_seats} "
+                    f"(AM {metrics.coverage_proposed.open_by_shift.get('Morning', 0)}, "
+                    f"PM {metrics.coverage_proposed.open_by_shift.get('Afternoon', 0)}, "
+                    f"2-Crew {metrics.coverage_proposed.open_2crew_total})"
+                ),
+            },
+            {
+                "Metric": "Max Open on Single Date / Weekend Rest Slack",
+                "Existing Solver": (
+                    f"{metrics.coverage_baseline.max_open_on_single_date} / "
+                    f"{metrics.weekend_rest_slack_baseline}"
+                ),
+                "Consistency Proposed": (
+                    f"{metrics.coverage_proposed.max_open_on_single_date} / "
+                    f"{metrics.weekend_rest_slack_proposed}"
+                ),
+            },
+            {
+                "Metric": "Same-Weekday & Shift Retention / Whole-Week Retention",
+                "Existing Solver": (
+                    f"{metrics.same_weekday_shift_retention_baseline_pct:.1f}% / "
+                    f"{metrics.whole_week_retention_baseline_pct:.1f}%"
+                ),
+                "Consistency Proposed": (
+                    f"{metrics.same_weekday_shift_retention_proposed_pct:.1f}% / "
+                    f"{metrics.whole_week_retention_proposed_pct:.1f}%"
+                ),
+            },
+            {
+                "Metric": "Recurring Coaching-Day Availability",
+                "Existing Solver": f"{metrics.coaching_day_availability_baseline_pct:.1f}%",
+                "Consistency Proposed": f"{metrics.coaching_day_availability_proposed_pct:.1f}%",
+            },
+            {
+                "Metric": "Avoidable Changes (Lower-Bound Unavoidable)",
+                "Existing Solver": f"{metrics.avoidable_changes_baseline} ({metrics.unavoidable_changes_lower_bound})",
+                "Consistency Proposed": f"{metrics.avoidable_changes_proposed} ({metrics.unavoidable_changes_lower_bound})",
+            },
+            {
+                "Metric": "Preferred Vehicle / Consecutive-Day Preference",
+                "Existing Solver": (
+                    f"{metrics.preferred_vehicle_rate_baseline_pct:.1f}% / "
+                    f"{metrics.consecutive_day_pref_rate_baseline_pct:.1f}%"
+                ),
+                "Consistency Proposed": (
+                    f"{metrics.preferred_vehicle_rate_proposed_pct:.1f}% / "
+                    f"{metrics.consecutive_day_pref_rate_proposed_pct:.1f}%"
+                ),
+            },
+            {
+                "Metric": "Solver Status / Wall-Clock Runtime",
+                "Existing Solver": f"{metrics.status_baseline} ({metrics.runtime_baseline_seconds:.2f}s)",
+                "Consistency Proposed": f"{metrics.status_proposed} ({metrics.runtime_proposed_seconds:.2f}s)",
+            },
+        ]
+        st.dataframe(
+            pd.DataFrame(summary_rows),
+            width="stretch",
+            hide_index=True,
+        )
+
+        if diag is not None and diag.fallback_triggered:
+            st.warning(
+                f"Runtime protection fallback triggered (`{diag.fallback_reason}`); "
+                "validated baseline schedule retained."
+            )
+        if diag is not None and diag.stage3a_vs_baseline_diffs:
+            st.warning(
+                f"Detected {len(diag.stage3a_vs_baseline_diffs)} pre-existing Stage 3A vs. "
+                "baseline weekly allocation anomaly/anomalies; existing baseline counts were "
+                "preserved via hybrid lock per Amendment #3."
+            )
+        if metrics.preferred_vehicle_2pt_threshold_flag:
+            st.warning(
+                f"Preferred vehicle rate shifted by {metrics.preferred_vehicle_delta_pct:+.1f}pp "
+                "(exceeds 2.0pp diagnostic threshold; stable weekdays & shift windows took priority)."
+            )
+        if metrics.consecutive_day_3pt_threshold_flag:
+            st.warning(
+                f"Consecutive-day preference rate shifted by {metrics.consecutive_day_delta_pct:+.1f}pp "
+                "(exceeds 3.0pp diagnostic threshold)."
+            )
+        if metrics.no_gaps_block_violations:
+            st.warning(
+                f"No-Gaps block violation(s) detected ({len(metrics.no_gaps_block_violations)}): "
+                + "; ".join(metrics.no_gaps_block_violations)
+            )
+        if metrics.weekend_unlocked_shortfalls:
+            st.warning(
+                f"Unlocked weekend-rest shortfall(s) detected ({len(metrics.weekend_unlocked_shortfalls)}): "
+                + "; ".join(metrics.weekend_unlocked_shortfalls)
+            )
+
+        if metrics.driver_rows:
+            drv_table = [
+                {
+                    "Driver": r.driver_name,
+                    "Shift": r.shift_type,
+                    "Rank": r.final_shift_rank
+                    if r.final_shift_rank is not None
+                    else "—",
+                    "Tier": r.tier if r.tier is not None else "—",
+                    "Base (W1/W2)": f"{r.baseline_w1}/{r.baseline_w2}",
+                    "Prop (W1/W2)": f"{r.proposed_w1}/{r.proposed_w2}",
+                    "Delta": f"{r.delta_w1:+d}/{r.delta_w2:+d}",
+                    "Prior Days": _format_weekday_indices_short(r.prior_weekdays),
+                    "Base W1 Days": _format_weekday_indices_short(
+                        r.baseline_w1_weekdays
+                    ),
+                    "Prop W1 Days": _format_weekday_indices_short(
+                        r.proposed_w1_weekdays
+                    ),
+                    "Avoidable Chg (B→P)": f"{r.baseline_avoidable_changes} → {r.proposed_avoidable_changes}",
+                }
+                for r in metrics.driver_rows
+            ]
+            st.dataframe(
+                pd.DataFrame(drv_table),
+                width="stretch",
+                hide_index=True,
+            )
 
 
 DRAFT_BOARD_CONFLICT_KEY: str = "_iboard_draft_conflict"
@@ -1969,6 +2379,18 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
                     "OFF: Solve in Legacy Fair-Share mode for side-by-side A/B comparison (`D-013c`)."
                 ),
             )
+            if is_schedule_consistency_env_enabled():
+                draft_enable_consistency = st.checkbox(
+                    "Stabilize Week-to-Week Working Days (Stage 3B)",
+                    value=bool(draft_res.config.enable_schedule_consistency),
+                    key="draft_enable_schedule_consistency_chk",
+                    help=(
+                        "Optimizes week-to-week calendar-weekday consistency AFTER locking "
+                        "coverage, weekend rest, and individual weekly shift allocations (`D-016`)."
+                    ),
+                )
+            else:
+                draft_enable_consistency = False
 
         with sc1:
             g_day_options = _build_grounding_day_options(preview_draft_cd)
@@ -2292,6 +2714,7 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
             new_d_cfg.enforce_exact_weekly_targets = bool(draft_strict_wk)
             new_d_cfg.preserve_existing_schedule = bool(draft_preserve)
             new_d_cfg.use_rank_priority_mode = bool(draft_use_rank_priority)
+            new_d_cfg.enable_schedule_consistency = bool(draft_enable_consistency)
             new_d_cfg.freeze_before_day_idx = chosen_cutoff
 
             # Merge locked days (< chosen_cutoff) from effective_lock_src into reference schedule before solving
@@ -2301,15 +2724,43 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
                 freeze_before_day_idx=chosen_cutoff,
             )
 
+            solve_failed_msg: str | None = None
             if solve_draft_now:
-                draft_ranking_snapshots = (
-                    _load_ranking_snapshots_safe(
-                        new_d_drivers,
-                        auth_context=auth_ctx,
-                        db_degraded=db_degraded,
-                        use_rerun_cache=False,
+                draft_rank_load = (
+                    _coerce_ranking_load_result(
+                        _load_ranking_snapshots_safe(
+                            new_d_drivers,
+                            auth_context=auth_ctx,
+                            db_degraded=db_degraded,
+                            use_rerun_cache=False,
+                            return_load_result=True,
+                        )
                     )
                     if bool(new_d_cfg.use_rank_priority_mode)
+                    else None
+                )
+                draft_ranking_snapshots, draft_policy_off, draft_ranking_err = (
+                    _unpack_ranking_load_for_solver(new_d_cfg, draft_rank_load)
+                )
+                draft_preceding_blk = find_immediately_preceding_published_block(
+                    preview_draft_cd, published
+                )
+                draft_consistency_refs = resolve_consistency_reference_blocks(
+                    preview_draft_cd,
+                    published,
+                    archive_snapshots_map=st.session_state.get("archive_snapshots_map"),
+                )
+                prev_for_draft_solve = (
+                    base_ref_schedule
+                    if (
+                        chosen_cutoff > 0
+                        or (
+                            draft_preserve
+                            and is_valid_historical_reference_schedule(
+                                base_ref_schedule
+                            )
+                        )
+                    )
                     else None
                 )
                 solver = FleetScheduleSolver(
@@ -2318,21 +2769,23 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
                     system_params=draft_res.system_params,
                     cycle_dates=preview_draft_cd,
                     config=new_d_cfg,
-                    previous_result=(
-                        base_ref_schedule
-                        if (chosen_cutoff > 0 or draft_preserve)
-                        else None
-                    ),
+                    previous_result=prev_for_draft_solve,
+                    preceding_published_block=draft_preceding_blk,
                     ranking_snapshots=draft_ranking_snapshots,
-                )
-                solver.preceding_published_block = (
-                    find_immediately_preceding_published_block(
-                        preview_draft_cd, published
-                    )
+                    consistency_reference_blocks=draft_consistency_refs,
+                    ranking_policy_disabled=draft_policy_off,
+                    ranking_load_error=draft_ranking_err,
                 )
                 solved_draft = solver.solve(anchor_to_reference=False)
-                solved_draft.status = f"DRAFT — {solved_draft.status}"
-                target_to_save = solved_draft
+                if not is_solution_status(solved_draft.status):
+                    solve_failed_msg = (
+                        f"Draft solve did not produce a verified solution ({solved_draft.status}); "
+                        "existing Draft Sandbox was not overwritten."
+                    )
+                    target_to_save = draft_res
+                else:
+                    solved_draft.status = f"DRAFT — {solved_draft.status}"
+                    target_to_save = solved_draft
             else:
                 assignments, clean_grid, driver_lookup = (
                     _rebuild_assignments_and_lookups_from_grid(
@@ -2356,36 +2809,41 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
                     config=new_d_cfg,
                 )
 
-            new_lbl = f"Upcoming Cycle Draft: {preview_draft_cd.window_summary}"
-            try:
-                run_async(
-                    _save_draft_bundle_to_db(
-                        _serialize_schedule_result(
-                            target_to_save, block_label=new_lbl, notes=draft_notes
-                        ),
-                        auth_context=auth_ctx,
-                    )
-                )
-                _clear_staged_draft_pto(st.session_state)
-                _refresh_session_cache_from_db()
-            except (AuthorizationError, ValueError) as exc:
-                st.error(f"Could not save draft schedule: {exc}")
-            except (
-                SQLAlchemyError,
-                DatabaseConfigurationError,
-                OSError,
-                TimeoutError,
-                RuntimeError,
-            ):
-                logger.exception("Failed to persist Draft Sandbox parameters/solve.")
-                st.error(
-                    "Unable to save the draft schedule right now. Please try again."
-                )
+            if solve_failed_msg is not None:
+                st.error(solve_failed_msg)
             else:
-                st.success(
-                    f"{'Solved and saved' if solve_draft_now else 'Saved'} Draft Schedule ({preview_draft_cd.window_summary}) in Sandbox!"
-                )
-                st.rerun()
+                new_lbl = f"Upcoming Cycle Draft: {preview_draft_cd.window_summary}"
+                try:
+                    run_async(
+                        _save_draft_bundle_to_db(
+                            _serialize_schedule_result(
+                                target_to_save, block_label=new_lbl, notes=draft_notes
+                            ),
+                            auth_context=auth_ctx,
+                        )
+                    )
+                    _clear_staged_draft_pto(st.session_state)
+                    _refresh_session_cache_from_db()
+                except (AuthorizationError, ValueError) as exc:
+                    st.error(f"Could not save draft schedule: {exc}")
+                except (
+                    SQLAlchemyError,
+                    DatabaseConfigurationError,
+                    OSError,
+                    TimeoutError,
+                    RuntimeError,
+                ):
+                    logger.exception(
+                        "Failed to persist Draft Sandbox parameters/solve."
+                    )
+                    st.error(
+                        "Unable to save the draft schedule right now. Please try again."
+                    )
+                else:
+                    st.success(
+                        f"{'Solved and saved' if solve_draft_now else 'Saved'} Draft Schedule ({preview_draft_cd.window_summary}) in Sandbox!"
+                    )
+                    st.rerun()
 
     with d_sub_compare:
         compare_refs: list[tuple[str, ScheduleResult]] = []
@@ -2418,6 +2876,14 @@ def _render_draft_sandbox_tab(is_manager: bool | None = None) -> None:
             compare_refs,
             key_prefix=f"draft_diff_{_slugify_widget_token(draft_cd.week1_start.isoformat())}",
             is_manager=True,
+        )
+        st.divider()
+        _render_consistency_shadow_comparison_section(
+            draft_res=draft_res,
+            published_blocks=published,
+            lock_source_res=lock_source_res,
+            auth_context=auth_ctx,
+            db_degraded=db_degraded,
         )
 
     with d_sub_master:
