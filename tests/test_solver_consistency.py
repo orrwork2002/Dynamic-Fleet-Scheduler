@@ -6796,7 +6796,7 @@ def test_high2_stage_3c1_conserves_2crew_open_seats_when_3c2_times_out(
         *,
         time_limit_seconds: float,
         num_search_workers: int,
-        random_seed: int = 42,
+        random_seed: int | None = None,
     ) -> tuple[int, cp_model.CpSolver]:
         if stage_name == "stage_3c2":
             return int(cp_model.UNKNOWN), cp_model.CpSolver()
@@ -6835,3 +6835,133 @@ def test_high2_stage_3c1_conserves_2crew_open_seats_when_3c2_times_out(
     # Day 3 & Day 10 Morning must place TopQual on 2-crew Van '201' (open_2crew <= 1):
     for day_t in (3, 10):
         assert res.driver_lookup.get(("TopQual", day_t)) == ("Morning", "201")
+
+
+def test_medium3_random_seed_propagates_to_all_consistency_stages(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Medium #3: Explicit `random_seed != 42` must propagate from `solve_schedule` /
+    `FleetScheduleSolver.solve` into `solve_hybrid_staged_consistency` and every
+    `_run_cp_sat_stage` invocation, while `random_seed=None` defaults to 42.
+    """
+    monkeypatch.setenv("SCHEDULE_CONSISTENCY_ENABLED", "true")
+    cd = CycleDateConfig(week1_start=date(2026, 11, 22), cycle_length_days=14)
+    fleet = [
+        VehicleSpec(vehicle_id="101", status="Active", shifts_per_day=2, crew_size=1)
+    ]
+    drivers = [
+        DriverProfile(
+            name="SeedAM1",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=6,
+            min_wkly=3,
+            max_wkly=5,
+            hard_min_wkly=2,
+            target_2wk=8,
+            target_w1=4,
+            target_w2=4,
+            available_weekdays=[0, 1, 2, 3, 4, 5, 6],
+        ),
+        DriverProfile(
+            name="SeedAM2",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=6,
+            min_wkly=3,
+            max_wkly=5,
+            hard_min_wkly=2,
+            target_2wk=6,
+            target_w1=3,
+            target_w2=3,
+            available_weekdays=[0, 1, 2, 3, 4, 5, 6],
+        ),
+        DriverProfile(
+            name="SeedPM1",
+            shift_type="Afternoon",
+            status="Active",
+            avail_days_per_wk=6,
+            min_wkly=3,
+            max_wkly=5,
+            hard_min_wkly=2,
+            target_2wk=8,
+            target_w1=4,
+            target_w2=4,
+            available_weekdays=[0, 1, 2, 3, 4, 5, 6],
+        ),
+        DriverProfile(
+            name="SeedPM2",
+            shift_type="Afternoon",
+            status="Active",
+            avail_days_per_wk=6,
+            min_wkly=3,
+            max_wkly=5,
+            hard_min_wkly=2,
+            target_2wk=6,
+            target_w1=3,
+            target_w2=3,
+            available_weekdays=[0, 1, 2, 3, 4, 5, 6],
+        ),
+    ]
+    snaps = _make_rankings(drivers)
+
+    real_run_stage = sc_mod._run_cp_sat_stage
+    observed_custom: list[tuple[str, int]] = []
+
+    def _spy_stage(
+        stage_name: str,
+        model: cp_model.CpModel,
+        *,
+        time_limit_seconds: float,
+        num_search_workers: int,
+        random_seed: int | None = None,
+    ) -> tuple[int, cp_model.CpSolver]:
+        st_code, slv = real_run_stage(
+            stage_name,
+            model,
+            time_limit_seconds=time_limit_seconds,
+            num_search_workers=num_search_workers,
+            random_seed=random_seed,
+        )
+        observed_custom.append((stage_name, int(slv.parameters.random_seed)))
+        return st_code, slv
+
+    monkeypatch.setattr(sc_mod, "_run_cp_sat_stage", _spy_stage)
+
+    res_custom = solve_schedule(
+        drivers=drivers,
+        fleet=fleet,
+        cycle_dates=cd,
+        config=SolverConfig(
+            time_limit_seconds=4.0,
+            num_search_workers=1,
+            use_rank_priority_mode=True,
+            enable_schedule_consistency=True,
+        ),
+        ranking_snapshots=snaps,
+        random_seed=1337,
+    )
+    assert res_custom.consistency_diagnostics is not None
+    assert res_custom.consistency_diagnostics.fallback_triggered is False
+    stage_names = {s for s, _seed in observed_custom}
+    assert {"stage_1", "stage_3a", "stage_3b", "stage_3c1"}.issubset(stage_names)
+    assert all(seed == 1337 for _s, seed in observed_custom), observed_custom
+
+    observed_custom.clear()
+    res_default = solve_schedule(
+        drivers=drivers,
+        fleet=fleet,
+        cycle_dates=cd,
+        config=SolverConfig(
+            time_limit_seconds=4.0,
+            num_search_workers=1,
+            use_rank_priority_mode=True,
+            enable_schedule_consistency=True,
+        ),
+        ranking_snapshots=snaps,
+        random_seed=None,
+    )
+    assert res_default.consistency_diagnostics is not None
+    assert res_default.consistency_diagnostics.fallback_triggered is False
+    assert observed_custom
+    assert all(seed == 42 for _s, seed in observed_custom), observed_custom

@@ -6327,3 +6327,83 @@ async def test_r8_finding2_concurrent_two_session_id5_revocation_and_legacy_empt
                 auth_context=_ALEX_DRV_CTX,
                 today=pinned_today,
             )
+
+
+@pytest.mark.asyncio
+async def test_medium2_corrupt_adjacent_archive_snapshot_fails_closed_with_swap_conflict_error(
+    async_db_engine: AsyncEngine,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Medium #2: A corrupt adjacent snapshot in `ARCHIVE_SNAPSHOTS_META_ID` must
+    log a warning and fail closed with `SwapConflictError` during pickup validation
+    instead of leaking a raw deserialization exception.
+    """
+    session_factory = async_sessionmaker(
+        bind=async_db_engine, class_=AsyncSession, expire_on_commit=False
+    )
+    week1_start = date(2026, 10, 25)
+    pinned_today = date(2026, 10, 25)
+
+    async with session_factory() as seed_sess:
+        await _seed_basic_roster(
+            seed_sess,
+            driver_names=("Alex", "Taylor"),
+            vehicle_ids=("101",),
+            week1_start=week1_start,
+        )
+        seed_sess.add(
+            ActiveScheduleMetadataORM(
+                id=1,
+                status="OPTIMAL",
+                grid_lookup_serialized={
+                    "2|101|Morning": OPEN_SHIFT_LABEL,
+                },
+                driver_lookup_serialized={},
+                saved_at=datetime.now(UTC),
+            )
+        )
+        seed_sess.add(
+            ActiveScheduleMetadataORM(
+                id=ARCHIVE_SNAPSHOTS_META_ID,
+                status="ARCHIVES",
+                grid_lookup_serialized={
+                    PAYLOAD_JSON_KEY: json.dumps(
+                        {
+                            "2026-10-11": {
+                                "cycle_dates": {
+                                    "week1_start": "2026-10-11",
+                                    "cycle_length_days": 14,
+                                },
+                                "system_params": {
+                                    "max_shifts_per_driver_day": "corrupt_non_int"
+                                },
+                            }
+                        }
+                    )
+                },
+                driver_lookup_serialized={},
+                saved_at=datetime.now(UTC),
+            )
+        )
+        await seed_sess.commit()
+
+    async with session_factory() as sess:
+        with (
+            caplog.at_level("WARNING", logger="src.swap_routes"),
+            pytest.raises(SwapConflictError, match="2026-10-11|corrupt|archived"),
+        ):
+            await submit_swap_request_db(
+                SwapRequestCreatePayload(
+                    weekOf="2026-10-25",
+                    driver1="Alex",
+                    driver2=OPEN_SHIFTS_KEY,
+                    driver2DayIdx=2,
+                    driver2Shift="Morning",
+                    driver2Vehicle="101",
+                ),
+                sess,
+                auth_context=_ALEX_DRV_CTX,
+                today=pinned_today,
+            )
+
+    assert any("2026-10-11" in rec.getMessage() for rec in caplog.records)

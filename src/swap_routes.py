@@ -2173,13 +2173,24 @@ async def _load_pickup_validation_context_db(
             snap_id = snap_start.isoformat()
             if snap_id in live_ids:
                 continue
-            snap_len = int(cd_raw.get("cycle_length_days", 14) or 14)
-            snap_end = snap_start + timedelta(days=max(0, snap_len - 1))
-            if snap_end < win_start or snap_start > win_end:
-                continue
-            snap_res = _deserialize_schedule_result(
-                dict(snap), include_grid_former_drivers=True
-            )
+            try:
+                snap_len = int(cd_raw.get("cycle_length_days", 14) or 14)
+                snap_end = snap_start + timedelta(days=max(0, snap_len - 1))
+                if snap_end < win_start or snap_start > win_end:
+                    continue
+                snap_res = _deserialize_schedule_result(
+                    dict(snap), include_grid_former_drivers=True
+                )
+            except (ValueError, TypeError, KeyError) as exc:
+                logger.warning(
+                    "Corrupt archive snapshot %s during pickup streak validation: %s",
+                    snap_id,
+                    exc,
+                )
+                raise SwapConflictError(
+                    "Unable to validate cross-cycle work streak because an adjacent "
+                    f"archived schedule ({snap_id}) is corrupt or unreadable."
+                ) from exc
             archive_blocks.append((snap_id, f"Archive {snap_id}", snap_res, False))
 
     return _PickupValidationContext(

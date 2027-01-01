@@ -121,14 +121,16 @@ def _run_cp_sat_stage(
     *,
     time_limit_seconds: float,
     num_search_workers: int,
-    random_seed: int = _DEFAULT_CP_SAT_SEED,
+    random_seed: int | None = None,
 ) -> tuple[int, cp_model.CpSolver]:
     """Single centralized CP-SAT execution seam for all consistency stages (cleanly testable)."""
     solver = cp_model.CpSolver()
     solver.parameters.max_time_in_seconds = max(0.05, float(time_limit_seconds))
     workers = max(1, int(num_search_workers))
     solver.parameters.num_search_workers = workers
-    solver.parameters.random_seed = int(random_seed)
+    solver.parameters.random_seed = (
+        _DEFAULT_CP_SAT_SEED if random_seed is None else int(random_seed)
+    )
     if stage_name == "stage_3c2" and workers > 1:
         solver.parameters.interleave_search = True
     status = int(solver.Solve(model))
@@ -1191,6 +1193,7 @@ def _solve_stage_3c1_vehicle_assignment(
     time_limit_seconds: float,
     num_search_workers: int,
     max_open_2crew_by_ds: Mapping[tuple[int, str], int] | None = None,
+    random_seed: int | None = None,
 ) -> tuple[
     int, dict[tuple[int, str, str], str], dict[tuple[int, int, int, str, int], int]
 ]:
@@ -1268,6 +1271,7 @@ def _solve_stage_3c1_vehicle_assignment(
         model,
         time_limit_seconds=time_limit_seconds,
         num_search_workers=num_search_workers,
+        random_seed=random_seed,
     )
     if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
         fallback_grid = _map_work_s_to_vehicles_deterministic(
@@ -1377,6 +1381,7 @@ def _solve_stage_3c2_joint_polish(
     num_search_workers: int,
     max_total_open: int | None = None,
     incumbent_work_s: Mapping[tuple[int, int, str], int] | None = None,
+    random_seed: int | None = None,
 ) -> tuple[int, dict[tuple[int, str, str], str] | None, float]:
     """Step 3C-2: Joint secondary polish optimizing preferred vans & consecutive days with C* locked."""
     t_3c2_start = time.perf_counter()
@@ -1872,6 +1877,7 @@ def _solve_stage_3c2_joint_polish(
         model,
         time_limit_seconds=eff_3c2_limit,
         num_search_workers=num_search_workers,
+        random_seed=random_seed,
     )
     if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
         return status, None, 0.0
@@ -2206,11 +2212,13 @@ def solve_hybrid_staged_consistency(
         tuple[dict[tuple[int, str, str], str], int, int | None, bool, float],
     ],
     precomputed_baseline_bundle: BaselineBundle | None = None,
+    random_seed: int | None = None,
 ) -> tuple[ScheduleResult, ConsistencySolveDiagnostics]:
     """Executes Hybrid Approach B + Runtime Baseline-Verified Staged Consistency (`D-016`)."""
     t_total_start = time.perf_counter()
     num_days = int(cycle_dates.cycle_length_days)
     freeze_cutoff = locked_state.freeze_cutoff
+    effective_seed = _DEFAULT_CP_SAT_SEED if random_seed is None else int(random_seed)
 
     # ------------------------------------------------------------------
     # STEP 0 (Amendment #2): Strict Pre-Flight Ranking Input Validation
@@ -2694,6 +2702,7 @@ def solve_hybrid_staged_consistency(
             core1.model,
             time_limit_seconds=s1_cap,
             num_search_workers=effective_workers,
+            random_seed=effective_seed,
         )
         if stage1_status_code not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
             return _fallback_or_abort(
@@ -2863,6 +2872,7 @@ def solve_hybrid_staged_consistency(
                 core1.model,
                 time_limit_seconds=s2_cap,
                 num_search_workers=effective_workers,
+                random_seed=effective_seed,
             )
             if stage2_status_code not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
                 return _fallback_or_abort(
@@ -2939,6 +2949,7 @@ def solve_hybrid_staged_consistency(
         core1.model,
         time_limit_seconds=s3a_cap,
         num_search_workers=effective_workers,
+        random_seed=effective_seed,
     )
     stage3a_st_name = _status_name_clean(stage3a_status_code)
 
@@ -3129,6 +3140,7 @@ def solve_hybrid_staged_consistency(
                     core1.model,
                     time_limit_seconds=tie_cap,
                     num_search_workers=effective_workers,
+                    random_seed=effective_seed,
                 )
                 if tie_st in (cp_model.OPTIMAL, cp_model.FEASIBLE):
                     s3a_work_s = {
@@ -3136,6 +3148,25 @@ def solve_hybrid_staged_consistency(
                         for key, var in core1.work_s.items()
                     }
                     updated_s3a = True
+                    # Recompute post-tiebreak Pass 1 open-by-shift before strict-shift copy check.
+                    s3a_p1_open_by_shift = {
+                        s_k: sum(
+                            max(
+                                0,
+                                sum(
+                                    len(seats_by_veh_day[(v_idx, t)])
+                                    for v_idx, v_spec in enumerate(fleet)
+                                    if v_spec.is_active_on_day(t)
+                                )
+                                - sum(
+                                    s3a_work_s.get((d_idx, t, s_k), 0)
+                                    for d_idx in range(len(drivers))
+                                ),
+                            )
+                            for t in range(freeze_cutoff, num_days)
+                        )
+                        for s_k in _SHIFTS_TUPLE
+                    }
 
         if bool(config.strict_shift_type):
             for s_chk in _SHIFTS_TUPLE:
@@ -3521,6 +3552,7 @@ def solve_hybrid_staged_consistency(
         core2.model,
         time_limit_seconds=s3b_cap,
         num_search_workers=effective_workers,
+        random_seed=effective_seed,
     )
     stage3b_st_name = _status_name_clean(stage3b_status_code)
 
@@ -3583,6 +3615,7 @@ def solve_hybrid_staged_consistency(
         time_limit_seconds=s3c1_cap,
         num_search_workers=effective_workers,
         max_open_2crew_by_ds=target_p1_open_2crew_by_ds,
+        random_seed=effective_seed,
     )
 
     chosen_p1_grid = grid_3c1
@@ -3619,6 +3652,7 @@ def solve_hybrid_staged_consistency(
             incumbent_work_s=s3b_work_s,
             time_limit_seconds=s3c2_cap,
             num_search_workers=effective_workers,
+            random_seed=effective_seed,
         )
         if grid_3c2 is not None and s3c2_status_code in (
             cp_model.OPTIMAL,

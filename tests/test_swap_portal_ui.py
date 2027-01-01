@@ -3503,3 +3503,43 @@ def test_r8_gap_e_queue_eligibility_blocks_incompatible_pickups_but_allows_volun
         assert any("Availability" in w for w in rec_vol["warnings"])
     finally:
         asyncio.run(engine.dispose())
+
+
+def test_medium2_collect_adjacent_archive_blocks_skips_corrupt_snapshot_with_warning(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Medium #2: Corrupt adjacent archive snapshots in `ARCHIVE_SNAPSHOTS_META_ID`
+    must log a warning and be skipped cleanly instead of crashing Swap Portal queue
+    rendering, while valid adjacent snapshots are still returned.
+    """
+    from src.serialization import _serialize_schedule_result
+
+    target_res = _make_schedule()
+    target_res.cycle_dates = CycleDateConfig(
+        week1_start=date(2026, 10, 25), cycle_length_days=14
+    )
+    valid_prev_res = _make_schedule()
+    valid_prev_res.cycle_dates = CycleDateConfig(
+        week1_start=date(2026, 10, 11), cycle_length_days=14
+    )
+    valid_snap = _serialize_schedule_result(valid_prev_res)
+    corrupt_snap = {
+        "cycle_dates": {"week1_start": "2026-11-08", "cycle_length_days": 14},
+        "system_params": {"max_shifts_per_driver_day": "corrupt_non_int"},
+    }
+    archive_map = {
+        "2026-10-11": valid_snap,
+        "2026-11-08": corrupt_snap,
+    }
+
+    with caplog.at_level("WARNING", logger=portal_mod.__name__):
+        out = portal_mod._collect_adjacent_archive_blocks_for_streak(
+            target_res=target_res,
+            blocks_list=[("2026-10-25", "Live", target_res, True)],
+            archive_snapshots_map=archive_map,
+        )
+
+    returned_ids = [blk_id for blk_id, _lbl, _res, _is_cur in out]
+    assert "2026-10-11" in returned_ids
+    assert "2026-11-08" not in returned_ids
+    assert any("2026-11-08" in rec.getMessage() for rec in caplog.records)

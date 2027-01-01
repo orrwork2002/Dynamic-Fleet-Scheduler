@@ -3077,6 +3077,14 @@ def test_f12_shadow_ui_abort_banners_and_stale_revision_invalidation(
         ),
         ("driver_pto", lambda r: r.driver_profiles[0].unavailable_days.append(3)),
         (
+            "driver_fill_in",
+            lambda r: setattr(
+                r.driver_profiles[0],
+                "is_fill_in",
+                not bool(r.driver_profiles[0].is_fill_in),
+            ),
+        ),
+        (
             "assignment",
             lambda r: r.grid_lookup.__setitem__((1, "101", "Morning"), "Alex"),
         ),

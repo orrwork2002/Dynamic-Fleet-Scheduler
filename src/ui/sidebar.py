@@ -34,6 +34,7 @@ from src.models import (
     SolverConfig,
     VehicleSpec,
     _get_vehicle_crew_size,
+    _is_driver_fill_in,
     _set_vehicle_crew_size_attr,
     is_schedule_consistency_env_enabled,
 )
@@ -116,6 +117,7 @@ def _compute_schedule_revision_token(res: ScheduleResult) -> str:
             int(d.last_30_days_shifts),
             str(d.custom_notes),
             bool(d.two_person_qualified),
+            bool(_is_driver_fill_in(d, result=res)),
         )
         for d in res.driver_profiles
     )

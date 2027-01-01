@@ -646,13 +646,29 @@ def _collect_adjacent_archive_blocks_for_streak(
         snap_id = snap_start.isoformat()
         if snap_id in live_ids or snap_id in seen_ids:
             continue
-        snap_len = int(cd_raw.get("cycle_length_days", 14) or 14)
+        try:
+            snap_len = int(cd_raw.get("cycle_length_days", 14) or 14)
+        except (ValueError, TypeError) as exc:
+            logger.warning(
+                "Skipping corrupt archive snapshot %s with invalid cycle_length_days: %s",
+                snap_id,
+                exc,
+            )
+            continue
         snap_end = snap_start + timedelta(days=max(0, snap_len - 1))
         if snap_end < win_start or snap_start > win_end:
             continue
-        snap_res = _deserialize_schedule_result(
-            dict(snap), include_grid_former_drivers=True
-        )
+        try:
+            snap_res = _deserialize_schedule_result(
+                dict(snap), include_grid_former_drivers=True
+            )
+        except (ValueError, TypeError, KeyError) as exc:
+            logger.warning(
+                "Skipping corrupt archive snapshot %s during pickup streak check: %s",
+                snap_id,
+                exc,
+            )
+            continue
         seen_ids.add(snap_id)
         out.append((snap_id, f"Archive {snap_id}", snap_res, False))
     return out

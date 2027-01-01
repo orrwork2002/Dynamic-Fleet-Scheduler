@@ -2479,6 +2479,7 @@ class FleetScheduleSolver:
                                             max(0.05, pipeline_time_budget * 0.09),
                                         ),
                                         num_search_workers=effective_workers,
+                                        random_seed=self.random_seed,
                                     )
                                 )
                             else:
@@ -2819,6 +2820,7 @@ class FleetScheduleSolver:
                 run_existing_baseline=_solve_existing_pipeline,
                 run_pass2_fill_in=_run_pass2_fill_in_on_grid,
                 precomputed_baseline_bundle=_precomputed_baseline_bundle,
+                random_seed=self.random_seed,
             )
             res_consistent.config = config
             self.last_consistency_diagnostics = diag
