@@ -805,6 +805,9 @@ def _build_consistency_objective_terms(
     model: cp_model.CpModel,
     work: Mapping[tuple[int, int], cp_model.IntVar],
     *,
+    work_s: Mapping[tuple[int, int, str], cp_model.IntVar] | None = None,
+    strict_shift_type: bool = True,
+    locked_state: LockedCycleState | None = None,
     drivers: Sequence[DriverProfile],
     drv_fill_in: Mapping[str, bool],
     cycle_dates: CycleDateConfig,
@@ -813,12 +816,19 @@ def _build_consistency_objective_terms(
     rank_mode_active: bool,
     rank_pos_by_driver: Mapping[str, tuple[int, int]],
     var_prefix: str = "s3b",
-) -> tuple[list[Any], dict[tuple[int, int], cp_model.IntVar]]:
-    """Constructs the exact Stage 3B consistency objective (Signal 1 + Signal 2 + bounded rank tie-break)."""
+) -> tuple[list[Any], dict[tuple[int, int, str], cp_model.IntVar]]:
+    """Constructs the exact Stage 3B/3C shift-window-aware consistency objective (`D-016`, `R-9`).
+
+    Scores exact `(calendar_weekday, shift_window)` cross-cycle/same-cycle retention (Signal 1)
+    and W1<->W2 same-`(weekday, shift)` equality (Signal 2) with bounded rank tie-break and
+    zero vehicle terms so stable workdays and shift windows strictly outrank vehicle preferences.
+    """
     num_days = int(cycle_dates.cycle_length_days)
     start_dt = cycle_dates.week1_start
     terms: list[Any] = []
-    same_day_vars: dict[tuple[int, int], cp_model.IntVar] = {}
+    same_day_shift_vars: dict[tuple[int, int, str], cp_model.IntVar] = {}
+    has_shift_aff = bool(affinity_profile.weekday_shift_affinity)
+    has_same_cyc_shift = bool(affinity_profile.same_cycle_day_shift_work)
 
     for d_idx, drv in enumerate(drivers):
         if drv.status.strip().lower() != "active" or drv_fill_in.get(drv.name, False):
@@ -835,33 +845,127 @@ def _build_consistency_objective_terms(
         else:
             rank_mult = RANK_TIEBREAK_MIN_SCALE
 
-        # Signal 1: Cross-cycle calendar-weekday affinity (or same-cycle preservation on unlocked days)
+        drv_norm_s = normalize_raw_shift(drv.shift_type)
+
+        # Signal 1: Cross-cycle `(weekday, shift)` affinity (or same-cycle `(day, shift)` preservation)
         for t in range(freeze_cutoff, num_days):
             wkday = calendar_weekday_idx(start_dt, t)
-            if affinity_profile.is_same_cycle_preservation:
-                if affinity_profile.same_cycle_day_work.get((drv.name, t), False):
-                    day_w = CONSISTENCY_SAME_CYCLE_KEEP_WEIGHT
+            if work_s is None:
+                if affinity_profile.is_same_cycle_preservation:
+                    day_w = (
+                        CONSISTENCY_SAME_CYCLE_KEEP_WEIGHT
+                        if affinity_profile.same_cycle_day_work.get(
+                            (drv.name, t), False
+                        )
+                        else affinity_profile.weekday_affinity.get((drv.name, wkday), 0)
+                    )
                 else:
                     day_w = affinity_profile.weekday_affinity.get((drv.name, wkday), 0)
-            else:
-                day_w = affinity_profile.weekday_affinity.get((drv.name, wkday), 0)
-            if day_w > 0:
-                terms.append(work[(d_idx, t)] * (day_w * rank_mult))
+                if day_w > 0:
+                    terms.append(work[(d_idx, t)] * (day_w * rank_mult))
+                continue
 
-        # Signal 2: Intra-cycle Week 1 <-> Week 2 same-calendar-weekday equality (`t1` vs `t1 + 7`)
+            for s in _SHIFTS_TUPLE:
+                if strict_shift_type and drv_norm_s != s:
+                    continue
+                opp_s = "Afternoon" if s == "Morning" else "Morning"
+                if affinity_profile.is_same_cycle_preservation:
+                    if (
+                        has_same_cyc_shift
+                        and affinity_profile.same_cycle_day_shift_work.get(
+                            (drv.name, t, s), False
+                        )
+                    ) or (
+                        not has_same_cyc_shift
+                        and drv_norm_s == s
+                        and affinity_profile.same_cycle_day_work.get(
+                            (drv.name, t), False
+                        )
+                    ):
+                        exact_w = CONSISTENCY_SAME_CYCLE_KEEP_WEIGHT
+                    elif has_shift_aff:
+                        exact_w = affinity_profile.weekday_shift_affinity.get(
+                            (drv.name, wkday, s), 0
+                        )
+                    else:
+                        exact_w = (
+                            affinity_profile.weekday_affinity.get((drv.name, wkday), 0)
+                            if drv_norm_s == s
+                            else 0
+                        )
+                elif has_shift_aff:
+                    exact_w = affinity_profile.weekday_shift_affinity.get(
+                        (drv.name, wkday, s), 0
+                    )
+                else:
+                    exact_w = (
+                        affinity_profile.weekday_affinity.get((drv.name, wkday), 0)
+                        if drv_norm_s == s
+                        else 0
+                    )
+
+                ws_w = exact_w
+                if ws_w == 0 and not strict_shift_type:
+                    if (
+                        affinity_profile.is_same_cycle_preservation
+                        and has_same_cyc_shift
+                        and affinity_profile.same_cycle_day_shift_work.get(
+                            (drv.name, t, opp_s), False
+                        )
+                    ):
+                        opp_w = CONSISTENCY_SAME_CYCLE_KEEP_WEIGHT
+                    elif has_shift_aff:
+                        opp_w = affinity_profile.weekday_shift_affinity.get(
+                            (drv.name, wkday, opp_s), 0
+                        )
+                    else:
+                        opp_w = 0
+                    if opp_w > 0:
+                        ws_w = opp_w // 15
+
+                if ws_w > 0:
+                    terms.append(work_s[(d_idx, t, s)] * (ws_w * rank_mult))
+
+        # Signal 2: Intra-cycle Week 1 <-> Week 2 same-`(weekday, shift)` equality (`t1` vs `t1 + 7`)
         pair_weight = CONSISTENCY_INTRA_CYCLE_PAIR_WEIGHT * rank_mult
         if num_days > 7 and pair_weight > 0:
             for t1 in range(min(7, num_days - 7)):
                 t2 = t1 + 7
                 if t1 < freeze_cutoff and t2 < freeze_cutoff:
                     continue
-                sd_var = model.new_bool_var(f"{var_prefix}_sd_d{d_idx}_t{t1}")
-                model.add(sd_var <= 1 - work[(d_idx, t1)] + work[(d_idx, t2)])
-                model.add(sd_var <= 1 + work[(d_idx, t1)] - work[(d_idx, t2)])
-                same_day_vars[(d_idx, t1)] = sd_var
-                terms.append(sd_var * pair_weight)
+                if work_s is None:
+                    sd_var = model.new_bool_var(f"{var_prefix}_sd_d{d_idx}_t{t1}")
+                    model.add(sd_var <= 1 - work[(d_idx, t1)] + work[(d_idx, t2)])
+                    model.add(sd_var <= 1 + work[(d_idx, t1)] - work[(d_idx, t2)])
+                    same_day_shift_vars[(d_idx, t1, drv_norm_s)] = sd_var
+                    terms.append(sd_var * pair_weight)
+                    continue
 
-    return terms, same_day_vars
+                locked_t1_shift: str | None = None
+                if (
+                    t1 < freeze_cutoff
+                    and locked_state is not None
+                    and int(locked_state.locked_driver_work.get((drv.name, t1), 0)) == 1
+                ):
+                    l_shf, _l_v = locked_state.locked_driver_shift_veh.get(
+                        (drv.name, t1), (drv_norm_s, "—")
+                    )
+                    locked_t1_shift = normalize_raw_shift(l_shf)
+
+                for s in _SHIFTS_TUPLE:
+                    if strict_shift_type and drv_norm_s != s and locked_t1_shift != s:
+                        continue
+                    sd_var = model.new_bool_var(f"{var_prefix}_sd_d{d_idx}_t{t1}_{s}")
+                    model.add(
+                        sd_var <= 1 - work_s[(d_idx, t1, s)] + work_s[(d_idx, t2, s)]
+                    )
+                    model.add(
+                        sd_var <= 1 + work_s[(d_idx, t1, s)] - work_s[(d_idx, t2, s)]
+                    )
+                    same_day_shift_vars[(d_idx, t1, s)] = sd_var
+                    terms.append(sd_var * pair_weight)
+
+    return terms, same_day_shift_vars
 
 
 def _map_work_s_to_vehicles_deterministic(
@@ -1247,6 +1351,7 @@ def _solve_stage_3c2_joint_polish(
     time_limit_seconds: float,
     num_search_workers: int,
     max_total_open: int | None = None,
+    incumbent_work_s: Mapping[tuple[int, int, str], int] | None = None,
 ) -> tuple[int, dict[tuple[int, str, str], str] | None, float]:
     """Step 3C-2: Joint secondary polish optimizing preferred vans & consecutive days with C* locked."""
     t_3c2_start = time.perf_counter()
@@ -1254,11 +1359,14 @@ def _solve_stage_3c2_joint_polish(
     model = cp_model.CpModel()
     x: dict[tuple[int, int, int, str, int], cp_model.IntVar] = {}
     work: dict[tuple[int, int], cp_model.IntVar] = {}
+    work_s: dict[tuple[int, int, str], cp_model.IntVar] = {}
     unfilled: dict[tuple[int, int, str, int], cp_model.IntVar] = {}
 
     for d_idx in range(len(drivers)):
         for t in range(num_days):
             work[(d_idx, t)] = model.new_bool_var(f"c2_w_d{d_idx}_t{t}")
+            for s in _SHIFTS_TUPLE:
+                work_s[(d_idx, t, s)] = model.new_bool_var(f"c2_ws_d{d_idx}_t{t}_{s}")
 
     for v_idx in range(len(fleet)):
         for t in range(num_days):
@@ -1278,6 +1386,7 @@ def _solve_stage_3c2_joint_polish(
     # Complete, constraint-consistent incumbent evaluation across all days (frozen + unlocked)
     inc_x_full: dict[tuple[int, int, int, str, int], int] = {}
     inc_w_full: dict[tuple[int, int], int] = {}
+    inc_ws_full: dict[tuple[int, int, str], int] = {}
     aux_hints: list[tuple[cp_model.IntVar, int]] = []
     for t in range(num_days):
         if t < freeze_cutoff:
@@ -1302,9 +1411,18 @@ def _solve_stage_3c2_joint_polish(
                                 1 if d_idx == matched else 0
                             )
             for d_idx, drv in enumerate(drivers):
-                inc_w_full[(d_idx, t)] = int(
-                    locked_state.locked_driver_work.get((drv.name, t), 0)
-                )
+                locked_w_h = int(locked_state.locked_driver_work.get((drv.name, t), 0))
+                inc_w_full[(d_idx, t)] = locked_w_h
+                if locked_w_h == 1:
+                    l_shf_h, _l_veh_h = locked_state.locked_driver_shift_veh.get(
+                        (drv.name, t), (drv.shift_type, "—")
+                    )
+                    norm_l_shf_h = normalize_raw_shift(l_shf_h)
+                    for s in _SHIFTS_TUPLE:
+                        inc_ws_full[(d_idx, t, s)] = 1 if s == norm_l_shf_h else 0
+                else:
+                    for s in _SHIFTS_TUPLE:
+                        inc_ws_full[(d_idx, t, s)] = 0
         else:
             day_wkday_h = calendar_weekday_idx(cycle_dates.week1_start, t)
             for v_idx, v_spec in enumerate(fleet):
@@ -1337,21 +1455,39 @@ def _solve_stage_3c2_joint_polish(
             for d_idx, drv in enumerate(drivers):
                 is_act_h = drv.status.strip().lower() == "active"
                 is_fill_h = drv_fill_in.get(drv.name, False)
+                drv_norm_s_h = normalize_raw_shift(drv.shift_type)
                 if not is_act_h or is_fill_h:
+                    for s in _SHIFTS_TUPLE:
+                        inc_ws_full[(d_idx, t, s)] = 0
                     inc_w_full[(d_idx, t)] = 0
                 elif incumbent_x:
-                    inc_w_full[(d_idx, t)] = sum(
-                        inc_x_full[(d_idx, v_idx, t, s, seat)]
-                        for v_idx in range(len(fleet))
-                        for s in _SHIFTS_TUPLE
-                        for seat in seats_by_veh_day[(v_idx, t)]
+                    for s in _SHIFTS_TUPLE:
+                        inc_ws_full[(d_idx, t, s)] = sum(
+                            inc_x_full[(d_idx, v_idx, t, s, seat)]
+                            for v_idx in range(len(fleet))
+                            for seat in seats_by_veh_day[(v_idx, t)]
+                        )
+                    inc_w_full[(d_idx, t)] = (
+                        inc_ws_full[(d_idx, t, "Morning")]
+                        + inc_ws_full[(d_idx, t, "Afternoon")]
+                    )
+                elif incumbent_work_s is not None:
+                    for s in _SHIFTS_TUPLE:
+                        inc_ws_full[(d_idx, t, s)] = (
+                            1 if int(incumbent_work_s.get((d_idx, t, s), 0)) > 0 else 0
+                        )
+                    inc_w_full[(d_idx, t)] = min(
+                        1,
+                        inc_ws_full[(d_idx, t, "Morning")]
+                        + inc_ws_full[(d_idx, t, "Afternoon")],
                     )
                 else:
-                    inc_w_full[(d_idx, t)] = (
-                        1 if int(incumbent_work.get((d_idx, t), 0)) > 0 else 0
-                    )
+                    w_fb = 1 if int(incumbent_work.get((d_idx, t), 0)) > 0 else 0
+                    for s in _SHIFTS_TUPLE:
+                        inc_ws_full[(d_idx, t, s)] = w_fb if s == drv_norm_s_h else 0
+                    inc_w_full[(d_idx, t)] = w_fb
 
-    # 1. Single shift/day & locked clamps
+    # 1. Single shift/day, shift-window `work_s` linkage & locked clamps
     for d_idx, drv in enumerate(drivers):
         is_act = drv.status.strip().lower() == "active"
         is_fill = drv_fill_in.get(drv.name, False)
@@ -1363,13 +1499,36 @@ def _solve_stage_3c2_joint_polish(
                 for seat in seats_by_veh_day[(v_idx, t)]
             ]
             if t < freeze_cutoff:
+                locked_w = int(locked_state.locked_driver_work.get((drv.name, t), 0))
+                model.add(work[(d_idx, t)] == locked_w)
+                model.add(sum(day_vars) == int(locked_fleet_cnt.get((drv.name, t), 0)))
+                if locked_w == 1:
+                    l_shf, _l_veh = locked_state.locked_driver_shift_veh.get(
+                        (drv.name, t), (drv.shift_type, "—")
+                    )
+                    norm_l_shf = normalize_raw_shift(l_shf)
+                    for s in _SHIFTS_TUPLE:
+                        model.add(
+                            work_s[(d_idx, t, s)] == (1 if s == norm_l_shf else 0)
+                        )
+                else:
+                    for s in _SHIFTS_TUPLE:
+                        model.add(work_s[(d_idx, t, s)] == 0)
+            else:
+                for s in _SHIFTS_TUPLE:
+                    s_day_vars = [
+                        x[(d_idx, v_idx, t, s, seat)]
+                        for v_idx in range(len(fleet))
+                        for seat in seats_by_veh_day[(v_idx, t)]
+                    ]
+                    if not is_act or is_fill:
+                        model.add(work_s[(d_idx, t, s)] == 0)
+                    else:
+                        model.add(work_s[(d_idx, t, s)] == sum(s_day_vars))
                 model.add(
                     work[(d_idx, t)]
-                    == int(locked_state.locked_driver_work.get((drv.name, t), 0))
+                    == work_s[(d_idx, t, "Morning")] + work_s[(d_idx, t, "Afternoon")]
                 )
-                model.add(sum(day_vars) == int(locked_fleet_cnt.get((drv.name, t), 0)))
-            else:
-                model.add(work[(d_idx, t)] == sum(day_vars))
                 if not is_act or is_fill:
                     model.add(work[(d_idx, t)] == 0)
 
@@ -1639,10 +1798,13 @@ def _solve_stage_3c2_joint_polish(
     if wknd_slack_vars:
         model.add(sum(wknd_slack_vars) <= int(max_wknd_slack))
 
-    # 4. Hard consistency lower bound (`consistency_score >= C*`)
+    # 4. Hard shift-window-aware consistency lower bound (`consistency_score >= C*`, `R-9`)
     c_terms, same_day_vars = _build_consistency_objective_terms(
         model,
         work,
+        work_s=work_s,
+        strict_shift_type=bool(config.strict_shift_type),
+        locked_state=locked_state,
         drivers=drivers,
         drv_fill_in=drv_fill_in,
         cycle_dates=cycle_dates,
@@ -1652,7 +1814,7 @@ def _solve_stage_3c2_joint_polish(
         rank_pos_by_driver=rank_pos_by_driver,
         var_prefix="c2",
     )
-    if c_terms and min_consistency_score > 0:
+    if c_terms and min_consistency_score >= 0:
         model.add(sum(c_terms) >= int(min_consistency_score))
 
     # Complete warm-start from validated Step 3C-1 incumbent across all decision and auxiliary vars
@@ -1660,9 +1822,11 @@ def _solve_stage_3c2_joint_polish(
         model.add_hint(x_var, inc_x_full[x_key])
     for w_key, w_var in work.items():
         model.add_hint(w_var, inc_w_full[w_key])
-    for (d_idx, t1), sd_var in same_day_vars.items():
-        w1_h = inc_w_full[(d_idx, t1)]
-        w2_h = inc_w_full[(d_idx, t1 + 7)]
+    for ws_key, ws_var in work_s.items():
+        model.add_hint(ws_var, inc_ws_full[ws_key])
+    for (d_idx, t1, s), sd_var in same_day_vars.items():
+        w1_h = inc_ws_full[(d_idx, t1, s)]
+        w2_h = inc_ws_full[(d_idx, t1 + 7, s)]
         model.add_hint(sd_var, 1 if w1_h == w2_h else 0)
     for aux_var, aux_val in aux_hints:
         model.add_hint(aux_var, int(aux_val))
@@ -3289,10 +3453,13 @@ def solve_hybrid_staged_consistency(
         if num_days > 7:
             core2.model.add(core2.w2_exprs[d_idx] == int(exp_w2))
 
-    # Consistency objective terms (Signal 1 + Signal 2 + bounded rank tie-break)
+    # Consistency objective terms (Signal 1 + Signal 2 + bounded rank tie-break; zero vehicle terms, `R-9`)
     s3b_terms, s3b_same_day = _build_consistency_objective_terms(
         core2.model,
         core2.work,
+        work_s=core2.work_s,
+        strict_shift_type=bool(config.strict_shift_type),
+        locked_state=locked_state,
         drivers=drivers,
         drv_fill_in=drv_fill_in,
         cycle_dates=cycle_dates,
@@ -3308,13 +3475,9 @@ def solve_hybrid_staged_consistency(
     # Guaranteed-feasible warm-start from locked reference Pass 1 work_s
     for key, var in core2.work_s.items():
         core2.model.add_hint(var, int(phase2_warm_work_s.get(key, 0)))
-    for (d_idx, t1), sd_var in s3b_same_day.items():
-        w1_h = phase2_warm_work_s.get(
-            (d_idx, t1, "Morning"), 0
-        ) + phase2_warm_work_s.get((d_idx, t1, "Afternoon"), 0)
-        w2_h = phase2_warm_work_s.get(
-            (d_idx, t1 + 7, "Morning"), 0
-        ) + phase2_warm_work_s.get((d_idx, t1 + 7, "Afternoon"), 0)
+    for (d_idx, t1, s), sd_var in s3b_same_day.items():
+        w1_h = int(phase2_warm_work_s.get((d_idx, t1, s), 0))
+        w2_h = int(phase2_warm_work_s.get((d_idx, t1 + 7, s), 0))
         core2.model.add_hint(sd_var, 1 if w1_h == w2_h else 0)
 
     s3b_cap = min(
@@ -3422,6 +3585,7 @@ def solve_hybrid_staged_consistency(
             min_consistency_score=best_3b_score,
             incumbent_x=x_3c1,
             incumbent_work=s3b_work,
+            incumbent_work_s=s3b_work_s,
             time_limit_seconds=s3c2_cap,
             num_search_workers=effective_workers,
         )

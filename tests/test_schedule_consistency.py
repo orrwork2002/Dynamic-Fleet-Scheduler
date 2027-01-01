@@ -1641,3 +1641,187 @@ def test_r7_r5_omitted_locked_state_derives_freeze_from_result_config() -> None:
 
     shortfalls_no_arg = compute_requirement_limited_shortfalls(frozen_res)
     assert any("NoGapsFrozen" in n and "W1" in n for n in shortfalls_no_arg)
+
+
+# ==============================================================================
+# WAVE 2 / CHAT 2B — TASK 11: R-9 / A10 / F-25 SHIFT-WINDOW AFFINITY & DIAGNOSTICS
+# ==============================================================================
+
+
+def test_task11_r9_weekday_shift_affinity_profile_and_shift_flip_detection() -> None:
+    """Task 11 (R-9 / A10):
+    1. `DriverWeekdayAffinityProfile` exposes `weekday_shift_affinity` and `same_cycle_day_shift_work`
+       distinguishing `(wkday, "Morning")` vs `(wkday, "Afternoon")` under `strict_shift_type=False`
+       while keeping `weekday_affinity` and `same_cycle_day_work` intact.
+    2. `compute_consistency_comparison` scores `(wkday, shift)` pairs so Morning -> Afternoon flips
+       on the same weekday are NOT falsely counted as retained shifts, whole weeks, or intra-cycle matches.
+    """
+    fleet = [
+        VehicleSpec(vehicle_id="101", status="Active", crew_size=1),
+        VehicleSpec(vehicle_id="102", status="Active", crew_size=1),
+    ]
+    drivers = [
+        DriverProfile(
+            name="Alex",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=7,
+            min_wkly=1,
+            max_wkly=4,
+            hard_min_wkly=1,
+            target_2wk=2,
+            target_w1=1,
+            target_w2=1,
+            preferred_vehicles=["101"],
+            available_weekdays=[0, 1, 2, 3, 4, 5, 6],
+        )
+    ]
+    c1_start = date(2026, 11, 8)  # Sunday -> Day 2 & Day 9 are Tuesday
+    c2_start = date(2026, 11, 22)
+    flex_cfg = SolverConfig(strict_shift_type=False)
+
+    # Prior cycle C1: Alex worked Tuesday Morning in both W1 (day 2) and W2 (day 9)
+    c1_res = _make_simple_schedule(
+        c1_start,
+        drivers=drivers,
+        fleet=fleet,
+        grid={(2, "101", "Morning"): "Alex", (9, "101", "Morning"): "Alex"},
+        config=flex_cfg,
+    )
+    prof = build_weekday_affinity_profile(
+        drivers,
+        CycleDateConfig(week1_start=c2_start, cycle_length_days=14),
+        reference_blocks=[c1_res],
+        strict_shift_type=False,
+    )
+    assert hasattr(prof, "weekday_shift_affinity"), (
+        "Expected `weekday_shift_affinity` on `DriverWeekdayAffinityProfile`"
+    )
+    assert hasattr(prof, "same_cycle_day_shift_work"), (
+        "Expected `same_cycle_day_shift_work` on `DriverWeekdayAffinityProfile`"
+    )
+    assert prof.weekday_affinity[("Alex", 2)] == 100
+    assert prof.weekday_shift_affinity[("Alex", 2, "Morning")] == 100
+    assert prof.weekday_shift_affinity[("Alex", 2, "Afternoon")] == 0
+
+    same_prof = build_weekday_affinity_profile(
+        drivers,
+        CycleDateConfig(week1_start=c1_start, cycle_length_days=14),
+        same_cycle_previous=c1_res,
+        preserve_existing_schedule=True,
+        strict_shift_type=False,
+    )
+    assert same_prof.same_cycle_day_work[("Alex", 2)] is True
+    assert same_prof.same_cycle_day_shift_work[("Alex", 2, "Morning")] is True
+    assert same_prof.same_cycle_day_shift_work[("Alex", 2, "Afternoon")] is False
+
+    # Baseline C2 flips Alex to Tuesday Afternoon on preferred van 101 in W1 and W2;
+    # Proposed C2 retains Tuesday Morning on van 102 in W1 and W2!
+    base_flip = _make_simple_schedule(
+        c2_start,
+        drivers=drivers,
+        fleet=fleet,
+        grid={(2, "101", "Afternoon"): "Alex", (9, "101", "Afternoon"): "Alex"},
+        config=flex_cfg,
+    )
+    prop_keep = _make_simple_schedule(
+        c2_start,
+        drivers=drivers,
+        fleet=fleet,
+        grid={(2, "102", "Morning"): "Alex", (9, "102", "Morning"): "Alex"},
+        config=flex_cfg,
+    )
+    cmp = compute_consistency_comparison(
+        base_flip, prop_keep, reference_blocks=[c1_res]
+    )
+    assert cmp.same_weekday_shift_retention_baseline_pct == 0.0
+    assert cmp.same_weekday_shift_retention_proposed_pct == 100.0
+    assert cmp.whole_week_retention_baseline_pct == 0.0
+    assert cmp.whole_week_retention_proposed_pct == 100.0
+    assert cmp.coaching_day_availability_baseline_pct == 0.0
+    assert cmp.coaching_day_availability_proposed_pct == 100.0
+
+    # Cold-start intra-cycle W1 Tuesday Morning -> W2 Tuesday Afternoon flip must score 0% intra-cycle retention
+    intra_flip = _make_simple_schedule(
+        c2_start,
+        drivers=drivers,
+        fleet=fleet,
+        grid={(2, "101", "Morning"): "Alex", (9, "101", "Afternoon"): "Alex"},
+        config=flex_cfg,
+    )
+    cmp_intra = compute_consistency_comparison(intra_flip, prop_keep)
+    assert cmp_intra.intra_cycle_retention_baseline_pct == 0.0
+    assert cmp_intra.intra_cycle_retention_proposed_pct == 100.0
+
+
+def test_task11_r9_f25_separate_threshold_and_raw_grid_requirement_diagnostics() -> (
+    None
+):
+    """Task 11 (R-9 / F-25): `compute_consistency_comparison` reports separate 2-point preferred-vehicle
+    and 3-point consecutive-day threshold flags alongside raw-grid `no_gaps_block_violations` and
+    `weekend_unlocked_shortfalls` (never hiding a broken block behind an average).
+    """
+    fleet = [
+        VehicleSpec(vehicle_id="101", status="Active", crew_size=1),
+        VehicleSpec(vehicle_id="102", status="Active", crew_size=1),
+    ]
+    drivers = [
+        DriverProfile(
+            name="BlockDrv",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=7,
+            min_wkly=2,
+            max_wkly=5,
+            hard_min_wkly=2,
+            target_2wk=4,
+            target_w1=4,
+            target_w2=0,
+            preferred_vehicles=["101"],
+            require_consecutive_days=True,
+            min_weekend_days_off=1,
+        )
+    ]
+    start_dt = date(2026, 11, 8)  # Sun=0, Mon=1, Tue=2, Wed=3, Thu=4, Fri=5, Sat=6
+    # Baseline: 1 contiguous block [Mon(1), Tue(2), Wed(3), Thu(4)] on preferred van 101 (100% pref, 100% consec, 0 violations)
+    base_res = _make_simple_schedule(
+        start_dt,
+        drivers=drivers,
+        fleet=fleet,
+        grid={
+            (1, "101", "Morning"): "BlockDrv",
+            (2, "101", "Morning"): "BlockDrv",
+            (3, "101", "Morning"): "BlockDrv",
+            (4, "101", "Morning"): "BlockDrv",
+        },
+    )
+    # Synthetic broken candidate: 2 separate adjacent pairs [Sun(0), Mon(1)] + [Fri(5), Sat(6)] on van 102!
+    # Notice `consecutive_day_pref_rate` average is STILL 100.0% (every shift has an adjacent partner!),
+    # yet it violates BOTH No Gaps (2 block starts in W1) AND weekend rest (worked both Sun & Sat -> 1 unlocked shortfall),
+    # AND drops preferred-vehicle rate from 100% -> 0% (-100pp < -2.0pp)!
+    broken_res = _make_simple_schedule(
+        start_dt,
+        drivers=drivers,
+        fleet=fleet,
+        grid={
+            (0, "102", "Morning"): "BlockDrv",
+            (1, "102", "Morning"): "BlockDrv",
+            (5, "102", "Morning"): "BlockDrv",
+            (6, "102", "Morning"): "BlockDrv",
+        },
+    )
+    cmp = compute_consistency_comparison(base_res, broken_res)
+    assert hasattr(cmp, "preferred_vehicle_2pt_threshold_flag")
+    assert hasattr(cmp, "consecutive_day_3pt_threshold_flag")
+    assert hasattr(cmp, "no_gaps_block_violations")
+    assert hasattr(cmp, "weekend_unlocked_shortfalls")
+    assert cmp.consecutive_day_pref_rate_proposed_pct == 100.0
+    assert cmp.preferred_vehicle_delta_pct == -100.0
+    assert cmp.preferred_vehicle_2pt_threshold_flag is True
+    assert cmp.consecutive_day_3pt_threshold_flag is False
+    assert cmp.no_gaps_block_violations_proposed == 1
+    assert len(cmp.no_gaps_block_violations) == 1
+    assert "BlockDrv" in cmp.no_gaps_block_violations[0]
+    assert cmp.weekend_unlocked_shortfalls_proposed == 1
+    assert len(cmp.weekend_unlocked_shortfalls) == 1
+    assert "BlockDrv" in cmp.weekend_unlocked_shortfalls[0]

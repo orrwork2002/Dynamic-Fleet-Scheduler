@@ -204,13 +204,19 @@ class ProtectionVerificationResult:
 
 @dataclass(frozen=True, slots=True)
 class DriverWeekdayAffinityProfile:
-    """Pure calendar-weekday affinity seam for Stage 3B consistency (and future optional templates)."""
+    """Pure calendar-weekday and shift-window affinity seam for Stage 3B/3C consistency (`D-016`, `R-9`)."""
 
     weekday_affinity: dict[tuple[str, int], int]
     same_cycle_day_work: dict[tuple[str, int], bool]
     reference_cycle_starts: tuple[date, ...]
     is_same_cycle_preservation: bool
     reference_cycle_count: int
+    weekday_shift_affinity: dict[tuple[str, int, str], int] = field(
+        default_factory=dict
+    )
+    same_cycle_day_shift_work: dict[tuple[str, int, str], bool] = field(
+        default_factory=dict
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -318,6 +324,17 @@ class ConsistencyComparisonMetrics:
     fallback_triggered: bool
     fallback_reason: str
     driver_rows: tuple[DriverShadowRow, ...] = field(default_factory=tuple)
+    preferred_vehicle_delta_pct: float = 0.0
+    preferred_vehicle_2pt_threshold_flag: bool = False
+    consecutive_day_delta_pct: float = 0.0
+    consecutive_day_3pt_threshold_flag: bool = False
+    no_gaps_block_violations_baseline: int = 0
+    no_gaps_block_violations_proposed: int = 0
+    no_gaps_block_violations: tuple[str, ...] = field(default_factory=tuple)
+    weekend_unlocked_shortfalls_baseline: int = 0
+    weekend_unlocked_shortfalls_proposed: int = 0
+    weekend_unlocked_shortfalls: tuple[str, ...] = field(default_factory=tuple)
+    weekend_historical_locked_shortfalls: int = 0
 
 
 # ==============================================================================
@@ -636,26 +653,40 @@ def build_weekday_affinity_profile(
     )
 
     same_cycle_day_work: dict[tuple[str, int], bool] = {}
+    same_cycle_day_shift_work: dict[tuple[str, int, str], bool] = {}
     if is_same_cycle and same_cycle_previous is not None:
         num_days = int(target_cycle_dates.cycle_length_days)
         for drv in drivers:
             if drv.status.strip().lower() != "active" or _is_driver_fill_in(drv):
                 continue
             exp_s = drv.shift_type if strict_shift_type else None
+            drv_norm_s = normalize_raw_shift(drv.shift_type)
             for t in range(num_days):
                 same_cycle_day_work[(drv.name, t)] = (
                     _was_driver_originally_scheduled_on_day(
                         same_cycle_previous, drv.name, t, expected_shift=exp_s
                     )
                 )
+                for s in ("Morning", "Afternoon"):
+                    if strict_shift_type and drv_norm_s != s:
+                        same_cycle_day_shift_work[(drv.name, t, s)] = False
+                    else:
+                        same_cycle_day_shift_work[(drv.name, t, s)] = (
+                            _was_driver_originally_scheduled_on_day(
+                                same_cycle_previous, drv.name, t, expected_shift=s
+                            )
+                        )
 
     weekday_affinity: dict[tuple[str, int], int] = {}
+    weekday_shift_affinity: dict[tuple[str, int, str], int] = {}
     for drv in drivers:
         if drv.status.strip().lower() != "active" or _is_driver_fill_in(drv):
             continue
         exp_s = drv.shift_type if strict_shift_type else None
+        drv_norm_s = normalize_raw_shift(drv.shift_type)
         for wkday in range(7):
             weighted_hits = 0
+            shift_hits: dict[str, int] = {"Morning": 0, "Afternoon": 0}
             total_weight = 0
             for ref_idx, ref_res in enumerate(valid_refs):
                 wk_weight = (
@@ -673,6 +704,13 @@ def build_weekday_affinity_profile(
                             ref_res, drv.name, t, expected_shift=exp_s
                         ):
                             weighted_hits += wk_weight
+                        for s in ("Morning", "Afternoon"):
+                            if strict_shift_type and drv_norm_s != s:
+                                continue
+                            if _was_driver_originally_scheduled_on_day(
+                                ref_res, drv.name, t, expected_shift=s
+                            ):
+                                shift_hits[s] += wk_weight
             if total_weight > 0:
                 score = round(
                     CONSISTENCY_CROSS_CYCLE_MAX_WEIGHT * weighted_hits / total_weight
@@ -680,8 +718,22 @@ def build_weekday_affinity_profile(
                 weekday_affinity[(drv.name, wkday)] = max(
                     0, min(CONSISTENCY_CROSS_CYCLE_MAX_WEIGHT, int(score))
                 )
+                for s in ("Morning", "Afternoon"):
+                    if strict_shift_type and drv_norm_s != s:
+                        weekday_shift_affinity[(drv.name, wkday, s)] = 0
+                    else:
+                        s_score = round(
+                            CONSISTENCY_CROSS_CYCLE_MAX_WEIGHT
+                            * shift_hits[s]
+                            / total_weight
+                        )
+                        weekday_shift_affinity[(drv.name, wkday, s)] = max(
+                            0, min(CONSISTENCY_CROSS_CYCLE_MAX_WEIGHT, int(s_score))
+                        )
             else:
                 weekday_affinity[(drv.name, wkday)] = 0
+                for s in ("Morning", "Afternoon"):
+                    weekday_shift_affinity[(drv.name, wkday, s)] = 0
 
     return DriverWeekdayAffinityProfile(
         weekday_affinity=weekday_affinity,
@@ -689,6 +741,8 @@ def build_weekday_affinity_profile(
         reference_cycle_starts=tuple(r.cycle_dates.week1_start for r in valid_refs),
         is_same_cycle_preservation=is_same_cycle,
         reference_cycle_count=len(valid_refs),
+        weekday_shift_affinity=weekday_shift_affinity,
+        same_cycle_day_shift_work=same_cycle_day_shift_work,
     )
 
 
@@ -2039,6 +2093,81 @@ def verify_final_schedule_protection(
 # ==============================================================================
 
 
+def _driver_day_worked_shift_and_vehicle(
+    result: ScheduleResult,
+    driver_name: str,
+    day_idx: int,
+    *,
+    include_called_out: bool = False,
+) -> tuple[str, str] | None:
+    """Extracts `(normalized_shift, vehicle_id)` worked (or originally scheduled on call-out) on `day_idx`."""
+    norm_drv = normalize_driver_name(driver_name)
+    norm_low = norm_drv.lower()
+
+    # Prefer raw `grid_lookup` when populated so raw-grid audits always reflect actual slot assignments
+    for (t_k, v_k, s_k), occ_val in result.grid_lookup.items():
+        if int(t_k) != day_idx:
+            continue
+        occ_str = str(occ_val or "").strip()
+        if not occ_str:
+            continue
+        base_s, _ = _parse_shift_and_seat(s_k)
+        if _is_called_out_cell(occ_str):
+            if include_called_out:
+                co_drv = _extract_called_out_driver(occ_str)
+                if co_drv and co_drv.lower() == norm_low:
+                    return (base_s, str(v_k).strip())
+        elif (
+            not is_synthetic_slot_status(occ_str)
+            and normalize_driver_name(occ_str).lower() == norm_low
+        ):
+            return (base_s, str(v_k).strip())
+
+    # Fallback to `driver_lookup` (handles D-010 backfilled call-outs and driver_lookup-only test fixtures)
+    shf, veh = result.driver_lookup.get((driver_name, day_idx), ("OFF", "—"))
+    if shf == "OFF" and norm_drv != driver_name:
+        shf, veh = result.driver_lookup.get((norm_drv, day_idx), ("OFF", "—"))
+    if is_worked_driver_lookup_entry(shf, veh):
+        return (normalize_raw_shift(shf), str(veh).strip())
+    if include_called_out and _is_called_out_label(shf):
+        prof = next(
+            (
+                d
+                for d in result.driver_profiles
+                if normalize_driver_name(d.name).lower() == norm_low
+            ),
+            None,
+        )
+        inferred_s = (
+            normalize_raw_shift(prof.shift_type) if prof is not None else "Morning"
+        )
+        return (inferred_s, str(veh).strip())
+    return None
+
+
+def _driver_week_worked_weekday_shifts(
+    result: ScheduleResult,
+    driver_name: str,
+    week_num: int,
+    *,
+    include_called_out: bool = False,
+) -> set[tuple[int, str]]:
+    """Returns the set of `(calendar_weekday, shift_window)` pairs worked in week `1` or `2` (`R-9`)."""
+    num_days = int(result.cycle_dates.cycle_length_days)
+    start_dt = result.cycle_dates.week1_start
+    day_range = (
+        range(min(7, num_days)) if week_num == 1 else range(7, min(14, num_days))
+    )
+    pairs: set[tuple[int, str]] = set()
+    for t in day_range:
+        sv = _driver_day_worked_shift_and_vehicle(
+            result, driver_name, t, include_called_out=include_called_out
+        )
+        if sv is not None:
+            pairs.add((calendar_weekday_idx(start_dt, t), sv[0]))
+    return pairs
+
+
 def _driver_week_worked_weekdays(
     result: ScheduleResult,
     driver_name: str,
@@ -2047,28 +2176,126 @@ def _driver_week_worked_weekdays(
     include_called_out: bool = False,
 ) -> set[int]:
     """Returns the set of calendar weekdays (`Sun=0..Sat=6`) worked in week `1` or `2`."""
+    return {
+        wd
+        for wd, _s in _driver_week_worked_weekday_shifts(
+            result,
+            driver_name,
+            week_num,
+            include_called_out=include_called_out,
+        )
+    }
+
+
+def _audit_raw_grid_requirement_diagnostics(
+    result: ScheduleResult,
+    *,
+    locked_state: LockedCycleState | None = None,
+) -> tuple[tuple[str, ...], tuple[str, ...], int]:
+    """Audits raw-grid No-Gaps block violations and weekend-rest shortfalls (`R-9`, `F-25`).
+
+    Returns `(no_gaps_violations, unlocked_weekend_shortfalls, historical_locked_weekend_shortfalls)`.
+    """
     num_days = int(result.cycle_dates.cycle_length_days)
     start_dt = result.cycle_dates.week1_start
-    day_range = (
-        range(min(7, num_days)) if week_num == 1 else range(7, min(14, num_days))
+    eff_freeze = max(0, int(result.config.freeze_before_day_idx))
+    eff_locked = (
+        locked_state
+        if locked_state is not None
+        else extract_locked_cycle_state(
+            lock_source=result if eff_freeze > 0 else None,
+            fleet=result.fleet,
+            drivers=result.driver_profiles,
+            num_days=num_days,
+            freeze_before_day_idx=eff_freeze,
+            cycle_dates=result.cycle_dates,
+        )
     )
-    days_set: set[int] = set()
-    for t in day_range:
-        if include_called_out:
-            worked = _was_driver_originally_scheduled_on_day(result, driver_name, t)
-        else:
-            worked = is_worked_driver_lookup_entry(
-                result.driver_lookup.get((driver_name, t), ("OFF", "—"))
+    freeze_cutoff = eff_locked.freeze_cutoff
+
+    no_gaps_viols: list[str] = []
+    wknd_unlocked_viols: list[str] = []
+    wknd_hist_locked_total = 0
+
+    for drv in result.driver_profiles:
+        if drv.status.strip().lower() != "active":
+            continue
+        worked_flags = [
+            1
+            if _driver_day_worked_shift_and_vehicle(result, drv.name, t) is not None
+            else 0
+            for t in range(num_days)
+        ]
+        locked_flags = [
+            int(eff_locked.locked_driver_work.get((drv.name, t), 0))
+            if t < freeze_cutoff
+            else 0
+            for t in range(num_days)
+        ]
+        prior_streak = int(eff_locked.prior_cycle_trailing_streak.get(drv.name, 0))
+        worked_yest = (
+            1
+            if int(
+                eff_locked.worked_day_before_cycle.get(
+                    drv.name, 1 if prior_streak > 0 else 0
+                )
             )
-        if worked:
-            days_set.add(calendar_weekday_idx(start_dt, t))
-    return days_set
+            > 0
+            else 0
+        )
+
+        if bool(drv.require_consecutive_days) and num_days > 0:
+            starts: list[int] = []
+            for t in range(num_days):
+                prev_w = worked_yest if t == 0 else worked_flags[t - 1]
+                starts.append(1 if (worked_flags[t] == 1 and prev_w == 0) else 0)
+            for wk_num, wk_start in enumerate(range(0, num_days, 7), start=1):
+                wk_days = range(wk_start, min(wk_start + 7, num_days))
+                locked_starts = 0
+                for t in wk_days:
+                    if t >= freeze_cutoff:
+                        break
+                    prev_l = worked_yest if t == 0 else locked_flags[t - 1]
+                    if locked_flags[t] == 1 and prev_l == 0:
+                        locked_starts += 1
+                allowed_starts = max(1, locked_starts)
+                total_starts = sum(starts[t] for t in wk_days)
+                if total_starts > allowed_starts:
+                    no_gaps_viols.append(
+                        f"{drv.name} W{wk_num}: {total_starts} block starts > allowed {allowed_starts}"
+                    )
+
+        wknd_off_req = max(0, min(2, int(drv.min_weekend_days_off)))
+        if wknd_off_req > 0:
+            max_wknd_work = 2 - wknd_off_req
+            for wk_num, wk_start in enumerate(range(0, num_days, 7), start=1):
+                wk_days = range(wk_start, min(wk_start + 7, num_days))
+                wknd_days = [
+                    t for t in wk_days if calendar_weekday_idx(start_dt, t) in (0, 6)
+                ]
+                if not wknd_days:
+                    continue
+                locked_wknd = sum(
+                    locked_flags[t] for t in wknd_days if t < freeze_cutoff
+                )
+                total_wknd = sum(worked_flags[t] for t in wknd_days)
+                hist_slk = max(0, locked_wknd - max_wknd_work)
+                tot_slk = max(0, total_wknd - max_wknd_work)
+                new_slk = max(0, tot_slk - hist_slk)
+                wknd_hist_locked_total += hist_slk
+                if new_slk > 0:
+                    wknd_unlocked_viols.append(
+                        f"{drv.name} W{wk_num}: {new_slk} unlocked weekend shortfall(s) "
+                        f"(min_weekend_days_off={wknd_off_req})"
+                    )
+
+    return tuple(no_gaps_viols), tuple(wknd_unlocked_viols), wknd_hist_locked_total
 
 
 def _compute_secondary_preference_metrics(
     result: ScheduleResult,
 ) -> tuple[float, float, int]:
-    """Returns `(preferred_vehicle_pct, consecutive_day_pref_pct, personal_consec_exceedances)`."""
+    """Returns `(preferred_vehicle_pct, consecutive_day_pref_pct, personal_consec_exceedances)` from raw grid."""
     num_days = int(result.cycle_dates.cycle_length_days)
     pref_eligible = 0
     pref_hits = 0
@@ -2092,12 +2319,12 @@ def _compute_secondary_preference_metrics(
         }
         worked_flags: list[bool] = []
         for t in range(num_days):
-            shf, veh = result.driver_lookup.get((drv.name, t), ("OFF", "—"))
-            worked = is_worked_driver_lookup_entry(shf, veh)
+            sv = _driver_day_worked_shift_and_vehicle(result, drv.name, t)
+            worked = sv is not None
             worked_flags.append(worked)
-            if worked and active_prefs:
+            if sv is not None and active_prefs:
                 pref_eligible += 1
-                if str(veh).strip() in active_prefs:
+                if sv[1] in active_prefs:
                     pref_hits += 1
 
         if drv.require_consecutive_days:
@@ -2259,45 +2486,42 @@ def compute_consistency_comparison(
             normalize_driver_name(drv.name).strip().lower()
         ) or snap_lookup.get(drv.name.strip().lower())
 
-        b_w1_days = _driver_week_worked_weekdays(baseline, drv.name, 1)
-        b_w2_days = _driver_week_worked_weekdays(baseline, drv.name, 2)
-        p_w1_days = _driver_week_worked_weekdays(proposed, drv.name, 1)
-        p_w2_days = _driver_week_worked_weekdays(proposed, drv.name, 2)
+        b_w1_pairs = _driver_week_worked_weekday_shifts(baseline, drv.name, 1)
+        b_w2_pairs = _driver_week_worked_weekday_shifts(baseline, drv.name, 2)
+        p_w1_pairs = _driver_week_worked_weekday_shifts(proposed, drv.name, 1)
+        p_w2_pairs = _driver_week_worked_weekday_shifts(proposed, drv.name, 2)
+        b_w1_days = {wd for wd, _s in b_w1_pairs}
+        b_w2_days = {wd for wd, _s in b_w2_pairs}
+        p_w1_days = {wd for wd, _s in p_w1_pairs}
+        p_w2_days = {wd for wd, _s in p_w2_pairs}
 
-        # Intra-cycle W1 <-> W2 retention
+        # Intra-cycle W1 <-> W2 `(weekday, shift)` retention (`R-9`)
         if num_days >= 14:
-            intra_denom = max(len(p_w1_days), len(p_w2_days))
+            intra_denom = max(len(p_w1_pairs), len(p_w2_pairs))
             if intra_denom > 0:
                 intra_total += intra_denom
-                intra_base_hits += len(b_w1_days & b_w2_days)
-                intra_prop_hits += len(p_w1_days & p_w2_days)
+                intra_base_hits += len(b_w1_pairs & b_w2_pairs)
+                intra_prop_hits += len(p_w1_pairs & p_w2_pairs)
 
-        # Cross-cycle prior weekday reference sets (prefer W2 of C-1 as immediate prior week,
-        # falling back to union of C-1 W1 & W2 for Coaching-Day availability)
+        # Cross-cycle prior `(weekday, shift)` reference sets (`R-9`)
         if prior_cycle is not None:
-            prev_w1 = _driver_week_worked_weekdays(
+            prev_w1 = _driver_week_worked_weekday_shifts(
                 prior_cycle, drv.name, 1, include_called_out=True
             )
-            prev_w2 = _driver_week_worked_weekdays(
+            prev_w2 = _driver_week_worked_weekday_shifts(
                 prior_cycle, drv.name, 2, include_called_out=True
             )
-            # Compare C_N Week 1 against C_{N-1} Week 2, and C_N Week 2 against C_N Week 1
-            # (or against prior usual set for drivers with consistent prior pattern).
-            # Standard retention metric: for each week k in {1, 2}, measure overlap with prior cycle's
-            # corresponding weekday pattern (prev_w2 if non-empty else prev_w1) for Week 1, and
-            # prior usual days (prev_w1 | prev_w2) or W1 for Week 2!
             ref_w1 = prev_w2 if prev_w2 else prev_w1
             ref_w2 = prev_w1 if (prev_w1 == prev_w2 and prev_w1) else ref_w1
             # If driver is a new hire (absent in prior_cycle), compare W2 against W1
             if not ref_w1:
-                # Use p_w1_days for proposed W2 comparison when new hire
-                if num_days >= 14 and (b_w2_days or p_w2_days):
-                    cmp_cnt = max(len(p_w1_days), len(p_w2_days))
-                    b_ret = len(b_w1_days & b_w2_days)
-                    p_ret = len(p_w1_days & p_w2_days)
-                    b_ww = 1 if (b_w1_days == b_w2_days and b_w1_days) else 0
-                    p_ww = 1 if (p_w1_days == p_w2_days and p_w1_days) else 0
-                    unav = abs(len(p_w2_days) - len(p_w1_days))
+                if num_days >= 14 and (b_w2_pairs or p_w2_pairs):
+                    cmp_cnt = max(len(p_w1_pairs), len(p_w2_pairs))
+                    b_ret = len(b_w1_pairs & b_w2_pairs)
+                    p_ret = len(p_w1_pairs & p_w2_pairs)
+                    b_ww = 1 if (b_w1_pairs == b_w2_pairs and b_w1_pairs) else 0
+                    p_ww = 1 if (p_w1_pairs == p_w2_pairs and p_w1_pairs) else 0
+                    unav = abs(len(p_w2_pairs) - len(p_w1_pairs))
                     b_av = max(0, (cmp_cnt - b_ret) - unav)
                     p_av = max(0, (cmp_cnt - p_ret) - unav)
                     total_compared += cmp_cnt
@@ -2351,13 +2575,15 @@ def compute_consistency_comparison(
             drv_b_av = 0
             drv_p_av = 0
 
-            # Evaluate Week 1 vs ref_w1 and Week 2 vs ref_w2
-            week_specs = [(1, ref_w1, b_w1_days, p_w1_days, range(min(7, num_days)))]
+            # Evaluate Week 1 vs ref_w1 and Week 2 vs ref_w2 on `(weekday, shift)` pairs
+            week_specs = [(1, ref_w1, b_w1_pairs, p_w1_pairs, range(min(7, num_days)))]
             if num_days >= 14:
-                week_specs.append((2, ref_w2, b_w2_days, p_w2_days, range(7, 14)))
+                week_specs.append((2, ref_w2, b_w2_pairs, p_w2_pairs, range(7, 14)))
 
             avail_set = set(drv.available_weekdays)
             unavail_set = set(drv.unavailable_days)
+            strict_shf = bool(proposed.config.strict_shift_type)
+            drv_norm_shf = normalize_raw_shift(drv.shift_type)
 
             for _wk_i, ref_set, b_set, p_set, day_rng in week_specs:
                 if not ref_set and not p_set:
@@ -2367,11 +2593,20 @@ def compute_consistency_comparison(
                 p_match = len(ref_set & p_set)
 
                 # Lower bound on unavoidable changes for this driver-week:
-                # 1) Ref weekdays blocked by availability or PTO in this week
+                # 1) Ref (weekday, shift) pairs blocked by availability, PTO, or strict shift window
                 blocked_ref = 0
-                for t in day_rng:
-                    wd = calendar_weekday_idx(start_dt, t)
-                    if wd in ref_set and (wd not in avail_set or t in unavail_set):
+                for ref_wd, ref_shf in ref_set:
+                    day_ts = [
+                        t
+                        for t in day_rng
+                        if calendar_weekday_idx(start_dt, t) == ref_wd
+                    ]
+                    if (
+                        not day_ts
+                        or (ref_wd not in avail_set)
+                        or any(t in unavail_set for t in day_ts)
+                        or (strict_shf and drv_norm_shf != ref_shf)
+                    ):
                         blocked_ref += 1
                 # 2) Shift count reduction/increase from ref_set to scheduled count
                 max_keepable = min(len(ref_set) - blocked_ref, len(p_set))
@@ -2418,21 +2653,21 @@ def compute_consistency_comparison(
                 bot_half_base_changes += max(0, drv_cmp - drv_b_ret)
                 bot_half_prop_changes += max(0, drv_cmp - drv_p_ret)
 
-            # Recurring coaching-day availability: does driver have at least ONE weekday
+            # Recurring coaching-day availability: does driver have at least ONE `(weekday, shift)`
             # worked in prior cycle AND retained across BOTH Week 1 and Week 2 of current cycle?
             prior_common = (prev_w1 & prev_w2) if (prev_w1 and prev_w2) else ref_w1
             if prior_common:
                 coaching_eligible += 1
                 if (
                     prior_common
-                    & b_w1_days
-                    & (b_w2_days if num_days >= 14 else b_w1_days)
+                    & b_w1_pairs
+                    & (b_w2_pairs if num_days >= 14 else b_w1_pairs)
                 ):
                     coaching_base_hits += 1
                 if (
                     prior_common
-                    & p_w1_days
-                    & (p_w2_days if num_days >= 14 else p_w1_days)
+                    & p_w1_pairs
+                    & (p_w2_pairs if num_days >= 14 else p_w1_pairs)
                 ):
                     coaching_prop_hits += 1
 
@@ -2446,7 +2681,7 @@ def compute_consistency_comparison(
                     final_shift_rank=snap.final_shift_rank
                     if snap is not None
                     else None,
-                    prior_weekdays=tuple(sorted(ref_w1)),
+                    prior_weekdays=tuple(sorted({wd for wd, _s in ref_w1})),
                     baseline_w1=b_c[0],
                     baseline_w2=b_c[1],
                     proposed_w1=p_c[0],
@@ -2468,15 +2703,15 @@ def compute_consistency_comparison(
                 )
             )
         else:
-            # No prior cycle (cold-start Cycle 1): evaluate W1 <-> W2 consistency directly
+            # No prior cycle (cold-start Cycle 1): evaluate W1 <-> W2 `(weekday, shift)` consistency directly
             if num_days >= 14:
-                cmp_cnt = max(len(p_w1_days), len(p_w2_days))
+                cmp_cnt = max(len(p_w1_pairs), len(p_w2_pairs))
                 if cmp_cnt > 0:
-                    b_ret = len(b_w1_days & b_w2_days)
-                    p_ret = len(p_w1_days & p_w2_days)
-                    b_ww = 1 if (b_w1_days == b_w2_days and b_w1_days) else 0
-                    p_ww = 1 if (p_w1_days == p_w2_days and p_w1_days) else 0
-                    unav = abs(len(p_w2_days) - len(p_w1_days))
+                    b_ret = len(b_w1_pairs & b_w2_pairs)
+                    p_ret = len(p_w1_pairs & p_w2_pairs)
+                    b_ww = 1 if (b_w1_pairs == b_w2_pairs and b_w1_pairs) else 0
+                    p_ww = 1 if (p_w1_pairs == p_w2_pairs and p_w1_pairs) else 0
+                    unav = abs(len(p_w2_pairs) - len(p_w1_pairs))
                     b_av = max(0, (cmp_cnt - b_ret) - unav)
                     p_av = max(0, (cmp_cnt - p_ret) - unav)
                     total_compared += cmp_cnt
@@ -2489,9 +2724,9 @@ def compute_consistency_comparison(
                     total_avoidable_base += b_av
                     total_avoidable_prop += p_av
                     coaching_eligible += 1
-                    if b_w1_days & b_w2_days:
+                    if b_w1_pairs & b_w2_pairs:
                         coaching_base_hits += 1
-                    if p_w1_days & p_w2_days:
+                    if p_w1_pairs & p_w2_pairs:
                         coaching_prop_hits += 1
                     b_c = base_counts.get(drv.name, (0, 0, 0))
                     p_c = prop_counts.get(drv.name, (0, 0, 0))
@@ -2527,6 +2762,14 @@ def compute_consistency_comparison(
 
     pref_base, consec_base, ex_base = _compute_secondary_preference_metrics(baseline)
     pref_prop, consec_prop, ex_prop = _compute_secondary_preference_metrics(proposed)
+    pref_delta = round(pref_prop - pref_base, 2)
+    consec_delta = round(consec_prop - consec_base, 2)
+    nogaps_base, wknd_unlk_base, _ = _audit_raw_grid_requirement_diagnostics(
+        baseline, locked_state=locked_state
+    )
+    nogaps_prop, wknd_unlk_prop, wknd_hist_prop = (
+        _audit_raw_grid_requirement_diagnostics(proposed, locked_state=locked_state)
+    )
 
     def _pct(num: int, den: int) -> float:
         return round(100.0 * num / den, 2) if den > 0 else 100.0
@@ -2586,4 +2829,15 @@ def compute_consistency_comparison(
         else False,
         fallback_reason=str(diagnostics.fallback_reason) if diagnostics else "",
         driver_rows=tuple(driver_rows),
+        preferred_vehicle_delta_pct=pref_delta,
+        preferred_vehicle_2pt_threshold_flag=pref_delta < -2.0,
+        consecutive_day_delta_pct=consec_delta,
+        consecutive_day_3pt_threshold_flag=consec_delta < -3.0,
+        no_gaps_block_violations_baseline=len(nogaps_base),
+        no_gaps_block_violations_proposed=len(nogaps_prop),
+        no_gaps_block_violations=nogaps_prop,
+        weekend_unlocked_shortfalls_baseline=len(wknd_unlk_base),
+        weekend_unlocked_shortfalls_proposed=len(wknd_unlk_prop),
+        weekend_unlocked_shortfalls=wknd_unlk_prop,
+        weekend_historical_locked_shortfalls=wknd_hist_prop,
     )

@@ -5615,3 +5615,578 @@ def test_task10_f08_live_vs_shadow_baseline_budget_parity_and_strict_wall_clock_
         assert shadow_wall <= b + 1.0, (
             f"Shadow wall-clock ({shadow_wall:.2f}s) exceeded budget {b:.1f}s"
         )
+
+
+# ==============================================================================
+# WAVE 2 / CHAT 2B — TASK 11: R-9 / A10 WORKDAY & SHIFT-WINDOW OVER VEHICLE PREF
+# ==============================================================================
+
+
+def _recompute_raw_grid_weekday_shifts(
+    res: ScheduleResult, driver_name: str
+) -> list[tuple[int, int, str, str]]:
+    """Independently extracts `[(day_idx, wkday, base_shift, vehicle_id), ...]` directly from `res.grid_lookup`."""
+    from src.models import _parse_shift_and_seat, is_synthetic_slot_status
+
+    start_dt = res.cycle_dates.week1_start
+    found: list[tuple[int, int, str, str]] = []
+    for (t, v_id, s_key), occ in sorted(res.grid_lookup.items()):
+        occ_s = str(occ or "").strip()
+        if not occ_s or is_synthetic_slot_status(occ_s) or occ_s != driver_name:
+            continue
+        base_s, _ = _parse_shift_and_seat(s_key)
+        found.append((int(t), calendar_weekday_idx(start_dt, int(t)), base_s, v_id))
+    return found
+
+
+def test_task11_a10_r9_workday_and_shift_window_beat_preferred_and_usual_vehicle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Task 11 (R-9 / Owner Decision 4 / A10):
+    1. Tuesday Morning conflict with usual/preferred van: different qualified van (`102`) keeps
+       Tuesday Morning over Thursday Morning on usual/preferred van (`101`).
+    2. `strict_shift_type=False`: Tuesday Morning on another qualified van (`102`) beats
+       Tuesday Afternoon on usual/preferred van (`101`), and `compute_consistency_comparison`
+       properly penalizes baseline's Morning -> Afternoon flip in retention metrics!
+    3. True tie in day+shift outcomes: preferred/usual van (`101`) wins.
+    4. Unqualified alternative 2-crew van (`102` with `crew_size=2` and `two_person_qualified=False`):
+       hard 2-crew qualification remains binding (never assigns unqualified driver to `102`).
+    Also verifies `SolverConfig().weight_vehicle_consistency == 400` stays untouched.
+    """
+    monkeypatch.setenv("SCHEDULE_CONSISTENCY_ENABLED", "true")
+    assert SolverConfig().weight_vehicle_consistency == 400
+
+    c1_cd = CycleDateConfig(week1_start=date(2026, 11, 8), cycle_length_days=14)
+    c2_cd = CycleDateConfig(week1_start=date(2026, 11, 22), cycle_length_days=14)
+
+    # ------------------------------------------------------------------
+    # Fixture 1 (A10 #1): Tuesday Morning on Van 102 beats Thursday Morning on usual/preferred Van 101
+    # ------------------------------------------------------------------
+    fleet_f1 = [
+        VehicleSpec(vehicle_id="101", status="Active", shifts_per_day=1, crew_size=1),
+        VehicleSpec(vehicle_id="102", status="Active", shifts_per_day=1, crew_size=1),
+    ]
+    drvs_f1 = [
+        # Rank #1: available Tuesday (wkday=2) only, prefers Van 101 -> takes Van 101 on Tuesday Morning
+        DriverProfile(
+            name="TopTue101",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=1,
+            min_wkly=1,
+            max_wkly=1,
+            hard_min_wkly=1,
+            target_2wk=2,
+            target_w1=1,
+            target_w2=1,
+            available_weekdays=[2],
+            preferred_vehicles=["101"],
+        ),
+        # Rank #2 (Target): available Tue & Thu ([2, 4]), strongly prefers Van 101, worked Tuesday Morning in C1!
+        DriverProfile(
+            name="TargetTueAm",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=2,
+            min_wkly=1,
+            max_wkly=1,
+            hard_min_wkly=1,
+            target_2wk=2,
+            target_w1=1,
+            target_w2=1,
+            available_weekdays=[2, 4],
+            preferred_vehicles=["101"],
+        ),
+        # Rank #3: available Tue & Thu ([2, 4]), no van preference, worked Thursday Morning in C1
+        DriverProfile(
+            name="PeerThuAm",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=2,
+            min_wkly=1,
+            max_wkly=1,
+            hard_min_wkly=1,
+            target_2wk=2,
+            target_w1=1,
+            target_w2=1,
+            available_weekdays=[2, 4],
+            preferred_vehicles=[],
+        ),
+        # Rank #4: available Thursday (wkday=4) only, prefers Van 102 -> takes Van 102 on Thursday Morning
+        DriverProfile(
+            name="ThuOnly102",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=1,
+            min_wkly=1,
+            max_wkly=1,
+            hard_min_wkly=1,
+            target_2wk=2,
+            target_w1=1,
+            target_w2=1,
+            available_weekdays=[4],
+            preferred_vehicles=["102"],
+        ),
+    ]
+    snaps_f1 = _make_rankings(
+        drvs_f1,
+        overrides=[
+            DriverRankOverride(
+                driver_name="TopTue101", manual_rank=1, override_reason="r1"
+            ),
+            DriverRankOverride(
+                driver_name="TargetTueAm", manual_rank=2, override_reason="r2"
+            ),
+            DriverRankOverride(
+                driver_name="PeerThuAm", manual_rank=3, override_reason="r3"
+            ),
+            DriverRankOverride(
+                driver_name="ThuOnly102", manual_rank=4, override_reason="r4"
+            ),
+        ],
+    )
+    c1_f1_grid = {
+        (2, "101", "Morning"): "TargetTueAm",
+        (9, "101", "Morning"): "TargetTueAm",
+        (4, "101", "Morning"): "PeerThuAm",
+        (11, "101", "Morning"): "PeerThuAm",
+        (2, "102", "Morning"): "TopTue101",
+        (9, "102", "Morning"): "TopTue101",
+        (4, "102", "Morning"): "ThuOnly102",
+        (11, "102", "Morning"): "ThuOnly102",
+    }
+    c1_f1 = _build_result_from_grid(
+        c1_f1_grid,
+        fleet=fleet_f1,
+        drivers=drvs_f1,
+        cd=c1_cd,
+        cfg=SolverConfig(weight_preferred_vehicle=5000),
+        status="OPTIMAL",
+    )
+
+    shadow_f1 = run_consistency_shadow_comparison(
+        fleet=fleet_f1,
+        drivers=drvs_f1,
+        system_params=SystemConstraintParams(),
+        cycle_dates=c2_cd,
+        config=SolverConfig(
+            time_limit_seconds=3.0,
+            num_search_workers=1,
+            weight_preferred_vehicle=5000,
+            use_rank_priority_mode=True,
+        ),
+        preceding_published_block=c1_f1,
+        consistency_reference_blocks=[c1_f1],
+        ranking_snapshots=snaps_f1,
+        auth_context=AuthContext.manager("mgr@example.com"),
+    )
+    assert shadow_f1.diagnostics is not None
+    assert shadow_f1.diagnostics.fallback_triggered is False
+    raw_base_f1 = _recompute_raw_grid_weekday_shifts(
+        shadow_f1.baseline_result, "TargetTueAm"
+    )
+    raw_prop_f1 = _recompute_raw_grid_weekday_shifts(
+        shadow_f1.proposed_result, "TargetTueAm"
+    )
+    # Baseline chases preferred Van 101 onto Thursday (wkday=4), whereas Proposed keeps Tuesday Morning (wkday=2) on Van 102!
+    assert [(wk, shf, veh) for (_t, wk, shf, veh) in raw_base_f1] == [
+        (4, "Morning", "101"),
+        (4, "Morning", "101"),
+    ]
+    assert [(wk, shf, veh) for (_t, wk, shf, veh) in raw_prop_f1] == [
+        (2, "Morning", "102"),
+        (2, "Morning", "102"),
+    ]
+    assert (
+        shadow_f1.metrics.same_weekday_shift_retention_proposed_pct
+        > shadow_f1.metrics.same_weekday_shift_retention_baseline_pct
+    )
+
+    # ------------------------------------------------------------------
+    # Fixture 2 (A10 #2): `strict_shift_type=False` — Tuesday Morning on Van 102 beats Tuesday Afternoon on Van 101
+    # ------------------------------------------------------------------
+    fleet_f2 = [
+        VehicleSpec(vehicle_id="101", status="Active", shifts_per_day=2, crew_size=1),
+        VehicleSpec(vehicle_id="102", status="Active", shifts_per_day=2, crew_size=1),
+    ]
+    drvs_f2 = [
+        # Rank #1 on Tuesday: takes Van 101 Morning
+        DriverProfile(
+            name="TopAm101",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=1,
+            min_wkly=1,
+            max_wkly=1,
+            hard_min_wkly=1,
+            target_2wk=2,
+            target_w1=1,
+            target_w2=1,
+            available_weekdays=[2],
+            preferred_vehicles=["101"],
+        ),
+        # Rank #2 (Target): worked Tuesday Morning on Van 101 in C1, strongly prefers Van 101!
+        # On Tuesday in C2, Van 101 Morning is taken by TopAm101, leaving:
+        #   - Tuesday Morning on Van 102 (preserves Tuesday + Morning!)
+        #   - Tuesday Afternoon on Van 101 (flips shift window to Afternoon just to get usual/preferred Van 101!)
+        DriverProfile(
+            name="TargetFlexAm",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=1,
+            min_wkly=1,
+            max_wkly=1,
+            hard_min_wkly=1,
+            target_2wk=2,
+            target_w1=1,
+            target_w2=1,
+            available_weekdays=[2],
+            preferred_vehicles=["101"],
+        ),
+        # Afternoon Rank #1: takes Van 102 Afternoon
+        DriverProfile(
+            name="TopPm102",
+            shift_type="Afternoon",
+            status="Active",
+            avail_days_per_wk=1,
+            min_wkly=1,
+            max_wkly=1,
+            hard_min_wkly=1,
+            target_2wk=2,
+            target_w1=1,
+            target_w2=1,
+            available_weekdays=[2],
+            preferred_vehicles=["102"],
+        ),
+        # Afternoon Rank #2: flexible peer (worked Tuesday Afternoon in C1, no van preference)
+        DriverProfile(
+            name="PeerFlexPm",
+            shift_type="Afternoon",
+            status="Active",
+            avail_days_per_wk=1,
+            min_wkly=1,
+            max_wkly=1,
+            hard_min_wkly=1,
+            target_2wk=2,
+            target_w1=1,
+            target_w2=1,
+            available_weekdays=[2],
+            preferred_vehicles=[],
+        ),
+    ]
+    snaps_f2 = _make_rankings(
+        drvs_f2,
+        overrides=[
+            DriverRankOverride(
+                driver_name="TopAm101", manual_rank=1, override_reason="am1"
+            ),
+            DriverRankOverride(
+                driver_name="TargetFlexAm", manual_rank=2, override_reason="am2"
+            ),
+            DriverRankOverride(
+                driver_name="TopPm102", manual_rank=1, override_reason="pm1"
+            ),
+            DriverRankOverride(
+                driver_name="PeerFlexPm", manual_rank=2, override_reason="pm2"
+            ),
+        ],
+    )
+    c1_f2_grid = {
+        (2, "101", "Morning"): "TargetFlexAm",
+        (9, "101", "Morning"): "TargetFlexAm",
+        (2, "102", "Morning"): "TopAm101",
+        (9, "102", "Morning"): "TopAm101",
+        (2, "102", "Afternoon"): "TopPm102",
+        (9, "102", "Afternoon"): "TopPm102",
+        (2, "101", "Afternoon"): "PeerFlexPm",
+        (9, "101", "Afternoon"): "PeerFlexPm",
+    }
+    flex_cfg_f2 = SolverConfig(
+        time_limit_seconds=3.0,
+        num_search_workers=1,
+        strict_shift_type=False,
+        weight_preferred_vehicle=5000,
+        use_rank_priority_mode=True,
+    )
+    c1_f2 = _build_result_from_grid(
+        c1_f2_grid,
+        fleet=fleet_f2,
+        drivers=drvs_f2,
+        cd=c1_cd,
+        cfg=flex_cfg_f2,
+        status="OPTIMAL",
+    )
+
+    shadow_f2 = run_consistency_shadow_comparison(
+        fleet=fleet_f2,
+        drivers=drvs_f2,
+        system_params=SystemConstraintParams(),
+        cycle_dates=c2_cd,
+        config=flex_cfg_f2,
+        preceding_published_block=c1_f2,
+        consistency_reference_blocks=[c1_f2],
+        ranking_snapshots=snaps_f2,
+        auth_context=AuthContext.manager("mgr@example.com"),
+    )
+    assert shadow_f2.diagnostics is not None
+    assert shadow_f2.diagnostics.fallback_triggered is False
+    raw_base_f2 = _recompute_raw_grid_weekday_shifts(
+        shadow_f2.baseline_result, "TargetFlexAm"
+    )
+    raw_prop_f2 = _recompute_raw_grid_weekday_shifts(
+        shadow_f2.proposed_result, "TargetFlexAm"
+    )
+    # Baseline flips TargetFlexAm to Tuesday Afternoon on preferred Van 101;
+    # Proposed MUST retain Tuesday Morning on qualified Van 102!
+    assert [(wk, shf, veh) for (_t, wk, shf, veh) in raw_base_f2] == [
+        (2, "Afternoon", "101"),
+        (2, "Afternoon", "101"),
+    ]
+    assert [(wk, shf, veh) for (_t, wk, shf, veh) in raw_prop_f2] == [
+        (2, "Morning", "102"),
+        (2, "Morning", "102"),
+    ]
+    # Recompute `(wkday, shift)` retention directly from raw grids and verify scorecard catches the AM->PM flip!
+    assert shadow_f2.metrics.same_weekday_shift_retention_proposed_pct == 100.0
+    assert shadow_f2.metrics.same_weekday_shift_retention_baseline_pct < 100.0
+    assert shadow_f2.metrics.preferred_vehicle_2pt_threshold_flag is True
+
+    # ------------------------------------------------------------------
+    # Fixture 3 (A10 #3): True tie in day+shift outcomes -> preferred/usual van (`101`) wins!
+    # ------------------------------------------------------------------
+    drvs_f3 = [
+        DriverProfile(
+            name="TiePref101",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=1,
+            min_wkly=1,
+            max_wkly=1,
+            hard_min_wkly=1,
+            target_2wk=2,
+            target_w1=1,
+            target_w2=1,
+            available_weekdays=[2],
+            preferred_vehicles=["101"],
+        ),
+        DriverProfile(
+            name="TieNoPref",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=1,
+            min_wkly=1,
+            max_wkly=1,
+            hard_min_wkly=1,
+            target_2wk=2,
+            target_w1=1,
+            target_w2=1,
+            available_weekdays=[2],
+            preferred_vehicles=[],
+        ),
+    ]
+    snaps_f3 = _make_rankings(
+        drvs_f3,
+        overrides=[
+            DriverRankOverride(
+                driver_name="TiePref101", manual_rank=1, override_reason="r1"
+            ),
+            DriverRankOverride(
+                driver_name="TieNoPref", manual_rank=2, override_reason="r2"
+            ),
+        ],
+    )
+    c1_f3_grid = {
+        (2, "102", "Morning"): "TiePref101",
+        (9, "102", "Morning"): "TiePref101",
+        (2, "101", "Morning"): "TieNoPref",
+        (9, "101", "Morning"): "TieNoPref",
+    }
+    c1_f3 = _build_result_from_grid(
+        c1_f3_grid,
+        fleet=fleet_f1,
+        drivers=drvs_f3,
+        cd=c1_cd,
+        cfg=SolverConfig(weight_preferred_vehicle=5000),
+        status="OPTIMAL",
+    )
+    prop_f3 = solve_schedule(
+        drivers=drvs_f3,
+        fleet=fleet_f1,
+        cycle_dates=c2_cd,
+        config=SolverConfig(
+            time_limit_seconds=3.0,
+            num_search_workers=1,
+            weight_preferred_vehicle=5000,
+            use_rank_priority_mode=True,
+            enable_schedule_consistency=True,
+        ),
+        preceding_published_block=c1_f3,
+        consistency_reference_blocks=[c1_f3],
+        ranking_snapshots=snaps_f3,
+    )
+    assert prop_f3.consistency_diagnostics is not None
+    assert prop_f3.consistency_diagnostics.fallback_triggered is False
+    raw_prop_f3 = _recompute_raw_grid_weekday_shifts(prop_f3, "TiePref101")
+    assert [(wk, shf, veh) for (_t, wk, shf, veh) in raw_prop_f3] == [
+        (2, "Morning", "101"),
+        (2, "Morning", "101"),
+    ]
+
+    # ------------------------------------------------------------------
+    # Fixture 4 (A10 #4): Alternative Van 102 is a 2-person crew van (`crew_size=2`) and Target is unqualified
+    # ------------------------------------------------------------------
+    fleet_f4 = [
+        VehicleSpec(vehicle_id="101", status="Active", shifts_per_day=1, crew_size=1),
+        VehicleSpec(vehicle_id="102", status="Active", shifts_per_day=1, crew_size=2),
+    ]
+    drvs_f4 = deepcopy(drvs_f1)
+    # TopTue101, PeerThuAm, ThuOnly102 are 2-crew qualified; TargetTueAm is NOT 2-crew qualified!
+    drvs_f4[0].two_person_qualified = True
+    drvs_f4[1].two_person_qualified = False
+    drvs_f4[2].two_person_qualified = True
+    drvs_f4[3].two_person_qualified = True
+    # Add one more qualified Tuesday driver so 2-crew Van 102 can fill both seats on Tuesday if needed
+    drvs_f4.append(
+        DriverProfile(
+            name="QualTueSeat2",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=1,
+            min_wkly=1,
+            max_wkly=1,
+            hard_min_wkly=1,
+            target_2wk=2,
+            target_w1=1,
+            target_w2=1,
+            available_weekdays=[2],
+            preferred_vehicles=["102"],
+            two_person_qualified=True,
+        )
+    )
+    snaps_f4 = _make_rankings(
+        drvs_f4,
+        overrides=[
+            DriverRankOverride(
+                driver_name="TopTue101", manual_rank=1, override_reason="r1"
+            ),
+            DriverRankOverride(
+                driver_name="TargetTueAm", manual_rank=2, override_reason="r2"
+            ),
+            DriverRankOverride(
+                driver_name="PeerThuAm", manual_rank=3, override_reason="r3"
+            ),
+            DriverRankOverride(
+                driver_name="QualTueSeat2", manual_rank=4, override_reason="r4"
+            ),
+            DriverRankOverride(
+                driver_name="ThuOnly102", manual_rank=5, override_reason="r5"
+            ),
+        ],
+    )
+    prop_f4 = solve_schedule(
+        drivers=drvs_f4,
+        fleet=fleet_f4,
+        cycle_dates=c2_cd,
+        config=SolverConfig(
+            time_limit_seconds=3.0,
+            num_search_workers=1,
+            weight_preferred_vehicle=5000,
+            use_rank_priority_mode=True,
+            enable_schedule_consistency=True,
+        ),
+        preceding_published_block=c1_f1,
+        consistency_reference_blocks=[c1_f1],
+        ranking_snapshots=snaps_f4,
+    )
+    assert is_solution_status(prop_f4.status)
+    assert prop_f4.consistency_diagnostics is not None
+    assert prop_f4.consistency_diagnostics.fallback_triggered is False
+    raw_prop_f4 = _recompute_raw_grid_weekday_shifts(prop_f4, "TargetTueAm")
+    # Hard 2-crew qualification NEVER assigns unqualified TargetTueAm to 2-crew Van 102!
+    assert all(veh != "102" for (_t, _wk, _shf, veh) in raw_prop_f4)
+
+    # ------------------------------------------------------------------
+    # Also verify same-cycle `preserve_existing_schedule=True` usual-van (`w_veh_keep`) conflict
+    # AND 100% complete Stage 3C-2 solution hints under both `strict_shift_type=True` and `False`!
+    # ------------------------------------------------------------------
+    stage_3c2_hint_ratios: list[tuple[int, int]] = []
+    orig_run_stage = sc_mod._run_cp_sat_stage
+
+    def _spy_3c2_hints(
+        stage_name: str, model: cp_model.CpModel, **kwargs: Any
+    ) -> tuple[int, cp_model.CpSolver]:
+        if stage_name == "stage_3c2":
+            proto = model.Proto()
+            stage_3c2_hint_ratios.append(
+                (len(set(proto.solution_hint.vars)), len(proto.variables))
+            )
+        return orig_run_stage(stage_name, model, **kwargs)
+
+    monkeypatch.setattr(sc_mod, "_run_cp_sat_stage", _spy_3c2_hints)
+
+    same_cyc_prev_grid = {
+        (2, "101", "Morning"): "TopAm101",
+        (9, "101", "Morning"): "TopAm101",
+        (2, "102", "Morning"): "TargetFlexAm",
+        (9, "102", "Morning"): "TargetFlexAm",
+        (2, "102", "Afternoon"): "TopPm102",
+        (9, "102", "Afternoon"): "TopPm102",
+        (2, "101", "Afternoon"): "PeerFlexPm",
+        (9, "101", "Afternoon"): "PeerFlexPm",
+    }
+    same_cyc_prev = _build_result_from_grid(
+        same_cyc_prev_grid,
+        fleet=fleet_f2,
+        drivers=drvs_f2,
+        cd=c2_cd,
+        cfg=flex_cfg_f2,
+        status="OPTIMAL",
+    )
+    preserve_flex_cfg = SolverConfig(
+        time_limit_seconds=3.0,
+        num_search_workers=1,
+        strict_shift_type=False,
+        preserve_existing_schedule=True,
+        weight_preferred_vehicle=5000,
+        weight_unaffected_vehicle_change=5000,
+        use_rank_priority_mode=True,
+        enable_schedule_consistency=True,
+    )
+    prop_preserve = solve_schedule(
+        drivers=drvs_f2,
+        fleet=fleet_f2,
+        cycle_dates=c2_cd,
+        config=preserve_flex_cfg,
+        previous_result=same_cyc_prev,
+        ranking_snapshots=snaps_f2,
+    )
+    assert prop_preserve.consistency_diagnostics is not None
+    assert prop_preserve.consistency_diagnostics.fallback_triggered is False
+    raw_preserve = _recompute_raw_grid_weekday_shifts(prop_preserve, "TargetFlexAm")
+    assert [(wk, shf, veh) for (_t, wk, shf, veh) in raw_preserve] == [
+        (2, "Morning", "102"),
+        (2, "Morning", "102"),
+    ]
+
+    # Trigger a strict_shift_type=True 3C-2 run too and confirm 100% variable hint coverage on both modes
+    _ = solve_schedule(
+        drivers=drvs_f1,
+        fleet=fleet_f1,
+        cycle_dates=c2_cd,
+        config=SolverConfig(
+            time_limit_seconds=3.0,
+            num_search_workers=1,
+            strict_shift_type=True,
+            weight_preferred_vehicle=5000,
+            use_rank_priority_mode=True,
+            enable_schedule_consistency=True,
+        ),
+        preceding_published_block=c1_f1,
+        consistency_reference_blocks=[c1_f1],
+        ranking_snapshots=snaps_f1,
+    )
+    assert len(stage_3c2_hint_ratios) >= 2
+    for hinted_cnt, total_vars in stage_3c2_hint_ratios:
+        assert hinted_cnt == total_vars, (
+            f"Stage 3C-2 must hint 100% of CP-SAT variables, got {hinted_cnt}/{total_vars}"
+        )
