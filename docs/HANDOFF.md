@@ -120,3 +120,24 @@
   - Frontend build diff (`main...HEAD` and working tree) — **PASS (`exit 0`)**
   - Prior failed Stage 2 attempts in Wave 2A (resolved): `9a0f2e14039d` (`test_solver.py:1748` timing starvation -> fixed in `a7a98277c12a`); `a7a98277c12a` (`T01[6.0]` unhinted `bw` invalidating Stage 3C-2 hint -> fixed in `9610457481e4`).
   - Skipped tests: 26 opt-in PostgreSQL integration/migration tests (`LOCAL_DEV_DATABASE_URL` unset).
+
+## Wave 2 / Chat 2B: Time Limits, Live-Shadow Parity & Shift Consistency Before Vehicles (Tasks 10–11 — Complete)
+- **Model Verification:** `coordinator` (`Gemini Neon (High)`), `verifier-2` (`Gemini Neon (High)` — PASS #67, #73), `worker-2b` (`Gemini Carbon (Medium)`).
+- **Commits (`8c690334ccd7..8aae6f24fc10`):**
+  - `5eaacee` — Task 10 (`F-07`, `F-08` / `R-5` / A5): `src/solver.py (+37/-13)`, `src/solver_consistency.py (+118/-50)`, `tests/test_solver_consistency.py (+576/-0)` (`3 files, +731/-63`).
+  - `a01238f` — Task 11 (`R-9` / Owner Decision 4 / A10, `F-25`): `src/schedule_consistency.py (+318/-66)`, `src/solver_consistency.py (+212/-46)`, `tests/test_schedule_consistency.py (+184/-0)`, `tests/test_solver_consistency.py (+575/-0)` (`4 files, +1289/-112`).
+  - `8aae6f2` — Stage 2 timing fix (`T02[6.0]` multi-worker `vf_s1` warm-start): `src/solver.py (+13/-17)`, `tests/test_solver_consistency.py (+56/-0)` (`2 files, +69/-17`).
+- **Behavioral Summary:** `core1` Stage 1 intersects per-shift bounds only when `strict_shift_type=True` and `stage1_status_code == OPTIMAL` (preventing artificial `strict_shift_type=False` infeasibility), and `_solve_stage_3c2_joint_polish` enforces `max_total_open=target_p1_open_total` (`F-07`). Shared `compute_consistency_baseline_budget(total_time_budget)` (`round(min(max(0.2, total) * 0.55, 8.25), 3)`) drives both live and shadow baselines identically via `_pipeline_budget_override` with `post_baseline_budget = max(0.0, total_time_budget - baseline_elapsed)` (zero invented post-baseline seconds), clamps all stage caps to `min(_remaining(), ...)`, reserves Pass 2 Fill-In budget inside `_solve_existing_pipeline`, and enables fast deterministic `vf_s1` warm-start + `_ZeroObjectiveStopCallback` across all worker counts (`F-08`). `DriverWeekdayAffinityProfile`, `_build_consistency_objective_terms`, Stage 3C-2 (`work_s` + 100% variable hints, `min_consistency_score >= 0` lock before `slot_weights`, `weight_vehicle_consistency` untouched at `400`), and `compute_consistency_comparison` now protect and score exact `(weekday, shift)` consistency strictly ahead of repeated/preferred vehicles, while reporting separate raw-grid `3pp` consecutive-day, `2pp` preferred-vehicle, `no_gaps_block_violations*`, `weekend_unlocked_shortfalls*`, and `weekend_historical_locked_shortfalls` diagnostics (`R-9` / `A10`).
+- **Paired `6s` / `12s` / `15s` Live-vs-Shadow Timings (`F-08` / A5, verified in #65):**
+  - 5-Van (`T01`): `6s` (`base_cap=3.30s`) Live `4.25s` / Shadow `4.27s`; `12s` (`6.60s`) Live `7.48s` / Shadow `7.64s`; `15s` (`8.25s`) Live `9.15s` / Shadow `9.25s` (all `fb=False`).
+  - 7-Van (`T03`): `6s` Live `6.02s` / Shadow `5.87s`; `12s` Live `12.01s` / Shadow `12.15s`; `15s` Live `11.90s` / Shadow `15.16s` (all `16 Open Seats`, `fb=False`).
+- **Stage 2 Gate at `8aae6f24fc10` (26 changed `.py` targets, duration 22m05s, `VERIFY_TIMEOUT_SECONDS=3600`):**
+  - `validate_roadmap.py --strict-done docs/ROADMAP.md` — **PASS (`exit 0`, 7 boundaries, 14 tasks)**
+  - `spec_check.py --roadmap docs/ROADMAP.md --base main` — **PASS (`exit 0`, 2 specs, 15 reqs)**
+  - `run_checks.py --full-suite --security --format-check` — **PASS (`exit 0`, `1784 passed, 26 skipped`, `0 failed`; Test Count `1673 -> 1810`; compile, import smoke, ruff lint/format/security, mypy all pass)**
+  - `_evidence.py check` — **PASS (`exit 0`, 26 changed source targets)**
+  - `_receipt.py check --scoped` — **PASS (`exit 0`, 27 branch changes verified, clean tree)**
+  - Frontend build diff (`main...HEAD` and working tree) — **PASS (`exit 0`)**
+  - Prior failed Stage 2 attempt in Wave 2B (resolved): `a01238f123ce` (`T02[6.0]` cold multi-worker baseline missed `0` open inside `3.30s` -> fixed in `8aae6f24fc10`, `10/10` consecutive 4-worker `T02[6.0]` runs pass in `4.44–4.52s`).
+  - Skipped tests: 26 opt-in PostgreSQL integration/migration tests (`LOCAL_DEV_DATABASE_URL` unset).
+- **Minor Non-Blocking Note (#67):** Under `strict_shift_type=False` + a `D-010` backfilled call-out where `driver_lookup` stores `("CALLED OUT (Afternoon)", "101")` for a driver whose profile `shift_type == "Morning"`, `_driver_day_worked_shift_and_vehicle` (`src/schedule_consistency.py:2132-2145`) and `_was_driver_originally_scheduled_on_day` (`L570-578`) fall back to `prof.shift_type` instead of parsing `"afternoon"`/`"morning"` inside `shf`. Zero impact under default `strict_shift_type=True`.
