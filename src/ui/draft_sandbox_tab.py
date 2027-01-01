@@ -1062,6 +1062,13 @@ def _render_consistency_shadow_comparison_section(
             "and cannot publish experimental schedules."
         )
         draft_cd = draft_res.cycle_dates
+        rev_token = (
+            f"{_compute_schedule_revision_token(draft_res)}"
+            f"|{float(draft_res.config.time_limit_seconds)}"
+            f"|{bool(draft_res.config.preserve_existing_schedule)}"
+            f"|{bool(draft_res.config.enforce_exact_weekly_targets)}"
+            f"|{bool(draft_res.config.strict_shift_type)}"
+        )
         shadow_refs = resolve_consistency_reference_blocks(
             draft_cd,
             published_blocks,
@@ -1099,6 +1106,7 @@ def _render_consistency_shadow_comparison_section(
                     _unpack_ranking_load_for_solver(draft_res.config, shadow_rank_load)
                 )
                 if shadow_rank_err:
+                    st.session_state.pop("draft_consistency_shadow_result", None)
                     st.error(
                         f"Shadow comparison aborted ({STATUS_RANKING_UNAVAILABLE}): {shadow_rank_err}"
                     )
@@ -1138,9 +1146,11 @@ def _render_consistency_shadow_comparison_section(
                 )
                 st.session_state["draft_consistency_shadow_result"] = {
                     "window_summary": draft_cd.window_summary,
+                    "revision_token": rev_token,
                     "bundle": bundle,
                 }
             except AuthorizationError as exc:
+                st.session_state.pop("draft_consistency_shadow_result", None)
                 st.error(str(exc))
                 return
             except (
@@ -1149,6 +1159,7 @@ def _render_consistency_shadow_comparison_section(
                 DatabaseConfigurationError,
                 RuntimeError,
             ):
+                st.session_state.pop("draft_consistency_shadow_result", None)
                 logger.exception("Consistency shadow comparison failed.")
                 st.error("Unable to complete the isolated shadow comparison right now.")
                 return
@@ -1156,12 +1167,36 @@ def _render_consistency_shadow_comparison_section(
         cached = st.session_state.get("draft_consistency_shadow_result")
         if not isinstance(cached, dict):
             return
+        if cached.get("revision_token") != rev_token:
+            st.session_state.pop("draft_consistency_shadow_result", None)
+            return
         bundle_obj = cached.get("bundle")
         if not isinstance(bundle_obj, ConsistencyShadowComparisonBundle):
             return
 
         metrics: ConsistencyComparisonMetrics = bundle_obj.metrics
         diag: ConsistencySolveDiagnostics | None = bundle_obj.diagnostics
+        proposed_status = str(bundle_obj.proposed_result.status)
+        baseline_status = str(bundle_obj.baseline_result.status)
+        if not is_solution_status(proposed_status) or not is_solution_status(
+            baseline_status
+        ):
+            failed_parts: list[str] = []
+            if not is_solution_status(proposed_status):
+                failed_parts.append(f"Proposed status: `{proposed_status}`")
+            if not is_solution_status(baseline_status):
+                failed_parts.append(f"Baseline status: `{baseline_status}`")
+            detail_parts: list[str] = []
+            if diag is not None and diag.protection_violations:
+                detail_parts.append("; ".join(diag.protection_violations))
+            elif diag is not None and diag.fallback_reason:
+                detail_parts.append(diag.fallback_reason)
+            detail_suffix = f" — {' | '.join(detail_parts)}" if detail_parts else ""
+            st.error(
+                f"Shadow comparison aborted ({', '.join(failed_parts)}){detail_suffix}"
+            )
+            return
+
         st.caption(
             f"**Shadow Result Scope:** {cached.get('window_summary', draft_cd.window_summary)} "
             f"(Read-only evaluation; no schedules modified)"
@@ -1279,6 +1314,26 @@ def _render_consistency_shadow_comparison_section(
                 f"Detected {len(diag.stage3a_vs_baseline_diffs)} pre-existing Stage 3A vs. "
                 "baseline weekly allocation anomaly/anomalies; existing baseline counts were "
                 "preserved via hybrid lock per Amendment #3."
+            )
+        if metrics.preferred_vehicle_2pt_threshold_flag:
+            st.warning(
+                f"Preferred vehicle rate shifted by {metrics.preferred_vehicle_delta_pct:+.1f}pp "
+                "(exceeds 2.0pp diagnostic threshold; stable weekdays & shift windows took priority)."
+            )
+        if metrics.consecutive_day_3pt_threshold_flag:
+            st.warning(
+                f"Consecutive-day preference rate shifted by {metrics.consecutive_day_delta_pct:+.1f}pp "
+                "(exceeds 3.0pp diagnostic threshold)."
+            )
+        if metrics.no_gaps_block_violations:
+            st.warning(
+                f"No-Gaps block violation(s) detected ({len(metrics.no_gaps_block_violations)}): "
+                + "; ".join(metrics.no_gaps_block_violations)
+            )
+        if metrics.weekend_unlocked_shortfalls:
+            st.warning(
+                f"Unlocked weekend-rest shortfall(s) detected ({len(metrics.weekend_unlocked_shortfalls)}): "
+                + "; ".join(metrics.weekend_unlocked_shortfalls)
             )
 
         if metrics.driver_rows:
