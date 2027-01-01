@@ -162,16 +162,33 @@
   - Frontend build diff (`main...HEAD` and working tree) — **PASS (`exit 0`)**
   - Skipped tests: 26 opt-in PostgreSQL integration/migration tests (`LOCAL_DEV_DATABASE_URL` unset).
 
-## Frozen Candidate Summary (Ready for Separate Wave 3 Independent Review — Task 14)
-- **Code/Test Tree Verified by Stage 2:** `3ac6a17b5fae3587e776091d0ff5069774c5cfc6` (handoff commit immediately follows; **zero code/config changes after `3ac6a17b5fae`**).
-- **Finding Status (`F-01`–`F-13`, `F-21`–`F-25`):**
-  - **Resolved locally (Waves 1–2):** `F-01`, `F-02`, `F-03`, `F-04`, `F-05`, `F-06`, `F-07`, `F-08`, `F-09`, `F-10`, `F-11`, `F-12`, `F-13`, `F-21`, `F-22`, `F-23`, `F-24`, `F-25` (reconciled locally on synthetic/reconstructed fixtures).
-  - **Deferred (Non-Blocking per Roadmap):** `F-14`–`F-20`.
-- **Minor Non-Blocking Notes:** (1) Under `strict_shift_type=False` + `D-010` backfilled call-out label, `_driver_day_worked_shift_and_vehicle` / `_was_driver_originally_scheduled_on_day` falls back to `prof.shift_type` (`#67`). (2) `self.random_seed` is not plumbed into `solve_hybrid_staged_consistency` (`_DEFAULT_CP_SAT_SEED=42` already deterministic inside `_run_cp_sat_stage`, `#77`).
-- **Actual Model Ledger (discrepancies noted):** `coordinator`: started `Gemini Neon (XHigh)` -> `Orchestrator (Carbon)` -> `Gemini Neon (High)` after host update; `verifier` (Wave 1, `Gemini Carbon (High)`) retired per owner request and replaced by fresh read-only `verifier-2` (`Gemini Neon (High)`) for Wave 2; `worker-1a`: `Gemini Neon (Medium)`; `worker-1b`: `Gemini Neon (Medium)`; `worker-1c`: `Gemini Neon (High)`; `worker-2a`: `Gemini Carbon (Medium)`; `worker-2b`: `Gemini Carbon (Medium)`; `worker-2c`: `Gemini Neon (Medium)`.
+## Wave 3 Review Remediation & Delta Re-Verification (Complete — Offline Candidate Frozen)
+- **Prior Review:** `.git/agy-review-e6552af25897.md` (`Block` on High #1 and High #2; optional Medium #1–#3 and Nit #1).
+- **Remediation Commits (`e6552af25897..781c4ab63672`):**
+  - `bd94051` — **High #1** (Frozen cross-cycle 7+ day streak guard): Red-proven via `run_checks.py --expect-red` (`2 failed, 55 passed`), then added the `pre_cutoff_consecutive_streak >= MAX_CONSECUTIVE_DAYS_LIMIT` unlocked-cutoff block (`work[(d_idx, freeze_cutoff)] == 0` when `freeze_cutoff < num_days`) to Pass 1 (`src/solver.py`), `_build_vehicle_free_core_model` (`src/solver_consistency.py`), and `_solve_stage_3c2_joint_polish` (`src/solver_consistency.py`), with regression tests covering both consistency OFF and ON (`3 files, +198/-0`).
+  - `e064b64` — **High #2** (Stage 3C-1 2-crew open-seat conservation): Red-proven via `run_checks.py --expect-red` (`1 failed, 57 passed`), then added optional `max_open_2crew_by_ds` to `_solve_stage_3c1_vehicle_assignment`, passed `target_p1_open_2crew_by_ds` from `solve_hybrid_staged_consistency`, and enforced `sum(two_crew_vars) >= len(two_crew_slots) - int(max_open_2crew_by_ds[(t, s)])` per `(t, s)` with a 2-crew Stage 3C-2 forced-timeout regression test (`fallback_triggered is False`) (`2 files, +178/-0`).
+  - `781c4ab` — **Medium #1–#3 & Nit #1** (Non-blocking polish): Red-proven on UI/swap tests (`3 failed, 130 passed`), then hashed `bool(_is_driver_fill_in(d, result=res))` into `_compute_schedule_revision_token` (`src/ui/sidebar.py`), guarded corrupt `ARCHIVE_SNAPSHOTS_META_ID` snapshots in `src/ui/swap_portal_tab.py` (warn & skip) and `src/swap_routes.py` (warn & fail closed with `SwapConflictError`), plumbed `random_seed: int | None = None` from `FleetScheduleSolver.solve` into `solve_hybrid_staged_consistency` and `_run_cp_sat_stage` (defaulting to `42` when `None`), and recomputed `s3a_p1_open_by_shift` from `s3a_work_s` after `stage_3a_tiebreak` (`9 files, +337/-14`).
+- **Fresh Stage 2 & Delta Re-Verification Gate at `781c4ab63672` (no `--reuse-stage2`, 26 changed `.py` targets, duration 16m17s, `VERIFY_TIMEOUT_SECONDS=3600`):**
+  - `run_checks.py --full-suite --security --format-check` — **PASS (`exit 0`, `1795 passed, 26 skipped`, `0 failed`; Test Count `1673 -> 1821`; Byte-compile 26/26, Import smoke 16/16, Ruff lint/format/security, Mypy all pass)**
+  - `_evidence.py check` — **PASS (`exit 0`, `HEAD 781c4ab63672`, 26 changed source targets)**
+  - `spec_check.py --roadmap docs/ROADMAP.md --base d475459c5ba5` — **PASS (`exit 0`, 2 specs, 15 reqs)**
+  - `git diff --exit-code src/ui/interactive_board/frontend/build/` — **PASS (`exit 0`)**
+  - `git diff --exit-code d475459c5ba5..HEAD -- alembic/ src/database.py src/ui/interactive_board/` — **PASS (`exit 0`)**
+  - Pure-seam & defaults check (`src/schedule_consistency.py`, `src/solver_consistency.py` zero Streamlit / zero DB; `SolverConfig.enable_schedule_consistency=False`, `weight_vehicle_consistency=400`) — **PASS (`exit 0`)**
+  - Rollback verification (`SCHEDULE_CONSISTENCY_ENABLED` unset and `false`) — **PASS (`kill_switched=True`, Stage 3B bypassed)**
+  - Forced-fallback proof (`stage_3b -> UNKNOWN` on `test_t01_normal_5_van_operations_6s_and_15s[6.0]`) — **PASS (explicitly failed with `fallback_reason='stage_3b_unknown'`)**
+  - Skipped tests: 26 opt-in PostgreSQL integration/migration tests (`LOCAL_DEV_DATABASE_URL` unset).
+
+## Frozen Candidate Summary (Ship-Ready Offline Branch — Pending Owner Release Sign-Off)
+- **Code/Test Tree Verified by Fresh Stage 2:** `781c4ab6367216e02593ec27c7ad6b6ca62fe400` (handoff freeze commit immediately follows; **zero code/config changes after `781c4ab63672`**).
+- **Finding Status (`F-01`–`F-13`, `F-21`–`F-25` + Wave 3 Audit Findings):**
+  - **Resolved locally (Waves 1–2 + Wave 3 Remediation):** `F-01`–`F-13`, `F-21`–`F-25`, plus Wave 3 High #1, High #2, Medium #1–#3, and Nit #1.
+  - **Deferred (Non-Blocking per Roadmap):** `F-14`–`F-16`, `F-18`–`F-20` (`F-17` already resolved at `src/solver.py:192`).
+- **Remaining Minor Non-Blocking Note:** Under `strict_shift_type=False` + `D-010` backfilled call-out label, `_driver_day_worked_shift_and_vehicle` / `_was_driver_originally_scheduled_on_day` falls back to `prof.shift_type` (`#67`; zero impact under default `strict_shift_type=True`).
+- **Actual Model Ledger (discrepancies noted):** `coordinator`: started `Gemini Neon (XHigh)` -> `Orchestrator (Carbon)` -> `Gemini Neon (High)` after host update; `verifier` (Wave 1, `Gemini Carbon (High)`) retired per owner request and replaced by fresh read-only `verifier-2` (`Gemini Neon (High)`) for Wave 2; `worker-1a`: `Gemini Neon (Medium)`; `worker-1b`: `Gemini Neon (Medium)`; `worker-1c`: `Gemini Neon (High)`; `worker-2a`: `Gemini Carbon (Medium)`; `worker-2b`: `Gemini Carbon (Medium)`; `worker-2c`: `Gemini Neon (Medium)`; Wave 3 remediation & delta re-verification: `Gemini Neon (High)`.
 - **Unmodified Boundaries Verified:** `src/database.py`, `alembic/`, `src/ui/interactive_board/` (including `frontend/build/`), `SolverConfig.weight_vehicle_consistency` (`400`), `SolverConfig.enable_schedule_consistency` default (`False`), and all 4 source input files preserved untouched.
-- **Not Checked / Remaining Owner Decisions (Stop Before Task 14, Merge, Push, Deploy, Production Comparison, or Activation):**
-  1. Independent Wave 3 adversarial review (**Task 14**, `A7` independent review portion).
-  2. Real Neon PostgreSQL integration/migration tests (26 skipped with `LOCAL_DEV_DATABASE_URL` unset).
-  3. Interactive Streamlit browser walkthrough (Manager + Driver flows, passcode gate, Shadow UI, Swap Portal queue).
-  4. Authorized sanitized production-roster offline preview & comparison (before any merge/activation decision), plus explicit owner review of the **ordinary-solver `R-7` policy change** (which applies even when `SCHEDULE_CONSISTENCY_ENABLED` is `false`/unset; see the 5 superseded pre-Decision-1 test deltas in Wave 2A above and the `SatOff`/`NoGapWed` probe).
+- **Not Checked / Remaining Owner-Side Release Gates (Stop Before Merge, Push, Deploy, Production Comparison, or Activation):**
+  1. Real Neon PostgreSQL preview-branch verification (26 opt-in PostgreSQL integration/migration tests skipped offline with `LOCAL_DEV_DATABASE_URL` unset; verify `SELECT ... FOR UPDATE` lock ordering, `id=5` persistence, and pickup approval concurrency under PostgreSQL).
+  2. Authorized sanitized real-roster offline shadow preview & historical two-cycle comparison (`6s` and `15s`).
+  3. Interactive Streamlit browser walkthrough (passcode gate, Manager + Driver flows, Sidebar, Control Panel, Draft Sandbox Shadow Comparison, Swap Portal pickup queue, and logout).
+  4. Explicit owner sign-off on the **ordinary-solver `R-7` policy change** (hard `min_weekend_days_off` and No-Gaps before coverage apply even when `SCHEDULE_CONSISTENCY_ENABLED` is `false` or unset; see Wave 2A ordinary-solver deltas).
