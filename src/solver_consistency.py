@@ -424,6 +424,12 @@ def _build_vehicle_free_core_model(
                     sum(work[(d_idx, t)] for t in range(span_in_cur)) <= rem_allowed
                 )
 
+        pre_cutoff_streak = int(
+            locked_state.pre_cutoff_consecutive_streak.get(drv.name, 0)
+        )
+        if pre_cutoff_streak >= MAX_CONSECUTIVE_DAYS_LIMIT and freeze_cutoff < num_days:
+            model.add(work[(d_idx, freeze_cutoff)] == 0)
+
         add_hard_driver_weekend_and_no_gaps_constraints(
             model,
             work_by_day={t: work[(d_idx, t)] for t in range(num_days)},
@@ -1695,6 +1701,11 @@ def _solve_stage_3c2_joint_polish(
                 model.add(
                     sum(work[(d_idx, t)] for t in range(span_in_cur)) <= rem_allowed
                 )
+        pre_cutoff_streak = int(
+            locked_state.pre_cutoff_consecutive_streak.get(drv.name, 0)
+        )
+        if pre_cutoff_streak >= MAX_CONSECUTIVE_DAYS_LIMIT and freeze_cutoff < num_days:
+            model.add(work[(d_idx, freeze_cutoff)] == 0)
 
         worked_yest_c2, bstart_vars_c2 = (
             add_hard_driver_weekend_and_no_gaps_constraints(

@@ -1978,6 +1978,15 @@ class FleetScheduleSolver:
                             <= rem_allowed
                         )
 
+                pre_cutoff_streak = int(
+                    locked_state.pre_cutoff_consecutive_streak.get(drv.name, 0)
+                )
+                if (
+                    pre_cutoff_streak >= MAX_CONSECUTIVE_DAYS_LIMIT
+                    and freeze_cutoff < num_days
+                ):
+                    model.add(work[(d_idx, freeze_cutoff)] == 0)
+
                 if (
                     consec_cap < MAX_CONSECUTIVE_DAYS_LIMIT
                     and num_days >= consec_cap + 1

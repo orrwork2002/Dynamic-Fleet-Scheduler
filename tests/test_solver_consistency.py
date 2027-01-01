@@ -67,6 +67,7 @@ from src.ranking_engine import (
     get_default_builtin_metrics,
 )
 from src.schedule_consistency import (
+    STATUS_CONSISTENCY_ABORTED,
     STATUS_RANKING_INCOMPLETE,
     STATUS_RANKING_INVALID,
     STATUS_RANKING_UNAVAILABLE,
@@ -6499,3 +6500,180 @@ def test_task13_f01_f13_deterministic_seed_wraparound_voluntary_pickup_and_flag_
         assert not is_worked_driver_lookup_entry(
             res_c2.driver_lookup.get(("VolSatOff", sat_t), ("OFF", "—"))
         )
+
+
+def _build_high1_frozen_7day_streak_fixture() -> tuple[
+    CycleDateConfig,
+    list[VehicleSpec],
+    list[DriverProfile],
+    dict[str, DriverRankingSnapshot],
+    ScheduleResult,
+    ScheduleResult,
+]:
+    cd_c1 = CycleDateConfig(week1_start=date(2026, 11, 8), cycle_length_days=14)
+    cd_c2 = CycleDateConfig(week1_start=date(2026, 11, 22), cycle_length_days=14)
+    fleet = [
+        VehicleSpec(vehicle_id="101", status="Active", shifts_per_day=2, crew_size=1)
+    ]
+    drivers = [
+        DriverProfile(
+            name="StreakDrv",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=7,
+            min_wkly=4,
+            max_wkly=6,
+            hard_min_wkly=2,
+            target_2wk=10,
+            target_w1=5,
+            target_w2=5,
+            available_weekdays=[0, 1, 2, 3, 4, 5, 6],
+        ),
+        DriverProfile(
+            name="BackupAM",
+            shift_type="Morning",
+            status="Active",
+            avail_days_per_wk=6,
+            min_wkly=2,
+            max_wkly=6,
+            hard_min_wkly=0,
+            target_2wk=6,
+            target_w1=3,
+            target_w2=3,
+            # Unavailable on Tuesday (Day 2) so StreakDrv is the only Morning driver
+            # available on Day 2; without the pre_cutoff_consecutive_streak guard,
+            # CP-SAT deterministically assigns StreakDrv to Day 2 (8th consecutive day).
+            available_weekdays=[0, 1, 3, 4, 5, 6],
+        ),
+        DriverProfile(
+            name="PM1",
+            shift_type="Afternoon",
+            status="Active",
+            avail_days_per_wk=7,
+            min_wkly=3,
+            max_wkly=5,
+            hard_min_wkly=0,
+            target_2wk=8,
+            target_w1=4,
+            target_w2=4,
+            available_weekdays=[0, 1, 2, 3, 4, 5, 6],
+        ),
+        DriverProfile(
+            name="PM2",
+            shift_type="Afternoon",
+            status="Active",
+            avail_days_per_wk=7,
+            min_wkly=3,
+            max_wkly=5,
+            hard_min_wkly=0,
+            target_2wk=6,
+            target_w1=3,
+            target_w2=3,
+            available_weekdays=[0, 1, 2, 3, 4, 5, 6],
+        ),
+    ]
+    snaps = _make_rankings(drivers)
+
+    # Prior cycle C1: StreakDrv works trailing 5 days (Days 9..13) -> prior_cycle_trailing_streak = 5
+    c1_grid: dict[tuple[int, str, str], str] = {}
+    for t in range(14):
+        c1_grid[(t, "101", "Morning")] = "StreakDrv" if t >= 9 else "BackupAM"
+        c1_grid[(t, "101", "Afternoon")] = "PM1" if t % 2 == 0 else "PM2"
+    prev_cycle_c1 = _build_result_from_grid(
+        c1_grid,
+        fleet=fleet,
+        drivers=drivers,
+        cd=cd_c1,
+        cfg=SolverConfig(time_limit_seconds=3.0),
+        status="OPTIMAL",
+    )
+
+    # Current cycle C2 with locked Days 0..1 worked by StreakDrv -> pre_cutoff_consecutive_streak = 7
+    c2_locked_grid: dict[tuple[int, str, str], str] = {}
+    for t in range(2):
+        c2_locked_grid[(t, "101", "Morning")] = "StreakDrv"
+        c2_locked_grid[(t, "101", "Afternoon")] = "PM1" if t % 2 == 0 else "PM2"
+    prev_c2 = _build_result_from_grid(
+        c2_locked_grid,
+        fleet=fleet,
+        drivers=drivers,
+        cd=cd_c2,
+        cfg=SolverConfig(time_limit_seconds=3.0),
+        status="OPTIMAL",
+    )
+    return cd_c2, fleet, drivers, snaps, prev_cycle_c1, prev_c2
+
+
+def test_high1_frozen_cross_cycle_7day_streak_blocks_unlocked_day_consistency_off() -> (
+    None
+):
+    """High #1 (consistency OFF): Frozen prior=5 + locked Days 0..1 (streak=7)
+    must force unlocked Day 2 OFF in Pass 1 instead of extending to 8+ consecutive days.
+    """
+    cd_c2, fleet, drivers, snaps, prev_cycle_c1, prev_c2 = (
+        _build_high1_frozen_7day_streak_fixture()
+    )
+    res_off = solve_schedule(
+        drivers=drivers,
+        fleet=fleet,
+        cycle_dates=cd_c2,
+        config=SolverConfig(
+            time_limit_seconds=4.0,
+            num_search_workers=1,
+            freeze_before_day_idx=2,
+            preserve_existing_schedule=True,
+            use_rank_priority_mode=True,
+            enable_schedule_consistency=False,
+        ),
+        previous_result=prev_c2,
+        preceding_published_block=prev_cycle_c1,
+        ranking_snapshots=snaps,
+        random_seed=42,
+    )
+    assert res_off.status.startswith("OPTIMAL")
+    assert res_off.grid_lookup[(0, "101", "Morning")] == "StreakDrv"
+    assert res_off.grid_lookup[(1, "101", "Morning")] == "StreakDrv"
+    assert not is_worked_driver_lookup_entry(
+        res_off.driver_lookup.get(("StreakDrv", 2), ("OFF", "—"))
+    )
+
+
+def test_high1_frozen_cross_cycle_7day_streak_blocks_unlocked_day_consistency_on(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """High #1 (consistency ON): Frozen prior=5 + locked Days 0..1 (streak=7)
+    must force unlocked Day 2 OFF across Stages 1–3C rather than aborting with
+    CONSISTENCY_ABORTED.
+    """
+    monkeypatch.setenv("SCHEDULE_CONSISTENCY_ENABLED", "true")
+    cd_c2, fleet, drivers, snaps, prev_cycle_c1, prev_c2 = (
+        _build_high1_frozen_7day_streak_fixture()
+    )
+    res_on = solve_schedule(
+        drivers=drivers,
+        fleet=fleet,
+        cycle_dates=cd_c2,
+        config=SolverConfig(
+            time_limit_seconds=5.0,
+            num_search_workers=1,
+            freeze_before_day_idx=2,
+            preserve_existing_schedule=True,
+            use_rank_priority_mode=True,
+            enable_schedule_consistency=True,
+        ),
+        previous_result=prev_c2,
+        preceding_published_block=prev_cycle_c1,
+        consistency_reference_blocks=[prev_cycle_c1],
+        ranking_snapshots=snaps,
+        random_seed=42,
+    )
+    assert res_on.status != STATUS_CONSISTENCY_ABORTED
+    assert res_on.status.startswith(("OPTIMAL", "FEASIBLE"))
+    assert res_on.consistency_diagnostics is not None
+    assert res_on.consistency_diagnostics.fallback_triggered is False
+    assert res_on.consistency_diagnostics.stage3c_status in ("OPTIMAL", "FEASIBLE")
+    assert res_on.grid_lookup[(0, "101", "Morning")] == "StreakDrv"
+    assert res_on.grid_lookup[(1, "101", "Morning")] == "StreakDrv"
+    assert not is_worked_driver_lookup_entry(
+        res_on.driver_lookup.get(("StreakDrv", 2), ("OFF", "—"))
+    )
